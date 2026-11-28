@@ -130,6 +130,8 @@ class LiveHeadlessSmoke(unittest.TestCase):
         """Policy 2 with real models: a sprint child's contract, the v2 report contract and its admission, the
         complete-child review and the shared envelope ledger. GitHub is simulated."""
         env = self.fixture(defer_enroll=True, cfg={"required_gates": ["unit"]})  # the unit gate is declared required
+        # the target already holds the branch's earlier fixture commit: the child PR's diff is only the child's work
+        git(env.work, "push", "--quiet", "origin", "HEAD:refs/heads/master")
         cfg = ar.load_project(str(env.wf / "projects" / "test.json"), env.wf)
         sprint = ar.Sprint.create("live-smoke-sprint", cfg, SPRINT_PLAN, env.mission, 1.0)
         env.dir, _ = ar.enroll(env.args(mode="headless", plan=None, mission=None, sprint="live-smoke-sprint",
