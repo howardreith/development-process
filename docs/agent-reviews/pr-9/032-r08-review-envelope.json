@@ -1,0 +1,177 @@
+{
+  "B": "a6aa2b1fcfa0f946d94183acca36b2b5ddd04c0b",
+  "H": "44d6fd87a314bc65603fb1cef6b80a5324ad8897",
+  "M": "a6aa2b1fcfa0f946d94183acca36b2b5ddd04c0b",
+  "amendment_revision": null,
+  "amendment_sha256": "none",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 492.3,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.166.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.2-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.2-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 1134336,
+        "input_tokens": 1237283,
+        "output_tokens": 18010,
+        "reasoning_output_tokens": 13140,
+        "total_tokens": 1255293
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.2-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a22201-742a-74d0-aa2c-bc06d6b99ae2",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "machine-portability-mission",
+    "sha256": "6b125c2849bcc2eed764f9c2d28fded4181581c739f03c1675ff4305971acf7d"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-machine-portability-20261127213301-ca87\\rounds\\r08\\envelope-1.json",
+  "pr": 9,
+  "project_sha256": "c4ce96d0385a7285f21711b992815e994cc2c96e6eb7ab77fe81365657ba46c9",
+  "protocol": "agent-review.v1",
+  "publication": "r08-review",
+  "published": [
+    {
+      "comment_id": 7238950589,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/9#issuecomment-7238950589"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-machine-portability-20261127213301-ca87-r08-8d121f",
+  "response_sha256": "3471ba9681d2384756637d3e83164c65e730ce709ea847e520a04714b9849592",
+  "result": {
+    "candidate_commit": "44d6fd87a314bc65603fb1cef6b80a5324ad8897",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "changes_required",
+    "decision_rationale": "All three pending findings are resolved, and the required unit gate passed. One pinning regression remains. Changing only the order of `PATHEXT` can make a resumed enrollment launch a different installed executable for the same explicit relative path.\n\nContinuation for Claude\n\nWhen pinning an explicit relative role executable, anchor the path and retain the filename selected by the corrected matcher if a wrapper already exists. Keep the anchored stem fallback for a tool installed later and preserve PATH lookup for bare commands. Extend the enrollment fixture with distinguishable `.cmd` and `.bat` wrappers, reverse their `PATHEXT` order for a fresh controller, and verify which wrapper answers the version probe. Run `verify --gate unit` on the committed and pushed correction.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "The controller receipt binds the required `unit` gate to 44d6fd87a314bc65603fb1cef6b80a5324ad8897. It records exit 0 and an unchanged worktree. The log matches the receipt's SHA-256 and reports 363 tests with one optional live-smoke skip.",
+        "The gate passed the exact `.exe` lookup tests, the late-installed wrapper version probe, and the real-enrollment cases for empty and null Claude directories with inherited configuration set and unset.",
+        "The gate also passed the child `CODEX_HOME` recording test, profile override and refusal tests, post-enrollment drift and refresh tests, onboarding defaults, and machine diagnostics."
+      ],
+      "inspected": [
+        "The enrolled mission, repository instructions, operating guide, protocol, full feature diff, correction commit, developer report, prior findings ledger, and controller gate receipt and log.",
+        "The snapshot HEAD and local feature-branch tracking ref both identify the requested candidate. The merge base matches the request."
+      ],
+      "limitations": [
+        "The unit suite uses simulated model and GitHub boundaries. The foreground tool transcript is withheld, so the separate 40-test focused run and exact Python version are developer-reported."
+      ],
+      "required_gaps": [
+        "R8-F1 requires a corrected pin and an enrollment test showing that a fresh controller retains the selected wrapper after `PATHEXT` is reordered."
+      ],
+      "source_inspection_only": [
+        "Traced R8-F1 from `pin_executable` through the stored project and `CodexReviewer` to `with_pathext`. The gated fixture changes working directory while leaving extension order intact.",
+        "Checked that preflight uses the same reviewer launch boundary as review attempts and that provenance searches the configured reviewer home. Checked the setup guide's fallback wording against the resolver and diagnostics."
+      ]
+    },
+    "findings": [
+      {
+        "acceptance_ids": [
+          "3"
+        ],
+        "actual": "`pin_executable` now stores the absolute stem even when a matching wrapper exists. A fresh `CodexReviewer` searches the resuming shell's `PATHEXT` and selects `codex.bat`. The preceding candidate stored the selected `codex.cmd` filename. The revised anchoring test now expects the stem.",
+        "blocking_rationale": "The same pinned project can launch a different reviewer while the project configuration and both executable files remain unchanged.",
+        "blocks_readiness": true,
+        "category": "defect",
+        "expected": "An explicit relative path that matched an installed wrapper at enrollment retains that wrapper's fully qualified filename across controller invocations.",
+        "id": "R8-F1",
+        "location": {
+          "file": "agent_review/agent_review.py",
+          "line": 308
+        },
+        "priority": "P2",
+        "requested_correction": "Apply the exact-name-aware matcher to the anchored relative path at pinning time. Store the matched filename when available and retain the anchored stem when the tool is absent.",
+        "requested_evidence": "Enroll with two labeled wrappers at the same stem. Assert the stored `.cmd` path, reverse the extension order, and verify that a fresh controller's version probe still receives the `.cmd` response. Keep the existing late-install and explicit `.exe` cases passing.",
+        "title": "An installed relative executable loses its selected filename at enrollment",
+        "trigger": "Configure `reviewer.executable` as `tools/codex` with both `tools/codex.cmd` and `tools/codex.bat` present. Enroll with `.CMD` ahead of `.BAT`, then resume with their order reversed."
+      },
+      {
+        "acceptance_ids": [
+          "6"
+        ],
+        "actual": "Only the absolute-path cases run inside the test's explicit `PATHEXT` settings. The relative and bare cases inherit the gate runner's extension list.",
+        "blocking_rationale": "The shared matcher recognizes `.exe` unconditionally, and the recorded cases pass. This affects repeatability of the evidence.",
+        "blocks_readiness": false,
+        "category": "optional_polish",
+        "expected": "The fixture itself establishes the extension list used to exercise a competing `.exe.cmd` wrapper.",
+        "id": "R8-F2",
+        "location": {
+          "file": "agent_review/test_agent_review.py",
+          "line": 1905
+        },
+        "priority": "P3",
+        "requested_correction": "Set `PATHEXT` to include `.EXE` and `.CMD` around the relative and bare cases as well.",
+        "requested_evidence": "The existing test passes with those cases using the fixture's explicit extension list.",
+        "title": "Two exact-name test cases depend on the host's extension list",
+        "trigger": "Run the new exact-name fixture on a host whose `PATHEXT` omits `.CMD`."
+      }
+    ],
+    "prior_finding_assessments": [
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R6-F1",
+        "rationale": "The matcher recognizes `.exe` independently of `PATHEXT`. The gated absolute-path probes reported the missing `.exe` under both tested extension lists. The relative path retained its filename, the bare lookup selected the exact file in the later PATH directory, and the double-suffixed wrapper recorded no calls."
+      },
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R7-F1",
+        "rationale": "Real enrollments with either null or empty project `developer.config_dir` used the inherited Claude directory when set and `~/.claude` otherwise. Machine diagnostics agreed. The gate also confirmed refusal of null profile values and null project reviewer homes."
+      },
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R7-F2",
+        "rationale": "The setup guide now describes the fallback to the configured path when an anchored stem has no suffixed sibling. That matches `with_pathext` and the regular-file check in `machine_facts`."
+      }
+    ],
+    "request_id": "devproc-claude-machine-portability-20261127213301-ca87-r08-8d121f",
+    "round": 8,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "The candidate applies the three machine-profile overrides, supplies the configured Codex home to reviewer processes, reports profile drift, and provides portable onboarding defaults and setup instructions. Explicit `.exe` lookup and legacy null Claude directories now behave as requested.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "After the pinning correction and rereview, the owner decides whether to merge PR #9 and install the reviewed controller."
+      ],
+      "scope_reviewed": "All seven mission requirements, with correction-round inspection focused on executable selection, enrollment pinning, legacy directory handling, diagnostics, tests, and setup documentation.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 8,
+  "validated_at": "2026-11-28T12:02:22Z",
+  "workflow_fingerprint": "6d613defe7bfe2f01a5818a2cd41b281965f438c45a0ca37ce15957e4dcffe19"
+}
