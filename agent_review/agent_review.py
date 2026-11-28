@@ -306,22 +306,26 @@ def stable_dir(value: str, own_var: str, what: str, literal: bool = False) -> Pa
     return pin_dir(value, own_var, what)
 
 
-def pin_executable(value: str, what: str) -> str:
-    """The executable a configuration load pins: fully expanded and not blank; a command name stays a name (PATH
-    lookup at launch), and an explicit relative project path is anchored where the configuration is loaded."""
+def match_executable(value: str, what: str):
+    """(executable, selected) as a configuration load pins it: fully expanded and not blank. A command name stays a
+    name (PATH lookup at launch, selected False). A path is anchored (an explicit relative one where the
+    configuration is loaded) and matched now; selected is True exactly when that match is an existing regular file
+    (an exact name, a PATHEXT completion, or the existing file itself), which is then launched by that filename.
+    An absent tool keeps its anchored stem, completed with PATHEXT at launch."""
     exe = expand_fully(value, what)
     if not exe.strip():
         raise UsageError(f"{what} '{value}' expands to a blank value")
     if is_command_name(exe):
-        return exe
+        return exe, False
     anchored = exe if is_fully_qualified(exe) else os.path.abspath(exe)
-    matched = with_pathext(anchored)  # the installed file the matcher selects now, so PATHEXT cannot change it later
-    return matched if os.path.isfile(matched) else anchored  # an absent tool keeps the stem (completed at launch)
+    matched = with_pathext(anchored)
+    if os.path.isfile(matched):
+        return matched, True
+    return anchored, False
 
 
-def is_selected_executable(exe: str) -> bool:
-    """Whether a pinned executable names a concrete installed file the matcher selected (not a stem to complete)."""
-    return is_fully_qualified(exe) and os.path.isfile(exe) and (os.name != "nt" or has_executable_suffix(exe))
+def pin_executable(value: str, what: str) -> str:
+    return match_executable(value, what)[0]
 
 
 def run(argv, cwd=None, input_text=None, env=None, timeout=300, check=True):
@@ -5621,10 +5625,10 @@ def pin_machine_values(cfg):
         value, problem = machine_field(section, "executable", None, "executable")
         if value and not problem:
             try:
-                section["executable"] = pin_executable(value, "executable")
+                section["executable"], selected = match_executable(value, "executable")
             except UsageError:
                 continue
-            if is_selected_executable(section["executable"]):
+            if selected:  # recorded when the match is made, never inferred from the filename later
                 section[SELECTED_MARK] = True
     unstable = " ".join(machine_value_problems(cfg))
     for name, section in (("developer", dev), ("reviewer", rev)):

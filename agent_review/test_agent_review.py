@@ -1313,8 +1313,13 @@ class MachinePortabilityTests(unittest.TestCase):
             self.assertEqual(str(planted), ar.resolve_exe(".\\claude-sim.cmd"))
 
     def test_machine_profile_replaces_only_machine_facts(self):
+        start = self.command_shim(self.env.root / "start-bin", "claude-start", ["print('start')"])
+        cfg = ar.read_json(self.project)
+        cfg["developer"]["executable"] = str(start)  # a known installed starting executable, not the host's
+        ar.atomic_write_json(self.project, cfg)
         before = ar.load_project(self.project, self.env.wf)
-        self.assertNotEqual("claude", before["developer"]["executable"])
+        self.assertEqual(str(start), before["developer"]["executable"])
+        self.assertIs(True, before["developer"].get(ar.SELECTED_MARK))  # a concrete installed file was selected
         self.write_profile(developer={"executable": "claude", "config_dir": "%USERPROFILE%/.claude"},
                            reviewer={"codex_home": self.review_home})
         after, identity = ar.load_project_effective(self.project, self.env.wf)
@@ -1325,15 +1330,16 @@ class MachinePortabilityTests(unittest.TestCase):
         # R1-F9: the effective home is checked through a fixture executable, not a host Codex installation
         self.assertEqual(Path(self.review_home),
                          ar.CodexReviewer({**after["reviewer"], "executable": sys.executable}).home)
+        self.assertNotIn(ar.SELECTED_MARK, after["developer"])  # a bare name is looked up on PATH at launch
         for section, keys in ar.MACHINE_KEYS.items():
-            for key in keys:
+            for key in (*keys, ar.SELECTED_MARK):  # machine facts and their selection metadata
                 before[section].pop(key, None)
                 after[section].pop(key, None)
-        self.assertEqual(before, after)  # nothing but the machine facts changed
+        self.assertEqual(before, after)  # models, permissions, gates, limits and every other setting unchanged
         self.write_profile(reviewer={"codex_home": self.review_home})  # a partial profile keeps the other facts
         partial = ar.load_project(self.project, self.env.wf)
-        self.assertEqual(ar.expand(ar.read_json(self.project)["developer"]["executable"]),  # pinned as expanded
-                         partial["developer"]["executable"])
+        self.assertEqual(str(start), partial["developer"]["executable"])
+        self.assertIs(True, partial["developer"].get(ar.SELECTED_MARK))
 
     def test_machine_profile_cannot_change_policy(self):
         for bad in ({"developer": {"model": "sonnet"}}, {"developer": {"effort": "low"}},
@@ -1964,6 +1970,41 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(0, ran.returncode)
         self.assertIn("cmd.exe", ran.stdout.lower())  # the native file answered
         self.assertFalse(calls.exists())  # the double-suffixed wrapper was never invoked
+
+    def test_selection_is_recorded_when_the_match_is_made(self):
+        """R9-F1: a renamed native file matched through the existing-file fallback (.EXE only at enrollment) and a
+        stem matched through a .TOOL.BIN entry keep their saved filenames when reloaded under .EXE;.CMD."""
+        env = self.env
+        where = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "where.exe"
+        calls = env.root / "selection-calls.txt"
+        record = ["import sys", f"open({str(calls)!r}, 'a').write('called' + chr(10))", "print('wrong')"]
+        cases = [("launch-i", "tools\\codex.bin", "codex.bin", ".EXE"),
+                 ("launch-j", "tools\\codex", "codex.tool.bin", ".TOOL.BIN;.CMD")]
+        for folder, configured, filename, enroll_pathext in cases:
+            launch, other = env.root / folder, env.root / f"{folder}-other"
+            native = launch / "tools" / filename
+            native.parent.mkdir(parents=True)
+            shutil.copyfile(where, native)
+            self.command_shim(launch / "tools", filename, record)  # <filename>.cmd beside it
+            other.mkdir()
+            env.controller().cancel(f"enroll again: {filename}")
+            cfg = ar.read_json(self.project)
+            cfg["reviewer"]["executable"] = configured
+            ar.atomic_write_json(self.project, cfg)
+            with contextlib.chdir(launch), mock.patch.dict(os.environ, {"PATHEXT": enroll_pathext}):
+                env.dir, state = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+            self.assertEqual(os.path.normcase(str(native)), os.path.normcase(state["project"]["reviewer"]["executable"]))
+            self.assertIs(True, state["project"]["reviewer"][ar.SELECTED_MARK], filename)
+            with contextlib.chdir(other), mock.patch.dict(os.environ, {"PATHEXT": ".EXE;.CMD"}):
+                fresh = env.controller()
+                rev = ar.CodexReviewer(fresh.cfg["reviewer"])
+                self.assertEqual(os.path.normcase(str(native)), os.path.normcase(rev.exe), filename)
+                reported = ar.machine_facts(fresh.cfg, None)["reviewer_executable"]["path"]
+                self.assertEqual(os.path.normcase(str(native)), os.path.normcase(reported), filename)
+                ran = subprocess.run([rev.exe, "cmd"], capture_output=True, text=True)  # where.exe, renamed
+            self.assertEqual(0, ran.returncode, filename)
+            self.assertIn("cmd.exe", ran.stdout.lower(), filename)  # the native file answered
+        self.assertFalse(calls.exists())  # no sibling wrapper was ever invoked
 
     def test_bare_commands_ignore_drive_less_path_entries(self):
         """R6-F2: a PATH entry without a drive follows the current drive and is skipped."""
