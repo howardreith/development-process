@@ -1291,6 +1291,87 @@ obligations, the envelope and the next permitted action. A child ready for
 owner review is not a complete sprint: `sprint_complete` stays false until
 every child is ready and the combined resulting state is verified.
 
+**Combined verification.** `sprint verify-combined --sprint <id>` (once every
+chunk has an approved review) checks the resulting sprint state: when one
+approved head contains all the others (a stacked chain) that head is used,
+otherwise the approved heads are merged, in plan order, onto the first chunk's
+target in a disposable detached worktree (a conflict fails it). The union of
+the children's required gates runs there; the result (heads, method, commit,
+each gate's exit code and log digest) is recorded in the sprint and accounted
+as an operation; no child enrollment changes. `sprint_complete` becomes true
+only when every child is ready for owner review, nothing is unresolved and
+the recorded combined result passed for the children's *current* approved
+heads; a later change to any approved head makes it stale.
+
+### Readiness dimensions, early prerequisites and generated status
+
+**Early handoff prerequisites.** `enroll` exercises the GitHub operations the
+owner handoff depends on (the target's required-check inventory from branch
+protection and rulesets, and the commit check listing) before any
+development, records the result under `state.prerequisites.handoff` and prints
+it (`prerequisites`, `prerequisite_problems`). A 403 or any unexplained failure
+is `unavailable` (with `permanent` for a 401/403/404 answer), never "no
+required checks"; GitHub's explicit answer that nothing is required is a
+verified absence. Development and review may proceed, but finalization will
+not pass until the capability works; `check-project` remains the onboarding
+check. `finalize` rechecks the inventory fresh. No alternative to a required
+check inventory is supported; a failing endpoint is never treated as success.
+
+**Bounded external recovery.** During finalization the inventory and check
+listings are retried for transient failures (5xx, timeouts, connection
+errors) up to `limits.external_attempts` (3) with the configured backoff; a
+permanent answer (401/403/404) is reported at once as a precise blocker.
+Retries are never counted as reviews, and reviewer attempts keep their own
+bound (`max_review_attempts_per_round`).
+
+**Separate readiness.** `status` reports `readiness` with three dimensions:
+`implementation_review` (`approved`, `in_review`, `changes_required` or
+`not_reviewed`, with round, candidate, contract digest and pending findings),
+`verification` (the candidate's required gates and recorded limitations) and
+`finalization` (`not_due`, `pending`, `blocked` with its reason, or `done`,
+plus the handoff capability). An administrative failure after an accepted
+`ready_for_owner_review` (for example a 403 on the check inventory) leaves the
+approval in place and shows finalization `blocked`; after access is restored
+an ordinary `resume` finalizes the unchanged, still-valid candidate without
+another code review. A changed source, dependency, contract or owner
+instruction still invalidates the affected readiness.
+
+**Generated current status.** `status --enrollment <id> --handoff` prints the
+owner-facing current status as Markdown generated from persisted state:
+run state, implementation/review, pending findings, verification,
+finalization, review counts and, under policy 2, the work envelope and the
+sprint's completion, remaining obligations and next action. Use it instead of
+copying counts or pending findings into documents by hand; the dated review
+comments and archived records stay the immutable history. `status` also
+reports `telemetry` derived from recorded events only: findings of each
+checkpoint's first review by category, rejected repairs, owner interruptions
+by reason, time from enrollment to the ready review, and defects first raised
+after the first review. It is not a success score.
+
+**Scoped evidence reuse.** A clerical correction (for example a status record)
+need not discard unchanged qualification, but only where the reviewed project
+config says so: a gate may declare `reuse_when_only_changed` (glob patterns of
+paths that are not inputs to that gate). `verify --enrollment <id> --gate <g>
+--reuse-from <ancestor> --reason "..."` then carries the ancestor's passing
+receipt (same gate definition and arguments) to the candidate only if every
+changed path is inside that scope (the controller's own transcript records
+are always outside gate inputs). The new receipt names the commit the gate ran
+on (`reused_from.ran_on`), the source receipt and its digest, the changed paths,
+the scope and the reason, and it is re-validated every time it is used. There
+is no blanket documentation exemption: documentation can hold acceptance
+criteria, operational instructions or evidence claims, so declare only paths
+that genuinely cannot affect the gate. A gate without a declared scope always
+runs on the candidate.
+
+**Long operations.** While a gate runs, the live log receives a heartbeat
+every `heartbeat_seconds` (300 by default) with the elapsed time, how long
+the gate has been silent, an abnormal-duration note when it exceeds twice the
+sprint's observed median, an envelope-exhausted note, and the time left before
+its deadline; the gate's run marker records the last heartbeat. A quiet gate
+is never terminated for silence: only its configured deadline ends it (and
+never during a configured runtime restoration). An interrupted run keeps its
+marker (an unanswered run fails its gate) and its time stays charged.
+
 ## First-release scope and limitations
 
 The supported workflow (owner addendum 3, `planning/AGENT-REVIEW-SETUP-OWNER-ADDENDUM-3.md`):

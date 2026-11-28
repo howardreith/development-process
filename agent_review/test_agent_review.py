@@ -11466,5 +11466,271 @@ class HeadlessReportContractTests(SprintFixture, OwnerFlowFixture, unittest.Test
         self.assertIn("`A1` (required)", env.developer.calls[0]["prompt"])  # the developer is given its criteria
 
 
+def gh_error(text):
+    """A simulated gh failure as the GitHub boundary raises it (CommandError carrying gh's stderr)."""
+    return ar.CommandError(["gh", "api", "simulated"], subprocess.CompletedProcess(["gh"], 1, "", text))
+
+
+QUICK_GATE = {"argv": ["python", "-c", "print('quick gate ok')"], "timeout_minutes": 2,
+              "reuse_when_only_changed": ["planning/status/*.md"]}
+
+
+class HandoffCapabilityTests(OwnerFlowFixture, unittest.TestCase):
+    """M6/T12-T14: the handoff's GitHub capability is exercised at enrollment, rechecked at finalization, retried only
+    when transient, and an administrative failure preserves a valid approval."""
+
+    mode = "foreground"
+
+    def env_with(self, required=None):
+        env = Env("foreground", defer_enroll=True)
+        self.addCleanup(env.cleanup)
+        if required is not None:
+            env.gh.required_checks = required
+        env.dir, state = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+        return env, state
+
+    def approve(self, env):
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "checkpoint_passed"}, {"decision": "ready_for_owner_review"}]
+        for cp in ("phase-1", "final"):
+            self.assertIsNone(ctl.accept_report(report(env, cp)))
+            ctl.transition("review", "t")
+            ctl.review_round()
+        return ctl
+
+    def test_a_forbidden_check_inventory_is_reported_at_enrollment_not_taken_as_no_checks(self):
+        def forbidden(branch):
+            raise gh_error("HTTP 403: Resource not accessible by integration")
+        env, state = self.env_with(forbidden)
+        handoff = state["prerequisites"]["handoff"]
+        self.assertEqual(("unavailable", True), (handoff["status"], handoff["permanent"]))
+        final = env.controller().status()["readiness"]["finalization"]
+        self.assertIn("finalization will not pass", final["capability_problem"])
+        self.assertEqual("not_due", final["state"])
+        env2, state2 = self.env_with()  # GitHub answered: no required checks at all
+        self.assertEqual(("verified", []), (state2["prerequisites"]["handoff"]["status"],
+                                            state2["prerequisites"]["handoff"]["required_checks"]))
+        self.assertEqual("no required checks (verified)", state2["prerequisites"]["handoff"]["note"])
+
+    def test_an_approved_review_survives_a_blocked_finalization_and_finalizes_without_a_new_review(self):
+        """T14: approval, verification and finalization are separate; restored access finalizes the same candidate."""
+        env, state = self.env_with()
+        self.assertEqual("verified", state["prerequisites"]["handoff"]["status"])
+        ctl = self.approve(env)
+        calls = []
+
+        def forbidden(branch):
+            calls.append(branch)
+            raise gh_error("HTTP 403: Must have admin rights to Repository.")
+        env.gh.required_checks = forbidden  # finalization rechecks it fresh
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.finalize()
+        self.assertIn("hosted-check inventory unavailable", stop.exception.reason)
+        self.assertEqual(1, len(calls))  # a permanent answer is not retried
+        ctl.state.update(status="BLOCKED", status_reason=stop.exception.reason)
+        ctl.save()
+        st = ctl.status()["readiness"]
+        self.assertEqual("approved", st["implementation_review"]["state"])  # the valid review is preserved
+        self.assertEqual("blocked", st["finalization"]["state"])
+        self.assertIn("hosted-check inventory unavailable", st["finalization"]["reason"])
+        self.assertEqual("unavailable", st["finalization"]["handoff_capability"]["status"])
+        self.assertIsNotNone(ctl.state["ready_review"])
+        reviews = len(env.reviewer.calls)
+        env.gh.required_checks = lambda branch: []  # access restored
+        code, out = self.resume(env.controller(), "GitHub access restored")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]), out)
+        self.assertEqual(reviews, len(env.reviewer.calls))  # no needless second code review
+        self.assertEqual("done", out["readiness"]["finalization"]["state"])
+
+    def test_transient_inventory_failures_are_retried_within_bounds(self):
+        """T12: transient failures retry; they are never a completed review or a verified absence."""
+        env, _ = self.env_with()
+        ctl = self.approve(env)
+        attempts = []
+
+        def flaky(branch):
+            attempts.append(branch)
+            if len(attempts) < 3:
+                raise gh_error("HTTP 502: Bad Gateway")
+            return []
+        env.gh.required_checks = flaky
+        self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+        self.assertGreaterEqual(len(attempts), 3)
+        self.assertEqual({"phase-1": 1, "final": 1}, ctl.state["rounds_completed"])  # retries are not reviews
+        env2, _ = self.env_with()
+        ctl2 = self.approve(env2)
+        env2.gh.required_checks = lambda branch: (_ for _ in ()).throw(gh_error("HTTP 503: unavailable"))
+        with self.assertRaises(ar.Stop) as stop:
+            ctl2.finalize()
+        self.assertIn("hosted-check inventory unavailable", stop.exception.reason)  # a precise external blocker
+        self.assertIsNotNone(ctl2.state["ready_review"])
+
+    def test_a_material_change_after_approval_still_invalidates_it(self):
+        env, _ = self.env_with()
+        ctl = self.approve(env)
+        env.commit("feature.txt", "changed after approval\n", "late change")
+        env.push()
+        with self.assertRaises(ar.Stop):
+            ctl.finalize()
+        self.assertIsNone(ctl.state["ready_review"])
+        self.assertNotEqual("approved", ctl.status()["readiness"]["implementation_review"]["state"])
+
+
+class GeneratedStatusTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """M7/T15: current status and the owner handoff are generated from persisted state and agree with it; dated records
+    stay intact; telemetry comes from recorded events."""
+
+    mode = "foreground"
+
+    def test_status_handoff_and_telemetry_follow_review_correction_and_finalization(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1"), finding("R1-F2", False,
+                                                                                                          "optional_polish")]}]
+        self.submit_at(ctl, env.work)
+        text = ctl.handoff_markdown()
+        self.assertIn("Implementation/review: **changes_required** (round 1", text)
+        self.assertIn("Pending findings: R1-F1, R1-F2", text)
+        self.assertIn("Sprint `fixture-sprint`: complete **false**", text)
+        sha = env.commit("feature.txt", "fixed\n", "fix R1-F1")
+        env.push()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R2-F1")],
+                                "assessments": [("R1-F1", "fix_verified"),
+                                                ("R1-F2", "deferral_accepted")]}]
+        self.submit_at(ctl, env.work, [fixed("R1-F1", sha), {"finding_id": "R1-F2", "disposition": "deferred_optional",
+                                                             "commits": [], "evidence": "polish later"}])
+        sha2 = env.commit("feature.txt", "fixed again\n", "fix R2-F1")
+        env.push()
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R2-F1", "fix_verified")]}]
+        self.submit_at(ctl, env.work, [fixed("R2-F1", sha2)])
+        self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+        records = {p.name: p.read_bytes() for p in (env.work / "docs/agent-reviews/pr-7").iterdir()}
+        st = ctl.status()
+        self.assertEqual({"state": "approved", "round": 3, "candidate": ctl.state["ready_review"]["H"]},
+                         {k: st["readiness"]["implementation_review"][k] for k in ("state", "round", "candidate")})
+        self.assertEqual("done", st["readiness"]["finalization"]["state"])
+        text = ctl.handoff_markdown()
+        self.assertIn("Implementation/review: **approved** (round 3", text)
+        self.assertIn("Finalization: **done**", text)
+        self.assertIn("children ready for owner review: A", text)
+        self.assertIn("final: 3 (no count limit", text)
+        tele = st["telemetry"]
+        self.assertEqual({"defect": 1, "optional_polish": 1}, tele["first_review_findings_by_category"])
+        self.assertEqual(["R2-F1"], tele["defects_first_raised_after_the_first_review"])
+        self.assertEqual(0, tele["rejected_repairs"])
+        self.assertIsNotNone(tele["enrollment_to_ready_review_s"])
+        self.assertEqual(records, {p.name: p.read_bytes() for p in (env.work / "docs/agent-reviews/pr-7").iterdir()})
+        with contextlib.redirect_stdout(io.StringIO()) as out:  # the CLI prints the same generated text
+            self.assertEqual(ar.EXIT_OK, ar.main(["status", "--enrollment", ctl.state["enrollment_id"], "--handoff"],
+                                                 root=env.wf))
+        self.assertIn("Implementation/review: **approved** (round 3", out.getvalue())
+
+
+class EvidenceReuseTests(OwnerFlowFixture, unittest.TestCase):
+    """M7/T16: a clerical change can reuse unchanged qualification inside a declared scope, with exact attribution;
+    anything outside the scope (including other docs) needs the gate again."""
+
+    mode = "foreground"
+
+    def test_clerical_change_reuses_attributed_evidence_and_other_changes_do_not(self):
+        env = Env("foreground", cfg_overrides={"gates": {"quick": dict(QUICK_GATE)}, "required_gates": ["quick"]})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        h1 = git(env.work, "rev-parse", "HEAD")
+        self.assertTrue(ctl.run_gate("quick")["passed"])
+        h2 = env.commit("planning/status/current.md", "status: records corrected\n", "clerical status correction")
+        self.assertEqual(["quick"], ctl.missing_gates(h2))
+        receipt = ctl.run_gate("quick", reuse_from=h1, reason="status record correction only")
+        self.assertEqual((h2, h1), (receipt["candidate"], receipt["reused_from"]["ran_on"]))
+        self.assertEqual(["planning/status/current.md"], receipt["reused_from"]["changed_paths"])
+        self.assertIn("not re-run", receipt["recorded_by"])
+        self.assertEqual([], ctl.missing_gates(h2))  # the reused, attributed receipt satisfies the candidate
+        env.commit("docs/GUIDE.md", "operational instruction changed\n", "docs change")
+        with self.assertRaises(ar.UsageError) as refused:  # docs are not exempt by location
+            ctl.run_gate("quick", reuse_from=h2, reason="docs only")
+        self.assertIn("changed outside the gate's declared clerical scope", str(refused.exception))
+        with self.assertRaises(ar.UsageError):
+            ctl.run_gate("quick", reuse_from=h1, reason="")  # a reason is required
+        # tampering with the receipt it reuses invalidates the reused one
+        source = next(p for p in (ctl.dir / "evidence").glob(f"gate-quick-{h1[:12]}-*.json"))
+        data = ar.read_json(source)
+        data["output_tail"] = "edited"
+        ar.atomic_write_json(source, data)
+        self.assertEqual(["quick"], ctl.missing_gates(h2))
+        no_scope = Env("foreground", cfg_overrides={"gates": {"quick": {k: v for k, v in QUICK_GATE.items()
+                                                                        if k != "reuse_when_only_changed"}}})
+        self.addCleanup(no_scope.cleanup)
+        c2 = no_scope.controller()
+        base = git(no_scope.work, "rev-parse", "HEAD")
+        c2.run_gate("quick")
+        no_scope.commit("planning/status/current.md", "x\n", "clerical")
+        with self.assertRaises(ar.UsageError) as refused:
+            c2.run_gate("quick", reuse_from=base, reason="clerical")
+        self.assertIn("declares no clerical scope", str(refused.exception))
+
+
+class LongOperationTests(OwnerFlowFixture, unittest.TestCase):
+    """M7/T20: a slow, quiet gate reports actionable timing and is not killed for silence."""
+
+    mode = "foreground"
+
+    def test_a_quiet_gate_reports_progress_and_still_passes(self):
+        slow = {"argv": ["python", "-c", "import time; time.sleep(3); print('finished quietly')"],
+                "timeout_minutes": 2, "heartbeat_seconds": 1}
+        env = Env("foreground", cfg_overrides={"gates": {"slow": slow}})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        receipt = ctl.run_gate("slow")
+        self.assertTrue(receipt["passed"])  # quiet is not dead
+        live = (ctl.dir / "live.log").read_text(encoding="utf-8")
+        self.assertIn("gate slow on", live)
+        self.assertIn("still running after", live)
+        self.assertIn("a quiet process is not stopped for silence", live)
+        marker = next((ctl.dir / "evidence").glob("gate-slow-*.pending"))
+        self.assertIn("last_heartbeat", ar.read_json(marker))
+
+
+class CombinedVerificationTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """M1 (combined state): the sprint is complete only after every child is ready and the combined resulting state
+    passes the children's required gates; a later change to an approved head makes the result stale."""
+
+    mode = "foreground"
+
+    def test_the_sprint_completes_only_after_combined_verification_of_current_heads(self):
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE)}, "required_gates": ["quick"]})
+        a = env.controller()
+        self.assertTrue(a.run_gate("quick")["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.submit_at(a, env.work)
+        a.finalize()
+        with self.assertRaises(ar.UsageError):  # B is not approved yet
+            ar.combined_verification(env.sprint.dir)
+        folder, work = self.stacked_child(env)
+        b = self.child_controller(env, folder)
+        self.assertTrue(b.run_gate("quick")["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.submit_at(b, work)
+        b.finalize()
+        progress = ar.sprint_progress(env.sprint.dir)
+        self.assertFalse(progress["sprint_complete"])
+        self.assertIn("sprint verify-combined", progress["next_action"])
+        record = ar.combined_verification(env.sprint.dir)
+        self.assertTrue(record["passed"])
+        self.assertEqual("one head contains every chunk", record["method"])
+        self.assertEqual(b.state["ready_review"]["H"], record["commit"])
+        self.assertEqual({"A": a.state["ready_review"]["H"], "B": b.state["ready_review"]["H"]}, record["heads"])
+        self.assertTrue(record["gates"]["quick"]["passed"])
+        progress = ar.sprint_progress(env.sprint.dir)
+        self.assertTrue(progress["sprint_complete"])
+        self.assertIn("sprint is complete", progress["next_action"])
+        kinds = [op["kind"] for op in self.sprint_data(env)["accounting"]["operations"]]
+        self.assertIn("combined", kinds)
+        # a later change to an approved head (B re-approved on a new commit) makes the combined result stale
+        b.state["ready_review"]["H"] = self.commit_at(work, "feature-b.txt", "b2\n", "B follow-up", "codex/feature-b")
+        b.save()
+        self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
+        self.assertIn("stale", "; ".join(ar.sprint_progress(env.sprint.dir)["remaining_obligations"]))
+
+
 if __name__ == "__main__":
     unittest.main()
