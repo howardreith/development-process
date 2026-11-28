@@ -110,7 +110,9 @@
       "Bash(python {helper} preflight*)",
       "PowerShell(python {helper} preflight*)",
       "Bash(python {helper} sprint*)",
-      "PowerShell(python {helper} sprint*)"
+      "PowerShell(python {helper} sprint*)",
+      "Bash(python {helper} adopt-policy*)",
+      "PowerShell(python {helper} adopt-policy*)"
     ]
   }
 }

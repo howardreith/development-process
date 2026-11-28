@@ -414,8 +414,10 @@ developer report, and a result bound to other guidance does not satisfy
 readiness. Missing, altered or invalid captured guidance stops the run before
 any launch. A no-progress stop and an exhausted budget are distinct. After a
 no-progress stop the supervisor reads the outstanding findings and, if the
-approach must change, supplies concrete guidance. A budget increase is a
-separate owner decision. Model, permission, gate, budget or project-policy
+approach must change, supplies concrete guidance. For a legacy enrollment a
+budget increase is a separate owner decision; for a policy-2 enrollment
+guidance, an allowance grant and an enrollment hard-limit change may be given
+together in one validated, atomically saved owner command (Section 10A). Model, permission, gate, budget or project-policy
 changes use their existing explicit operations (re-enrollment, between-run
 activation, `--max-rounds`). See `agent_review/README.md`.
 
@@ -532,6 +534,14 @@ the work envelope") is the detailed reference. Behaviorally:
   the reviewer owns independent assessment (violated requirement, trigger,
   consequence, evidence, what would establish a correction), and its suggested
   approaches are advisory.
+- An owner adjustment of a stopped policy-2 child (new approach, more time,
+  an enrollment hard limit) is one command, validated completely before any
+  change and saved together; the grant keeps one identity across replays and
+  reaches the shared sprint before the next work that needs it; a saved limit
+  governs dispatch at once. Limits are scoped: `--max-rounds` is the
+  enrollment's own, `sprint set-hard-limit` the sprint-wide one, and a stop
+  names which was reached. Adoption runs only at an idle boundary through the
+  activated policy-capable package and is recoverable when interrupted.
 - Handoff capabilities (GitHub check inventory) are exercised at enrollment and
   rechecked at finalization; implementation/review, verification and
   finalization readiness are separate, so an administrative failure preserves

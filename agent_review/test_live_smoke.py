@@ -96,7 +96,7 @@ SPRINT_PLAN = {"schema_version": "agent-review.sprint-plan.v1", "title": "Live s
                                         {"id": "C2", "required": True,
                                          "text": "The change is minimal and pushed through the guarded push.",
                                          "satisfies": [{"requirement": "R1"}]}],
-                           "verification": ["the unit gate on the candidate"]}]}
+                           "verification": ["the unit gate on the candidate"], "required_gates": ["unit"]}]}
 
 
 @unittest.skipUnless(os.environ.get("AGENT_REVIEW_LIVE") == "1", "live model smoke; set AGENT_REVIEW_LIVE=1")
@@ -129,7 +129,7 @@ class LiveHeadlessSmoke(unittest.TestCase):
     def test_real_models_policy2_sprint_child_with_simulated_github(self):
         """Policy 2 with real models: a sprint child's contract, the v2 report contract and its admission, the
         complete-child review and the shared envelope ledger. GitHub is simulated."""
-        env = self.fixture(defer_enroll=True)
+        env = self.fixture(defer_enroll=True, cfg={"required_gates": ["unit"]})  # the unit gate is declared required
         cfg = ar.load_project(str(env.wf / "projects" / "test.json"), env.wf)
         sprint = ar.Sprint.create("live-smoke-sprint", cfg, SPRINT_PLAN, env.mission, 1.0)
         env.dir, _ = ar.enroll(env.args(mode="headless", plan=None, mission=None, sprint="live-smoke-sprint",
@@ -148,6 +148,10 @@ class LiveHeadlessSmoke(unittest.TestCase):
                               for r in ctl.state["rounds"]],
                    "findings": ctl.state.get("findings"), "simulated_github_headings": env.gh.headings(),
                    "sprint_operations": ledger["accounting"]["operations"],
+                   "candidate": ctl.state["rounds"][-1]["H"] if ctl.state["rounds"] else None,
+                   "child_contract_sha256": ctl.state["policy"]["contract"]["sha256"],
+                   "developer_provenance": ctl.state.get("last_report_provenance"),
+                   "gate_receipts": sorted(p.name for p in (env.dir / "evidence").glob("gate-unit-*.json")),
                    "sprint_progress": ar.sprint_progress(sprint.dir)}
         out = os.environ.get("AGENT_REVIEW_LIVE_OUT")
         if out:
@@ -164,6 +168,8 @@ class LiveHeadlessSmoke(unittest.TestCase):
         kinds = [o["kind"] for o in ledger["accounting"]["operations"]]
         self.assertIn("developer", kinds)
         self.assertIn("review", kinds)
+        self.assertIn("gate", kinds)  # the required unit gate ran on the candidate through the controller
+        self.assertTrue(ctl.gate_status(summary["candidate"]).get("unit", (False,))[0])
         self.assertEqual(["calc"], summary["sprint_progress"]["children_ready_for_owner_review"])
 
     def test_real_models_headless_cycle_with_simulated_github(self):

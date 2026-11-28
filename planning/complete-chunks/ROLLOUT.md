@@ -91,10 +91,13 @@ refused with nothing changed at an unsafe boundary.
 
 ## 5. Rollback
 
-1. Install the previous reviewed source (for example `e97f3c8`, which
-   contains the machine-portability release) the same way; `install` reuses
-   or adds that immutable version and points `current.json` back at it. Both
-   versions stay on disk.
+1. `python <dest>/agent_review.py install --dest <dest> --rollback` points
+   the launcher back at the exact package that was current before the last
+   switch (each `install` records it in `current.json` as `previous`, and the
+   version is verified against its manifest before the switch). Installing
+   the previous reviewed source again (for example `e97f3c8`, the
+   machine-portability release) has the same effect. Both versions stay on
+   disk.
 2. Legacy enrollments are unaffected.
 3. Policy-2 enrollments (state `agent-review.state.v2`) cannot be driven by a
    controller that does not know policy 2: it refuses their state
@@ -108,10 +111,13 @@ refused with nothing changed at an unsafe boundary.
 
 ## 6. Evidence (disposable locations only)
 
-- `DisposableInstallTests` (unit suite): installs a simulated previous release
-  and the candidate into a temporary destination, verifies the installed copy
-  against its manifest and the new schema's presence, then rolls the pointer
-  back and checks that both immutable versions remain.
+- `DisposableInstallTests` (unit suite): installs the actual pre-policy-2
+  release (`e97f3c8`, exported from the repository history) and the candidate
+  into a temporary destination; a legacy enrollment stays legacy and readable
+  by both installed readers across the upgrade; the candidate's defaults
+  enroll policy 2; `install --rollback` restores the recorded previous
+  package; the rolled-back launcher refuses the v2 state, while the pinned new
+  package keeps reading it.
 - `AdoptionTests`, `AtomicAdjustmentTests`, `DefaultPolicyTests` (unit suite):
   activation keeps a legacy enrollment legacy; adoption preserves history and
   refuses unsafe boundaries and invalid input with byte-identical state; a v2

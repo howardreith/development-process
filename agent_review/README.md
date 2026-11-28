@@ -882,11 +882,20 @@ in its `state.json`; default 30). The stop reason names whichever cap was hit.
   use the existing re-enrollment procedure.
 - Every ordinary `resume`, including one with `--max-rounds`, continues the
   run immediately: the developer is launched under the current guidance
-  selection. Guidance is refused while a budget is exhausted and never
-  accompanies a budget change. If both are needed, the owner extends the
-  budget first and accepts that the run continues under the current approach.
-  The supervisor then requests `stop`, waits for the stopped state and
-  resumes with `--guidance`.
+  selection.
+- **Legacy enrollments only:** guidance is refused while a budget is
+  exhausted and never accompanies a budget change. If both are needed, the
+  owner extends the budget first and accepts that the run continues under the
+  current approach; the supervisor then requests `stop`, waits for the
+  stopped state and resumes with `--guidance`.
+- **Policy-2 enrollments (the shipped default):** a stopped child that needs a
+  new approach and more time gets both in one command, `resume --reason ...
+  --guidance FILE --extend-hours H [--max-rounds N]`, validated together
+  before anything changes and saved together, so the old approach is never
+  launched in between (see "Atomic approach and budget change" below).
+  `--max-rounds N` changes the enrollment's own hard limit; the sprint-wide
+  limit is changed only with `sprint set-hard-limit --sprint <id> --rounds N
+  --reason ...`. A stop names the scope whose limit was reached.
 - If the owner has already authorized a specific continuation, the supervisor
   carries it out without asking again. A genuinely new scope or budget
   decision stays with the owner.
@@ -901,7 +910,9 @@ does not become a second implementation writer in an enrolled worktree.
 
 #### Rules
 
-- **Supported state (headless only).** `--guidance` is accepted only for a
+- **Supported state (headless only; the budget rules below are the legacy
+  ones, see the policy-2 combined command above).** `--guidance` is accepted
+  only for a
   headless enrollment that is `BLOCKED` or `PAUSED` in the `develop` phase,
   with no active review round or reviewer attempt, a returned last developer
   launch (or none yet), no live developer process, no push/verify helper
@@ -1096,10 +1107,16 @@ A sprint can contain several PRs. Policy 2 gives the controller an explicit
 **parent sprint** whose requirements are divided into **child PR chunks**,
 and one **work envelope** of active time shared by every child. Each child is
 an ordinary enrollment (one PR, one branch) that is reviewed against its own
-complete contract; the parent tracks overall completion. Enrollments without
-policy 2 (every enrollment made before it, and any enrolled without the
-options below) keep the legacy limits exactly as described elsewhere in this
-guide.
+complete contract; the parent tracks overall completion. New enrollments use
+policy 2 by default: a shipped project's `work_envelope_hours` gives an
+ordinary `enroll` an implicit one-chunk sprint (see "Defaults" below).
+Enrollments made before policy 2, and any enrolled with `--legacy-limits`,
+keep the legacy limits exactly as described elsewhere in this guide. A
+default enrollment of a branch that already has policy-2 history (even a
+cancelled one) is refused with the existing sprint named: continue it with
+`--sprint <id> --chunk <chunk>` (a standalone mission's chunk `main` carries
+its open findings), or pass `--allowance-hours` to choose a separate new
+envelope explicitly.
 
 ```powershell
 python $ar sprint create --project <name> --plan <sprint-plan.json> --mission <PARENT.md> --allowance-hours 24 [--hard-max-rounds N] [--monetary-ceiling-usd X] [--id <sprint-id>]
@@ -1644,7 +1661,24 @@ runs:
 
 ```powershell
 python $ar adopt-policy --enrollment <id> --allowance-hours <H> --reason "..." [--hard-max-rounds N]
+# run it through the package the enrollment is activated on (`activate` first after an upgrade)
 ```
+
+Adoption is checked read-only before anything is created: the requested ID,
+both ownership claims, the worktree root, the activated workflow (an
+enrollment still pinned to an older package must be activated on the
+policy-capable package first), the frozen mission and the permission file.
+The boundary must be idle for the enrollment's mode: no live developer or
+reviewer, no open round, no helper, settled publications, no runtime lock and
+no reported pending restoration; a foreground enrollment must have stopped
+(`BLOCKED`, `PAUSED`, awaiting owner review) unless the enrolled session
+itself adopts between its commands. The project's `policy_diagnostics` apply
+as for a new policy-2 enrollment. An adoption interrupted after its sprint was
+staged is retried with the same command: the staged sprint (attributed to that
+exact enrollment) is rolled back, never used, and created again with the
+allowance given now; any other directory is left alone. `adopt-policy` is an
+owner command: the headless permission base denies it and the controller
+refuses it from a developer's helper environment.
 
 It is refused, changing nothing, while a developer or reviewer runs, a round
 is open, a helper holds the enrollment, a publication or archive is pending,
@@ -1670,8 +1704,22 @@ nothing is captured, granted or launched. On success the guidance selection,
 the hard limit and the grant are saved in one state transaction; the grant is
 applied to the sprint (idempotently, by grant ID) before anything is
 dispatched, so the old approach is never launched between two administrative
-commands. `resume --extend-hours H` alone grants time and resumes. Legacy
-enrollments keep their rules (guidance never accompanies a budget change).
+commands. `resume --extend-hours H` alone grants time and resumes. Every part
+of a grant (a finite amount of at least one second and at most 10000 hours,
+a non-blank `--reason`, and that some work would use it) is checked before
+any guard, capture or stop consumption; a grant offered with a current
+handoff is refused (use `sprint extend` for a sibling's work), and a stale
+handoff is reopened against the envelope including the offered hours. Each
+grant has one identity: a replay of the same request after an interruption
+(same hours and reason, nothing dispatched since) credits it once; give a
+different reason to grant again deliberately. The recorded grant is credited
+to the sprint by the next dispatch (a helper credits the sprint without
+writing enrollment state) and completed by the writer before development,
+review, or finalization, so a sibling and combined verification see it. A
+hard-limit change saved with the resume governs dispatch from that moment,
+also after an interruption, until it is completed in the sprint binding.
+Legacy enrollments keep their rules (guidance never accompanies a budget
+change).
 Foreground sessions receive approach changes directly from the owner, as
 before; the envelope, readiness and report rules are the same in both modes.
 
