@@ -1689,6 +1689,13 @@ def policy_record_problem(state):
     if not isinstance(limits, dict) or set(limits) != {"review_rounds", "developer_invocations"} or any(
             v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1) for v in limits.values()):
         return "hard_limits must hold review_rounds and developer_invocations (positive whole numbers or null)"
+    pending = p.get("pending_hard_limits")
+    if pending is not None:
+        lim = pending.get("limits") if isinstance(pending, dict) else None
+        if not isinstance(lim, dict) or set(lim) != {"review_rounds", "developer_invocations"} or any(
+                v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1) for v in lim.values()) \
+                or not isinstance(pending.get("reason"), str) or not isinstance(pending.get("at"), str):
+            return "pending_hard_limits must hold limits (review_rounds, developer_invocations), reason and at"
     if "contract" not in p:
         return "contract is missing (a standalone enrollment records null)"
     contract = p.get("contract")
@@ -1857,13 +1864,20 @@ class Controller:
             own = active["request_id"] if active and active.get("status") in ("requested", "reviewing", "validated") \
                 else None
             spent = sprint_rounds_spent(data, exclude_request=own)
-            mine = {r.get("request_id") for r in self.state.get("rounds", [])}
-            self._held_elsewhere = sprint_rounds_spent(data, exclude_request=own) - sum(
-                1 for r in data.get("review_rounds", []) if r.get("status") == "accepted"
-                or (r.get("status") == "reserved" and r.get("request_id") in mine))
+            self._held_elsewhere = self.held_elsewhere(data, own)
             if spent >= sprint_limit:
                 return (f"owner-selected hard review-round limit of sprint {data['sprint_id']}", spent, sprint_limit)
         return None
+
+    def acceptance_limit_problem(self):
+        """hard_limit_problem while a verdict is being accepted (in memory, unsaved): an unreadable sprint record
+        discards the partial acceptance and stops with the validated result preserved for a retry."""
+        try:
+            return self.hard_limit_problem()
+        except (UsageError, OSError) as exc:
+            self.reload()
+            raise Stop("PAUSED", f"the sprint record could not be read while accepting the verdict ({exc}); the "
+                                 "validated result is preserved and `resume` accepts it")
 
     def hard_limit_text(self, problem):
         """The exhausted scope, its counts and the one extension that applies to it."""
@@ -1872,9 +1886,14 @@ class Controller:
             held = max(0, getattr(self, "_held_elsewhere", 0))
             waiting = (f"; {held} of them {'is a reservation' if held == 1 else 'are reservations'} of requests still in "
                        "progress, released unspent if those requests end without a review (waiting may free a round)")                 if held else ""
-            return (f"{label} reached ({spent}/{limit} rounds across the sprint{waiting}); continuing needs an owner "
-                    f"extension of the sprint limit (`sprint set-hard-limit --sprint {self.policy['sprint']['id']} "
-                    f"--rounds N --reason ...` with N above {spent})")
+            if held:
+                return (f"{label} reached ({spent}/{limit} rounds across the sprint{waiting}); continuing needs either "
+                        "one of those reservations released (retry this review then, with no limit change) or an owner "
+                        f"extension of the sprint limit (`sprint set-hard-limit --sprint {self.policy['sprint']['id']} "
+                        f"--rounds N --reason ...` with N above {spent})")
+            return (f"{label} reached ({spent}/{limit} rounds across the sprint); continuing needs an owner extension of "
+                    f"the sprint limit (`sprint set-hard-limit --sprint {self.policy['sprint']['id']} --rounds N "
+                    f"--reason ...` with N above {spent})")
         return (f"{label} reached ({spent}/{limit}); continuing needs an owner extension of this enrollment's limit "
                 f"(`resume --max-rounds N` with N above {spent})")
 
@@ -1903,6 +1922,22 @@ class Controller:
     def sprint(self):
         return Sprint(self.policy["sprint"]["dir"]) if self.policy is not None else None
 
+    def hand_back_or_stop(self, why):
+        """Policy 2, after work was returned to development (state saved): reopen active time, or persist the stop the
+        exhausted envelope requires and raise it. Checked after any blocking publication, at the moment of handback."""
+        if self.policy is None:
+            return
+        try:
+            problem = self.envelope_refusal(self.handback_kind())
+            if not problem:
+                self.charge_active_work(why)
+        except UsageError as exc:
+            problem = str(exc)
+        if problem:
+            self.state.update(status="BLOCKED", status_reason=problem)
+            self.save()
+            raise Stop("BLOCKED", problem, persisted=True)
+
     def handback_kind(self):
         """What handing development back dispatches: a headless developer invocation (a model call), or nothing for a
         foreground session (its own work): then only time and a reached monetary ceiling refuse it."""
@@ -1925,11 +1960,19 @@ class Controller:
             limit = (data.get("hard_limits") or {}).get("review_rounds")
             spent = sprint_rounds_spent(data)
             if limit is not None and spent >= limit:
+                self._held_elsewhere = self.held_elsewhere(data)  # from this deciding snapshot
                 raise Stop("BLOCKED", self.hard_limit_text((f"owner-selected hard review-round limit of sprint "
                                                             f"{data['sprint_id']}", spent, limit)))
             data.setdefault("review_rounds", []).append({"enrollment": self.state["enrollment_id"],
                                                          "round": rnd["round"], "request_id": rnd["request_id"],
                                                          "status": "reserved", "at": now_iso()})
+
+    def held_elsewhere(self, data, own=None):
+        """Counted rounds that are other requests' live reservations (releasable if those requests end unreviewed)."""
+        mine = {r.get("request_id") for r in self.state.get("rounds", [])}
+        return sprint_rounds_spent(data, exclude_request=own) - sum(
+            1 for r in data.get("review_rounds", []) if r.get("status") == "accepted"
+            or (r.get("status") == "reserved" and r.get("request_id") in mine))
 
     def settle_own_reservations(self, data, release_all=False):
         """Inside a sprint update, by the owning enrollment while it holds its writer lock (so none of its requests is
@@ -1948,6 +1991,13 @@ class Controller:
             elif release_all or status not in ("requested", "reviewing", "validated"):
                 r.update(status="released", released_at=now_iso(),
                          released_because=f"round {status}" if status else "the request was never saved")
+
+    def settle_own_reservations_now(self):
+        """Inside a transaction: settle against the in-memory state (the retiring change is saved with the rest); a
+        sprint write that happens before an interrupted save is harmless, since the next settlement repeats it."""
+        with contextlib.suppress(UsageError, OSError):
+            with self.sprint.update("review") as data:
+                self.settle_own_reservations(data)
 
     def settle_sprint_rounds(self, release_all=False):
         """Release the capacity of this enrollment's terminal requests now (best effort: on failure the reservation
@@ -2034,7 +2084,8 @@ class Controller:
                     if result.get("prelaunch_refused"):  # refused before any process creation was attempted
                         op["prelaunch_refused"] = True
                     started = [pid for pid in op.get("pids", [])[1:] if pid_alive(pid)]
-                    if started or (op.get("launch") == "launching" and not launch_absent(op)):
+                    survivors = op.get("launch") == "started" and op.get("token") and not launch_absent(op)
+                    if started or survivors or (op.get("launch") == "launching" and not launch_absent(op)):
                         # still running, or a launch whose process cannot be shown absent: left open (charged)
                         op.update(unwound_while_running=outcome, launcher_done=True)  # the launcher is finished
                         if not started:
@@ -3447,6 +3498,7 @@ class Controller:
                     self.state.update(develop_context="needs_report", last_report_for=None, dispatch_refusal=dependency)
                     self.transition("develop", "the candidate does not reconcile its dependency: " + "; ".join(dependency))
                     self.settle_sprint_rounds()
+                    self.hand_back_or_stop("a refused request handed development back")
                     return "needs_report"
             self.require_guidance(guidance)  # intact before a request is even recorded
             self.require_guidance(amendments, "amendments")
@@ -3506,23 +3558,15 @@ class Controller:
         report again (no owner stop, no limit change)."""
         refusal = ["the candidate does not reconcile its dependency: " + "; ".join(problems)]
         self._dispatch_refusal = refusal
-        try:
-            exhausted = self.envelope_refusal(self.handback_kind())
-        except UsageError as exc:
-            exhausted = f"the sprint record could not be read ({exc})"
         with self.txn():
             self.retire_request(rnd, refusal[0])
             rnd["status"] = "superseded"
             self.state.update(active_round=None, develop_context="needs_report", last_report_for=None,
                               dispatch_refusal=refusal)
-            if exhausted:  # the request is withdrawn either way; development is handed back only inside the envelope
-                self.state.update(status="BLOCKED", status_reason=exhausted)
             self.transition("develop", refusal[0], save=False)
         self.settle_sprint_rounds()
-        self.settle_publications()
-        if exhausted:
-            raise Stop("BLOCKED", exhausted, persisted=True)
-        self.charge_active_work("a withdrawn request handed development back")
+        self.settle_publications()  # may take time: the handback is admitted after it
+        self.hand_back_or_stop("a withdrawn request handed development back")
         return "needs_report"
 
     def require_foreground_launcher(self):
@@ -4056,7 +4100,7 @@ class Controller:
             stuck = [] if self.policy else \
                 [fid for fid in blocking_now if ledger[fid]["rounds_open"] >= self.limits["no_progress_rounds"]]
             cap = self.round_cap() if self.policy is None else None
-            limit = self.hard_limit_problem() if self.policy is not None else None
+            limit = self.acceptance_limit_problem() if self.policy is not None else None
             if previous and previous[-1]["H"] == rnd["H"] and sorted(
                     fid for fid in previous[-1].get("open_findings", []) if ledger[fid]["blocks_readiness"]) == blocking_now:
                 stop = Stop("BLOCKED", "no progress: the same blocking findings remain on an unchanged candidate")
@@ -4089,7 +4133,7 @@ class Controller:
         if not stop and self.policy is not None and self.state["phase"] == "develop":
             # development (findings or the next checkpoint) is handed back only inside the envelope and the hard
             # limits; the accepted verdict stays accepted either way
-            limit = self.hard_limit_problem()
+            limit = self.acceptance_limit_problem()
             try:
                 exhausted = self.hard_limit_text(limit) if limit else self.envelope_refusal(self.handback_kind())
             except UsageError as exc:
@@ -4425,8 +4469,13 @@ class Controller:
                     if problem:
                         op["prelaunch_refused"] = True
                         raise Stop("BLOCKED", problem)
-                receipt = self._run_gate(gate_id, gate, head, argv, on_start=op["attach"],
-                                         authorize=authorize if self.policy is not None else None)
+                try:
+                    receipt = self._run_gate(gate_id, gate, head, argv, on_start=op["attach"],
+                                             authorize=authorize if self.policy is not None else None)
+                except OSError:
+                    if not op.get("pid"):  # setup or process creation failed: no process exists
+                        op["prelaunch_refused"] = True
+                    raise
                 op["outcome"] = "completed" if receipt["passed"] else \
                     f"completed, not passing (exit {receipt['exit_code']})"
                 return receipt
@@ -4443,11 +4492,12 @@ class Controller:
                                         "pid": os.getpid()}) + "\n")  # visible to every readiness check until done
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
 
-        def announce(pid):  # the start message follows the authorized start
+        def announce(pid):  # the start message follows the authorized start, off the supervision path
             if on_start:
                 on_start(pid)
-            live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
-                      + " ".join(argv))
+            threading.Thread(target=live.line, daemon=True,
+                             args=(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the "
+                                   "record): " + " ".join(argv),)).start()
         if authorize:
             try:
                 authorize()
@@ -4486,6 +4536,7 @@ class Controller:
         self.settle_publications()
         if self.policy is not None:
             self.reconcile_limit_intent()
+            self.settle_sprint_rounds()  # terminal requests release capacity before the count check
         if self.policy is not None and self.hard_limit_problem():
             raise Stop("BLOCKED", self.hard_limit_text(self.hard_limit_problem()))
         if self.budget_exhausted():
@@ -4988,7 +5039,9 @@ class Controller:
                 self._resume_updates(reason, None, f"; owner amendment {rec['revision']} applied (amendments sha256 "
                                      f"{short(rec['sha256'])}" + (f"; invalidated {', '.join(invalidated)}"
                                                                     if invalidated else "") + ")")
-                envelope = self.envelope_refusal() if self.state["mode"] == "foreground" else None
+                if self.policy is not None:  # the request this amendment retired releases its reserved round now
+                    self.settle_own_reservations_now()
+                envelope = self.envelope_refusal(self.handback_kind()) if self.state["mode"] == "foreground" else None
                 if self.state["mode"] == "foreground" and envelope and not self.budget_exhausted():
                     # policy 2: the amendment is recorded, but the exhausted envelope authorizes no development; the
                     # stop is persisted in the same save (never an ACTIVE foreground child past the envelope)
@@ -5888,7 +5941,7 @@ class Controller:
                                                  for path in paths)}
         out = {"version": p.get("version"), "sprint": p["sprint"]["id"], "chunk": p["sprint"].get("chunk"),
                "contract_sha256": (p.get("contract") or {}).get("sha256"), "current_candidate": candidate,
-               "hard_limits": {"enrollment_review_rounds": (p.get("hard_limits") or {}).get("review_rounds"),
+               "hard_limits": {"enrollment_review_rounds": self.round_cap(),
                                "enrollment_rounds_spent": self.enrollment_rounds()},
                "diagnostics": p.get("diagnostics"),
                "convergence_inspection_due": rounds >= int((p.get("diagnostics") or POLICY_DIAGNOSTICS).get(
@@ -6152,7 +6205,8 @@ def registered_portions(plan):
     the revision lists as unresolved (whatever its coverage), so clearing the unresolved entry later needs each one
     assigned to required work."""
     out = {rid: {x for x in labels if x} for rid, labels in required_portions(plan).items()}
-    parked = {u["requirement"] for u in plan.get("unresolved", [])}
+    required = {r["id"] for r in plan["requirements"] if r.get("required")}
+    parked = {u["requirement"] for u in plan.get("unresolved", [])} & required
     for c in plan["chunks"]:
         for k in c["criteria"]:
             for sat in k.get("satisfies", []):
@@ -6258,11 +6312,16 @@ def standalone_finding_lineage(data):
     cancelled enrollment's open findings (pending: re-enrollment carries them) or, in the latest enrollment, each finding
     carried into it, with its source and current status."""
     history = [rec for rec in (data.get("chunks") or {}).get("main", {}).get("enrollments", [])
-               if not abandoned_reservation(rec) and (Path(rec["dir"]) / "state.json").exists()]
+               if not abandoned_reservation(rec)
+               and not (rec.get("reserved") and not (Path(rec["dir"]) / "state.json").exists())]
     if not history:  # a replacement still reserving has no ledger yet: the predecessor's stays authoritative
         return {}
     rec = history[-1]
     state, out = read_child_state(rec), {}
+    if state.get("status") == "unknown":  # a bound enrollment whose ledger is unavailable: never the predecessor's
+        return {f"{rec['enrollment_id']}:*": {"title": None, "carried_from": None,
+                                              "status": "unavailable: the enrollment's state cannot be read; inspect "
+                                                        "it before relying on carried findings"}}
     for fid, e in sorted((state.get("findings") or {}).items()):
         src = e.get("carried_from") or {}
         source = f"{src['enrollment']}:{src['finding_id']}" if src.get("enrollment") else None
@@ -6557,13 +6616,19 @@ def sprint_rounds_spent(data, exclude_request=None):
     its own enrollment settles it (accepted: still counted; released: not), so no sibling ever infers from another
     child's state that a reservation is free. `exclude_request` is a request's own reservation, when its owner asks
     whether it may finish that same request. Failed attempts are not rounds."""
-    cancelled = {rec["enrollment_id"] for _cid, entry in (data.get("chunks") or {}).items()
-                 for rec in entry.get("enrollments", []) if read_child_state(rec).get("status") == "CANCELLED"}
-    # a cancelled child never completes a request: its unaccepted reservations hold nothing (positive evidence in its
-    # own state, unlike a request that is merely not saved yet)
+    unused = set()  # requests of cancelled children that their durable rounds show were never accepted
+    for _cid, entry in (data.get("chunks") or {}).items():
+        for rec in entry.get("enrollments", []):
+            child = read_child_state(rec)
+            if child.get("status") == "CANCELLED":
+                accepted = {x.get("request_id") for x in child.get("rounds", []) if x.get("status") == "accepted"}
+                unused |= {r.get("request_id") for r in data.get("review_rounds", [])
+                           if r.get("enrollment") == rec["enrollment_id"] and r.get("request_id") not in accepted}
+    # a cancelled child never completes another request: only its unaccepted reservations are freed (positive
+    # evidence in its own state, unlike a request that is merely not saved yet); its accepted reviews stay charged
     return sum(1 for r in data.get("review_rounds", [])
                if r.get("status") != "released" and r.get("request_id") != exclude_request
-               and not (r.get("status") == "reserved" and r.get("enrollment") in cancelled))
+               and not (r.get("status") == "reserved" and r.get("request_id") in unused))
 
 
 class Sprint:
@@ -6698,8 +6763,8 @@ class Sprint:
     def restorations_pending(self, data):
         """Children whose project runtime lock (a protected restoration after a stopped invocation) still exists."""
         out = []
-        for _cid, rec in live_records(data):
-            child = read_child_state(rec)
+        for rec in [r for e in (data.get("chunks") or {}).values() for r in e.get("enrollments", [])]:
+            child = read_child_state(rec)  # cancelled children too: a reported restoration outlives cancellation
             paths = ((child.get("project") or {}).get("runtime_lock_paths")) or []
             if any(Path(expand(x)).exists() for x in paths) or \
                     (child.get("last_report") or {}).get("runtime_restoration") == "pending":
@@ -6857,9 +6922,12 @@ def recorded_dependency_problems(data, state, rec):
         # the latest recorded head of the dependency's branch: its handoff archive commit, else its latest confirmed
         # archive push (a finalization interrupted before the handoff save), else its reviewed or reported candidate,
         # else the head bound at enrollment
-        head = (dep_state.get("handoff") or {}).get("A") or \
-            ((dep_state.get("archive_commits") or [{}])[-1].get("commit")) or \
-            (dep_state.get("ready_review") or {}).get("H") or dep_state.get("last_report_for") or dep["head"]
+        current = (dep_state.get("ready_review") or {}).get("H") or dep_state.get("last_report_for")
+        archive = (dep_state.get("archive_commits") or [{}])[-1]
+        # an archive advances the branch only for the cycle whose candidate it archived; after a reopening, a newer
+        # reported candidate is the current head
+        archived = archive.get("commit") if archive.get("source") and archive.get("source") == current else None
+        head = (dep_state.get("handoff") or {}).get("A") or archived or current or dep["head"]
         if not git.ok("cat-file", "-e", f"{head}^{{commit}}") or not git.ok("cat-file", "-e", f"{candidate}^{{commit}}"):
             unknown.append(f"dependency {dep['chunk']} at {short(head)}: not available locally")
         elif not git.is_ancestor(head, candidate):
@@ -7008,9 +7076,13 @@ def sprint_progress(folder):
     elif not order:
         nxt = "combined verification of the resulting sprint state, then the owner's review"
     else:
-        c = order[0]
+        admin = [x for x in order if x["state"] in ("verdict_pending_publication", "approved_pending_finalization")]
+        c = admin[0] if admin else order[0]  # administrative recovery of any child comes before a grant
         limit = data["hard_limits"].get("review_rounds")
-        spent_all = limit is not None and sprint_rounds_spent(data) >= limit
+        holder = live_chunk_enrollment(data, c["chunk"])
+        own = next((x.get("request_id") for x in read_child_state(holder).get("rounds", [])
+                    if x.get("status") in ("requested", "reviewing", "validated")), None) if holder else None
+        spent_all = limit is not None and sprint_rounds_spent(data, exclude_request=own) >= limit
         if c["state"] == "approved_pending_finalization":
             nxt = f"finalize chunk {c['chunk']} ({c['enrollment']})"
         elif c["state"] == "verdict_pending_publication":
@@ -9148,8 +9220,9 @@ def dispatch(args, root=HERE):
         if args.command == "enroll":
             folder, state = enroll(args)
             print(json.dumps({"enrollment": state["enrollment_id"], "dir": str(folder), "pr": state["pr"]["url"],
-                              "mode": state["mode"]}, indent=2))
-            return EXIT_OK
+                              "mode": state["mode"], "status": state["status"],
+                              "status_reason": state.get("status_reason")}, indent=2))
+            return EXIT_OK if state["status"] == "ACTIVE" else EXIT_BLOCKED
         if args.command == "resume" and args.guidance is not None and args.amend_mission is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
         if args.command == "resume" and (args.guidance is not None or args.amend_mission is not None):

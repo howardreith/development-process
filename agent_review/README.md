@@ -1155,7 +1155,9 @@ is refused, and so is any enrollment once the envelope is exhausted. A refused
 enrollment releases its reservation and removes any claim it wrote, restoring
 the valid claim it overwrote (for example a completed handoff's) byte for
 byte. Until the claims and the binding are complete the enrollment's state is
-`ENROLLING`: an enrolling process that died, before or after the sprint
+`ENROLLING` (the `enroll` command prints the resulting status and reason and
+exits non-zero when enrollment completed `BLOCKED`): an enrolling process that
+died, before or after the sprint
 binding was written, leaves an abandoned enrollment (not live) that a later
 `enroll` of the branch replaces normally (its draft PR is named in the
 abandoned state and reused with `--pr`). Development is handed to the child
@@ -1212,8 +1214,10 @@ under its lock before the request exists, and the reservation consumes
 capacity from that moment until its own enrollment settles it (accepted, or
 released when the request is superseded, withdrawn or cancelled, or was never
 saved after an interruption; the owning enrollment settles its own
-reservations before any count check, and a child whose state records it
-cancelled holds no capacity even if its settlement was interrupted); no
+reservations before any count check (also when an owner amendment retires a
+request), and a child whose state records it cancelled holds no capacity for
+its unaccepted requests even if its settlement was interrupted, while its
+accepted reviews stay charged); no
 sibling ever infers from another child's unsaved state that a reservation is
 free, so two children cannot spend the same last
 round and a lost child's recorded rounds still count. The request holding a
@@ -1228,8 +1232,10 @@ moment it is saved, and an interrupted change is completed by the next
 `resume`, `review` or developer dispatch (one grant, both copies equal). Zero or negative values are
 refused. The stop reason names the scope with its counts and the one
 extension that applies to it (`sprint set-hard-limit --sprint <id> --rounds
-N` for the sprint limit, `resume --max-rounds N` for the enrollment's), and a
-published request counts its own reserved round once. The stop for
+N --reason ...` for the sprint limit, `resume --max-rounds N` for the
+enrollment's); when some counted rounds are other requests' live reservations
+the stop also says that waiting for one to be released and retrying needs no
+limit change; a published request counts its own reserved round once. The stop for
 the same blocking findings on an unchanged candidate remains until the
 pre-dispatch duplicate check replaces it.
 
@@ -1317,10 +1323,12 @@ currency there compares recorded heads, and evidence missing locally is
 reported as unknown, not as a change): every requirement's portions and
 state, each chunk's child state
 (`planned`, `enrolling`, `in_progress`, `stopped`, `dependency_changed`,
-`dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`,
+`dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`
+(administrative recovery of any child is recommended before a grant),
 `ready_for_owner_review`; a dependency is compared at its latest recorded
 branch head, the handoff archive commit once it handed off or its latest
-confirmed archive push, the dependency identities from the sprint's binding,
+confirmed archive push of the candidate under review (after a reopening, the
+newer reported candidate), the dependency identities from the sprint's binding,
 and missing local evidence or an unreadable dependency state keeps the child
 from counting as ready; the next action recommends `resume` to publish a
 validated verdict and an owner decision once the sprint's hard limit is
