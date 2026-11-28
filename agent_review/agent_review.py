@@ -229,7 +229,20 @@ def windows_pathext():
 def has_executable_suffix(name: str) -> bool:
     """Whether a Windows executable name already carries its extension (codex.exe): such a name is matched exactly,
     whatever the shell's PATHEXT lists; only a stem (codex) is completed with PATHEXT."""
-    return Path(name).suffix.lower() in set(WINDOWS_EXECUTABLE_SUFFIXES) | set(windows_pathext())
+    lowered = name.lower()  # complete entries, so a compound one such as .TOOL.BIN is recognised too
+    return any(lowered.endswith(ext) for ext in set(WINDOWS_EXECUTABLE_SUFFIXES) | set(windows_pathext()))
+
+
+def is_native_program(path: str) -> bool:
+    """Whether an existing file is a program the OS starts by its own name whatever its extension: on Windows a PE
+    image (MZ header), elsewhere an executable file. A text launcher at a Windows command stem is not."""
+    if os.name != "nt":
+        return os.access(path, os.X_OK)
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(2) == b"MZ"
+    except OSError:
+        return False
 
 
 def find_on_path(name: str):
@@ -319,9 +332,12 @@ def match_executable(value: str, what: str):
         return exe, False
     anchored = exe if is_fully_qualified(exe) else os.path.abspath(exe)
     matched = with_pathext(anchored)
-    if os.path.isfile(matched):
-        return matched, True
-    return anchored, False
+    if not os.path.isfile(matched):
+        return anchored, False
+    if os.name == "nt" and matched == anchored and not has_executable_suffix(anchored) \
+            and not is_native_program(matched):
+        return anchored, False  # a text launcher at the stem: keep it open to a wrapper installed later
+    return matched, True
 
 
 def pin_executable(value: str, what: str) -> str:

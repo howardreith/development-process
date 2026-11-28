@@ -2006,6 +2006,62 @@ class MachinePortabilityTests(unittest.TestCase):
             self.assertIn("cmd.exe", ran.stdout.lower(), filename)  # the native file answered
         self.assertFalse(calls.exists())  # no sibling wrapper was ever invoked
 
+    def test_a_text_launcher_at_enrollment_leaves_the_stem_open(self):
+        """R11-F1: an extensionless shell launcher present at enrollment does not hide a wrapper installed later."""
+        env = self.env
+        launch, other = env.root / "launch-k", env.root / "launch-l"
+        stem = launch / "tools" / "codex"
+        stem.parent.mkdir(parents=True)
+        stem.write_text("#!/bin/sh\necho not-a-windows-executable\n", encoding="utf-8")
+        other.mkdir()
+        env.controller().cancel("enroll again with a text launcher at the stem")
+        cfg = ar.read_json(self.project)
+        cfg["reviewer"]["executable"] = "tools\\codex"
+        ar.atomic_write_json(self.project, cfg)
+        with contextlib.chdir(launch):
+            env.dir, state = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+        self.assertEqual(str(stem), state["project"]["reviewer"]["executable"])
+        self.assertNotIn(ar.SELECTED_MARK, state["project"]["reviewer"])  # the stem stays open
+        wrapper = self.command_shim(launch / "tools", "codex", ["print('codex-cli wrapper')"])
+        with contextlib.chdir(other):
+            fresh = env.controller()
+            reported = ar.machine_facts(fresh.cfg, None)["reviewer_executable"]["path"]
+            self.assertEqual(os.path.normcase(str(wrapper)), os.path.normcase(reported))
+            self.assertEqual("codex-cli wrapper", ar.CodexReviewer(fresh.cfg["reviewer"]).version())
+
+    def test_a_compound_pathext_filename_is_exact(self):
+        """R11-F2: codex.tool.bin, configured in full while .TOOL.BIN is listed, never becomes codex.tool.bin.cmd."""
+        env = self.env
+        where = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "where.exe"
+        calls = env.root / "compound-calls.txt"
+        record = ["import sys", f"open({str(calls)!r}, 'a').write('called' + chr(10))", "print('wrong')"]
+        launch, other = env.root / "launch-m", env.root / "launch-n"
+        native = launch / "tools" / "codex.tool.bin"
+        native.parent.mkdir(parents=True)
+        shutil.copyfile(where, native)
+        self.command_shim(launch / "tools", "codex.tool.bin", record)  # codex.tool.bin.cmd beside it
+        other.mkdir()
+        env.controller().cancel("enroll again with a compound PATHEXT filename")
+        cfg = ar.read_json(self.project)
+        cfg["reviewer"]["executable"] = "tools\\codex.tool.bin"
+        ar.atomic_write_json(self.project, cfg)
+        pathext = {"PATHEXT": ".TOOL.BIN;.CMD"}
+        with contextlib.chdir(launch), mock.patch.dict(os.environ, pathext):
+            self.assertTrue(ar.has_executable_suffix("codex.TOOL.BIN"))
+            env.dir, state = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+        self.assertEqual(str(native), state["project"]["reviewer"]["executable"])
+        with contextlib.chdir(other), mock.patch.dict(os.environ, pathext):
+            fresh = env.controller()
+            rev = ar.CodexReviewer(fresh.cfg["reviewer"])
+            self.assertEqual(str(native), rev.exe)
+            self.assertEqual(str(native), ar.machine_facts(fresh.cfg, None)["reviewer_executable"]["path"])
+            ran = subprocess.run([rev.exe, "cmd.exe"], capture_output=True, text=True)  # where.exe, renamed
+        self.assertEqual(0, ran.returncode)
+        self.assertIn("cmd.exe", ran.stdout.lower())  # the native file answered
+        with mock.patch.dict(os.environ, {**pathext, "PATH": str(launch / "tools")}):
+            self.assertEqual(str(native), ar.resolve_exe("codex.tool.bin"))  # the same filename through PATH
+        self.assertFalse(calls.exists())  # the sibling wrapper was never invoked
+
     def test_bare_commands_ignore_drive_less_path_entries(self):
         """R6-F2: a PATH entry without a drive follows the current drive and is skipped."""
         env = self.env
