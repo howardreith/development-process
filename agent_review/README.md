@@ -1174,7 +1174,9 @@ is refused, and so is any enrollment once the envelope is exhausted. A refused
 enrollment releases its reservation and removes any claim it wrote, restoring
 the valid claim it overwrote (for example a completed handoff's) byte for
 byte. Until the claims and the binding are complete the enrollment's state is
-`ENROLLING`: an enrolling process that died, before or after the sprint
+`ENROLLING` (the `enroll` command prints the resulting status and reason and
+exits non-zero when enrollment completed `BLOCKED`): an enrolling process that
+died, before or after the sprint
 binding was written, leaves an abandoned enrollment (not live) that a later
 `enroll` of the branch replaces normally (its draft PR is named in the
 abandoned state and reused with `--pr`). Development is handed to the child
@@ -1230,8 +1232,13 @@ included. Each review round is reserved in the sprint's own round records
 under its lock before the request exists, and the reservation consumes
 capacity from that moment until its own enrollment settles it (accepted, or
 released when the request is superseded, withdrawn or cancelled, or was never
-saved after an interruption); no sibling ever infers from another child's
-state that a reservation is free, so two children cannot spend the same last
+saved after an interruption; the owning enrollment settles its own
+reservations before any count check (also when an owner amendment retires a
+request), and a child whose state records it cancelled holds no capacity for
+its unaccepted requests even if its settlement was interrupted, while its
+accepted reviews stay charged); no
+sibling ever infers from another child's unsaved state that a reservation is
+free, so two children cannot spend the same last
 round and a lost child's recorded rounds still count. The request holding a
 reservation may finish (a failed attempt is resumed within the existing
 attempt rules without an extension). An enrollment limit (`enroll
@@ -1239,12 +1246,15 @@ attempt rules without an extension). An enrollment limit (`enroll
 `policy.hard_limit_history` and in the sprint's binding of the enrollment)
 counts that enrollment's completed reviews across all its checkpoints. A
 change is saved first as a durable intent in the enrollment, then written to
-the sprint's binding, then completed; an interrupted change is completed by
-the next `resume` (one grant, both copies equal). Zero or negative values are
+the sprint's binding, then completed; the pending value governs from the
+moment it is saved, and an interrupted change is completed by the next
+`resume`, `review` or developer dispatch (one grant, both copies equal). Zero or negative values are
 refused. The stop reason names the scope with its counts and the one
 extension that applies to it (`sprint set-hard-limit --sprint <id> --rounds
-N` for the sprint limit, `resume --max-rounds N` for the enrollment's), and a
-published request counts its own reserved round once. The legacy
+N --reason ...` for the sprint limit, `resume --max-rounds N` for the
+enrollment's); when some counted rounds are other requests' live reservations
+the stop also says that waiting for one to be released and retrying needs no
+limit change; a published request counts its own reserved round once. The legacy
 stop for "the same blocking findings on an unchanged candidate" does not apply
 to policy 2: an identical failing resubmission is refused before dispatch
 instead (below), and the same source with new evidence is a legitimate review.
@@ -1350,15 +1360,21 @@ requires the developer report schema `agent-review.developer.v2`
   `LIMITATION GRANT <criterion>: <what is verified instead>`; a later owner
   amendment line `LIMITATION WITHDRAW <criterion>` withdraws any limitation of
   the criterion and `CONTRACT LIMITATION WITHDRAW <n>` withdraws contract
-  limitation n, so only the effective amended contract authorizes; other
-  amendment text never excuses a criterion), or `unmet` (never for a required
-  criterion in a formal submission). Reference forms are exact: `gate:<id>`
-  names a passing controller-run receipt for the candidate; `path:` names a
-  file (blob) in the candidate, optionally `#L<n>` or `#L<n>-L<m>` within its
-  exact lines (an empty fragment is refused); `commit:` is a full 40-character
-  commit in the candidate's history; every supplied reference must resolve,
-  whatever the disposition, and its form is checked even when the report's
-  candidate is stale. Execution evidence is a
+  limitation n; a withdrawn contract exception stays withdrawn, and a later
+  grant authorizes only itself (`amendment:<revision>`), so only the
+  effective amended contract authorizes and the developer prompt lists exactly
+  those authorities; other amendment text never excuses a criterion), or
+  `unmet` (never for a required criterion in a formal submission). Reference
+  forms are exact: `gate:<id>` names a passing controller-run receipt of a gate
+  the project declares; `path:` names a file (blob) in the candidate by its
+  repository-relative path (absolute, drive-qualified, backslashed or `..`
+  paths are refused; `./a` and `a` are the same file), optionally `#L<n>` or
+  `#L<n>-L<m>` within its exact LF-separated lines (an empty fragment is
+  refused); `commit:` is a full 40-character commit in the candidate's
+  history; every supplied reference must resolve, whatever the disposition,
+  and its form (including the declared gate name and the path form) is checked
+  even when the report's candidate is stale. A reference that fails validation
+  is never resolved further (it reaches no Git command). Execution evidence is a
   controller-run gate receipt, which the reviewer receives with its log; local
   files outside the candidate are not accepted as evidence (a `file:`
   citation in the free-text `evidence_refs` is published by name only). A
@@ -1384,10 +1400,16 @@ advanced, the branch moved past the candidate, schema no longer applicable)
 is returned to development with the reasons, its request is withdrawn on the
 PR, and nothing is launched; an intact validated result is still published
 without a new review. After the reviewer's inputs are prepared, what was
-actually delivered decides: the round records the delivered gate evidence
-(each gate's latest intact receipts, passing or failing), a formal submission
-needs a passing delivered receipt for every required gate, and the duplicate
-check below runs on that delivered evidence immediately before the launch. No
+actually delivered decides: the shared selection (each gate's latest intact
+receipts, passing or failing) is copied into the reviewer's inputs, each copy
+is verified (the receipt still names this candidate, gate, argument list and
+log, and the log matches its digest; any other pair is removed), and the
+round's record is built from those copies. Every gate the report cites, and
+for a formal submission every required gate, must have all of its latest
+argument-list receipts passing and delivered; the pushed branch must still be
+the candidate before every attempt (a request found superseded by a moved
+candidate, also after a reload, is withdrawn on the PR); and the duplicate
+check below runs on the delivered evidence immediately before the launch. No
 report-retry counter is involved:
 the developer corrects the report and submits again. The controller checks
 completeness, identity and that references exist and are current; it cannot
@@ -1415,10 +1437,18 @@ its verification were insufficient, the property to preserve, the changed
 approach with its neighboring cases, and `evidence_refs` produced by that
 approach: at least one must be a new output of the recovery (a passing gate
 receipt for the candidate that no reviewer has received, by receipt identity,
-or a file this correction changed since the last reviewed candidate, compared
-by exact path); observations already assessed may only support it. A
-diagnosis supplied before it is due is validated the same way, including the
-refusal of one a review already assessed. A diagnosis is required only for a
+and that was stamped after the last accepted review (recorded with
+microseconds, so an execution later in the same second counts), so a
+restored older log is not a new execution; an accepted round recorded before delivered evidence
+was recorded counts every receipt of its candidate stamped by its acceptance
+as assessed; or a file this correction changed since the last reviewed
+candidate, compared by its canonical repository path); observations already
+assessed may only
+support it. A diagnosis supplied before it is due is checked for complete,
+distinct fields, resolvable references and reuse of a diagnosis a review
+already assessed; the new-recovery-output requirement applies only to a due
+diagnosis. A standalone replacement whose predecessor completed no review
+keeps the reviewed candidate it inherited. A diagnosis is required only for a
 `fixed` disposition of a due finding (a rebuttal needs none) and the
 convergence assessment only in a formal submission; the reviewer is told
 exactly what admission required of the report it reviews. Blank fields, the same text in several fields, missing evidence or a
@@ -1441,11 +1471,16 @@ review of this checkpoint already reviewed without passing (same source tree,
 so an empty commit does not count; same contract and owner instructions; the
 same delivered evidence, meaning the gate receipts the reviewer receives
 (each gate's latest intact receipts for the candidate, passing or failing,
-with only ISO timestamps and the unittest runner's elapsed time normalized, so
-a timestamp-only rerun compares equal while a changed measurement such as a
-latency does not) and what the cited evidence paths and commits observe
-(resolved: the cited lines' bytes, a commit's patch; equivalent citations of
-the same lines compare equal, an empty commit observes nothing, and
+with their outcome, and with only run metadata normalized: a timestamp that
+prefixes text on the same log line, a line that only stamps the run (`at`,
+`started`, `finished at`, `time:` and similar labels before a timestamp), and
+the unittest runner's elapsed time; a timestamp alone on its line, or after
+any other label, stays part of the observation; so a timestamp-only rerun compares equal while a changed
+measurement, a timestamp-valued result such as an expiry time, or the same
+output with another outcome does not) and what the cited evidence paths and
+commits observe (resolved: the canonical path, the cited line range and its
+bytes, a commit's patch; a whole file equals its full range, the same text on
+other lines is other evidence, an empty commit observes nothing, and
 implementation references only name the source and do not count); the same
 finding dispositions; for a consultation, the same question) is refused
 before dispatch, at admission and again on the delivered evidence
@@ -1484,10 +1519,16 @@ currency there compares recorded heads, and evidence missing locally is
 reported as unknown, not as a change): every requirement's portions and
 state, each chunk's child state
 (`planned`, `enrolling`, `in_progress`, `stopped`, `dependency_changed`,
-`dependency_unknown`, `approved_pending_finalization`,
+`dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`
+(administrative recovery of any child is recommended before a grant),
 `ready_for_owner_review`; a dependency is compared at its latest recorded
-branch head, the handoff archive commit once it handed off, and missing local
-evidence keeps the child from counting as ready), replaced enrollments,
+branch head, the handoff archive commit once it handed off or its latest
+confirmed archive push of the candidate under review (after a reopening, the
+newer reported candidate), the dependency identities from the sprint's binding,
+and missing local evidence or an unreadable dependency state keeps the child
+from counting as ready; the next action recommends `resume` to publish a
+validated verdict and an owner decision once the sprint's hard limit is
+spent), replaced enrollments,
 carried and still uncarried findings (for a standalone mission, each finding's
 lineage across replacement enrollments), remaining obligations, the
 envelope and the next action that is permitted now (for example a replan that
@@ -1501,21 +1542,40 @@ owner review is not a complete sprint: `sprint_complete` stays false until
 every child is ready and the combined resulting state is verified.
 
 **Combined verification.** `sprint verify-combined --sprint <id>` (once every
-chunk has an approved review) checks the resulting sprint state. It first
-establishes that every approval is current: each child branch must still be
-at its reviewed head or a controller archive successor of it, and its
-dependencies reconciled (a material push refuses the run). When one approved
+chunk has an approved review) checks the resulting sprint state. Its
+requirements are derived first, locally: every child must still match its
+sprint binding, each required gate must match the definition the sprint bound
+(its cost class is the bound one; a child cannot substitute a command, an
+argument outside the bound argument policy or a cheaper cost class), and each
+gate's qualifying argument vectors come from the child's own receipt rules
+(`gate_status`: latest run per argument list, damage and pending runs failing
+it, carried receipts revalidated); lost or unqualified evidence refuses the
+run with nothing launched, and there is no implicit fallback to the base
+command. The attempt is then numbered, recorded with its disposable worktree,
+admitted and charged before any fetch or remote check (a paused sprint is
+reopened). It establishes that every approval is current: the verifying
+clone's origin must be an approved remote of the enrolled repository, each
+child branch still at its reviewed head or a controller archive successor of
+it, its dependencies reconciled, and a finalized child's PR still an open
+draft whose head is its handoff; a refusal is recorded as the current
+(failing) result, so an earlier completion is withdrawn and kept as history.
+When one approved
 head contains all the others (a stacked chain) that head is used, otherwise
 the approved heads are merged, in plan order, onto the first chunk's target in
 a disposable detached worktree (a conflict fails it). Each distinct required
-gate invocation the children qualified with (the declared argv plus each
-qualifying argument list, deduplicated) runs there with the ordinary gate
-safeguards: admission against the envelope immediately before each launch
-(a declared cost-free gate needs only time), a charged operation bound to the
-started process, heartbeats in `<sprint>/combined/live.log`, the children's
-runtime locks honoured at the deadline, and a commit and cleanliness check
-after each run (a gate that changes the tree fails, and nothing after it
-qualifies). Preparation (worktree and merge) is a charged operation too. The
+gate invocation the children qualified with (each exact argument vector has
+its own result and log identity, even when two render alike) runs there with
+the ordinary gate safeguards: the tree must be clean at the combined commit
+before each launch, including the first, admission against the envelope
+immediately before each launch (a cost-free gate under the sprint binding
+needs only time), a charged operation bound to the started process, heartbeats
+in `<sprint>/combined/live.log` with the same timing fields as an ordinary
+gate (silence, abnormal duration against the observed median, envelope state
+and time to the deadline), the children's runtime locks honoured at the
+deadline and through an interruption (while a descendant still restores, the
+operation stays open and charged and the worktree is kept), and a commit and
+cleanliness check after each run (a gate that changes the tree fails, and
+nothing after it qualifies). Preparation (worktree and merge) is a charged operation too. The
 result records the heads, the requirements it covers (each child's contract
 digest, required gates and invocations), method, commit, and each
 invocation's exit code and log digest; completed partial evidence is kept
@@ -1524,7 +1584,12 @@ process is alive; no child enrollment changes. `sprint_complete` becomes true
 only when every child is ready for owner review (with dependency evidence
 established), nothing is unresolved and the recorded combined result still
 certifies the current state: the same approved heads, contracts, required
-gates and invocations, and intact passing logs. `sprint status` shows a stale
+gates and exact invocation records (definition, arguments, cost class,
+covered children), and for each invocation a result recording that
+invocation, exit code 0, an unchanged tree and an intact log. Only the
+latest-started attempt publishes the current result; an earlier attempt that
+finishes later is kept as history only, and every attempt records its
+worktree and outcome. `sprint status` shows a stale
 or damaged result with the reason, recommends `verify-combined` only when the
 envelope would admit it, and states that it reports the last verified result
 (child branch currency is certified by `verify-combined`, not by the local
@@ -1560,21 +1625,27 @@ reviewer attempts keep their own bound (`max_review_attempts_per_round`).
 **Separate readiness.** `status` reports `readiness` with three dimensions.
 `implementation_review` shows the state that applies now to the active
 checkpoint, candidate and owner instruction revisions: `approved`,
-`in_review`, `changes_required`, `fresh_review_required` (an accepted result
-was invalidated, an instruction changed, or the checkpoint advanced past an
-intermediate pass) or `not_reviewed`, with round, candidate, contract digest,
+`in_review`, `changes_required` (only for a verdict made under the instruction
+revisions in force), `fresh_review_required` (an accepted result was
+invalidated, an instruction changed after a verdict, or the checkpoint
+advanced past an intermediate pass) or `not_reviewed`, with round, candidate, contract digest,
 instruction revisions and pending findings; an earlier decision that no longer
 applies is shown separately as `history`. `verification` always lists the
 required gates, for the identified candidate (reviewed, reported, under review,
 or the worktree HEAD before any report; `pending` when none), the scope and
-limits of each recorded validation (passing ones too), recorded limitations,
+limits of each recorded validation (passing ones too) and recorded limitations
+only when the report was made for that candidate, checkpoint and instruction
+revisions (an earlier report's validation appears as `historical_validation`
+naming its own candidate),
 and the hosted-check outcomes recorded at finalization with the candidate they
 apply to. `finalization` is `not_due`, `pending`, `blocked` with its reason,
 or `done`, plus the handoff capability. An administrative failure after an
 accepted `ready_for_owner_review` (for example a 403 or outage on the check
 inventory), whether at the first check, after the handoff receipt is posted,
 after the PR description is edited, or when `resume` rechecks a completed
-handoff, leaves the approval in place: any premature receipt and index are
+handoff (the same material/administrative classification everywhere: a
+requested human reviewer, a pending required hosted check or a runtime lock
+is administrative), leaves the approval in place: any premature receipt and index are
 corrected, finalization shows `blocked`, and after access is restored an
 ordinary `resume` finalizes the unchanged candidate without another code
 review. A changed source, dependency, contract or owner instruction still
@@ -1589,9 +1660,12 @@ obligations and next action. Use it instead of copying counts or pending
 findings into documents by hand; the dated review comments and archived
 records stay the immutable history. `status` also reports `telemetry` derived
 from recorded events only: findings of each checkpoint's first review by the
-category they were raised under (from the review's authenticated result; a
-restatement is not a new discovery), rejected repairs, owner interruptions by
-their reason (identifiers and counts removed), time from enrollment to the
+category they were raised under (from the review's authenticated result,
+checked against its recorded digest; a restatement, including of a finding
+carried in from a replaced enrollment, is not a new discovery), rejected
+repairs, owner interruptions by their reason (every stop, including one
+persisted by the transaction that caused it, with its cause kept and only
+identifiers and counts removed), time from enrollment to the
 first accepted ready review (kept when that approval is later reopened),
 findings carried in from a replaced enrollment (not discovered here), and
 defects first raised after the first review. It is not a success score.
@@ -1607,13 +1681,20 @@ arguments) to the candidate only if it is the latest run of that gate and
 those arguments on the ancestor (a newer failure, damage or unanswered run
 wins) and passed intact, the candidate has no run of its own for those
 arguments (its own execution always stands, and a later own run replaces a
-carried receipt), and every changed path (exact Git paths) matches the scope;
-the only other exemption is the controller's own authenticated records (a
-path it archived, with the recorded content). The new receipt names the
+carried receipt), and every changed path (exact Git paths, read without any
+trimming) matches the scope; the only other exemption is the controller's own
+authenticated records added as regular files with the recorded content (a
+mode change or modification of an existing record is not exempt). Damage of
+the gate on the ancestor whose scope is unknowable (an earlier receipt format)
+refuses the reuse, as it fails the gate there. The new receipt names the
 commit the gate ran on (`reused_from.ran_on`), the source receipt, its digest
 and time, the changed paths, the scope and the reason; all of it is
-re-validated every time it is used, and malformed attribution makes the
-receipt non-passing. `verify` prints `reused_from` and that the gate did not
+re-validated every time it is used, including the source run's execution
+time; malformed or missing attribution makes the receipt non-passing. A
+carried receipt is identified independently of that attribution (the
+controller's wording, a per-receipt marker and an append-only registry in the
+evidence folder), so removing the attribution never turns it into an
+apparent execution. `verify` prints `reused_from` and that the gate did not
 execute; the reviewer receives the source receipt beside the carried one; a
 carried receipt never counts as a new observation for a repeated-repair
 diagnosis. There is no blanket documentation exemption: documentation can hold
@@ -1622,8 +1703,9 @@ only paths that genuinely cannot affect the gate. A gate without a declared
 scope always runs on the candidate.
 
 **Long operations.** While a gate runs, the live log receives a heartbeat
-every `heartbeat_seconds` (300 by default; a positive number, validated
-before launch) for the gate's whole lifetime, including while a descendant
+every `heartbeat_seconds` (300 when omitted; a supplied value, including an
+explicit null, must be a positive number and is validated when the project is
+loaded and again before any run marker or process exists) for the gate's whole lifetime, including while a descendant
 keeps its output open and while a protected runtime restoration finishes past
 the deadline: the phase, the elapsed time, how long the gate has been silent,
 an abnormal-duration note when it exceeds twice the sprint's observed median,
