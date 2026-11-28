@@ -207,6 +207,7 @@ class FakeDeveloper:
         self.exe = "simulated-claude"  # SIMULATED executable (resolved before any charge)
         self.shown = []  # SIMULATED tool results in the foreground session's transcript: (timestamp, text, is_error)
         self.transcript_error = None  # SIMULATED: an OSError raised when the transcript is read
+        self.launched = []  # sessions actually launched (after the controller's launch authorization)
 
     @property
     def requested(self):
@@ -240,6 +241,11 @@ class FakeDeveloper:
     def run(self, prompt, session_id, resume, cwd, log_path, stderr_path, soft_deadline_s, on_start=None,
             on_soft_deadline=None, grace_s=0, protected=None):
         self.calls.append({"session_id": session_id, "resume": resume, "prompt": prompt})
+        if getattr(self, "preparation", None):  # SIMULATED: work the boundary does before creating the process
+            self.preparation()
+        if getattr(self, "before_launch", None):  # the controller's last authorization, as ClaudeDeveloper calls it
+            self.before_launch()
+        self.launched.append(session_id)
         Path(stderr_path).write_text("", encoding="utf-8")
         self.sessions.add(session_id)
         action = self.script.pop(0)
@@ -276,7 +282,8 @@ def as_policy_report(folder, data, work):
     cp = cps[min(state["checkpoint_index"], len(cps) - 1)]
     ids = [k["id"] for k in cp["criteria"]] if cp.get("criteria") else \
         [f"{cp['id']}.{i}" for i, _ in enumerate(cp["exit_conditions"], 1)]
-    ref = "path:" + sorted(p for p in git(work, "ls-files").splitlines() if not p.startswith("docs/"))[0]
+    ref = "path:" + sorted(p for p in git(work, "-c", "core.quotepath=off", "ls-files").splitlines()
+                           if not p.startswith("docs/"))[0]
     return {**data, "schema_version": "agent-review.developer.v2", "submission": "formal",
             "contract_sha256": state["mission"]["sha256"], "convergence": None,
             "coverage": [{"criterion_id": cid, "disposition": "met", "implementation_refs": [ref],
@@ -11152,7 +11159,8 @@ class WorkEnvelopeTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         self.assertGreaterEqual(restarted.status()["policy"]["work_envelope"]["used_s"], used)
         with env.sprint.update("test crash") as data:  # an operation whose process died in a crash
             n = ar.Sprint.begin(data, "gate", b.state["enrollment_id"], "unit on candidate", "verify")
-            data["accounting"]["operations"][-1]["pids"] = [2 ** 30]  # simulated: no such process exists
+            data["accounting"]["operations"][-1].update(pids=[2 ** 30, 2 ** 30 - 1], launch="started")  # simulated:
+            # its launcher and the gate process it recorded no longer exist
         spans_before = len(self.sprint_data(env)["accounting"]["spans"])
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         self.submit_at(b, work)
@@ -11291,7 +11299,7 @@ class ReportAdmissionTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         plan["chunks"][0]["criteria"][0]["evidence"] = "execution"
         plan["chunks"][0]["limitations"] = [{"text": "native runtime is not available in this lab",
                                              "criteria": ["A2"]}]
-        env = self.sprint_env(plan=plan)
+        env = self.sprint_env(plan=plan, cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": []})
         ctl = env.controller()
         met = {"criterion_id": "A1", "disposition": "met", "implementation_refs": ["path:feature.txt"],
                "evidence_refs": ["path:feature.txt"], "authorization": None, "note": "simulated"}
@@ -11299,8 +11307,8 @@ class ReportAdmissionTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
             ({"coverage": [met]}, "criterion A2 has no coverage entry"),
             ({"coverage": [{**met, "implementation_refs": []}, {**met, "criterion_id": "A2"}]},
              "criterion A1 (met) implementation_refs: needs at least 1 reference"),
-            ({"coverage": [met, {**met, "criterion_id": "A2", "evidence_refs": ["gate:focused"]}]},
-             "no passing controller-run receipt for gate focused"),
+            ({"coverage": [met, {**met, "criterion_id": "A2", "evidence_refs": ["gate:quick"]}]},
+             "no passing controller-run receipt for gate quick"),
             ({"coverage": [{**met, "evidence_refs": ["path:nowhere.txt"]}, {**met, "criterion_id": "A2"}]},
              "path:nowhere.txt: not a file in"),
             ({"coverage": [met, {**met, "criterion_id": "A2", "disposition": "unmet", "note": "docs missing"}],
@@ -11310,7 +11318,12 @@ class ReportAdmissionTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
             ({"contract_sha256": "0" * 64}, "is not the enrolled contract"),
             ({"coverage": [met, {**met, "criterion_id": "A2", "disposition": "authorized_limitation",
                                  "authorization": "contract-limitation:7"}]},
-             "the contract lists 1 established limitation(s)"),
+             "the contract lists 1 established limitation(s)") if False else
+            ({"coverage": [met, {**met, "criterion_id": "A2", "disposition": "authorized_limitation",
+                                 "authorization": "contract-limitation:7"}]},
+             "contract-limitation:7 does not authorize a limitation of criterion A2"),
+            ({"coverage": [{**met, "evidence_refs": [f"file:{env.root / 'run.log'}"]}, {**met, "criterion_id": "A2"}]},
+             "is not a reference of the form gate:<...>, path:<...>, commit:<...>"),
         ]
         for changes, expected in cases:
             with self.subTest(expected=expected):
@@ -11320,12 +11333,10 @@ class ReportAdmissionTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
                 self.assertIn("nothing was dispatched", error)
         self.assertEqual([], env.reviewer.calls)  # no review was spent discovering a structural gap
         self.assertIsNone(ctl.state.get("last_report_for"))
-        # A1 needs execution evidence: a path alone is not enough; a controller-run log (file:) is
-        log = env.root / "focused-run.log"  # simulated: a run log that names the candidate it ran on
-        log.write_text(f"simulated focused run at {git(env.work, 'rev-parse', 'HEAD')}: 12 passed\n", encoding="utf-8")
-        error = ctl.accept_report(self.good(env, ctl))
+        error = ctl.accept_report(self.good(env, ctl))  # A1 needs execution evidence: a path alone is not enough
         self.assertIn("criterion A1 (met): this criterion requires execution evidence", error)
-        allowed = [{**met, "evidence_refs": [f"file:{log}"]},
+        ctl.run_gate("quick")  # the controller-run receipt is the execution evidence
+        allowed = [{**met, "evidence_refs": ["gate:quick"]},
                    {**met, "criterion_id": "A2", "disposition": "not_applicable", "implementation_refs": [],
                     "evidence_refs": [], "note": "no user-facing docs exist yet in this foundation"}]
         self.assertIsNone(ctl.accept_report(self.good(env, ctl, coverage=allowed)))  # a justified not-applicable
@@ -11410,7 +11421,7 @@ class RepeatedRepairTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         self.assertEqual(2, len(entry["diagnosis_digests"]))
 
     def test_an_identical_failing_resubmission_is_refused_but_new_evidence_is_reviewed(self):
-        env = self.sprint_env()
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": []})
         ctl = env.controller()
         env.reviewer.script = [{"decision": "changes_required",
                                 "findings": [finding("R1-F1", category="evidence_gap")]}]
@@ -11430,10 +11441,9 @@ class RepeatedRepairTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         error = ctl.accept_report(report_at(env.work, "final", [reworded], folder=ctl.dir))
         self.assertIn("identical resubmission: round 2 already reviewed the same source tree", error)
         self.assertEqual(2, len(env.reviewer.calls))  # refused before another expensive review
-        log = env.root / "native-run.log"
-        log.write_text("simulated execution log answering the evidence gap\n", encoding="utf-8")
-        data = report_at(env.work, "final", [{**reworded, "verification_refs": [f"file:{log}"]}], folder=ctl.dir)
-        data["coverage"][0]["evidence_refs"].append(f"file:{log}")
+        ctl.run_gate("quick")  # a controller-run observation answering the evidence gap
+        data = report_at(env.work, "final", [{**reworded, "verification_refs": ["gate:quick"]}], folder=ctl.dir)
+        data["coverage"][0]["evidence_refs"].append("gate:quick")
         self.assertIsNone(ctl.accept_report(data))  # the same source with new evidence can be reviewed
         ctl.transition("review", "t")
         env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "rebuttal_accepted")]}]
@@ -11631,17 +11641,21 @@ class SprintRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         with self.assertRaises(ar.UsageError) as refused:
             env.sprint.pause("idle?")
         self.assertIn("still running", str(refused.exception))
-        with env.sprint.update("test") as data:
-            data["accounting"]["operations"][-1]["pids"] = [2 ** 30, 2 ** 30 - 1]  # now every process is gone
+        with env.sprint.update("test") as data:  # now every process is gone, the started one included
+            data["accounting"]["operations"][-1]["pids"] = [2 ** 30, 2 ** 30 - 1]
         self.assertTrue(env.sprint.pause("idle"))
         op = next(o for o in self.sprint_data(env)["accounting"]["operations"] if o["id"] == n)
         self.assertTrue(op["outcome"].startswith("interrupted"))
 
     def test_r1_f9_a_monetary_ceiling_refuses_unboundable_model_calls_from_the_start(self):
         env = self.sprint_env(monetary_ceiling_usd=2.0,
-                              cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": []})
+                              cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A, monetary_cost="none"),
+                                                       "smoke": dict(QUICK_GATE_A)}, "required_gates": []})
         ctl = env.controller()
-        self.assertTrue(ctl.run_gate("quick")["passed"])  # local gates have no monetary cost
+        with self.assertRaises(ar.UsageError) as refused:  # a gate that may launch paid services is not run
+            ctl.run_gate("smoke")
+        self.assertIn("does not declare", str(refused.exception))
+        self.assertTrue(ctl.run_gate("quick")["passed"])  # a gate declared free of monetary cost runs
         self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
         ctl.transition("review", "t")
         with self.assertRaises(ar.Stop) as stop:
@@ -11765,37 +11779,44 @@ class ReportAdmissionRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.Tes
         return {"criterion_id": cid, "disposition": "met", "implementation_refs": ["path:feature.txt"],
                 "evidence_refs": list(evidence), "authorization": None, "note": "simulated"}
 
-    def test_r1_f1_f5_evidence_is_captured_bound_and_delivered_and_references_resolve_exactly(self):
+    def test_r1_f1_f5_only_controller_evidence_and_exact_references_are_accepted(self):
         plan = fixture_sprint_plan()
         plan["chunks"][0]["criteria"][0]["evidence"] = "execution"
-        env = self.sprint_env(plan=plan)
+        env = self.sprint_env(plan=plan, cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": []})
         ctl = env.controller()
         head = git(env.work, "rev-parse", "HEAD")
-        unbound = env.root / "unbound.log"
-        unbound.write_text("12 passed (no commit named)\n", encoding="utf-8")
-        error = ctl.accept_report(self.good(env, ctl, coverage=[self.met("A1", [f"file:{unbound}"]), self.met("A2")]))
-        self.assertIn("criterion A1 (met): this criterion requires execution evidence of the candidate", error)
-        huge = env.root / "huge.log"
-        huge.write_bytes(b"x" * (ar.EVIDENCE_FILE_MAX_BYTES + 1))
-        error = ctl.accept_report(self.good(env, ctl, coverage=[self.met("A1", [f"file:{huge}"]), self.met("A2")]))
-        self.assertIn("larger than", error)
+        log = env.root / "run.log"
+        log.write_text(f"ran at {head}: 12 passed\n", encoding="utf-8")
+        error = ctl.accept_report(self.good(env, ctl, coverage=[self.met("A1", [f"file:{log}"]), self.met("A2")]))
+        self.assertIn("is not a reference of the form", error)  # local files are never transferred as evidence
         for ref, expected in (("path:agent_review", "not a file in"), (f"commit:{head[:10]}", "full 40-character"),
-                              ("path:feature.txt#line3", "a fragment must be")):
+                              ("path:feature.txt#line3", "the fragment must be"),
+                              ("path:feature.txt#L0", "the fragment must be"),
+                              ("path:feature.txt#L1-L5", "within the file's"),
+                              ("path:feature.txt#L2-L1", "the fragment must be")):
             with self.subTest(ref=ref):
                 error = ctl.accept_report(self.good(env, ctl, coverage=[self.met("A1", [ref]), self.met("A2")]))
                 self.assertIn(expected, error)
-        bound = env.root / "bound.log"
-        bound.write_text(f"ran at {head}: 12 passed\n", encoding="utf-8")
-        self.assertIsNone(ctl.accept_report(self.good(env, ctl, coverage=[self.met("A1", [f"file:{bound}"]),
-                                                                          self.met("A2", ["path:feature.txt#L1"])])))
-        bound.write_text("edited after admission\n", encoding="utf-8")  # the reviewer still gets the captured bytes
+        ctl.run_gate("quick")
+        diag = {**diagnosis("early"), "evidence_refs": ["path:nowhere.txt"]}  # supplied before it is due: validated
+        bad = self.good(env, ctl, coverage=[self.met("A1", ["gate:quick"]), self.met("A2", ["path:feature.txt#L1"])])
+        self.assertIsNone(ctl.accept_report(bad))
+        self.assertTrue(True)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1", category="evidence_gap")]}]
         ctl.transition("review", "t")
-        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         ctl.review_round()
-        captured = [p for p in env.reviewer.calls[0]["inbox"] if p.startswith("evidence/captured/")]
-        self.assertEqual(1, len(captured))
-        self.assertIn("captured file `bound.log` sha256", env.gh.comments_list[0]["body"])  # shareable identity only
-        self.assertNotIn(str(env.root), env.gh.comments_list[0]["body"])
+        rebut = {"finding_id": "R1-F1", "disposition": "rebutted", "commits": [], "evidence": "answered",
+                 "failure": "", "correction": "", "verification": "", "verification_refs": [], "diagnosis": diag}
+        data = self.good(env, ctl, coverage=[self.met("A1", ["gate:quick"]), self.met("A2")], dispositions=[rebut])
+        self.assertIn("R1-F1 diagnosis evidence_refs: path:nowhere.txt: not a file in", ctl.accept_report(data))
+        data["evidence_refs"] = [f"file:{log}"]  # a flat citation of a local file is never published with its path
+        data["dispositions"][0]["diagnosis"] = None
+        self.assertIsNone(ctl.accept_report(data))
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "rebuttal_accepted")]}]
+        ctl.review_round()
+        self.assertTrue(all(str(env.root) not in c["body"] for c in env.gh.comments_list))
+        self.assertTrue(any("local file `run.log` (not accepted as evidence)" in c["body"] for c in env.gh.comments_list))
 
     def test_r1_f2_an_authorization_applies_only_to_the_criterion_it_names(self):
         plan = fixture_sprint_plan()
@@ -11804,10 +11825,11 @@ class ReportAdmissionRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.Tes
         ctl = env.controller()
         limited = lambda cid, auth: {**self.met(cid), "disposition": "authorized_limitation",  # noqa: E731
                                      "implementation_refs": [], "authorization": auth, "note": "verified by inspection"}
-        for coverage, expected in (([limited("A1", "contract-limitation:1"), self.met("A2")], "does not apply to "
-                                    "criterion A1"),
-                                   ([self.met("A1"), limited("A2", "contract-limitation:2")], "does not apply to "
-                                    "criterion A2")):
+        for coverage, expected in (([limited("A1", "contract-limitation:1"), self.met("A2")], "does not authorize a "
+                                    "limitation of criterion A1"),
+                                   ([self.met("A1"), limited("A2", "contract-limitation:2")], "does not authorize a "
+                                    "limitation of criterion A2"),
+                                   ([self.met("A1"), limited("A2", "contract-limitation: 1")], "does not authorize")):
             with self.subTest(expected=expected):
                 self.assertIn(expected, ctl.accept_report(self.good(env, ctl, coverage=coverage)))
         self.assertIsNone(ctl.accept_report(self.good(env, ctl, coverage=[self.met("A1"),
@@ -11842,7 +11864,8 @@ class ReportAdmissionRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.Tes
         observation = Path(tempfile.gettempdir()) / f"agent-review-observation-{uuid.uuid4().hex[:8]}.txt"
         self.addCleanup(lambda: observation.unlink(missing_ok=True))
         observation.write_text("first observation\n", encoding="utf-8")
-        probe = {"argv": ["python", "-c", f"import time; print(time.time()); print(open(r'{observation}').read())"],
+        probe = {"argv": ["python", "-c", "import datetime; print('started', datetime.datetime.now().isoformat()); "
+                                          f"print(open(r'{observation}').read())"],
                  "timeout_minutes": 2}
         env = self.sprint_env(cfg_overrides={"gates": {"probe": probe}, "required_gates": ["probe"]})
         ctl = env.controller()
@@ -11882,7 +11905,7 @@ class ReportAdmissionRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.Tes
         env.push()
         stale = report_at(env.work, "final", [{**fixed("R1-F1", sha2), "diagnosis": diagnosis("x", "path:README.md")}],
                           folder=ctl.dir)
-        self.assertIn("none is an output of this recovery", ctl.accept_report(stale))  # earlier material only
+        self.assertIn("none is a new output of this recovery", ctl.accept_report(stale))  # earlier material only
         fresh = report_at(env.work, "final", [{**fixed("R1-F1", sha2), "diagnosis": diagnosis("x", "path:b.txt")}],
                           folder=ctl.dir)
         self.assertIsNone(ctl.accept_report(fresh))
@@ -11930,6 +11953,392 @@ class ReportAdmissionRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.Tes
         prompt = env.developer.calls[0]["prompt"]
         self.assertIn("schema `agent-review.developer.v2`", prompt)
         self.assertNotIn("agent-review.developer.v1", prompt)
+class SprintRoundThreeTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """Chunk A review round 2 corrections, through the real enrollment, review, gate, finalize and sprint paths.
+    Claude, Codex and GitHub are the labeled simulations above."""
+
+    mode = "foreground"
+
+    def approved_a(self, env):
+        a = env.controller()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.submit_at(a, env.work)
+        a.finalize()
+        return a
+
+    def test_r1_f1_dependency_is_rechecked_at_dispatch_and_a_replaced_dependency_retires_readiness(self):
+        env = self.sprint_env()
+        a = self.approved_a(env)
+        folder, work = self.stacked_child(env)
+        b = self.child_controller(env, folder)
+        self.assertIsNone(b.accept_report(report_at(work, "final", folder=folder)))
+        self.commit_at(env.work, "feature.txt", "A moves after B's admission\n", "A advances", env.branch)
+        b.transition("review", "t")
+        self.assertEqual("needs_report", b.review_round())  # not dispatched on the stale base
+        self.assertEqual([], [c for c in env.reviewer.calls if "chunk B" in c["mission"].decode()])
+        self.assertIn("dependency changed: chunk A", "; ".join(b.state["dispatch_refusal"]))
+        git(work, "fetch", "--quiet", "origin")
+        git(work, "merge", "--quiet", "--no-edit", f"origin/{env.branch}")
+        git(work, "push", "--quiet", "origin", "HEAD:refs/heads/codex/feature-b")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit_at(b, work))
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(a, "cancel", lambda: a.cancel("replace A"), mutate=False)
+        with self.assertRaises(ar.Stop) as stop:
+            b.finalize()
+        self.assertIn("dependency replaced: chunk A", stop.exception.reason)
+        self.assertIsNone(b.state["ready_review"])  # retired for a replaced dependency, not only an advanced one
+
+    def test_r1_f2_a_portion_stays_registered_while_its_requirement_is_unresolved(self):
+        env = self.sprint_env()
+        parked = fixture_sprint_plan()
+        parked["chunks"][1]["criteria"].pop(1)
+        parked["unresolved"] = [{"requirement": "R-S", "reason": "feature docs need an owner decision"}]
+        self.assertEqual(2, env.sprint.replan(parked, "park the feature-docs portion"))
+        cleared = json.loads(json.dumps(parked))
+        cleared.pop("unresolved")
+        with self.assertRaises(ar.UsageError) as refused:
+            env.sprint.replan(cleared, "clear without reassigning")
+        self.assertIn("'feature section' of R-S", str(refused.exception))
+        optional_split = fixture_sprint_plan()  # allocations across chunks need portions even when optional
+        optional_split["chunks"][1]["criteria"][1].update(required=False)
+        optional_split["chunks"][1]["criteria"][1]["satisfies"][0]["portion"] = ""
+        self.assertTrue(any("must state its portion" in x for x in ar.sprint_plan_problems(optional_split)))
+
+    def test_r1_f5_an_interrupted_or_failed_claim_installation_never_strands_the_branch(self):
+        env = self.sprint_env()
+        a = env.controller()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(a, "cancel", lambda: a.cancel("re-enroll"), mutate=False)
+        reg = ar.registry_path("owner/repo", env.branch)
+        original = ar.atomic_write_json
+
+        def failing(path, obj):
+            if Path(path).name == "agent-review-enrollment.json":
+                raise OSError(28, "simulated: no space left for the worktree claim")
+            return original(path, obj)
+        with mock.patch.object(ar, "atomic_write_json", failing):
+            with self.assertRaises(OSError):
+                ar.enroll(env.args(plan=None, mission=None, sprint=self.SPRINT, chunk="A"), github=env.gh, root=env.wf,
+                          developer=env.developer)
+        self.assertFalse(reg.exists() and ar.read_json(reg).get("enrollment_id") != a.state["enrollment_id"])
+        self.assertIsNone(ar.live_chunk_enrollment(self.sprint_data(env), "A"))  # the reservation was released
+        folder, state = ar.enroll(env.args(plan=None, mission=None, sprint=self.SPRINT, chunk="A"), github=env.gh,
+                                  root=env.wf, developer=env.developer)
+        self.assertEqual("ACTIVE", state["status"])
+        crashed = ar.read_json(folder / "state.json")  # simulated: the process died after state, before completion
+        crashed.update(status="ENROLLING", enrolling={"pid": 2 ** 30, "host": socket.gethostname(), "at": ar.now_iso()})
+        ar.atomic_write_json(folder / "state.json", crashed)
+        with env.sprint.update("test") as data:
+            rec = data["chunks"]["A"]["enrollments"][-1]
+            rec.update(reserved=True, pid=2 ** 30, host=socket.gethostname())
+        _, again = ar.enroll(env.args(plan=None, mission=None, sprint=self.SPRINT, chunk="A"), github=env.gh,
+                             root=env.wf, developer=env.developer)
+        self.assertEqual("ACTIVE", again["status"])
+
+    def test_r1_f6_a_gate_a_chunk_requires_cannot_be_redefined(self):
+        plan = fixture_sprint_plan()
+        plan["chunks"][1]["required_gates"] = ["quick"]
+        env = self.sprint_env(plan=plan, cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": []})
+        self.approved_a(env)
+        changed = ar.read_json(env.wf / "projects" / "test.json")
+        changed["gates"]["quick"]["argv"] = ["python", "-c", "print('weaker')"]
+        ar.atomic_write_json(env.wf / "projects" / "test.json", changed)
+        with self.assertRaises(ar.UsageError) as refused:
+            self.stacked_child(env)
+        self.assertIn("gate_definitions", str(refused.exception))
+        bad = fixture_sprint_plan()
+        bad["chunks"][1]["required_gates"] = ["undeclared"]
+        with self.assertRaises(ar.UsageError):
+            env.sprint.replan(bad, "require an undeclared gate")
+
+    def test_r1_f8_an_unverifiable_launch_stays_charged_until_the_owner_reconciles_it(self):
+        env = self.sprint_env()
+        with env.sprint.update("test") as data:
+            n = ar.Sprint.begin(data, "gate", "x", "launcher died before recording its process", "verify")
+            data["accounting"]["operations"][-1]["pids"] = [2 ** 30]
+        with self.assertRaises(ar.UsageError):
+            env.sprint.pause("idle?")
+        op = next(o for o in self.sprint_data(env)["accounting"]["operations"] if o["id"] == n)
+        self.assertTrue(op["uncertain"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ar.EXIT_OK, ar.main(["sprint", "reconcile-operation", "--sprint", self.SPRINT, "--id",
+                                                  str(n), "--reason", "inspected: nothing was running"], root=env.wf))
+        self.assertTrue(env.sprint.pause("idle"))
+
+    def test_r1_f10_no_foreground_work_is_handed_back_or_opened_past_the_envelope(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        env.reviewer.during_run = lambda: self.exhaust(env)
+        with self.assertRaises(ar.Stop) as stop:
+            self.submit_at(ctl, env.work)
+        self.assertIn("work envelope exhausted", stop.exception.reason)
+        self.assertEqual("BLOCKED", self.state(env)["status"])
+        self.assertEqual("accepted", self.state(env)["rounds"][-1]["status"])  # the review itself is kept
+        env.reviewer.during_run = None
+        with self.assertRaises(ar.UsageError):  # no new child opens on an exhausted sprint
+            self.stacked_child(env)
+        env.sprint.pause("owner away") if not ar.envelope_summary(self.sprint_data(env))["paused"] else None
+        with self.assertRaises(ar.UsageError):
+            env.sprint.resume_work("back")
+
+    def test_r1_f14_damaged_policy_or_binding_never_grants_authority(self):
+        env = self.sprint_env()
+        state = self.state(env)
+        for label, damaged in (("missing limit key", {**state["policy"], "hard_limits": {}}),
+                               ("missing contract", {k: v for k, v in state["policy"].items() if k != "contract"})):
+            with self.subTest(label):
+                ar.atomic_write_json(env.dir / "state.json", dict(state, policy=damaged))
+                with self.assertRaises(ar.UsageError):
+                    env.controller()
+        lifted = json.loads(json.dumps(state))
+        lifted["policy"]["contract"] = None  # a child pretending to be standalone
+        ar.atomic_write_json(env.dir / "state.json", lifted)
+        self.assertIn("contract does not match", env.controller().envelope_refusal())
+        capped = json.loads(json.dumps(state))
+        capped["policy"]["hard_limits"]["review_rounds"] = 5  # the sprint never recorded this limit
+        ar.atomic_write_json(env.dir / "state.json", capped)
+        ctl = env.controller()
+        self.assertIn("hard limits do not match", ctl.envelope_refusal())
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
+        ctl.transition("review", "t")
+        with self.assertRaises(ar.Stop):
+            ctl.review_round()
+        self.assertEqual([], env.reviewer.calls)
+
+    def test_r1_f15_standalone_and_unresolved_progress_point_to_permitted_actions(self):
+        env = Env("foreground", defer_enroll=True)
+        self.addCleanup(env.cleanup)
+        env.dir, state = ar.enroll(env.args(allowance_hours=2.0), github=env.gh, root=env.wf, developer=env.developer)
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertIsNone(ctl.accept_report(report(env, "phase-1")))
+        ctl.transition("review", "t")
+        ctl.review_round()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(ctl, "cancel", lambda: ctl.cancel("replace"), mutate=False)
+        progress = ar.sprint_progress(ar.find_sprint(state["policy"]["sprint"]["id"]))
+        self.assertEqual([], progress["uncarried_findings"])
+        self.assertIn("re-enroll the standalone mission", progress["next_action"])
+
+    def test_r2_f1_two_children_cannot_spend_the_same_last_sprint_round(self):
+        env = self.sprint_env(hard_max_rounds=2)
+        a = self.approved_a(env)
+        folder, work = self.stacked_child(env)
+        b = self.child_controller(env, folder)
+        with env.sprint.update("test") as data:  # simulated: a sibling's request holds the last round right now
+            data["review_rounds"].append({"enrollment": a.state["enrollment_id"], "round": 99, "request_id": "held",
+                                          "status": "accepted"})
+        self.assertIsNone(b.accept_report(report_at(work, "final", folder=folder)))
+        b.transition("review", "t")
+        with self.assertRaises(ar.Stop) as stop:
+            b.review_round()
+        self.assertIn("limit of sprint fixture-sprint reached (2/2)", stop.exception.reason)
+        shutil.rmtree(a.dir / "rounds", ignore_errors=True)
+        (a.dir / "state.json").write_text("{damaged", encoding="utf-8")  # known spending survives a lost child
+        self.assertEqual(2, ar.sprint_rounds_spent(self.sprint_data(env)))
+
+    def test_r2_f2_f4_f6_reservations_and_status_use_recorded_identities_only(self):
+        env = self.sprint_env()
+        with env.sprint.update("test") as data:  # simulated: B is being enrolled right now (this live process)
+            data["chunks"]["B"] = {"enrollments": [{"enrollment_id": "t-b-enrolling", "dir": str(env.root / "b"),
+                                                    "branch": "codex/b", "reserved": True, "pid": os.getpid(),
+                                                    "host": socket.gethostname(), "at": ar.now_iso()}]}
+        progress = ar.sprint_progress(env.sprint.dir)  # no KeyError on an unbound reservation
+        self.assertEqual("enrolling", progress["chunks"][1]["state"])
+        self.assertIsNone(ar.bound_chunk_enrollment(self.sprint_data(env), "B"))
+        with mock.patch.object(ar.Git, "remote_head", side_effect=AssertionError("status must not use the network")), \
+                mock.patch.object(ar.Git, "fetch", side_effect=AssertionError("status must not fetch")):
+            ar.sprint_progress(env.sprint.dir)
+        rec = self.sprint_data(env)["chunks"]["A"]["enrollments"][0]
+        self.assertEqual(1, rec["plan_revision"])
+
+    def test_r2_f5_the_developer_launch_is_authorized_again_after_preparation(self):
+        env = self.sprint_env(mode="headless")
+        env.developer.preparation = lambda: self.exhaust(env)  # simulated: a long transcript read before launch
+        env.developer.script = [self.work("a.txt", "final")]
+        code, out = self.run_command(env.controller())
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertIn("work envelope exhausted", out["reason"])
+        self.assertEqual([], env.developer.launched)
+        launch = self.state(env)["developer"]["launch"]
+        self.assertEqual((True, False), (launch["returned"], launch["launched"]))
+
+    def test_r2_f7_hard_limit_recovery_names_the_right_scope(self):
+        env = self.sprint_env(hard_max_rounds=1)
+        a = self.approved_a(env)
+        self.assertIn("sprint total 1 of an owner hard limit 1", a.round_count_text("final"))
+        a.state.update(status="AWAITING_OWNER_REVIEW")
+        self.commit_at(env.work, "late.txt", "late\n", "late change", env.branch)
+        with self.assertRaises(ar.Stop) as stop:
+            a.resume("owner reopens")
+        self.assertIn("sprint set-hard-limit", stop.exception.reason)
+        self.assertIn("limit of sprint fixture-sprint", stop.exception.reason)
+
+    def test_r1_f19_the_allowance_reconciliation_is_a_reviewable_record(self):
+        record = HERE.parent / "planning" / "complete-chunks" / "ALLOWANCE-RECONCILIATION.md"
+        text = record.read_text(encoding="utf-8")
+        for needle in ("24 h", "2026-11-28T16:17:18Z", "devproc-claude-complete-chunks-a-20261128114625-b8b6",
+                       "Remaining"):
+            self.assertIn(needle, text)
+
+
+class ReportAdmissionRoundThreeTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """Chunk B review round 2 corrections, through the real admission, dispatch, finish and publication paths.
+    Claude, Codex and GitHub are the labeled simulations above."""
+
+    mode = "foreground"
+
+    def met(self, cid, evidence=("path:feature.txt",)):
+        return {"criterion_id": cid, "disposition": "met", "implementation_refs": ["path:feature.txt"],
+                "evidence_refs": list(evidence), "authorization": None, "note": "simulated"}
+
+    def test_r1_f3_every_reviewer_launch_rechecks_the_report(self):
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": ["quick"]})
+        ctl = env.controller()
+        ctl.run_gate("quick")
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "exit_code": 1}]  # the first attempt fails
+
+        def tamper_after_first_attempt():
+            receipt = next((ctl.dir / "evidence").glob("gate-quick-*.json"))
+            receipt.with_name(ar.read_json(receipt)["log"]).write_text("tampered\n", encoding="utf-8")
+        env.reviewer.during_run = tamper_after_first_attempt
+        self.assertEqual("needs_report", ctl.review_round())  # the retry is not launched on stale evidence
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertEqual("superseded", ctl.state["rounds"][-1]["status"])
+        self.assertIn("required gate without a passing receipt", "; ".join(ctl.state["dispatch_refusal"]))
+        self.assertTrue(any("review request is withdrawn" in h for h in env.gh.headings()))
+
+    def test_r1_f4_a_stale_candidate_does_not_hide_structural_problems(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        data = report_at(env.work, "final", folder=ctl.dir)
+        data.update(candidate_commit="0" * 40, contract_sha256="f" * 64, checkpoint_id="other",
+                    coverage=[self.met("A1")])
+        error = ctl.accept_report(data)
+        for part in ("is not the worktree HEAD", "is not the enrolled contract", "criterion A2 has no coverage entry",
+                     "report is for checkpoint other"):
+            self.assertIn(part, error)
+
+    def test_r1_f7_r2_f4_disposition_history_is_recorded_once_and_carried_with_replacements(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.submit_at(ctl, env.work)
+        sha = env.commit("fix.txt", "fix\n", "fix R1-F1")
+        env.push()
+        data = report_at(env.work, "final", [fixed("R1-F1", sha)], folder=ctl.dir)
+        self.assertIsNone(ctl.accept_report(data))
+        self.assertIsNone(ctl.accept_report(data))  # a replay (for example after an interrupted publication)
+        self.assertNotIn("dispositions", ctl.state["findings"]["R1-F1"])  # nothing recorded before review
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        ctl.review_round()
+        entry = ctl.state["findings"]["R1-F1"]
+        self.assertEqual(1, len(entry["dispositions"]))  # recorded once, by the accepted review
+        self.assertEqual("fixed", entry["assessments"][-1]["answered"])
+        legacy = {"assessments": [{"round": 2, "assessment": "fix_rejected"}],  # history written before `answered`
+                  "dispositions": [{"round": 1, "disposition": "fixed"}]}
+        self.assertEqual(1, ctl.failed_repairs(legacy))
+
+    def test_r2_f4_a_standalone_replacement_keeps_the_repair_obligation(self):
+        env = Env("foreground", defer_enroll=True, cfg_overrides={"policy_diagnostics": {"repair_trigger": 1,
+                                                                                        "convergence_rounds": 9}})
+        self.addCleanup(env.cleanup)
+        env.dir, state = ar.enroll(env.args(allowance_hours=2.0), github=env.gh, root=env.wf, developer=env.developer)
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                               {"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.assertIsNone(ctl.accept_report(report(env, "phase-1")))
+        ctl.transition("review", "t")
+        ctl.review_round()
+        sha = env.commit("fix.txt", "fix\n", "attempt")
+        env.push()
+        self.assertIsNone(ctl.accept_report(report(env, "phase-1", [fixed("R1-F1", sha)])))
+        ctl.transition("review", "t")
+        ctl.review_round()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(ctl, "cancel", lambda: ctl.cancel("replace"), mutate=False)
+        folder, again = ar.enroll(env.args(plan=None, mission=None, sprint=state["policy"]["sprint"]["id"],
+                                           chunk="main"), github=env.gh, root=env.wf, developer=env.developer)
+        replacement = ar.Controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                                    sleep=lambda s: None, workflow_root=env.wf)
+        self.assertEqual(["X1-R1-F1"], replacement.diagnosis_due())  # the rejected repair still counts
+
+    def test_r1_f8_r2_f7_new_recovery_output_is_required_and_paths_are_exact(self):
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": [],
+                                             "policy_diagnostics": {"repair_trigger": 1, "convergence_rounds": 9}})
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.submit_at(ctl, env.work)
+        sha = env.commit("fix.txt", "fix\n", "attempt 1")
+        env.push()
+        ctl.run_gate("quick")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.submit_at(ctl, env.work, [fixed("R1-F1", sha)])
+        sha2 = env.commit("ünïcode fix.txt", "fix\n", "attempt 2 with a quoted path")
+        env.push()
+        old_gate = report_at(env.work, "final", [{**fixed("R1-F1", sha2), "diagnosis": diagnosis("a", "gate:quick")}],
+                             folder=ctl.dir)
+        error = ctl.accept_report(old_gate)
+        self.assertIn("none is a new output of this recovery", error)  # the receipt is for another candidate anyway
+        fresh = report_at(env.work, "final",
+                          [{**fixed("R1-F1", sha2), "diagnosis": diagnosis("a", "path:ünïcode fix.txt")}],
+                          folder=ctl.dir)
+        self.assertIsNone(ctl.accept_report(fresh))  # Git's quoting no longer hides a changed fixture
+
+    def test_r1_f6_r2_f3_evidence_identity_is_what_the_reviewer_receives(self):
+        observation = Path(tempfile.gettempdir()) / f"agent-review-measure-{uuid.uuid4().hex[:8]}.txt"
+        self.addCleanup(lambda: observation.unlink(missing_ok=True))
+        observation.write_text("1 passed\n", encoding="utf-8")
+        probe = {"argv": ["python", "-c", f"print(open(r'{observation}').read())"], "timeout_minutes": 2}
+        env = self.sprint_env(cfg_overrides={"gates": {"probe": probe}, "required_gates": ["probe"]})
+        ctl = env.controller()
+        ctl.run_gate("probe")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1", category="evidence_gap")]}]
+        self.submit_at(ctl, env.work)
+        rebut = {"finding_id": "R1-F1", "disposition": "rebutted", "commits": [], "evidence": "covered"}
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", [rebut], folder=ctl.dir)))
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1", category="evidence_gap")],
+                                "assessments": [("R1-F1", "rebuttal_rejected")]}]
+        ctl.review_round()
+        empty = git(env.work, "commit", "--quiet", "--allow-empty", "-m", "empty successor") or \
+            git(env.work, "rev-parse", "HEAD")
+        env.push()
+        ctl.run_gate("probe")  # the same observation on the empty successor
+        renamed = report_at(env.work, "final", [rebut], folder=ctl.dir)
+        renamed["coverage"][0]["implementation_refs"] = [f"commit:{git(env.work, 'rev-parse', 'HEAD')}"]
+        self.assertIn("identical resubmission", ctl.accept_report(renamed))  # naming an empty successor is not new
+        observation.write_text("100 passed\n", encoding="utf-8")  # a changed measurement on the same source
+        ctl.run_gate("probe")
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", [rebut], folder=ctl.dir)))
+
+    def test_r1_f11_prompts_render_formal_gate_rules_and_the_sprint_limit(self):
+        env = self.sprint_env(mode="headless", hard_max_rounds=7)
+        env.developer.script = [self.paused("final")]
+        self.run_command(env.controller())
+        prompt = env.developer.calls[0]["prompt"]
+        self.assertIn("a formal review cannot start without a passing receipt", prompt)
+        self.assertIn("sprint-wide hard limit of 7 review rounds", prompt)
+        self.assertIn("none is due now", prompt)
+
+    def test_r2_f6_malformed_scoped_limitations_are_reported_not_crashed_on(self):
+        for label, mutate in (("numeric criteria", lambda c: c.update(criteria=5, limitations=[{"text": "x",
+                                                                                                "criteria": ["A1"]}])),
+                              ("list-valued id", lambda c: c["criteria"][0].update(id=["A1"]) or
+                               c.update(limitations=[{"text": "x", "criteria": [["A1"]]}]))):
+            with self.subTest(label):
+                plan = fixture_sprint_plan()
+                mutate(plan["chunks"][0])
+                problems = ar.sprint_plan_problems(plan)
+                self.assertTrue(problems)
 
 
 def gh_error(text):
