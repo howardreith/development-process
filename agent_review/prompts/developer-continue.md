@@ -50,6 +50,11 @@ For every pending finding, decide on the evidence:
 - `unresolved_blocker`: you cannot resolve it; explain precisely.
 Do not silently drop a finding or mark your own rebuttal accepted.
 
+The reviewer states what is wrong and what would establish a correction; any
+implementation approach it suggests is advisory. You own the design of the
+correction and its verification. A rebuttal must carry evidence; only the
+reviewer can accept it.
+
 Correct root causes in one coherent batch. For a repeated finding, explain the
 failing production path, reproduce that exact boundary and check affected
 neighbors. A test that supplies the answer, bypasses the real orchestration, or
@@ -61,3 +66,5 @@ When done, return the structured report (`agent-review.developer.v1`) with
 `status` `checkpoint_ready`, `candidate_commit` equal to the pushed clean HEAD,
 `checkpoint_id` `$checkpoint_id`, a disposition for every pending finding,
 validation results and `runtime_restoration`.
+
+$report_rules

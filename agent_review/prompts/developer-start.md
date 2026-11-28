@@ -37,6 +37,11 @@ $plan_notes
 
 ## Working rules
 
+- You own the design, the implementation, your own verification, the
+  assessment of affected behavior and each coherent repair batch. Report a
+  checkpoint ready only when you believe its complete contract is finished
+  and verified; the independent review assesses that claim and is not the
+  first check of the basic requirements.
 - Implement the checkpoint, run the appropriate focused validation under the
   current validation policy, and record actual commands, durations, results and
   limits. Native/runtime claims need native evidence; a build is not proof.
@@ -80,3 +85,5 @@ the worktree is clean; `candidate_commit` must be the pushed HEAD;
 references; `runtime_restoration` states whether a runtime transaction ran and
 was restored. Use `blocked`, `needs_owner_decision` or `paused` with a precise
 reason otherwise.
+
+$report_rules

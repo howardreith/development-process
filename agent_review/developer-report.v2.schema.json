@@ -1,0 +1,82 @@
+{
+  "$comment": "agent-review developer checkpoint report, schema version agent-review.developer.v2 (policy-2 enrollments). Version 1 plus the submission kind, the contract it answers, per-criterion coverage with typed references, repair records for fixed findings, the repeated-repair diagnosis and the convergence note. Used as the headless Claude structured output and as the foreground --report file. Reference forms: gate:<id>, commit:<sha>, path:<repo-relative path>, file:<absolute path>, finding:<id>, amendment:<revision>, contract-limitation:<n>.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "submission", "status", "checkpoint_id", "candidate_commit", "contract_sha256", "summary", "validation", "coverage", "dispositions", "convergence", "evidence_refs", "runtime_restoration", "blocker", "owner_decision_needed"],
+  "properties": {
+    "schema_version": {"type": "string", "enum": ["agent-review.developer.v2"]},
+    "submission": {"type": "string", "enum": ["formal", "consultation"]},
+    "status": {"type": "string", "enum": ["checkpoint_ready", "blocked", "needs_owner_decision", "paused"]},
+    "checkpoint_id": {"type": "string"},
+    "candidate_commit": {"type": ["string", "null"]},
+    "contract_sha256": {"type": "string"},
+    "summary": {"type": "string"},
+    "validation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command", "required", "result", "duration", "scope_and_limits"],
+        "properties": {
+          "command": {"type": "string"},
+          "required": {"type": "boolean"},
+          "result": {"type": "string", "enum": ["pass", "fail", "not_run"]},
+          "duration": {"type": "string"},
+          "scope_and_limits": {"type": "string"}
+        }
+      }
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion_id", "disposition", "implementation_refs", "evidence_refs", "authorization", "note"],
+        "properties": {
+          "criterion_id": {"type": "string"},
+          "disposition": {"type": "string", "enum": ["met", "not_applicable", "authorized_limitation", "unmet"]},
+          "implementation_refs": {"type": "array", "items": {"type": "string"}},
+          "evidence_refs": {"type": "array", "items": {"type": "string"}},
+          "authorization": {"type": ["string", "null"]},
+          "note": {"type": "string"}
+        }
+      }
+    },
+    "dispositions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding_id", "disposition", "commits", "evidence", "failure", "correction", "verification", "verification_refs", "diagnosis"],
+        "properties": {
+          "finding_id": {"type": "string"},
+          "disposition": {"type": "string", "enum": ["fixed", "rebutted", "deferred_optional", "unresolved_blocker"]},
+          "commits": {"type": "array", "items": {"type": "string"}},
+          "evidence": {"type": "string"},
+          "failure": {"type": "string"},
+          "correction": {"type": "string"},
+          "verification": {"type": "string"},
+          "verification_refs": {"type": "array", "items": {"type": "string"}},
+          "diagnosis": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["remaining_failure", "why_previous_insufficient", "property_preserved", "approach", "neighbors", "evidence_refs"],
+            "properties": {
+              "remaining_failure": {"type": "string"},
+              "why_previous_insufficient": {"type": "string"},
+              "property_preserved": {"type": "string"},
+              "approach": {"type": "string"},
+              "neighbors": {"type": "string"},
+              "evidence_refs": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        }
+      }
+    },
+    "convergence": {"type": ["string", "null"]},
+    "evidence_refs": {"type": "array", "items": {"type": "string"}},
+    "runtime_restoration": {"type": "string", "enum": ["not_applicable", "restored_confirmed", "pending"]},
+    "blocker": {"type": ["string", "null"]},
+    "owner_decision_needed": {"type": ["string", "null"]}
+  }
+}

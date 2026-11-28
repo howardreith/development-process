@@ -1161,9 +1161,10 @@ soft deadline and grace period, gate timeouts. An owner can still choose a
 **hard** review-round limit (`sprint create --hard-max-rounds`, `enroll
 --max-rounds`, or `resume --max-rounds N`); it is recorded under
 `policy.hard_limits` (with `hard_limit_history`), enforced, and named
-"owner-selected hard review-round cap" in its stop reason. The stop for the
-same blocking findings on an unchanged candidate remains until the
-pre-dispatch duplicate check replaces it.
+"owner-selected hard review-round cap" in its stop reason. The legacy stop
+for "the same blocking findings on an unchanged candidate" does not apply to
+policy 2: an identical failing resubmission is refused before dispatch instead
+(below), and the same source with new evidence is a legitimate review.
 
 **Time semantics.** The envelope is *active elapsed time*: the sum of the
 sprint's active spans, the current one charged up to now. Every interval
@@ -1196,9 +1197,92 @@ With `--monetary-ceiling-usd`, dispatch stops when recorded costs reach the
 ceiling or when cost data is unavailable for any recorded operation (the
 ceiling cannot be shown to hold).
 
+### Readiness before formal review (policy 2 report `agent-review.developer.v2`)
+
+Before Claude requests a formal review it should believe the PR is a finished
+chunk; Codex then assesses that claim independently. A policy-2 enrollment
+requires the developer report schema `agent-review.developer.v2`
+(`developer-report.v2.schema.json`; legacy enrollments keep v1). It adds:
+
+- `submission`: `formal` (a finished candidate) or `consultation` (a labeled
+  design question: the reviewer is told so, may answer with non-blocking
+  findings, and any passing decision is rejected as invalid).
+- `contract_sha256`: the enrolled contract's digest (a stale or foreign
+  contract is refused).
+- `coverage`: one entry per criterion of the active checkpoint (a sprint
+  chunk's criteria; otherwise one per exit condition, `<checkpoint>.<n>`), with
+  `disposition` `met` (`implementation_refs` of the form `path:`/`commit:` and
+  `evidence_refs` of the form `gate:<id>` with a passing controller receipt
+  for the candidate, `path:`, `file:<absolute path>` or `commit:`),
+  `not_applicable` (only where the contract allows it, with a justifying
+  `note`), `authorized_limitation` (`authorization`
+  `contract-limitation:<n>` from the chunk's established limitations, or
+  `amendment:<revision>`), or `unmet` (never for a required criterion in a
+  formal submission). A criterion marked `"evidence": "execution"` in the
+  sprint plan needs `gate:` or `file:` evidence.
+- Repair records on every `fixed` disposition: `failure`, `correction`,
+  `verification` and resolvable `verification_refs`.
+- `diagnosis` (M4) and `convergence`, when the controller asks for them
+  (below).
+
+`review --report` (and the headless loop) refuses a report with every
+structural problem listed at once **before any reviewer is launched**: missing
+or duplicate coverage, unknown criteria, references that do not resolve for
+the candidate, required behavior presented as complete while marked unmet,
+failing or missing required gates, a stale contract or candidate, missing
+repair records or a missing diagnosis. No report-retry counter is involved:
+the developer corrects the report and submits again. The controller checks
+completeness, identity and that references exist and are current; it cannot
+prove that prose is true, and a mapping is not proof of correctness. The
+reviewer verifies the claims.
+
+**Repeated unsuccessful repairs.** A correction attempt is a `fixed`
+disposition that the next review answers with `fix_rejected` or `still_open`;
+the round that discovered a finding is not one. After two rejected
+corrections of the same finding (`policy.diagnostics.repair_trigger`), its
+next correction must carry a `diagnosis`: the remaining failure (shown through
+the production path or a faithful fixture), why the previous correction and
+its verification were insufficient, the property to preserve, the changed
+approach with its neighboring cases, and `evidence_refs` produced by that
+approach. Blank fields, the same text in several fields, missing evidence or a
+diagnosis identical to an earlier one for that finding are refused. Ordinary
+development stays authorized throughout; the finding keeps its ID and full
+history, and fixing other findings never closes it. `status` lists
+`policy.diagnosis_due`. Once a checkpoint's review count reaches
+`policy.diagnostics.convergence_rounds` (8), each formal report must also carry
+a `convergence` assessment (verified fixes, remaining failures, regressions,
+failed approaches and what changes now) that is not a word-for-word repeat.
+If credible recovery cannot resolve an engineering blocker, the developer
+reports that blocker (`blocked`) with the preserved state rather than asking
+for more rounds.
+
+**Identical resubmission.** A report whose submission matches one an earlier
+review of this checkpoint already rejected with `changes_required` (same
+source tree, so an empty commit does not count; same contract and owner
+instructions; same evidence, meaning the passing gate runs by gate and
+argument list and the content of cited `file:` evidence; same finding
+dispositions) is refused before dispatch. Rewording prose is not new
+evidence. The same source with new evidence (a gate run of different scope,
+or an evidence file answering an evidence gap) is reviewed normally. A
+cosmetic source edit changes the tree and passes this mechanical check; the
+reviewer judges its substance.
+
+**Roles.** Claude owns the design, implementation, self-verification,
+assessment of affected behavior and each coherent repair batch, and may rebut
+a finding with evidence (only the reviewer accepts a rebuttal). Codex owns the
+independent assessment of the complete child: for each blocking issue the
+violated requirement, the triggering behavior, its consequence, the supporting
+evidence and what would establish a correction; any implementation approach
+it suggests is advisory. First reviews stay thorough and consolidated;
+correction rounds examine earlier findings, changed code and directly
+affected consumers, and a concrete defect discovered late is still
+reportable. For a sprint child the reviewer is told that the child contract
+governs and the parent mission is context.
+
 **Status.** `status --enrollment <id>` adds `policy` (version, sprint, chunk,
-contract digest, hard limits, diagnostics and the envelope: allowance, used,
-remaining, paused, open operations, observed median durations, cost).
+contract digest, hard limits, diagnostics, the report schema, `diagnosis_due`,
+`convergence_note_due` and the envelope: allowance, used, remaining, paused,
+open operations, observed median durations, cost).
 `sprint status` is generated from the sprint record and each child's state
 (read-only): every requirement's portions and state, each chunk's child state
 (`planned`, `in_progress`, `approved_pending_finalization`,

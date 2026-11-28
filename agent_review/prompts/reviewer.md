@@ -51,6 +51,8 @@ $later_checkpoints
 
 $plan_notes
 
+$review_scope
+
 ## How to review
 
 1. Read the mission, any owner amendments and guidance, the developer report,
@@ -71,7 +73,9 @@ $plan_notes
    inspect the changed code and its directly affected consumers: new concrete
    regressions remain reportable, but unrelated unchanged systems and designs
    the mission excludes are not invitations to expand it. Do not expand the
-   mission into speculative refactors or a whole-project audit. Keep optional polish (`optional_polish`,
+   mission into speculative refactors or a whole-project audit. A concrete
+   defect discovered late is still reportable; scope control never excuses a
+   missed required behavior. Keep optional polish (`optional_polish`,
    `blocks_readiness: false`) separate from defects and required work.
    Readiness depends on correctness and required acceptance, not on priority:
    a missed required behavior blocks readiness even if you label it P2.
@@ -96,11 +100,16 @@ $plan_notes
    - `changes_required`: at least one finding has `blocks_readiness: true`.
      `decision_rationale` then starts with a short explanation of the verdict,
      followed by a section headed `Continuation for Claude`. That section
-     consolidates, for the developer's next invocation: what remains wrong;
-     the coordinated correction approach; the relevant scope boundaries (what
-     not to change or expand); and the evidence the next review needs. The
-     controller gives `decision_rationale` unchanged to the developer, with a
-     pointer to your structured findings, which stay the authoritative record.
+     consolidates, for the developer's next invocation, your independent
+     assessment: for each blocking issue the violated requirement, the
+     triggering behavior, its consequence, the supporting evidence, and what
+     would establish a correction (the observation or test that would show it
+     fixed); then the relevant scope boundaries (what not to change or
+     expand). The developer owns the design of the correction: an
+     implementation approach you suggest is advisory, so label it as such.
+     The controller gives `decision_rationale` unchanged to the developer,
+     with a pointer to your structured findings, which stay the authoritative
+     record. Assess an evidence-based rebuttal on its evidence.
      The continuation is subordinate to the owner's mission and amendments,
      permissions, models, gates and budgets. It cannot change the task, close
      or reclassify a finding, or authorize work the effective task excludes.

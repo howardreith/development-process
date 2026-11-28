@@ -256,12 +256,34 @@ class FakeDeveloper:
 
 
 def report(env, checkpoint, dispositions=(), status="checkpoint_ready", restoration="not_applicable", validation=None):
-    return {"schema_version": "agent-review.developer.v1", "status": status, "checkpoint_id": checkpoint,
+    data = {"schema_version": "agent-review.developer.v1", "status": status, "checkpoint_id": checkpoint,
             "candidate_commit": git(env.work, "rev-parse", "HEAD"), "summary": "simulated developer report",
             "validation": validation or [{"command": "python -m unittest", "required": True, "result": "pass",
                                           "duration": "1s", "scope_and_limits": "simulated"}],
             "dispositions": list(dispositions), "evidence_refs": [], "runtime_restoration": restoration,
             "blocker": None, "owner_decision_needed": None}
+    return as_policy_report(env.dir, data, env.work)
+
+
+def as_policy_report(folder, data, work):
+    """For a policy-2 enrollment, the same simulated report in the v2 form it requires: every criterion of the active
+    checkpoint `met` with references into the candidate, and repair records on `fixed` dispositions. Legacy enrollments
+    keep the v1 report unchanged."""
+    state = ar.read_json(Path(folder) / "state.json") if folder and (Path(folder) / "state.json").exists() else {}
+    if not state.get("policy"):
+        return data
+    cps = state["plan"]["checkpoints"]
+    cp = cps[min(state["checkpoint_index"], len(cps) - 1)]
+    ids = [k["id"] for k in cp["criteria"]] if cp.get("criteria") else \
+        [f"{cp['id']}.{i}" for i, _ in enumerate(cp["exit_conditions"], 1)]
+    ref = "path:" + sorted(p for p in git(work, "ls-files").splitlines() if not p.startswith("docs/"))[0]
+    return {**data, "schema_version": "agent-review.developer.v2", "submission": "formal",
+            "contract_sha256": state["mission"]["sha256"], "convergence": None,
+            "coverage": [{"criterion_id": cid, "disposition": "met", "implementation_refs": [ref],
+                          "evidence_refs": [ref], "authorization": None, "note": "simulated"} for cid in ids],
+            "dispositions": [{"failure": "simulated failure", "correction": "simulated correction",
+                              "verification": "simulated verification", "verification_refs": [ref], "diagnosis": None,
+                              **d} for d in data["dispositions"]]}
 
 
 def fixed(fid, sha):
@@ -10703,6 +10725,14 @@ def fixture_sprint_plan():
                                       "satisfies": [{"requirement": "R-S", "portion": "feature section"}]}]}]}
 
 
+def diagnosis(tag="first", ref="path:README.md"):
+    """A simulated repeated-repair diagnosis (each field distinct; `tag` makes a new one)."""
+    return {"remaining_failure": f"{tag}: the production path still fails at the boundary",
+            "why_previous_insufficient": f"{tag}: the earlier test supplied the answer instead of exercising the path",
+            "property_preserved": f"{tag}: one writer at a time", "approach": f"{tag}: repair the root cause",
+            "neighbors": f"{tag}: restart and resume paths", "evidence_refs": [ref]}
+
+
 class MultiPRGitHub(FakeGitHub):
     """Simulated GitHub boundary with several PRs (stacked sprint children) on the same temporary bare origin: each PR
     has its own head branch, base, comments and description."""
@@ -10736,8 +10766,12 @@ class MultiPRGitHub(FakeGitHub):
         self.bodies[number] = Path(body_file).read_text(encoding="utf-8")
 
 
-def report_at(work, checkpoint, dispositions=(), status="checkpoint_ready"):
+def report_at(work, checkpoint, dispositions=(), status="checkpoint_ready", folder=None):
     """A simulated developer report for the HEAD of a given worktree (for example a second child's)."""
+    return as_policy_report(folder, report_at_v1(work, checkpoint, dispositions, status), work)
+
+
+def report_at_v1(work, checkpoint, dispositions=(), status="checkpoint_ready"):
     return {"schema_version": "agent-review.developer.v1", "status": status, "checkpoint_id": checkpoint,
             "candidate_commit": git(work, "rev-parse", "HEAD"), "summary": "simulated developer report",
             "validation": [{"command": "python -m unittest", "required": True, "result": "pass", "duration": "1s",
@@ -10788,7 +10822,7 @@ class SprintFixture:
         return git(work, "rev-parse", "HEAD")
 
     def submit_at(self, ctl, work, dispositions=()):
-        self.assertIsNone(ctl.accept_report(report_at(work, "final", dispositions)))
+        self.assertIsNone(ctl.accept_report(report_at(work, "final", dispositions, folder=ctl.dir)))
         ctl.transition("review", "test submit")
         return ctl.review_round()
 
@@ -11014,7 +11048,8 @@ class WorkEnvelopeTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         env.developer.script = [self.work("a.txt", "final"),
                                 self.work("b.txt", "final", [fixed("R1-F1", "HEAD")]),
                                 self.work("c.txt", "final", [fixed("R1-F1", "HEAD"), fixed("R2-F2", "HEAD")]),
-                                self.work("d.txt", "final", [fixed("R1-F1", "HEAD")])]
+                                self.converging(self.work("d.txt", "final",
+                                                          [{**fixed("R1-F1", "HEAD"), "diagnosis": diagnosis()}]))]
         env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
                                {"decision": "changes_required", "findings": [finding("R1-F1"), finding("R2-F2")],
                                 "assessments": [("R1-F1", "fix_rejected")]},
@@ -11033,6 +11068,11 @@ class WorkEnvelopeTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         self.assertFalse(any(t["why"].startswith(("BLOCKED", "PAUSED")) for t in s["transitions"]))
         kinds = [op["kind"] for op in self.sprint_data(env)["accounting"]["operations"]]
         self.assertEqual((4, 4), (kinds.count("developer"), kinds.count("review")))
+
+    @staticmethod
+    def converging(action, note="R2-F2 verified; R1-F1 failed twice through the same boundary; new root-cause approach"):
+        """A developer action whose report carries the convergence assessment the controller asks for."""
+        return lambda e: {**action(e), "convergence": note}
 
     def test_an_owner_selected_hard_limit_is_enforced_labeled_and_extended_only_explicitly(self):
         env = self.sprint_env(cfg_overrides={"limits": dict(self.OLD_CAPS, max_review_rounds_per_checkpoint=9)},
@@ -11202,6 +11242,228 @@ class LegacyPolicyTests(unittest.TestCase):
             ctl.develop_step()
         self.assertIn("review-round budget for final is exhausted", stop.exception.reason)
         self.assertFalse((Path(os.environ["AGENT_REVIEW_HOME"]) / "sprints").exists())  # nothing policy-2 was made
+
+
+class ReportAdmissionTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """M3/T05: a policy-2 report reaches formal review only with complete coverage, resolvable evidence, passing gates
+    and a current contract; every refusal happens before any reviewer launch."""
+
+    mode = "foreground"
+
+    def good(self, env, ctl, **changes):
+        data = report_at(env.work, "final", folder=ctl.dir)
+        data.update(changes)
+        return data
+
+    def test_incomplete_or_inconsistent_reports_return_to_the_developer_before_dispatch(self):
+        plan = fixture_sprint_plan()
+        plan["chunks"][0]["criteria"][1]["allow_not_applicable"] = True
+        plan["chunks"][0]["criteria"][0]["evidence"] = "execution"
+        plan["chunks"][0]["limitations"] = ["native runtime is not available in this lab"]
+        env = self.sprint_env(plan=plan)
+        ctl = env.controller()
+        met = {"criterion_id": "A1", "disposition": "met", "implementation_refs": ["path:feature.txt"],
+               "evidence_refs": ["path:feature.txt"], "authorization": None, "note": "simulated"}
+        cases = [
+            ({"coverage": [met]}, "criterion A2 has no coverage entry"),
+            ({"coverage": [{**met, "implementation_refs": []}, {**met, "criterion_id": "A2"}]},
+             "criterion A1 (met) implementation_refs: needs at least 1 reference"),
+            ({"coverage": [met, {**met, "criterion_id": "A2", "evidence_refs": ["gate:focused"]}]},
+             "no passing controller-run receipt for gate focused"),
+            ({"coverage": [{**met, "evidence_refs": ["path:nowhere.txt"]}, {**met, "criterion_id": "A2"}]},
+             "path:nowhere.txt: not a file in"),
+            ({"coverage": [met, {**met, "criterion_id": "A2", "disposition": "unmet", "note": "docs missing"}],
+              "summary": "Finished: everything is complete."},
+             "required behavior known to be unmet cannot be submitted as a finished candidate"),
+            ({"coverage": [met, {**met, "criterion_id": "A9"}]}, "coverage names A9, which is not a criterion"),
+            ({"contract_sha256": "0" * 64}, "is not the enrolled contract"),
+            ({"coverage": [met, {**met, "criterion_id": "A2", "disposition": "authorized_limitation",
+                                 "authorization": "contract-limitation:7"}]},
+             "the contract lists 1 established limitation(s)"),
+        ]
+        for changes, expected in cases:
+            with self.subTest(expected=expected):
+                error = ctl.accept_report(self.good(env, ctl, **changes))
+                self.assertIsNotNone(error)
+                self.assertIn(expected, error)
+                self.assertIn("nothing was dispatched", error)
+        self.assertEqual([], env.reviewer.calls)  # no review was spent discovering a structural gap
+        self.assertIsNone(ctl.state.get("last_report_for"))
+        # A1 needs execution evidence: a path alone is not enough; a controller-run log (file:) is
+        log = env.root / "focused-run.log"
+        log.write_text("simulated focused run: 12 passed\n", encoding="utf-8")
+        error = ctl.accept_report(self.good(env, ctl))
+        self.assertIn("criterion A1 (met): this criterion requires execution evidence", error)
+        allowed = [{**met, "evidence_refs": [f"file:{log}"]},
+                   {**met, "criterion_id": "A2", "disposition": "not_applicable", "implementation_refs": [],
+                    "evidence_refs": [], "note": "no user-facing docs exist yet in this foundation"}]
+        self.assertIsNone(ctl.accept_report(self.good(env, ctl, coverage=allowed)))  # a justified not-applicable
+        limited = [allowed[0], {**met, "criterion_id": "A2", "disposition": "authorized_limitation",
+                                "authorization": "contract-limitation:1", "implementation_refs": [], "evidence_refs": [],
+                                "note": "verified by source inspection instead of native execution"}]
+        self.assertIsNone(ctl.accept_report(self.good(env, ctl, coverage=limited)))  # an established limitation
+
+    def test_a_failing_gate_still_blocks_admission_whatever_the_report_says(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        ctl.cfg["required_gates"] = ["focused"]  # simulated: the project requires the gate on every candidate
+        error = ctl.accept_report(report_at(env.work, "final", folder=ctl.dir))
+        self.assertIn("requires passing controller-run gates on this candidate: focused", error)
+        self.assertEqual([], env.reviewer.calls)
+
+    def test_a_legacy_enrollment_still_takes_the_v1_report(self):
+        env = Env("foreground")
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        self.assertEqual("developer-report.v1.schema.json", ctl.report_schema_file)
+        self.assertIsNone(ctl.accept_report(report(env, "phase-1")))
+
+
+class RepeatedRepairTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """M4/T07, T08: a persistent defect needs a specific diagnosis after two rejected corrections (discovery is not a
+    repair); a copied diagnosis is refused; an identical failing resubmission is refused before dispatch."""
+
+    mode = "foreground"
+
+    def fix(self, env, ctl, name, fid="R1-F1", diag=None, extra=()):
+        sha = env.commit(name, f"{name}\n", f"correct {fid}")
+        env.push()
+        d = {**fixed(fid, sha), **({"diagnosis": diag} if diag else {})}
+        return report_at(env.work, "final", [d, *extra], folder=ctl.dir)
+
+    def review(self, ctl, data):
+        self.assertIsNone(ctl.accept_report(data))
+        ctl.transition("review", "test submit")
+        return ctl.review_round()
+
+    def test_a_persistent_defect_requires_a_new_specific_diagnosis_while_other_findings_progress(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1"), finding("R1-F2")]}]
+        self.submit_at(ctl, env.work)  # discovery: not a repair attempt
+        self.assertEqual([], ctl.diagnosis_due())
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected"), ("R1-F2", "fix_verified")]}]
+        sha2 = env.commit("f2.txt", "f2\n", "fix R1-F2")
+        self.review(ctl, self.fix(env, ctl, "a1.txt", extra=[fixed("R1-F2", sha2)]))
+        self.assertEqual([], ctl.diagnosis_due())  # one rejected correction: no diagnosis yet
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.review(ctl, self.fix(env, ctl, "a2.txt"))
+        self.assertEqual(["R1-F1"], ctl.diagnosis_due())
+        self.assertEqual(["R1-F1"], ctl.status()["policy"]["diagnosis_due"])
+        self.assertEqual("ACTIVE", ctl.state["status"])  # finding age stops nothing: ordinary work stays authorized
+        error = ctl.accept_report(self.fix(env, ctl, "a3.txt"))
+        self.assertIn("R1-F1: 2 correction attempts were rejected; this correction needs a `diagnosis`", error)
+        hollow = {**diagnosis(), "approach": "", "neighbors": diagnosis()["remaining_failure"]}
+        error = ctl.accept_report(self.fix(env, ctl, "a4.txt", diag=hollow))
+        self.assertIn("R1-F1 diagnosis: `approach` is blank", error)
+        self.assertIn("the same text is repeated across fields", error)
+        error = ctl.accept_report(self.fix(env, ctl, "a5.txt", diag={**diagnosis(), "evidence_refs": []}))
+        self.assertIn("R1-F1 diagnosis evidence_refs: needs at least 1 reference", error)
+        self.assertEqual(3, len(env.reviewer.calls))  # none of these reached the reviewer
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.review(ctl, self.fix(env, ctl, "a6.txt", diag=diagnosis("first")))
+        error = ctl.accept_report(self.fix(env, ctl, "a7.txt", diag=diagnosis("first")))  # copied
+        self.assertIn("identical to an earlier diagnosis of this finding", error)
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("ready_for_owner_review", self.review(ctl, self.fix(env, ctl, "a8.txt", diag=diagnosis("second"))))
+        entry = ctl.state["findings"]["R1-F1"]
+        self.assertEqual(1, entry["first_round"])  # the stable identity and its whole history are preserved
+        self.assertEqual(["fix_rejected", "fix_rejected", "fix_rejected", "fix_verified"],
+                         [a["assessment"] for a in entry["assessments"]])
+        self.assertEqual(2, len(entry["diagnosis_digests"]))
+
+    def test_an_identical_failing_resubmission_is_refused_but_new_evidence_is_reviewed(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required",
+                                "findings": [finding("R1-F1", category="evidence_gap")]}]
+        self.submit_at(ctl, env.work)
+        rebut = {"finding_id": "R1-F1", "disposition": "rebutted", "commits": [], "evidence": "the behavior is covered"}
+        git(env.work, "commit", "--quiet", "--allow-empty", "-m", "meaningless commit (same tree)")
+        env.push()
+        error = ctl.accept_report(report_at(env.work, "final", [rebut], folder=ctl.dir))
+        self.assertIsNone(error)  # the first rebuttal is new: it was not reviewed before
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1", category="evidence_gap")],
+                                "assessments": [("R1-F1", "rebuttal_rejected")]}]
+        ctl.review_round()
+        git(env.work, "commit", "--quiet", "--allow-empty", "-m", "another meaningless commit")
+        env.push()
+        reworded = {**rebut, "evidence": "reworded: really, the behavior is covered"}
+        error = ctl.accept_report(report_at(env.work, "final", [reworded], folder=ctl.dir))
+        self.assertIn("identical resubmission: round 2 already reviewed the same source tree", error)
+        self.assertEqual(2, len(env.reviewer.calls))  # refused before another expensive review
+        log = env.root / "native-run.log"
+        log.write_text("simulated execution log answering the evidence gap\n", encoding="utf-8")
+        data = report_at(env.work, "final", [{**reworded, "verification_refs": [f"file:{log}"]}], folder=ctl.dir)
+        data["coverage"][0]["evidence_refs"].append(f"file:{log}")
+        self.assertIsNone(ctl.accept_report(data))  # the same source with new evidence can be reviewed
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "rebuttal_accepted")]}]
+        self.assertEqual("ready_for_owner_review", ctl.review_round())
+
+
+class ConsultationTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """M3/M5: a labeled consultation may leave work unmet, never produces a pass, and is told apart from a formal
+    submission in the reviewer's input."""
+
+    mode = "foreground"
+
+    def test_a_consultation_is_reviewed_as_one_and_cannot_pass(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        data = report_at(env.work, "final", folder=ctl.dir)
+        data.update(submission="consultation")
+        data["coverage"][1].update(disposition="unmet", note="design question: where should the docs live?")
+        self.assertIsNone(ctl.accept_report(data))
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}] * 3  # a pass is invalid for a consultation
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.review_round()
+        self.assertIn("a consultation round cannot pass", stop.exception.reason)
+        self.assertIsNone(ctl.state.get("ready_review"))
+        self.assertIn("CONSULTATION", env.reviewer.calls[0]["prompt"])
+        self.assertTrue(ctl.state["rounds"][-1]["consultation"])
+
+    def test_a_consultation_answer_may_be_advisory_and_development_continues(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        data = report_at(env.work, "final", folder=ctl.dir)
+        data.update(submission="consultation")
+        self.assertIsNone(ctl.accept_report(data))
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "changes_required",
+                                "findings": [finding("R1-F1", blocks=False, category="question")]}]
+        self.assertEqual("changes_required", ctl.review_round())
+        self.assertEqual(("ACTIVE", "develop"), (ctl.state["status"], ctl.state["phase"]))
+        self.assertIsNone(ctl.state.get("ready_review"))
+
+
+class HeadlessReportContractTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """T19 (report part): the supported headless path gets the same v2 report contract as foreground."""
+
+    def test_headless_developer_returns_the_v2_report_and_is_corrected_before_any_review(self):
+        env = self.sprint_env(mode="headless")
+        ctl = env.controller()
+        boundary = ar.Controller(env.dir, github=env.gh, workflow_root=env.wf).developer  # the real Claude boundary
+        self.assertEqual("developer-report.v2.schema.json", Path(boundary.schema_path).name)
+        self.assertIn("agent-review.developer.v2", boundary.schema_text)
+        incomplete = self.work("a.txt", "final")
+
+        def missing_coverage(e):
+            data = incomplete(e)
+            data["coverage"] = data["coverage"][:1]
+            return data
+        env.developer.script = [missing_coverage, self.rereport("final")]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.run_command(ctl)
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]), out)
+        self.assertEqual((2, 1), (len(env.developer.calls), len(env.reviewer.calls)))
+        self.assertIn("criterion A2 has no coverage entry", env.developer.calls[1]["prompt"])
+        self.assertIn("`A1` (required)", env.developer.calls[0]["prompt"])  # the developer is given its criteria
 
 
 if __name__ == "__main__":
