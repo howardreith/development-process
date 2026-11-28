@@ -13034,7 +13034,7 @@ class CombinedVerificationTests(SprintFixture, OwnerFlowFixture, unittest.TestCa
         self.submit_at(a, env.work)
         a.finalize()
         with self.assertRaises(ar.UsageError):  # B is not approved yet
-            ar.combined_verification(env.sprint.dir)
+            ar.combined_verification(env.sprint.dir, github=env.gh)
         folder, work = self.stacked_child(env)
         b = self.child_controller(env, folder)
         self.assertTrue(b.run_gate("quick")["passed"])
@@ -13044,7 +13044,7 @@ class CombinedVerificationTests(SprintFixture, OwnerFlowFixture, unittest.TestCa
         progress = ar.sprint_progress(env.sprint.dir)
         self.assertFalse(progress["sprint_complete"])
         self.assertIn("sprint verify-combined", progress["next_action"])
-        record = ar.combined_verification(env.sprint.dir)
+        record = ar.combined_verification(env.sprint.dir, github=env.gh)
         self.assertTrue(record["passed"])
         self.assertEqual("one head contains every chunk", record["method"])
         self.assertEqual(b.state["ready_review"]["H"], record["commit"])
@@ -13059,7 +13059,8 @@ class CombinedVerificationTests(SprintFixture, OwnerFlowFixture, unittest.TestCa
         b.state["ready_review"]["H"] = self.commit_at(work, "feature-b.txt", "b2\n", "B follow-up", "codex/feature-b")
         b.save()
         self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
-        self.assertIn("stale", "; ".join(ar.sprint_progress(env.sprint.dir)["remaining_obligations"]))
+        self.assertIn("combined verification of the resulting sprint state",
+                      "; ".join(ar.sprint_progress(env.sprint.dir)["remaining_obligations"]))
 
 
 class ProbeGitHub:
@@ -13464,8 +13465,9 @@ class ChunkCRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
             ar.enroll(bad.args(), github=bad.gh, root=bad.wf, developer=bad.developer)
 
     # -- R1-F12 .. R1-F18: combined verification ------------------------------------------------------------------------
-    def two_children(self, gate, extra_a=(), extra_b=(), plan=None, independent=False):
-        env = self.sprint_env(plan=plan, cfg_overrides={"gates": {"probe": gate}, "required_gates": ["probe"]})
+    def two_children(self, gate, extra_a=(), extra_b=(), plan=None, independent=False, cfg_extra=None):
+        env = self.sprint_env(plan=plan, cfg_overrides={"gates": {"probe": gate}, "required_gates": ["probe"],
+                                                        **(cfg_extra or {})})
         a = env.controller()
         self.assertTrue(a.run_gate("probe", list(extra_a))["passed"])
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
@@ -13500,22 +13502,22 @@ class ChunkCRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
                 "timeout_minutes": 2, "extra_args_pattern": "-Only [a-z]+"}
         env, a, b, _ = self.two_children(gate, ["-Only", "alpha"], ["-Only", "beta"])
         log.write_text("", encoding="utf-8")
-        record = ar.combined_verification(env.sprint.dir)
+        record = ar.combined_verification(env.sprint.dir, github=env.gh)
         self.assertTrue(record["passed"], record)
-        self.assertEqual(sorted(["probe -Only alpha", "probe -Only beta"]), sorted(record["gates"]))
+        self.assertEqual(sorted(['probe ["-Only", "alpha"]', 'probe ["-Only", "beta"]']), sorted(record["gates"]))
         self.assertEqual({"-Only alpha", "-Only beta"}, set(log.read_text(encoding="utf-8").split("\n")) - {""})
         self.assertTrue(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
 
     def test_r1_f13_a_gate_that_changes_the_combined_tree_fails(self):
-        gate = {"argv": ["python", "-c", "open('feature.txt', 'a').write('changed by the gate\\n')"],
+        # a gate declared before enrollment: harmless in a child's worktree, it edits a tracked file only when it runs
+        # in the combined verification worktree
+        gate = {"argv": ["python", "-c", "import os; 'combined' in os.getcwd() and "
+                                         "open('feature.txt', 'a').write('changed by the gate\\n')"],
                 "timeout_minutes": 2}
-        env, a, b, work = self.two_children(dict(gate, argv=["python", "-c", "print('ok')"]))
-        project = env.wf / "projects" / "test.json"  # simulated: the child's pinned gate edits a tracked file
-        for ctl in (a, b):
-            ctl.state["project"]["gates"]["probe"] = gate
-            ctl.save()
+        env, a, b, work = self.two_children(gate)
+        project = env.wf / "projects" / "test.json"
         before = (env.work / "feature.txt").read_text(encoding="utf-8")
-        record = ar.combined_verification(env.sprint.dir)
+        record = ar.combined_verification(env.sprint.dir, github=env.gh)
         self.assertFalse(record["passed"])
         self.assertFalse(next(iter(record["gates"].values()))["worktree_unchanged"])
         self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
@@ -13525,16 +13527,14 @@ class ChunkCRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
     def test_r1_f14_combined_gates_honour_restoration_and_report_progress(self):
         lock = Path(tempfile.gettempdir()) / f"agent-review-combined-lock-{uuid.uuid4().hex[:8]}"
         self.addCleanup(lambda: lock.unlink(missing_ok=True))
-        script = (f"import time, pathlib; p = pathlib.Path(r'{lock}'); p.write_text('x'); time.sleep(2); "
-                  "print('restoring'); time.sleep(2); p.unlink()")
-        gate = {"argv": ["python", "-c", "print('ok')"], "timeout_minutes": 2, "heartbeat_seconds": 1}
-        env, a, b, _ = self.two_children(gate)
-        for ctl in (a, b):  # simulated: the pinned gate holds a runtime lock past a very short deadline
-            ctl.state["project"]["gates"]["probe"] = {"argv": ["python", "-c", script], "timeout_minutes": 0.02,
-                                                      "heartbeat_seconds": 1}
-            ctl.state["project"]["runtime_lock_paths"] = [str(lock)]
-            ctl.save()
-        record = ar.combined_verification(env.sprint.dir)
+        # declared before enrollment: quick in a child's worktree; in the combined worktree it holds the runtime lock
+        # past its short deadline (a protected restoration)
+        script = (f"import os, time, pathlib; p = pathlib.Path(r'{lock}')\n"
+                  "if 'combined' in os.getcwd():\n"
+                  "    p.write_text('x'); time.sleep(4); print('restoring'); time.sleep(2); p.unlink()\n")
+        gate = {"argv": ["python", "-c", script], "timeout_minutes": 0.05, "heartbeat_seconds": 1}
+        env, a, b, _ = self.two_children(gate, cfg_extra={"runtime_lock_paths": [str(lock)]})
+        record = ar.combined_verification(env.sprint.dir, github=env.gh)
         self.assertFalse(lock.exists())  # the restoration reached its safe boundary before anything was stopped
         live = (env.sprint.dir / "combined" / "live.log").read_text(encoding="utf-8")
         self.assertIn("waiting for the protected runtime restoration", live)
@@ -13555,7 +13555,7 @@ class ChunkCRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
             self.exhaust(env)  # simulated: the first gate consumes the remaining allowance
             return result
         with mock.patch.object(ar, "stream_process", side_effect=first_exhausts):
-            record = ar.combined_verification(env.sprint.dir)
+            record = ar.combined_verification(env.sprint.dir, github=env.gh)
         self.assertEqual(1, len(launched))  # the second invocation never started
         self.assertFalse(record["passed"])
         self.assertIn("stopped before", record["problem"])
@@ -13567,7 +13567,7 @@ class ChunkCRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
     def test_r1_f16_r1_f17_a_moved_head_changed_requirement_or_lost_log_withdraws_completion(self):
         gate = {"argv": ["python", "-c", "print('ok')"], "timeout_minutes": 2}
         env, a, b, work = self.two_children(gate)
-        self.assertTrue(ar.combined_verification(env.sprint.dir)["passed"])
+        self.assertTrue(ar.combined_verification(env.sprint.dir, github=env.gh)["passed"])
         self.assertTrue(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
         record = self.sprint_data(env)["combined"]
         log = Path(next(iter(record["gates"].values()))["log"])
@@ -13578,17 +13578,17 @@ class ChunkCRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         b.state["project"]["required_gates"] = ["probe", "extra"]  # simulated: a contract now requiring another gate
         b.state["project"]["gates"]["extra"] = dict(gate)
         b.save()
-        self.assertIn("changed since", ar.combined_problem(self.sprint_data(env)))
+        self.assertIsNotNone(ar.combined_problem(self.sprint_data(env)))  # withdrawn (and outside the binding)
         b.state["project"]["required_gates"] = ["probe"]
         b.state["project"]["gates"].pop("extra")
         b.save()
         self.assertIsNone(ar.combined_problem(self.sprint_data(env)))
         self.commit_at(work, "feature-b.txt", "b2\n", "material push after handoff", "codex/feature-b")
         with self.assertRaises(ar.UsageError) as refused:  # its saved ready_review is unchanged
-            ar.combined_verification(env.sprint.dir)
+            ar.combined_verification(env.sprint.dir, github=env.gh)
         self.assertIn("not current", str(refused.exception))
         control_env, ca, cb, cwork = self.two_children(gate)  # a controller archive successor is current
-        self.assertTrue(ar.combined_verification(control_env.sprint.dir)["passed"])
+        self.assertTrue(ar.combined_verification(control_env.sprint.dir, github=control_env.gh)["passed"])
 
     def test_r1_f18_independent_heads_are_verified_on_a_disposable_merge(self):
         flag = Path(tempfile.gettempdir()) / f"agent-review-merge-flag-{uuid.uuid4().hex[:8]}"
@@ -13597,12 +13597,12 @@ class ChunkCRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
                 "timeout_minutes": 2}
         env, a, b, work = self.two_children(gate, plan=self.independent_plan(), independent=True)
         branches = git(env.work, "for-each-ref", "refs/remotes")
-        record = ar.combined_verification(env.sprint.dir)
+        record = ar.combined_verification(env.sprint.dir, github=env.gh)
         self.assertTrue(record["passed"], record)
         self.assertIn("temporary merge", record["method"])
         self.assertNotIn("worktree_left", record)
         flag.write_text("fail", encoding="utf-8")
-        record = ar.combined_verification(env.sprint.dir)
+        record = ar.combined_verification(env.sprint.dir, github=env.gh)
         self.assertFalse(record["passed"])  # a clean merge whose required gate fails
         self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
         flag.unlink()
@@ -13615,7 +13615,7 @@ class ChunkCRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         self.submit_at(cb2, cwork)
         cb2.finalize()
         with self.assertRaises(ar.UsageError) as refused:
-            ar.combined_verification(conflict_env.sprint.dir)
+            ar.combined_verification(conflict_env.sprint.dir, github=conflict_env.gh)
         self.assertIn("does not merge cleanly", str(refused.exception))
         self.assertFalse(ar.sprint_progress(conflict_env.sprint.dir)["sprint_complete"])
         self.assertEqual(branches, git(env.work, "for-each-ref", "refs/remotes"))
@@ -13929,6 +13929,454 @@ class ReportAdmissionRoundFourTests(SprintFixture, OwnerFlowFixture, unittest.Te
         source = (HERE / "agent_review.py").read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"f\"[^\"\n]*\{[^}\n]*\\\\[^}\n]*\}", source))  # 3.11: no backslash in {...}
 
+
+class ChunkCRoundThreeTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """Chunk C review round 2 corrections, through real temporary repositories, the real gate, finalization, resume
+    and combined-verification paths. GitHub, Claude and Codex are the labeled simulations above; administrative
+    failures enter through the simulated GitHub boundary, and gate behaviour comes from gates declared before
+    enrollment."""
+
+    mode = "foreground"
+    legacy_env = ChunkCRoundTwoTests.legacy_env
+    approve = ChunkCRoundTwoTests.approve
+    two_children = ChunkCRoundTwoTests.two_children
+    independent_plan = ChunkCRoundTwoTests.independent_plan
+
+    @staticmethod
+    def real_github(protection, rules):
+        gh = ar.GitHub.__new__(ar.GitHub)
+        gh.repo, gh.gh = "owner/repo", "gh"
+
+        def fake_run(argv, check=True, timeout=None, **kw):  # simulated gh CLI answers
+            if "protection" in argv[-1]:
+                return subprocess.CompletedProcess(argv, *protection)
+            return subprocess.CompletedProcess(argv, 0, rules, "")
+        return gh, fake_run
+
+    def commit_tree(self, work, parent, files, modes=None):
+        """A commit of `parent` plus `files` ({path: text}) built with Git plumbing (exact paths, even ones a
+        filesystem dislikes), without touching the worktree."""
+        index = Path(work).parent / f"index-{uuid.uuid4().hex[:6]}"
+        envv = dict(os.environ, GIT_INDEX_FILE=str(index))
+        run = lambda *a, inp=None: subprocess.run(["git", "-C", str(work), *a], env=envv, input=inp,  # noqa: E731
+                                                   capture_output=True, text=True, check=True).stdout.strip()
+        run("read-tree", parent)
+        for path, text in files.items():
+            blob = run("hash-object", "-w", "--stdin", inp=text)
+            run("update-index", "--add", "--cacheinfo", f"{(modes or {}).get(path, '100644')},{blob},{path}")
+        tree = run("write-tree")
+        index.unlink(missing_ok=True)
+        return run("commit-tree", tree, "-p", parent, "-m", "plumbing commit")
+
+    # -- R1-F1 ------------------------------------------------------------------------------------------------------
+    def test_r1_f1_incomplete_rules_or_entries_leave_the_inventory_unavailable(self):
+        sha = "a" * 40
+        cases = (("rule without its check list", (1, "", "HTTP 404: Branch not protected"),
+                  '[{"type": "required_status_checks", "parameters": {}}]'),
+                 ("rule without parameters", (1, "", "HTTP 404: Branch not protected"),
+                  '[{"type": "required_status_checks"}]'),
+                 ("invalid protection entry", (0, '{"checks": [{"context": ""}], "contexts": []}', ""), "[]"),
+                 ("absence message without a 404", (1, "", "Branch not protected (cached proxy page)"), "[]"))
+        for label, protection, rules in cases:
+            gh, fake_run = self.real_github(protection, rules)
+            with self.subTest(label), mock.patch.object(ar, "run", fake_run), \
+                    mock.patch.object(ar.GitHub, "commit_checks", return_value=[]):
+                rec = ar.handoff_capability(gh, "main", sha, attempts=1, sleep=lambda s: None)
+                self.assertEqual(("unavailable", "unavailable"),
+                                 (rec["status"], rec["operations"]["required_checks"]["status"]))
+        gh, fake_run = self.real_github((1, "", "HTTP 404: Branch not protected"), "[]")
+        with mock.patch.object(ar, "run", fake_run), mock.patch.object(ar.GitHub, "commit_checks", return_value=[]):
+            rec = ar.handoff_capability(gh, "main", sha, attempts=1, sleep=lambda s: None)
+        self.assertEqual(("verified", []), (rec["status"], rec["required_checks"]))  # a genuine empty inventory
+        env = self.legacy_env()  # finalization: an unreadable inventory withholds the handoff, the approval stands
+        ctl = self.approve(env)
+        env.gh.required_checks = lambda branch: (_ for _ in ()).throw(
+            ValueError("a required_status_checks rule has missing or unreadable parameters"))
+        with self.assertRaises(ar.Stop):
+            ctl.finalize()
+        self.assertIsNotNone(self.state(env)["ready_review"])
+
+    # -- R1-F3 ------------------------------------------------------------------------------------------------------
+    def test_r1_f3_completed_handoff_resume_withholds_for_an_administrative_change(self):
+        env = self.legacy_env()
+        ctl = self.approve(env)
+        ctl.finalize()
+        approved, reviews = self.state(env)["ready_review"]["H"], len(env.reviewer.calls)
+        env.gh.pr_overrides = {"reviewRequests": [{"login": "someone"}]}  # simulated: a human reviewer requested
+        code, out = self.resume(env.controller(), "check the completed handoff")
+        self.assertNotEqual(ar.EXIT_OK, code)
+        saved = self.state(env)
+        self.assertEqual(("BLOCKED", "finalize", approved), (saved["status"], saved["phase"],
+                                                             saved["ready_review"]["H"]))
+        self.assertIn("withheld", env.gh.body)
+        env.gh.pr_overrides = {}
+        code, out = self.resume(env.controller(), "the request was removed")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]), out)
+        self.assertEqual(approved, self.state(env)["ready_review"]["H"])
+        self.assertEqual(reviews, len(env.reviewer.calls))  # no new review at any point
+
+    # -- R1-F4, R2-F1 -------------------------------------------------------------------------------------------------
+    def test_r1_f4_an_amendment_makes_an_earlier_correction_verdict_history(self):
+        env = self.legacy_env()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertIsNone(ctl.accept_report(report(env, "phase-1")))
+        ctl.transition("review", "t")
+        ctl.review_round()
+        self.assertEqual("changes_required", env.controller().readiness_status()["implementation_review"]["state"])
+        self.resume(env.controller(), "owner amends the task",
+                    amendment=self.doc(env, "a1.md", "Also document the new flag.\n"))
+        self.assertEqual(1, env.controller().current_binding("amendments")[0])
+        review = env.controller().readiness_status()["implementation_review"]
+        self.assertEqual(("fresh_review_required", 1), (review["state"], review["amendment_revision"]))
+        self.assertIn("instructions changed", review["reason"])
+        self.assertEqual(("changes_required", 1), (review["history"]["decision"], review["history"]["round"]))
+        markdown = env.controller().handoff_markdown()
+        self.assertIn("**fresh_review_required**", markdown)
+        self.assertNotIn("**changes_required**", markdown)
+
+    def test_r2_f1_a_new_head_shows_only_its_own_verification(self):
+        env = self.legacy_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE)}, "required_gates": ["quick"]})
+        env.controller().run_gate("quick")
+        ctl = self.approve(env)
+        old = self.state(env)["ready_review"]["H"]
+        env.commit("late.txt", "late\n", "material change after approval")
+        env.push()
+        with self.assertRaises(ar.Stop):
+            env.controller().finalize()
+        v = env.controller().readiness_status()["verification"]
+        self.assertNotEqual(old, v["candidate"])
+        self.assertEqual(([], []), (v["validation_scope"], v["limitations"]))  # nothing borrowed from the old report
+        self.assertEqual(old, v["historical_validation"]["candidate"])
+        self.assertNotIn("scope of `", env.controller().handoff_markdown())
+
+    # -- R1-F6 ------------------------------------------------------------------------------------------------------
+    def test_r1_f6_inherited_restatements_and_persisted_holds_are_counted_correctly(self):
+        env = Env("foreground", defer_enroll=True)
+        self.addCleanup(env.cleanup)
+        env.dir, state = ar.enroll(env.args(allowance_hours=2.0), github=env.gh, root=env.wf, developer=env.developer)
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertIsNone(ctl.accept_report(report(env, "phase-1")))
+        ctl.transition("review", "t")
+        ctl.review_round()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(ctl, "cancel", lambda: ctl.cancel("replace"), mutate=False)
+        folder, _ = ar.enroll(env.args(plan=None, mission=None, sprint=state["policy"]["sprint"]["id"], chunk="main"),
+                              github=env.gh, root=env.wf, developer=env.developer)
+        rep = self.child_controller(env, folder)
+        sha = env.commit("fix.txt", "fix\n", "attempt")
+        env.push()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("X1-R1-F1")],
+                                "assessments": [("X1-R1-F1", "still_open")]}]
+        self.assertIsNone(rep.accept_report(report(env, "phase-1", [fixed("X1-R1-F1", sha)])))
+        rep.transition("review", "t")
+        rep.review_round()
+        t = self.child_controller(env, folder).telemetry()
+        self.assertEqual({}, t["first_review_findings_by_category"])  # the restatement was discovered elsewhere
+        self.assertEqual(["X1-R1-F1"], t["carried_findings_not_discovered_here"])
+        rnd = dict(rep.state["rounds"][-1])
+        rnd.pop("envelope_sha256", None)
+        self.assertIsNone(rep.accepted_result(rnd))  # no recorded digest: not authenticated
+        hold = self.legacy_env()
+        c = self.approve(hold)
+        hold.gh.pr_overrides = {"reviewRequests": [{"login": "someone"}]}  # a real administrative hold
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(c, "finalize", c.finalize)
+        reasons = hold.controller().telemetry()["owner_interruptions_by_reason"]
+        self.assertTrue(any("human reviewers are requested" in k for k in reasons), reasons)  # the cause is kept
+
+    # -- R1-F7, R1-F8, R1-F9: clerical reuse ---------------------------------------------------------------------------
+    def reuse_env(self):
+        gate = dict(QUICK_GATE, reuse_when_only_changed=["docs/*"])
+        env = self.legacy_env(cfg_overrides={"gates": {"quick": gate}, "required_gates": ["quick"]})
+        ctl = env.controller()
+        self.assertTrue(ctl.run_gate("quick")["passed"])
+        return env, ctl, git(env.work, "rev-parse", "HEAD")
+
+    def test_r1_f7_unknown_scope_damage_on_the_source_refuses_reuse(self):
+        env, ctl, h1 = self.reuse_env()
+        damaged = ctl.dir / "evidence" / f"gate-quick-{h1[:12]}-20200101T000000000000Z.json"
+        damaged.write_text("{unreadable", encoding="utf-8")  # an earlier-format receipt whose scope is unknowable
+        self.assertFalse(ctl.gate_status(h1)["quick"][0])
+        env.commit("docs/note.md", "doc\n", "clerical doc change")
+        env.push()
+        with self.assertRaises(ar.UsageError):
+            env.controller().run_gate("quick", reuse_from=h1, reason="documentation only")
+        h2 = git(env.work, "rev-parse", "HEAD")
+        self.assertFalse(env.controller().gate_status(h2).get("quick", (False, []))[0])  # all three agree
+
+    def test_r1_f8_exact_paths_and_archive_additions_only(self):
+        env, ctl, h1 = self.reuse_env()
+        gate = ctl.cfg["gates"]["quick"]
+        spaced = self.commit_tree(env.work, h1, {" docs/a.md": "x\n"})  # a leading-space path outside docs/*
+        self.assertIn(" docs/a.md", ctl.changed_paths(h1, spaced))
+        self.assertTrue(ctl.reuse_scope_problems(gate, h1, spaced, gate_id="quick"))
+        record = "docs-records/r.md"
+        added = self.commit_tree(env.work, h1, {record: "authenticated record\n"})
+        ctl.state["archived"] = {record: ctl.git.blob_sha256(added, record)}
+        self.assertEqual([], ctl.reuse_scope_problems(gate, h1, added, gate_id="quick"))  # a record addition
+        moded = self.commit_tree(env.work, added, {record: "authenticated record\n"}, modes={record: "100755"})
+        self.assertTrue(ctl.reuse_scope_problems(gate, added, moded, gate_id="quick"))  # a mode change is not
+
+    def test_r1_f9_a_carried_receipt_without_or_with_contradicting_attribution_fails(self):
+        env, ctl, h1 = self.reuse_env()
+        env.commit("docs/note.md", "doc\n", "clerical doc change")
+        env.push()
+        c = env.controller()
+        carried = c.run_gate("quick", reuse_from=h1, reason="documentation only")
+        h2 = git(env.work, "rev-parse", "HEAD")
+        self.assertTrue(c.gate_status(h2)["quick"][0])
+        path = next(p for p in (c.dir / "evidence").glob(f"gate-quick-{h2[:12]}-*.json"))
+        body = ar.read_json(path)
+        for label, change in (("attribution removed", lambda b: b.pop("reused_from")),
+                              ("execution time changed", lambda b: b["reused_from"].update(ran_at="20200101T000000000000Z"))):
+            with self.subTest(label):
+                altered = json.loads(json.dumps(body))
+                change(altered)
+                ar.atomic_write_json(path, altered)
+                view = env.controller()
+                self.assertFalse(view.gate_status(h2)["quick"][0])
+                self.assertTrue(all(x["reused"] for x in view.evidence_manifest(h2) if x["gate"] == "quick"))
+                self.assertFalse(view.new_gate_evidence("gate:quick", h2))
+        ar.atomic_write_json(path, body)
+        self.assertTrue(env.controller().gate_status(h2)["quick"][0])
+        self.assertTrue(carried["passed"])
+
+    # -- R1-F11 -----------------------------------------------------------------------------------------------------
+    def test_r1_f11_an_explicit_null_heartbeat_is_refused_before_anything_starts(self):
+        bad = Env("foreground", defer_enroll=True, cfg_overrides={"gates": {"g": {"argv": ["python", "-c", "1"],
+                                                                                   "heartbeat_seconds": None}}})
+        self.addCleanup(bad.cleanup)
+        with self.assertRaises(ar.UsageError):
+            ar.enroll(bad.args(), github=bad.gh, root=bad.wf, developer=bad.developer)
+        env = self.legacy_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE)}, "required_gates": ["quick"]})
+        ctl = env.controller()
+        ctl.cfg["gates"]["quick"]["heartbeat_seconds"] = None  # an enrollment pinned before the check existed
+        with mock.patch.object(ar, "stream_process", side_effect=AssertionError("no gate may start")):
+            with self.assertRaises(ar.UsageError):
+                ctl.run_gate("quick")
+        self.assertEqual([], list((ctl.dir / "evidence").glob("gate-quick-*")))
+        self.assertEqual(300, ar.gate_heartbeat({}))  # omitted: the default
+
+    # -- R1-F12 .. R2-F6: combined verification -------------------------------------------------------------------------
+    def test_r1_f12_lost_evidence_refuses_and_colliding_vectors_stay_distinct(self):
+        log = Path(tempfile.gettempdir()) / f"agent-review-vectors-{uuid.uuid4().hex[:8]}.txt"
+        self.addCleanup(lambda: log.unlink(missing_ok=True))
+        gate = {"argv": ["python", "-c", f"import sys, json; open(r'{log}', 'a').write(json.dumps(sys.argv[1:]) + "
+                                         "'\\n')"], "timeout_minutes": 2, "extra_args_pattern": ".+"}
+        env, a, b, _ = self.two_children(gate, ["-k", "a b"], ["-k a", "b"])
+        log.write_text("", encoding="utf-8")
+        record = ar.combined_verification(env.sprint.dir, github=env.gh)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(2, len(record["gates"]))
+        self.assertEqual({'["-k", "a b"]', '["-k a", "b"]'}, set(log.read_text(encoding="utf-8").split("\n")) - {""})
+        self.assertEqual(2, len({g["log"] for g in record["gates"].values()}))
+        for path in (b.dir / "evidence").glob(f"gate-probe-{b.state['ready_review']['H'][:12]}-*.json"):
+            path.unlink()  # the only qualifying receipt of B is lost
+        launched = []
+        with mock.patch.object(ar, "stream_process", side_effect=lambda *x, **k: launched.append(x)):
+            with self.assertRaises(ar.UsageError) as refused:
+                ar.combined_verification(env.sprint.dir, github=env.gh)
+        self.assertIn("not qualified", str(refused.exception))
+        self.assertEqual([], launched)
+        self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
+
+    def test_r1_f14_interruption_while_a_descendant_restores_keeps_worktree_and_charge(self):
+        lock = Path(tempfile.gettempdir()) / f"agent-review-descendant-{uuid.uuid4().hex[:8]}"
+        self.addCleanup(lambda: lock.unlink(missing_ok=True))
+        inner = (f"import time, pathlib; p = pathlib.Path(r'{lock}'); p.write_text('x'); print('restoring', "
+                 "flush=True); time.sleep(4); p.unlink()")
+        script = ("import os, sys, subprocess, time\n"
+                  "if 'combined' in os.getcwd():\n"
+                  f"    subprocess.Popen([sys.executable, '-c', {inner!r}], stdout=sys.stdout, stderr=sys.stderr)\n"
+                  "    time.sleep(1)\n")
+        gate = {"argv": ["python", "-c", script], "timeout_minutes": 2, "heartbeat_seconds": 1}
+        env, a, b, _ = self.two_children(gate, cfg_extra={"runtime_lock_paths": [str(lock)]})
+        real = ar.stream_process
+
+        def interrupted(argv, cwd, timeout_s, on_line, **kw):
+            beat = kw["heartbeat"]
+
+            def beat_then_interrupt(elapsed, quiet, phase="running"):
+                beat(elapsed, quiet, phase)
+                if lock.exists():  # the direct launcher may be gone; the descendant still restores
+                    raise KeyboardInterrupt("simulated owner interruption during draining")
+            return real(argv, cwd, timeout_s, on_line, **dict(kw, heartbeat=beat_then_interrupt))
+        with mock.patch.object(ar, "stream_process", interrupted), self.assertRaises(KeyboardInterrupt):
+            ar.combined_verification(env.sprint.dir, github=env.gh)
+        data = self.sprint_data(env)
+        record = data["combined"]
+        self.assertTrue(record.get("worktree_left") and Path(record["worktree_left"]).exists())
+        op = [o for o in data["accounting"]["operations"] if "combined probe" in o.get("detail", "")][-1]
+        self.assertTrue(op.get("unwound_while_running") and not op.get("ended_at"))  # still charged
+        self.assertIn("deadline in", (env.sprint.dir / "combined" / "live.log").read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 15
+        while lock.exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(lock.exists())  # the restoration reached its safe boundary untouched
+
+    def test_r1_f15_admission_and_charging_come_before_any_remote_work(self):
+        gate = {"argv": ["python", "-c", "print('ok')"], "timeout_minutes": 2}
+        env, a, b, _ = self.two_children(gate)
+        self.exhaust(env)
+        with mock.patch.object(ar.Git, "fetch", side_effect=AssertionError("no fetch when not admitted")), \
+                mock.patch.object(ar.Git, "remote_head", side_effect=AssertionError("no remote work")):
+            with self.assertRaises(ar.UsageError) as refused:
+                ar.combined_verification(env.sprint.dir, github=env.gh)
+        self.assertIn("work envelope exhausted", str(refused.exception))
+        env2, a2, b2, _ = self.two_children(gate)
+        self.assertTrue(env2.sprint.pause("owner away"))
+        record = ar.combined_verification(env2.sprint.dir, github=env2.gh)
+        self.assertTrue(record["passed"])
+        data = self.sprint_data(env2)
+        self.assertTrue(any("combined" in (s.get("opened_by") or "") for s in data["accounting"]["spans"]))
+        prep = [o for o in data["accounting"]["operations"] if o["kind"] == "combined"][-1]
+        self.assertEqual("completed (preparation)", prep["outcome"])
+
+    def test_r1_f16_a_detected_move_withdraws_completion_and_keeps_the_history(self):
+        gate = {"argv": ["python", "-c", "print('ok')"], "timeout_minutes": 2}
+        env, a, b, work = self.two_children(gate)
+        self.assertTrue(ar.combined_verification(env.sprint.dir, github=env.gh)["passed"])
+        self.assertTrue(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
+        self.commit_at(work, "feature-b.txt", "b2\n", "material push after handoff", "codex/feature-b")
+        with self.assertRaises(ar.UsageError):
+            ar.combined_verification(env.sprint.dir, github=env.gh)
+        progress = ar.sprint_progress(env.sprint.dir)
+        self.assertFalse(progress["sprint_complete"])
+        self.assertIn("not current", "; ".join(progress["remaining_obligations"]))
+        history = self.sprint_data(env)["combined_history"]
+        self.assertEqual([True, False], [h["passed"] for h in history])  # the earlier pass stays as history
+        self.assertNotIn("sprint is complete", env.controller().handoff_markdown())
+
+    def test_r1_f17_a_cached_pass_binds_each_invocation_record(self):
+        gate = {"argv": ["python", "-c", "print('ok')"], "timeout_minutes": 2}
+        env, a, b, _ = self.two_children(gate)
+        self.assertTrue(ar.combined_verification(env.sprint.dir, github=env.gh)["passed"])
+        self.assertIsNone(ar.combined_problem(self.sprint_data(env)))
+        for label, change in (("argv", lambda g: g.update(argv_template=["python", "-c", "print('other')"])),
+                              ("coverage", lambda g: g.update(chunks=["A"])),
+                              ("outcome", lambda g: g.update(exit_code=1))):
+            with self.subTest(label):
+                with env.sprint.update("test") as data:
+                    original = json.loads(json.dumps(data["combined"]["gates"]["probe"]))
+                    change(data["combined"]["gates"]["probe"])
+                self.assertIsNotNone(ar.combined_problem(self.sprint_data(env)))
+                self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
+                with env.sprint.update("test") as data:
+                    data["combined"]["gates"]["probe"] = original
+
+    def test_r2_f2_combined_gates_follow_the_sprint_binding(self):
+        gate = {"argv": ["python", "-c", "print('ok')"], "timeout_minutes": 2, "extra_args_pattern": "-Only [a-z]+"}
+        env, a, b, _ = self.two_children(gate, ["-Only", "alpha"], ["-Only", "beta"])
+        b.state["project"]["gates"]["probe"] = dict(gate, argv=["python", "-c", "print('replaced')"])
+        b.save()
+        launched = []
+        with mock.patch.object(ar, "stream_process", side_effect=lambda *x, **k: launched.append(x)):
+            with self.assertRaises(ar.UsageError) as refused:
+                ar.combined_verification(env.sprint.dir, github=env.gh)
+        self.assertIn("differs from the definition", str(refused.exception))
+        self.assertEqual([], launched)
+        b.state["project"]["gates"]["probe"] = dict(gate, monetary_cost="none")  # a child-only cost reclassification
+        b.save()
+        invocations = ar.combined_requirements(self.sprint_data(env))["invocations"]
+        self.assertTrue(all(inv["monetary_cost"] is None for inv in invocations.values()))  # the bound class
+        self.assertEqual("gate", ar.combined_admission(self.sprint_data(env)))
+
+    def test_r2_f3_a_closed_pr_or_foreign_origin_never_certifies(self):
+        gate = {"argv": ["python", "-c", "print('ok')"], "timeout_minutes": 2}
+        env, a, b, _ = self.two_children(gate)
+        env.gh.pr_overrides = {"state": "CLOSED"}
+        with self.assertRaises(ar.UsageError) as refused:
+            ar.combined_verification(env.sprint.dir, github=env.gh)
+        self.assertIn("no longer an open draft", str(refused.exception))
+        self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
+        env.gh.pr_overrides = {}
+        mirror = env.root / "mirror.git"
+        git(env.root, "clone", "--quiet", "--mirror", str(env.origin), str(mirror))
+        url = git(env.work, "remote", "get-url", "origin")
+        git(env.work, "remote", "set-url", "origin", str(mirror))  # identical refs, another repository
+        try:
+            with self.assertRaises(ar.UsageError) as refused:
+                ar.combined_verification(env.sprint.dir, github=env.gh)
+            self.assertIn("not an approved remote", str(refused.exception))
+        finally:
+            git(env.work, "remote", "set-url", "origin", url)
+        self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
+
+    def test_r2_f4_only_the_latest_started_attempt_publishes(self):
+        flag = Path(tempfile.gettempdir()) / f"agent-review-overlap-{uuid.uuid4().hex[:8]}"
+        self.addCleanup(lambda: flag.unlink(missing_ok=True))
+        gate = {"argv": ["python", "-c", f"import os, sys; sys.exit(1 if os.path.exists(r'{flag}') else 0)"],
+                "timeout_minutes": 2}
+        env, a, b, _ = self.two_children(gate)
+        real, calls = ar.stream_process, []
+
+        def overlapped(argv, *args, **kw):
+            calls.append(argv)
+            if len(calls) == 1:  # while attempt 1 runs, a second, later-started attempt fails and finishes first
+                flag.write_text("fail", encoding="utf-8")
+                second = ar.combined_verification(env.sprint.dir, github=env.gh)
+                self.assertFalse(second["passed"])
+                flag.unlink()
+            return real(argv, *args, **kw)
+        with mock.patch.object(ar, "stream_process", overlapped):
+            first = ar.combined_verification(env.sprint.dir, github=env.gh)
+        self.assertTrue(first["passed"] and first.get("superseded_by_later_attempt"))
+        data = self.sprint_data(env)
+        self.assertEqual((2, False), (data["combined"]["attempt"], data["combined"]["passed"]))  # not overwritten
+        self.assertEqual([1, 2], sorted(h["attempt"] for h in data["combined_history"]))
+        with mock.patch.object(ar, "stream_process", side_effect=KeyboardInterrupt("simulated interruption")), \
+                self.assertRaises(KeyboardInterrupt):
+            ar.combined_verification(env.sprint.dir, github=env.gh)
+        last = self.sprint_data(env)["combined_attempts"][-1]
+        self.assertTrue(last["work"] and "KeyboardInterrupt" in last["outcome"])
+        self.assertTrue(all(o["ended_at"] for o in self.sprint_data(env)["accounting"]["operations"]
+                            if o["kind"] == "combined"))
+
+    def test_r2_f6_a_dirty_combined_tree_refuses_the_first_gate(self):
+        gate = {"argv": ["python", "-c", "print('ok')"], "timeout_minutes": 2}
+        env, a, b, _ = self.two_children(gate)
+        hooks = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        hooks = (hooks if hooks.is_absolute() else env.work / hooks) / "hooks"
+        hooks.mkdir(exist_ok=True)
+        hook = hooks / "post-checkout"  # simulated: a checkout hook leaves an extra input in the combined tree
+        hook.write_text('#!/bin/sh\ncase "$PWD" in *combined*) echo generated > extra-input.txt ;; esac\n',
+                        encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+        self.addCleanup(lambda: hook.unlink(missing_ok=True))
+        launched = []
+        with mock.patch.object(ar, "stream_process", side_effect=lambda *x, **k: launched.append(x)):
+            record = ar.combined_verification(env.sprint.dir, github=env.gh)
+        self.assertEqual([], launched)
+        self.assertFalse(record["passed"])
+        self.assertIn("not clean", record["problem"])
+
+
+    def test_r2_f5_real_clock_exhaustion_stops_the_next_combined_gate(self):
+        gate = {"argv": ["python", "-c", "import os, time; 'combined' in os.getcwd() and time.sleep(3)"],
+                "timeout_minutes": 2, "extra_args_pattern": "-Only [a-z]+", "monetary_cost": "none"}
+        env, a, b, _ = self.two_children(gate, ["-Only", "alpha"], ["-Only", "beta"])
+        with env.sprint.update("test") as data:  # the owner's allowance ends about two seconds from now
+            data["allowance"]["active_seconds"] = ar.envelope_summary(data)["used_s"] + 2
+        record = ar.combined_verification(env.sprint.dir, github=env.gh)  # no clock or process is simulated
+        self.assertFalse(record["passed"])
+        self.assertIn("stopped before", record["problem"])
+        self.assertEqual(1, len(record["gates"]))  # the first run's evidence is kept
+        self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
+
+    def test_r2_f5_a_late_publication_failure_is_recovered_without_a_review(self):
+        env = self.legacy_env()
+        ctl = self.approve(env)
+        reviews = len(env.reviewer.calls)
+        env.gh.fail_next = 50  # simulated GitHub outage: every comment post is rejected (nothing stored)
+        with self.assertRaises(ar.Stop):
+            ctl.finalize()
+        self.assertIsNotNone(self.state(env)["ready_review"])
+        env.gh.fail_next = 0
+        code, out = self.resume(env.controller(), "GitHub recovered")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]), out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
 
 if __name__ == "__main__":
     unittest.main()
