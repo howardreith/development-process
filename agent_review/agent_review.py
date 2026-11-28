@@ -78,6 +78,13 @@ PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
 # --------------------------------------------------------------------------- errors
 
+# Readiness reasons that invalidate the accepted review itself; any other reason is administrative.
+MATERIAL_PREFIXES = ("material change", "merge base moved", "owner guidance changed", "owner amendments changed",
+                     "dependency changed", "dependency replaced", "branch head", "the ready review was produced under",
+                     "the accepted developer report is not bound")
+ADMINISTRATIVE_PREFIX = "hosted-check inventory unavailable"
+
+
 class Stop(Exception):
     """A visible workflow stop: BLOCKED (impediment) or PAUSED (resumable)."""
 
@@ -609,8 +616,9 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, he
     capture failure, never a complete capture. A failing progress display never stops the evidence from draining. On a
     timeout the process tree is terminated only once may_terminate() allows it (a configured runtime restoration is
     never interrupted); a descendant that already left the gate's process tree cannot always be reached and is no
-    longer waited for. heartbeat(elapsed_s, quiet_s), when given, is called about every heartbeat_s seconds while the
-    process runs (progress only): a quiet process is reported, never terminated for being quiet."""
+    longer waited for. heartbeat(elapsed_s, quiet_s, phase), when given, is called about every heartbeat_s seconds for
+    the gate's whole lifetime (running, draining output a descendant holds open, waiting for a protected restoration
+    past the deadline; progress only): a quiet process is reported, never terminated for being quiet."""
     started = time.monotonic()
     deadline = started + timeout_s
     last_output = [started]
@@ -644,6 +652,11 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, he
     for reader in readers:
         reader.start()
     remaining = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
+
+    def beat(phase):
+        with contextlib.suppress(Exception):  # progress only
+            now = time.monotonic()
+            heartbeat(now - started, now - last_output[0], phase)
     try:
         while True:  # waits in heartbeat-sized slices; only the deadline (never silence) ends the wait early
             try:
@@ -652,11 +665,12 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, he
             except subprocess.TimeoutExpired:
                 if not heartbeat or remaining() <= 0:
                     raise
-                with contextlib.suppress(Exception):  # progress only
-                    now = time.monotonic()
-                    heartbeat(now - started, now - last_output[0])
+                beat("running")
         for reader in readers:  # descendants may still hold a pipe: wait for both ends of file, within the deadline
-            reader.join(timeout=remaining())
+            while reader.is_alive() and remaining() > 0:
+                reader.join(timeout=min(remaining(), heartbeat_s) if heartbeat else remaining())
+                if heartbeat and reader.is_alive() and remaining() > 0:
+                    beat("draining output held open by a descendant")
         finished = not any(reader.is_alive() for reader in readers)
     except subprocess.TimeoutExpired:
         finished = False
@@ -665,8 +679,12 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, he
         if all(eof.values()):
             return proc.returncode, out, err, None
         return proc.returncode, out, err, "capture failed: " + ("; ".join(failures) or "a stream ended without EOF")
+    waited = time.monotonic()
     while not may_terminate():  # a protected runtime restoration reaches its safe boundary first
         time.sleep(2)
+        if heartbeat and time.monotonic() - waited >= heartbeat_s:
+            waited = time.monotonic()
+            beat("deadline passed; waiting for the protected runtime restoration before stopping")
     if proc.poll() is None:
         kill_tree(proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -998,8 +1016,12 @@ class GitHub:
         proc = run([self.gh, "api", f"repos/{self.repo}/branches/{branch}/protection/required_status_checks"],
                    check=False, timeout=180)
         if proc.returncode == 0:
-            data = json.loads(proc.stdout or "{}")
-            checks = [c for c in data.get("checks") or [] if c.get("context")]
+            data = json.loads(proc.stdout) if proc.stdout.strip() else None
+            if not isinstance(data, dict) or not ({"checks", "contexts"} & set(data)) or \
+                    not isinstance(data.get("checks", []), list) or not isinstance(data.get("contexts", []), list):
+                raise ValueError("the branch protection answer carries no required-check inventory "
+                                 f"({(proc.stdout or 'empty body')[:120]!r})")  # never read as "none required"
+            checks = [c for c in data.get("checks") or [] if isinstance(c, dict) and c.get("context")]
             for check in checks:
                 required.add((check["context"], check.get("app_id")))
             for context in data.get("contexts") or []:
@@ -1007,8 +1029,11 @@ class GitHub:
                     required.add((context, None))
         elif not re.search(r"Branch not protected|Required status checks not enabled", proc.stderr + proc.stdout):
             raise CommandError(["gh", "api", "protection"], proc)
-        for rule in self._json("api", f"repos/{self.repo}/rules/branches/{branch}") or []:
-            if rule.get("type") == "required_status_checks":
+        rules = self._json("api", f"repos/{self.repo}/rules/branches/{branch}")
+        if not isinstance(rules, list):  # an explicit empty list is "no rules"; null or anything else is unknown
+            raise ValueError(f"the rulesets answer is not a rule list ({str(rules)[:120]!r})")
+        for rule in rules:
+            if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
                 for item in (rule.get("parameters") or {}).get("required_status_checks") or []:
                     if item.get("context"):
                         required.add((item["context"], item.get("integration_id")))
@@ -1026,38 +1051,86 @@ class GitHub:
         return runs + statuses
 
 
-# Permanent GitHub answers for an operation the handoff needs: no retry, an immediate precise blocker. Anything else
-# (5xx, timeouts, connection failures) is retried a bounded number of times.
-PERMANENT_GITHUB_RE = re.compile(r"HTTP 40[13]|HTTP 404|Resource not accessible|Must have admin rights|"
-                                 r"not authorized|Bad credentials", re.I)
+# GitHub answers for an operation the handoff needs. Explicit throttling (429, or a 403 that reports a rate limit) is
+# transient; any other 4xx client answer (permission, missing resource, validation) is permanent: no retry, an
+# immediate precise blocker. Everything else (5xx, timeouts, connection failures) is retried a bounded number of times.
+THROTTLED_GITHUB_RE = re.compile(r"HTTP 429|rate limit|secondary rate|abuse detection|retry-after", re.I)
+PERMANENT_GITHUB_RE = re.compile(r"HTTP 4(?!08|29)\d\d|Resource not accessible|Must have admin rights|"
+                                 r"not authorized|Bad credentials|Validation Failed", re.I)
+
+
+def github_failure_kind(text):
+    """'throttled', 'permanent' or 'transient' for a failed GitHub operation's diagnostic."""
+    text = str(text)
+    if THROTTLED_GITHUB_RE.search(text):
+        return "throttled"
+    return "permanent" if PERMANENT_GITHUB_RE.search(text) else "transient"
+
+
+class ExternalFailure(UsageError):
+    """A failed external operation after its bounded recovery: names the operation, attempts and failure kind."""
+
+    def __init__(self, label, attempts, kind, exc):
+        super().__init__(f"{label} failed ({kind}, after {attempts} attempt(s)): {type(exc).__name__}: "
+                         f"{str(exc)[-400:]}")
+        self.label, self.attempts, self.kind = label, attempts, kind
 
 
 def external_retry(fn, attempts, backoff, sleep, label):
-    """Bounded recovery for a transient external failure. Returns fn()'s value; re-raises the last error once the
-    attempts are used, or at once for a permanent answer. A retry is never counted as a review."""
+    """Bounded recovery for a transient external failure. Returns fn()'s value; raises ExternalFailure (naming the
+    operation) once the attempts are used, or at once for a permanent answer. A retry is never counted as a review."""
+    attempts = max(1, int(attempts))
     for n in range(1, attempts + 1):
         try:
             return fn()
         except (CommandError, OSError, ValueError, subprocess.SubprocessError) as exc:
-            if PERMANENT_GITHUB_RE.search(str(exc)) or n == attempts:
-                raise
+            kind = github_failure_kind(f"{exc} {getattr(exc, 'stderr', '')}")
+            if kind == "permanent" or n == attempts:
+                raise ExternalFailure(label, n, kind, exc) from exc
             sleep(backoff[min(n - 1, len(backoff) - 1)] if backoff else 0)
     raise UsageError(f"{label}: no attempt was made")
 
 
+def retry_policy(cfg):
+    """(attempts, backoff) for external operations, from the project's limits (one policy everywhere)."""
+    limits = cfg.get("limits") or {}
+    return int(limits.get("external_attempts", 3)), list(limits.get("retry_backoff_seconds") or [30, 120])
+
+
 def handoff_capability(gh, target, target_sha, attempts=3, backoff=(10, 30), sleep=time.sleep):
     """Exercise the GitHub operations the owner handoff depends on (required-check inventory of the target, and the
-    commit check listing) now, before substantial work. A 403 or any unexplained failure is `unavailable`, never
-    "no required checks"; an empty inventory that GitHub answered is a verified absence."""
-    record = {"checked_at": now_iso(), "target": target, "target_commit": target_sha}
+    commit check listing on a known commit) now, before substantial work, each independently. The capability is
+    `verified` only when both returned a meaningful answer; otherwise it is `unavailable` and every failed operation
+    is named. A 403 or an unusable answer is never "no required checks"; an empty inventory GitHub answered explicitly
+    is a verified absence."""
+    record = {"checked_at": now_iso(), "target": target, "target_commit": target_sha, "operations": {}}
+    ops = record["operations"]
+    required = None
     try:
-        required = external_retry(lambda: gh.required_checks(target), attempts, backoff, sleep, "required checks")
-        if target_sha:
-            external_retry(lambda: gh.commit_checks(target_sha), attempts, backoff, sleep, "commit checks")
-    except Exception as exc:  # noqa: BLE001 - any failure means the capability is not verified
-        text = str(exc)
-        record.update(status="unavailable", permanent=bool(PERMANENT_GITHUB_RE.search(text)),
-                      reason=f"{type(exc).__name__}: {text[-400:]}")
+        required = external_retry(lambda: gh.required_checks(target), attempts, backoff, sleep,
+                                  f"required-check inventory of {target}")
+        ops["required_checks"] = {"status": "verified", "count": len(required)}
+    except Exception as exc:  # noqa: BLE001 - any failure means this operation is not verified
+        ops["required_checks"] = {"status": "unavailable", "kind": getattr(exc, "kind", github_failure_kind(exc)),
+                                  "reason": f"{type(exc).__name__}: {str(exc)[-400:]}"}
+    if not target_sha:
+        ops["commit_checks"] = {"status": "unavailable", "kind": "permanent",
+                                "reason": f"no commit identity for {target} (the branch head could not be read), so the "
+                                          "commit check listing could not be exercised"}
+    else:
+        try:
+            results = external_retry(lambda: gh.commit_checks(target_sha), attempts, backoff, sleep,
+                                     f"check listing of {short(target_sha)}")
+            if not isinstance(results, list):
+                raise ValueError(f"the check listing is not a list ({str(results)[:120]!r})")
+            ops["commit_checks"] = {"status": "verified", "count": len(results)}
+        except Exception as exc:  # noqa: BLE001
+            ops["commit_checks"] = {"status": "unavailable", "kind": getattr(exc, "kind", github_failure_kind(exc)),
+                                    "reason": f"{type(exc).__name__}: {str(exc)[-400:]}"}
+    failed = {k: v for k, v in ops.items() if v["status"] != "verified"}
+    if failed:
+        record.update(status="unavailable", permanent=all(v.get("kind") == "permanent" for v in failed.values()),
+                      reason="; ".join(f"{k}: {v['reason']}" for k, v in sorted(failed.items())))
         return record
     record.update(status="verified", required_checks=required,
                   note="no required checks (verified)" if not required else f"{len(required)} required check(s)")
@@ -3552,6 +3625,8 @@ class Controller:
         since = parse_iso(last.get("accepted_at")) if last else None
         gate = str(ref)[5:]
         for path, data, ident in self.gate_receipts(head, gate):
+            if data.get("reused_from"):
+                continue  # carried evidence: it was executed earlier and is not an output of this recovery
             stamp = dt.datetime.strptime(ident["stamp"], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=dt.timezone.utc) \
                 if re.fullmatch(r"\d{8}T\d{12}Z", ident.get("stamp") or "") else None
             if not data.get("damaged") and not self.receipt_problems(path, data, head) and stamp and \
@@ -4044,6 +4119,11 @@ class Controller:
                 log = path.with_name(str(data.get("log")))
                 if log.is_file() and sha256_file(log) == data.get("log_sha256"):  # pass or fail; never tampered
                     receipts += [path, log]
+                    reused = data.get("reused_from")
+                    if isinstance(reused, dict) and isinstance(reused.get("receipt"), str):
+                        source = path.with_name(Path(reused["receipt"]).name)  # the executed run, for digest checks
+                        if source.is_file() and source not in receipts:
+                            receipts.append(source)
         if self.state["mode"] == "foreground":
             # An interactive session's log mixes unrelated work; only controller-run gate receipts are supplied.
             transcript = ("# Developer tool transcript\n\nForeground session: the whole-session log is withheld because "
@@ -4779,20 +4859,58 @@ class Controller:
             problems.append("did not pass")
         if not log.is_file() or sha256_file(log) != data.get("log_sha256"):
             problems.append("log missing or altered")
-        reused = data.get("reused_from")
-        if reused is not None and not problems:  # still the same evidence, still a clerical-only change
-            source_path = path.with_name(str(reused.get("receipt")))
-            if not isinstance(reused, dict) or not source_path.is_file() or \
-                    sha256_file(source_path) != reused.get("receipt_sha256"):
-                problems.append("the receipt it reuses is missing or altered")
-            else:
-                source = read_json(source_path)
-                problems += [f"reused evidence: {p}" for p in self.receipt_problems(source_path, source, reused["ran_on"])]
-                if source.get("argv") != data.get("argv") or source.get("log_sha256") != data.get("log_sha256"):
-                    problems.append("reused evidence does not match the receipt it names")
-                problems += [f"reused evidence: {p}" for p in self.reuse_scope_problems(gate or {}, reused["ran_on"],
-                                                                                         commit)]
+        if "reused_from" in data and not problems:  # still the same evidence, still a clerical-only change
+            problems += self.reuse_attribution_problems(path, data, gate or {}, commit)
         return problems
+
+    def reuse_attribution_problems(self, path, data, gate, commit):
+        """The complete attribution of a carried receipt, revalidated at each use: well formed, the named source
+        receipt intact and still the authoritative passing run, and the recorded paths, scope and reason equal to what
+        the verified source and candidate give now. Malformed provenance makes the receipt non-passing (never a
+        crash)."""
+        reused = data.get("reused_from")
+        shape = isinstance(reused, dict) and isinstance(reused.get("ran_on"), str) and \
+            re.fullmatch(r"[0-9a-f]{40}", reused["ran_on"]) and isinstance(reused.get("receipt"), str) and \
+            re.fullmatch(r"gate-[^/\\]+\.json", reused["receipt"]) and isinstance(reused.get("receipt_sha256"), str) and \
+            isinstance(reused.get("changed_paths"), list) and all(isinstance(x, str) for x in reused["changed_paths"]) \
+            and isinstance(reused.get("scope"), list) and not _blank(reused.get("reason"))
+        if not shape:
+            return ["the reuse attribution is malformed or incomplete (source, receipt, digest, paths, scope, reason)"]
+        source_path = path.with_name(reused["receipt"])
+        if not source_path.is_file() or sha256_file(source_path) != reused["receipt_sha256"]:
+            return ["the receipt it reuses is missing or altered"]
+        try:
+            source = read_json(source_path)
+        except (OSError, ValueError):
+            return ["the receipt it reuses is unreadable"]
+        if not isinstance(source, dict) or source.get("reused_from") is not None:
+            return ["the receipt it reuses is not an executed run"]
+        problems = [f"reused evidence: {p}" for p in self.receipt_problems(source_path, source, reused["ran_on"])]
+        if source.get("argv") != data.get("argv") or source.get("log_sha256") != data.get("log_sha256"):
+            problems.append("reused evidence does not match the receipt it names")
+        latest = self.latest_run(reused["ran_on"], data.get("gate"), data.get("argv"))
+        if latest is None or latest[0].name != source_path.name:
+            problems.append("the reused run is no longer the latest run of this gate and arguments on its commit")
+        problems += [f"reused evidence: {p}" for p in self.reuse_scope_problems(gate, reused["ran_on"], commit,
+                                                                                 gate_id=data.get("gate"))]
+        if not problems:
+            if reused["changed_paths"] != self.changed_paths(reused["ran_on"], commit):
+                problems.append("the recorded changed paths are not the paths that changed")
+            if reused["scope"] != self.reuse_scope(gate, data.get("gate")):
+                problems.append("the recorded scope is not the gate's bound clerical scope")
+        return problems
+
+    def latest_run(self, commit, gate_id, argv):
+        """(path, data) of the newest run (completed, damaged or still pending) of this gate and argument list on the
+        commit under the gate's current definition, or None. A newer failure, damage or unanswered run supersedes an
+        older pass; a carried receipt is not a run."""
+        gate = (self.cfg.get("gates") or {}).get(gate_id)
+        if not gate or not isinstance(argv, list):
+            return None
+        runs = [(ident["stamp"], path, data) for path, data, ident in self.gate_receipts(commit, gate_id)
+                if ident["definition"] == gate_definition_id(gate) and ident["argv"] in (argv_id(argv), None)
+                and not data.get("reused_from")]
+        return max(runs, key=lambda r: r[0])[1:] if runs else None
 
     def gate_status(self, commit):
         """{gate: (passed, [latest receipt paths])}. Only runs of the gate's current definition count; runs of a
@@ -4800,7 +4918,7 @@ class Controller:
         damaged run fails its gate until a newer valid run of the same argument list exists; a damaged run whose
         identity is unknowable (an earlier naming scheme) fails the gate for this commit."""
         gates = self.cfg.get("gates") or {}
-        latest, damage, status = {}, [], {}
+        latest, damage, status, executed = {}, [], {}, set()
         for path, data, ident in sorted(self.gate_receipts(commit), key=lambda item: item[2]["stamp"]):
             gate = gates.get(ident["gate"])
             if ident["definition"] is None:  # unreadable under the earlier naming scheme: scope unknowable
@@ -4810,8 +4928,15 @@ class Controller:
                 continue  # evidence for a replaced (or undeclared) definition: history only
             if data.get("damaged"):
                 damage.append((ident["gate"], ident["argv"], ident["stamp"]))
+                executed.add((ident["gate"], ident["argv"]))
                 continue
-            latest[(ident["gate"], ident["argv"])] = (path, data, ident["stamp"])
+            key = (ident["gate"], ident["argv"])
+            if data.get("reused_from"):
+                if key in executed:
+                    continue  # the candidate's own run of these arguments stands over any carried receipt
+            else:
+                executed.add(key)  # an own run replaces a carried receipt whatever the order
+            latest[key] = (path, data, ident["stamp"])
         for (gate, _), (path, data, _) in latest.items():
             ok, paths = status.get(gate, (True, []))
             status[gate] = (ok and not self.receipt_problems(path, data, commit), paths + [path])
@@ -4845,6 +4970,9 @@ class Controller:
             raise UsageError(f"extra arguments {extra} are not permitted for gate {gate_id}")
         if not self.git.clean():
             raise UsageError("gates run on a committed candidate: commit (and push) first")
+        problems = gate_config_problems({"gates": {gate_id: gate}})
+        if problems:  # validated before anything is launched (an enrollment pinned before the check existed)
+            raise UsageError("; ".join(problems))
         head = self.git.head()
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + extra
         if reuse_from is not None:
@@ -4860,49 +4988,73 @@ class Controller:
         except Stop as stop:
             raise UsageError(f"gate {gate_id} was not run: {stop.reason}") from stop
 
-    def reuse_scope_problems(self, gate, source, head):
-        """Why a receipt of `source` cannot stand for `head` under the gate's declared clerical scope ([] if it can).
-        The controller's own transcript records are always outside a gate's inputs; nothing else is exempt by
-        location (there is no blanket docs exemption)."""
+    def reuse_scope(self, gate, gate_id):
+        """The clerical scope that governs a gate: under policy 2 the one its sprint bound (a child cannot widen it);
+        otherwise the pinned project declaration. Always a list of path patterns."""
         scope = gate.get("reuse_when_only_changed") or []
+        if self.policy is not None:
+            with contextlib.suppress(UsageError, OSError):
+                bound = (self.sprint.load().get("project") or {}).get("gate_reuse_scopes")
+                if isinstance(bound, dict):
+                    return list(bound.get(gate_id) or [])
+        return list(scope) if isinstance(scope, list) else []
+
+    def changed_paths(self, source, head):
+        """Exact repository paths changed between two commits (Git's NUL-separated output, no rename pairing)."""
+        raw = self.git("diff", "--name-only", "-z", "--no-renames", source, head)
+        return sorted(p for p in raw.split("\0") if p)
+
+    def reuse_scope_problems(self, gate, source, head, gate_id=None):
+        """Why a receipt of `source` cannot stand for `head` under the gate's clerical scope ([] if it can). Every
+        changed path must match the scope, except the controller's own authenticated records (a path the controller
+        archived, with the recorded content); nothing is exempt by location alone."""
+        declared = gate.get("reuse_when_only_changed")
+        scope = self.reuse_scope(gate, gate_id)
+        if declared is not None and (not isinstance(declared, list) or declared != scope):
+            return [f"the gate's clerical scope {declared!r} is not the bound scope {scope}"]
         if not scope:
             return ["the gate declares no clerical scope (`reuse_when_only_changed`); it must run on this candidate"]
+        if source == head:
+            return ["the source is the candidate itself; there is nothing to carry"]
         if not self.git.ok("cat-file", "-e", f"{source}^{{commit}}") or not self.git.is_ancestor(source, head):
             return [f"{short(source)} is not an ancestor of the candidate {short(head)}"]
-        records = self.cfg["transcript_dir"].strip("/") + "/"
-        changed = [p for p in self.git("diff", "--name-only", "--no-renames", source, head).splitlines() if p]
-        outside = [p for p in changed if not p.startswith(records) and not any(fnmatch.fnmatchcase(p, pat)
-                                                                                for pat in scope)]
-        return [f"changed outside the gate's declared clerical scope {scope}: " + ", ".join(outside[:10])] if outside else []
+        archived = self.state.get("archived", {})
+        outside = [p for p in self.changed_paths(source, head)
+                   if not (p in archived and self.git.blob_sha256(head, p) == archived[p])
+                   and not any(fnmatch.fnmatchcase(p, pat) for pat in scope)]
+        return [f"changed outside the gate's clerical scope {scope}: " + ", ".join(outside[:10])] if outside else []
 
     def reuse_gate_receipt(self, gate_id, gate, head, argv, source, reason):
         if _blank(reason):
             raise UsageError("reusing gate evidence needs --reason (why the change is clerical)")
         source = self.git("rev-parse", "--verify", f"{source}^{{commit}}") if self.git.ok(
             "rev-parse", "--verify", f"{source}^{{commit}}") else source
-        problems = self.reuse_scope_problems(gate, source, head)
+        problems = self.reuse_scope_problems(gate, source, head, gate_id=gate_id)
         if problems:
             raise UsageError(f"gate {gate_id} evidence of {short(source)} cannot be reused: " + "; ".join(problems))
-        match = [(path, data) for path, data, ident in self.gate_receipts(source, gate_id)
-                 if not data.get("damaged") and not data.get("reused_from") and data.get("argv") == argv
-                 and ident["definition"] == gate_definition_id(gate) and not self.receipt_problems(path, data, source)]
-        if not match:
-            raise UsageError(f"no passing receipt of gate {gate_id} with these arguments ran on {short(source)}; run the "
-                             "gate on the candidate instead")
-        path, data = match[-1]
+        latest = self.latest_run(source, gate_id, argv)  # the authoritative run: a newer failure or pending run wins
+        if latest is None or latest[1].get("damaged") or self.receipt_problems(*latest, source):
+            raise UsageError(f"the latest run of gate {gate_id} with these arguments on {short(source)} is not a passing, "
+                             "intact, completed run; run the gate on the candidate instead")
+        contrary = self.latest_run(head, gate_id, argv)
+        if contrary is not None:  # the candidate's own execution evidence is never overruled by a carried receipt
+            raise UsageError(f"gate {gate_id} already ran with these arguments on {short(head)} "
+                             f"({'pending or damaged' if contrary[1].get('damaged') else 'its own result'}); that "
+                             "execution stands, so nothing is carried. Run the gate again instead")
+        path, data = latest
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         base = self.dir / "evidence" / f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}-{stamp}"
         log = path.with_name(data["log"])
         atomic_write_bytes(base.with_suffix(".log"), log.read_bytes())  # the same bytes, never re-attributed
-        changed = [p for p in self.git("diff", "--name-only", "--no-renames", source, head).splitlines() if p]
+        changed = self.changed_paths(source, head)
         receipt = {"schema": "agent-review.gate-receipt.v1", "gate": gate_id, "argv": argv, "candidate": head,
                    "started": data["started"], "recorded_at": stamp, "duration_s": 0, "exit_code": data["exit_code"],
                    "worktree_unchanged": True, "passed": True, "log": base.with_suffix(".log").name,
                    "log_sha256": sha256_file(base.with_suffix(".log")), "output_tail": data.get("output_tail", ""),
                    "recorded_by": "agent-review controller (not model-authored): evidence reused, not re-run",
                    "reused_from": {"ran_on": source, "receipt": path.name, "receipt_sha256": sha256_file(path),
-                                   "changed_paths": changed, "scope": list(gate.get("reuse_when_only_changed") or []),
-                                   "reason": reason, "at": now_iso()}}
+                                   "changed_paths": changed, "scope": self.reuse_scope(gate, gate_id),
+                                   "ran_at": data.get("recorded_at"), "reason": reason, "at": now_iso()}}
         atomic_write_json(base.with_suffix(".json"), receipt)
         self.live.line(f"gate {gate_id}: evidence from {short(source)} reused for {short(head)} (clerical change: "
                        f"{', '.join(changed[:5]) or 'none'}); the gate did not run again")
@@ -4925,28 +5077,36 @@ class Controller:
             with contextlib.suppress(UsageError, OSError, ValueError):
                 median = envelope_summary(self.sprint.load())["observed_median_s"].get("gate")
 
-        def heartbeat(elapsed, quiet):
-            """Progress for people (never evidence, never a kill): timing, silence, abnormal duration, envelope."""
-            note = f"gate {gate_id} on {short(head)} still running after {round(elapsed / 60, 1)} min"
-            if quiet >= min(60, gate.get("heartbeat_seconds", 300)):
+        beat_s = gate.get("heartbeat_seconds", 300)
+
+        def heartbeat(elapsed, quiet, phase="running"):
+            """Progress for people (never evidence, never a kill): phase, timing, silence, abnormal duration against
+            the observed median, the actual envelope state and the deadline."""
+            note = f"gate {gate_id} on {short(head)}: {phase} after {round(elapsed / 60, 1)} min"
+            if quiet >= beat_s:
                 note += f" (no output for {round(quiet / 60, 1)} min; a quiet process is not stopped for silence)"
-            if median and elapsed > 2 * max(median, 60):
+            if median and elapsed > 2 * median:
                 note += f"; abnormal duration: over twice the observed median ({round(median / 60, 1)} min)"
             if self.policy:
                 with contextlib.suppress(UsageError, OSError, ValueError):
-                    if envelope_problem(self.sprint.load(), "gate"):
+                    data = self.sprint.load()
+                    env = envelope_summary(data)
+                    if env["exhausted"]:
                         note += ("; the work envelope is exhausted: this run finishes (it is not interrupted) and "
                                  "nothing new will be dispatched")
-            note += f"; deadline in {round((timeout_s - elapsed) / 60, 1)} min"
+                    else:
+                        note += f"; work envelope: {env['remaining_s']} active seconds remain"
+            left = timeout_s - elapsed
+            note += f"; deadline in {round(left / 60, 1)} min" if left > 0 else "; deadline passed"
             live.line(note)
             with contextlib.suppress(OSError, ValueError):
                 marker = json.loads(pending.read_text(encoding="utf-8"))
-                marker.update(last_heartbeat=now_iso(), elapsed_s=round(elapsed), quiet_s=round(quiet))
-                write_text(pending, json.dumps(marker) + "\n")
+                marker.update(last_heartbeat=now_iso(), elapsed_s=round(elapsed), quiet_s=round(quiet), phase=phase)
+                atomic_write_bytes(pending, (json.dumps(marker) + "\n").encode("utf-8"))
         code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
                                                  may_terminate=lambda: not self.runtime_active(),
-                                                 heartbeat=heartbeat, heartbeat_s=gate.get("heartbeat_seconds", 300),
+                                                 heartbeat=heartbeat, heartbeat_s=beat_s,
                                                  on_start=on_start)
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
@@ -5367,11 +5527,13 @@ class Controller:
                         self.state.setdefault("notes", []).append(f"{now_iso()} owner cleared uncertain delivery of {key}")
             self.save()
         if self.state["status"] == "AWAITING_OWNER_REVIEW" or self.state["phase"] == "done":
-            moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
+            moved, administrative = self.handoff_check()  # completed enrollments are recognized by phase, not status
             if not moved:
                 self.state.update(status="AWAITING_OWNER_REVIEW", status_reason="handoff verified current on resume")
                 self.save()
                 return "AWAITING_OWNER_REVIEW (the handoff is still current)"
+            if administrative:  # the review stands: the handoff is withheld and finalization retried after recovery
+                self.hold_handoff([moved], self.state["handoff"]["A"])
             self.reopen(moved, int(max_rounds) if max_rounds is not None else self.round_cap(), extend_to=max_rounds)
             if self.policy is not None and self.state["status"] == "BLOCKED":  # reopened onto an exhausted envelope or
                 self.settle_publications()                                       # hard limit: the stop is the outcome
@@ -5939,18 +6101,22 @@ class Controller:
             notes.append(f"target {self.state['target']} advanced {short(ready['B'])} -> {short(base_now)} after review; "
                          f"the reviewed diff M={short(ready['M'])}..H is unchanged (recorded reconciliation). Rebase "
                          "before merging would need a new review.")
-        attempts = int(self.limits.get("external_attempts", 3))
-        backoff = self.limits.get("retry_backoff_seconds") or [30, 120]
-        try:  # bounded recovery for a transient failure; a permanent answer (403, 404) is a precise blocker at once
+        attempts, backoff = retry_policy({"limits": self.limits})
+        try:  # bounded recovery for a transient failure; a permanent answer (403, 404, 422) is a precise blocker at once
             required = external_retry(lambda: self.gh.required_checks(self.state["target"]), attempts, backoff,
-                                      self.sleep, "required checks")
+                                      self.sleep, f"required-check inventory of {self.state['target']}")
             results = external_retry(lambda: self.gh.commit_checks(ready["H"]), attempts, backoff, self.sleep,
-                                     "commit checks")
+                                     f"check listing of {short(ready['H'])}")
+            if not isinstance(results, list):
+                raise ValueError(f"the check listing is not a list ({str(results)[:120]!r})")
         except Exception as exc:  # noqa: BLE001 - never "no checks": an unreadable inventory is unverified
-            reasons.append(f"hosted-check inventory unavailable: {exc}")
+            reasons.append(f"{ADMINISTRATIVE_PREFIX}: {exc}")
             self.state.setdefault("prerequisites", {})["handoff"] = {
                 "status": "unavailable", "checked_at": now_iso(), "target": self.state["target"],
-                "permanent": bool(PERMANENT_GITHUB_RE.search(str(exc))), "reason": f"{type(exc).__name__}: {str(exc)[-400:]}"}
+                "permanent": getattr(exc, "kind", github_failure_kind(exc)) == "permanent",
+                "reason": f"{type(exc).__name__}: {str(exc)[-400:]}"}
+            self.state["hosted_checks"] = {"candidate": ready["H"], "checked_at": now_iso(), "state": "unknown",
+                                           "reason": str(exc)[-400:]}
         else:
             if not required:
                 notes.append(f"no required status checks on {self.state['target']} (no branch protection or ruleset "
@@ -5966,6 +6132,12 @@ class Controller:
             failed = [c["name"] for c in results if c["conclusion"] in ("failure", "error", "timed_out", "cancelled")]
             if failed:
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
+            self.state["hosted_checks"] = {  # the recorded outcomes, shown by status for this candidate
+                "candidate": ready["H"], "checked_at": now_iso(),
+                "required": [r if isinstance(r, dict) else {"context": r, "app_id": None} for r in required],
+                "results": [{k: c.get(k) for k in ("name", "status", "conclusion", "app_id")} for c in results],
+                "state": "blocking" if any(r.startswith(("required check ", "failing checks"))
+                                           for r in reasons) else "passing"}
             self.state.setdefault("prerequisites", {})["handoff"] = {  # rechecked fresh at finalization
                 "status": "verified", "checked_at": now_iso(), "target": self.state["target"],
                 "required_checks": required, "note": "rechecked during finalization"}
@@ -6031,6 +6203,24 @@ class Controller:
             self.state["public_ops"].pop(0)
             self.save()
 
+    def material_reasons(self, reasons):
+        """The readiness reasons that invalidate the accepted review itself (the candidate, its comparison base, its
+        instructions or its dependencies changed); everything else is administrative and keeps the approval."""
+        return [r for r in reasons if r.startswith(MATERIAL_PREFIXES)]
+
+    def hold_handoff(self, reasons, archive_head):
+        """An administrative failure after the handoff was (partly) published: the premature receipt and PR index are
+        corrected, the accepted review is kept, and finalization is retried with `resume` once access recovers."""
+        self.retire_receipts("Handoff not current (administrative, the approval stands): " + "; ".join(reasons))
+        with contextlib.suppress(Exception):
+            self.update_pr_body(f"handoff for `{short(archive_head)}` withheld: {'; '.join(reasons)[:300]}. The "
+                                "accepted review stands; finalization is retried after recovery.")
+        self.state.update(handoff=None, status="BLOCKED",
+                          status_reason="not ready for owner review (administrative): " + "; ".join(reasons))
+        self.transition("finalize", "handoff withheld for an administrative reason; the accepted review stands")
+        raise Stop("BLOCKED", "not ready for owner review (administrative; the accepted review stands, `resume` "
+                              "retries finalization): " + "; ".join(reasons), persisted=True)
+
     def invalidate_ready(self, why):
         self.retire_receipts(f"Ready result invalidated: {why}")
         ready = self.state.get("ready_review")
@@ -6070,8 +6260,8 @@ class Controller:
             self.retire_receipts(f"Handoff not current: {stop.reason}")
             raise
         reasons, notes = self.readiness(archive_head)
-        if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed",
-                             "dependency changed", "dependency replaced")) for r in reasons):
+        self.save()  # the rechecked capability and hosted-check outcomes are recorded whatever follows
+        if self.material_reasons(reasons):
             self.invalidate_ready("; ".join(reasons))
         if reasons:
             self.retire_receipts("Not ready for owner review: " + "; ".join(reasons))
@@ -6107,7 +6297,9 @@ class Controller:
                          f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
                          f"changed while the handoff above was being posted: {'; '.join(after)}.\n\n"
                          "_Automated workflow status; not a human review._\n")
-            self.invalidate_ready("; ".join(after))
+            if self.material_reasons(after):
+                self.invalidate_ready("; ".join(after))
+            self.hold_handoff(after, archive_head)
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section)
@@ -6116,7 +6308,9 @@ class Controller:
             self.publish(f"final-status-{short(archive_head)}-superseded-late",
                          f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\n"
                          f"{'; '.join(final)}\n\n_Automated workflow status; not a human review._\n")
-            self.invalidate_ready("; ".join(final))
+            if self.material_reasons(final):
+                self.invalidate_ready("; ".join(final))
+            self.hold_handoff(final, archive_head)
         self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
                           handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
         self.transition("done", "owner review handoff posted")
@@ -6212,18 +6406,27 @@ class Controller:
 
     def handoff_superseded(self):
         """None if the handoff is still current; otherwise what changed. Observation failures propagate."""
+        moved, _ = self.handoff_check()
+        return moved
+
+    def handoff_check(self):
+        """(what changed or None, administrative): administrative is True when the only reasons are administrative
+        (for example GitHub's check inventory is unreadable), so the accepted review stands."""
         handoff = self.state.get("handoff") or {}
         if not handoff.get("A"):
-            return "no current handoff is recorded"
+            return "no current handoff is recorded", False
         pr = self.gh.pr(self.state["pr"]["number"])
         if pr["headRefOid"] != handoff.get("A") or pr["state"] != "OPEN":
-            return f"PR head {short(pr['headRefOid'])} (handoff archive {short(handoff.get('A'))}), state {pr['state']}"
+            return f"PR head {short(pr['headRefOid'])} (handoff archive {short(handoff.get('A'))}), state {pr['state']}", \
+                False
         try:
             reasons, _ = self.readiness(handoff["A"], receipt=f"final-status-{short(handoff['A'])}",
                                         status_section=handoff.get("status_section"))
         except Stop as stop:
-            return stop.reason
-        return "; ".join(reasons) or None
+            return stop.reason, False
+        if not reasons:
+            return None, False
+        return "; ".join(reasons), all(r.startswith(ADMINISTRATIVE_PREFIX) for r in reasons)
 
     def reopen(self, moved, limit=None, extend_to=None):
         """Retire the handoff. Receipt corrections, the cleared handoff, the develop phase, the resulting status
@@ -6367,37 +6570,71 @@ class Controller:
     def readiness_status(self):
         """Separate readiness dimensions from persisted state (read-only, no network): the identified candidate's
         implementation/review readiness, its required verification and limitations, and administrative finalization.
-        An administrative failure never hides a valid accepted review, and the review never stands in for the others."""
+        The review state shown is the one that applies now (this checkpoint, candidate and instruction revisions); an
+        earlier decision that no longer applies is shown as history beside a fresh-review requirement. An
+        administrative failure never hides a valid accepted review, and the review never stands in for the others."""
         s = self.state
         ready = s.get("ready_review")
+        cp = self.checkpoint
         accepted = [r for r in s.get("rounds", []) if r.get("status") == "accepted"]
-        last = accepted[-1] if accepted else None
+        here = [r for r in accepted if r.get("checkpoint_id") == cp["id"]]
         active = self.active()
+        try:
+            instructions = {"guidance_revision": self.current_binding()[0],
+                            "amendment_revision": self.current_binding("amendments")[0]}
+        except Stop as stop:  # an inconsistent selection is reported, never hidden
+            instructions = {"instructions_problem": stop.reason}
+        history = None
+        if accepted:
+            last = accepted[-1]
+            history = {"round": last["round"], "decision": last.get("decision"), "candidate": last.get("H"),
+                       "checkpoint": last.get("checkpoint_id")}
         if ready:
             review = {"state": "approved", "round": ready["round"], "candidate": ready["H"],
                       "decision": "ready_for_owner_review"}
         elif active:
             review = {"state": "in_review", "round": active["round"], "candidate": active.get("H")}
-        elif last:
-            review = {"state": "changes_required" if last.get("decision") == "changes_required" else last.get("decision"),
-                      "round": last["round"], "candidate": last.get("H")}
+        elif here and here[-1].get("decision") == "changes_required":
+            review = {"state": "changes_required", "round": here[-1]["round"], "candidate": here[-1].get("H")}
+        elif accepted:  # invalidated, superseded by an instruction change, or a checkpoint that is not reviewed yet
+            last = accepted[-1]
+            why = ("the checkpoint advanced to " + cp["id"] if last.get("checkpoint_id") != cp["id"] else
+                   "the accepted result no longer applies (" + str(((s.get("superseded_ready") or [{}])[-1] or {})
+                                                                   .get("why") or "the candidate or instructions "
+                                                                   "changed") + ")")
+            review = {"state": "fresh_review_required", "reason": why}
         else:
             review = {"state": "not_reviewed"}
-        review.update(checkpoint=self.checkpoint["id"], contract_sha256=s["mission"]["sha256"],
+        review.update(checkpoint=cp["id"], contract_sha256=s["mission"]["sha256"], **instructions,
                       pending_findings=list(s.get("pending_findings", [])))
-        candidate = (ready or {}).get("H") or s.get("last_report_for") or review.get("candidate")
-        verification = {"candidate": candidate, "required_gates": {}, "limitations": []}
+        if history and history["round"] != review.get("round"):
+            review["history"] = history  # an earlier decision, identifiable as history only
+        head = None
+        with contextlib.suppress(CommandError, OSError, subprocess.SubprocessError):
+            head = self.git.head()
+        candidate = (ready or {}).get("H") or s.get("last_report_for") or (active or {}).get("H") or head
+        source = ("reviewed candidate" if ready else "reported candidate" if s.get("last_report_for") else
+                  "candidate under review" if active else "worktree HEAD (no report yet)" if head else None)
+        required = self.required_gates(self.state["plan"]["checkpoints"][-1] if ready else cp)
+        verification = {"candidate": candidate, "candidate_source": source,
+                        "required_gates": {g: False for g in required}, "evidence": "pending" if not candidate else
+                        "recorded", "limitations": [], "validation_scope": []}
         if candidate:
-            status = self.gate_status(candidate)
-            verification["required_gates"] = {g: bool(status.get(g, (False, []))[0])
-                                              for g in self.required_gates(self.state["plan"]["checkpoints"][-1]
-                                                                           if ready else None)}
+            with contextlib.suppress(CommandError, OSError, subprocess.SubprocessError):
+                status = self.gate_status(candidate)
+                verification["required_gates"] = {g: bool(status.get(g, (False, []))[0]) for g in required}
         report = s.get("last_report") or {}
         verification["limitations"] = [{"criterion": e["criterion_id"], "authorization": e.get("authorization"),
                                         "note": e.get("note")} for e in report.get("coverage", [])
                                        if e.get("disposition") == "authorized_limitation"]
         verification["limitations"] += [v["command"] + ": " + v["scope_and_limits"] for v in report.get("validation", [])
                                         if v.get("result") != "pass"]
+        verification["validation_scope"] = [{"command": v.get("command"), "result": v.get("result"),
+                                             "scope_and_limits": v.get("scope_and_limits")}
+                                            for v in report.get("validation", []) if v.get("scope_and_limits")]
+        hosted = s.get("hosted_checks")
+        if hosted:
+            verification["hosted_checks"] = {**hosted, "applies": hosted.get("candidate") == candidate}
         handoff = (s.get("prerequisites") or {}).get("handoff")
         if s.get("phase") == "done" and s.get("handoff"):
             final = {"state": "done", "archive": s["handoff"].get("A"), "at": s["handoff"].get("at")}
@@ -6412,39 +6649,62 @@ class Controller:
                                            "until it can (" + str(handoff.get("reason")) + ")")
         return {"implementation_review": review, "verification": verification, "finalization": final}
 
+    def accepted_result(self, rnd):
+        """The authenticated review result of an accepted round (its envelope, digest-checked), or None."""
+        path = rnd.get("envelope_path")
+        if not path or not Path(path).is_file():
+            return None
+        raw = Path(path).read_bytes()
+        if rnd.get("envelope_sha256") and sha256_bytes(raw) != rnd["envelope_sha256"]:
+            return None
+        with contextlib.suppress(ValueError):
+            return (json.loads(raw) or {}).get("result")
+        return None
+
     def telemetry(self):
-        """Process measures derived from recorded events only (no extra bookkeeping): what the first review found
-        missing, rejected repairs, owner interruptions by reason, time to a reviewed chunk, and defects first raised
-        after the first review of their checkpoint. Not a success score."""
+        """Process measures derived from recorded events only (no extra bookkeeping): what the first review of each
+        checkpoint found (from that review's authenticated result, with the category it was raised under), rejected
+        repairs, owner interruptions by reason, time to the first accepted ready review, findings carried in from a
+        replaced enrollment (not discovered here), and defects first raised after the first review of their
+        checkpoint. Not a success score."""
         s = self.state
         rounds = [r for r in s.get("rounds", []) if r.get("status") == "accepted"]
-        first_round = {}
+        first_round, seen = {}, set()
+        first_review, later_defects, unattributed = {}, [], []
         for r in rounds:
-            first_round.setdefault(r["checkpoint_id"], r["round"])
-        ledger = s.get("findings", {})
-        first_review, later_defects = {}, []
-        for fid, e in sorted(ledger.items()):
-            cp = next((r["checkpoint_id"] for r in rounds if r["round"] == e.get("first_round")), None)
-            if cp and e.get("first_round") == first_round.get(cp):
-                first_review[e.get("category") or "unknown"] = first_review.get(e.get("category") or "unknown", 0) + 1
-            elif e.get("category") == "defect" or e.get("correctness_obligation"):
-                later_defects.append(fid)
+            first = first_round.setdefault(r["checkpoint_id"], r["round"]) == r["round"]
+            result = self.accepted_result(r)
+            if result is None:
+                unattributed.append(r["round"])
+                continue
+            for f in result.get("findings") or []:
+                if f.get("id") in seen:
+                    continue  # a restatement is not a new discovery
+                seen.add(f.get("id"))
+                if first:
+                    first_review[f.get("category") or "unknown"] = first_review.get(f.get("category") or "unknown", 0) + 1
+                elif f.get("category") == "defect":
+                    later_defects.append(f.get("id"))
+        carried = sorted(fid for fid, e in (s.get("findings") or {}).items() if e.get("carried_from"))
         interruptions = {}
         for t in s.get("transitions", []):
             why = t.get("why") or ""
             if why.startswith(("BLOCKED: ", "PAUSED: ")):
-                reason = re.sub(r"[\s(:;].*$", "", why.split(": ", 1)[1].strip()) or "unspecified"
-                key = f"{why.split(':', 1)[0]} {reason}"
-                interruptions[key] = interruptions.get(key, 0) + 1
-        ready = s.get("ready_review")
-        accepted_at = next((r.get("accepted_at") for r in rounds if ready and r["round"] == ready["round"]), None)
+                status, _, reason = why.partition(": ")
+                # the reason's own words, without identifiers, hashes or counts that differ between occurrences
+                reason = re.sub(r"\b[0-9a-f]{7,40}\b|\d+(\.\d+)?", "#", reason.strip())
+                reason = re.split(r"[;(]", reason, 1)[0].strip()[:100] or "unspecified"
+                interruptions[f"{status} {reason}"] = interruptions.get(f"{status} {reason}", 0) + 1
+        accepted_at = next((r.get("accepted_at") for r in rounds if r.get("decision") == "ready_for_owner_review"), None)
         elapsed = None
         if accepted_at and parse_iso(s.get("created_at")):
             elapsed = round((parse_iso(accepted_at) - parse_iso(s["created_at"])).total_seconds())
         return {"review_rounds": len(rounds), "first_review_findings_by_category": first_review,
-                "rejected_repairs": sum(self.failed_repairs(e) for e in ledger.values()),
-                "owner_interruptions_by_reason": interruptions, "enrollment_to_ready_review_s": elapsed,
-                "defects_first_raised_after_the_first_review": later_defects}
+                "rejected_repairs": sum(self.failed_repairs(e) for e in (s.get("findings") or {}).values()),
+                "owner_interruptions_by_reason": interruptions, "enrollment_to_first_ready_review_s": elapsed,
+                "carried_findings_not_discovered_here": carried,
+                "defects_first_raised_after_the_first_review": later_defects,
+                **({"rounds_without_an_authenticated_result": unattributed} if unattributed else {})}
 
     def handoff_markdown(self):
         """The current status for the owner, generated from persisted state (never copied by hand). Dated review
@@ -6455,12 +6715,22 @@ class Controller:
                  f"- PR: {self.state['pr']['url']} (draft; owner-controlled)",
                  f"- Run: `{self.state['status']}` in phase `{self.state['phase']}`"
                  + (f" — {self.state.get('status_reason')}" if self.state.get("status_reason") else ""),
-                 f"- Implementation/review: **{r['state']}**" + (f" (round {r['round']}, candidate `{short(r.get('candidate'))}`)"
-                                                                 if r.get("round") else ""),
+                 f"- Implementation/review of checkpoint `{r['checkpoint']}`: **{r['state']}**"
+                 + (f" (round {r['round']}, candidate `{short(r.get('candidate'))}`)" if r.get("round") else "")
+                 + (f" — {r['reason']}" if r.get("reason") else "")
+                 + (f"; history: round {r['history']['round']} {r['history']['decision']} on "
+                    f"`{short(r['history']['candidate'])}` ({r['history']['checkpoint']})" if r.get("history") else ""),
                  "- Pending findings: " + (", ".join(r["pending_findings"]) or "none"),
-                 "- Verification: " + (", ".join(f"`{g}` {'pass' if ok else 'missing/failing'}"
-                                                 for g, ok in v["required_gates"].items()) or "no required gates")
-                 + (f"; limitations: {len(v['limitations'])}" if v["limitations"] else ""),
+                 f"- Verification of {v['candidate_source'] or 'no candidate'}"
+                 + (f" `{short(v['candidate'])}`" if v["candidate"] else " (evidence pending)") + ": "
+                 + (", ".join(f"`{g}` {'pass' if ok else 'missing/failing'}"
+                              for g, ok in v["required_gates"].items()) or "no required gates")
+                 + (f"; limitations: {len(v['limitations'])}" if v["limitations"] else "")
+                 + (f"; hosted checks {v['hosted_checks']['state']}" + ("" if v["hosted_checks"]["applies"]
+                                                                       else " (for another candidate)")
+                    if v.get("hosted_checks") else ""),
+                 *[f"  - scope of `{x['command']}` ({x['result']}): {x['scope_and_limits']}"
+                   for x in v["validation_scope"]],
                  f"- Finalization: **{f['state']}**" + (f" — {f['reason']}" if f.get("reason") else "")
                  + (f" — {f['capability_problem']}" if f.get("capability_problem") else ""),
                  "- Review rounds: " + (", ".join(f"{k}: {self.round_count_text(k)}" for k in self.state["rounds_completed"])
@@ -6987,7 +7257,9 @@ def project_binding(cfg):
     redefined either)."""
     return {"project_id": cfg["project_id"], "repository": cfg["repository"],
             "default_target_branch": cfg["default_target_branch"], "required_gates": sorted(project_required_gates(cfg)),
-            "gate_definitions": {g: gate_definition_id(d) for g, d in sorted((cfg.get("gates") or {}).items())}}
+            "gate_definitions": {g: gate_definition_id(d) for g, d in sorted((cfg.get("gates") or {}).items())},
+            "gate_reuse_scopes": {g: list(d.get("reuse_when_only_changed") or [])
+                                  for g, d in sorted((cfg.get("gates") or {}).items())}}
 
 
 def plan_gate_problems(plan, binding):
@@ -7453,22 +7725,141 @@ def approved_children(data):
     return out
 
 
-def combined_current(data, combined=None):
-    """Whether the recorded combined verification still matches every chunk's current approved head (and passed)."""
+def child_required_gates(state):
+    """The gates a child's final checkpoint requires (the project's required gates plus the checkpoint's own)."""
+    return sorted(set(project_required_gates(state["project"]))
+                  | set(state["plan"]["checkpoints"][-1].get("required_gates", [])))
+
+
+def child_invocations(rec, state, gate_id):
+    """The argument lists (beyond the declared argv) of the passing runs that qualified a child's required gate on its
+    approved head: the latest run of each argument list, read-only from the child's receipts. The declared argv alone
+    when no qualifying run is recorded (the child could not have been approved; the base invocation still runs)."""
+    gate = state["project"]["gates"][gate_id]
+    head = state["ready_review"]["H"]
+    base = [a.replace("{repo_root}", state["repo_root"]) for a in gate["argv"]]
+    latest = {}
+    for path in sorted((Path(rec["dir"]) / "evidence").glob(f"gate-{gate_id}-{head[:12]}-*")):
+        if path.suffix not in (".json", ".pending"):
+            continue
+        try:
+            data = read_json(path) if path.suffix == ".json" else {"pending": True}
+        except (OSError, ValueError):
+            data = {"damaged": True}
+        argv = data.get("argv")
+        key = argv_id(argv) if isinstance(argv, list) else path.name
+        latest[key] = (path.name.rsplit("-", 1)[-1], data)
+    extras = set()
+    for _stamp, data in latest.values():
+        argv = data.get("argv")
+        if data.get("passed") is True and isinstance(argv, list) and argv[:len(base)] == base:
+            extras.add(tuple(a.replace(state["repo_root"], "{repo_root}") for a in argv[len(base):]))
+    return sorted(extras) or [()]
+
+
+def combined_requirements(data, children=None):
+    """What a current combined verification must cover: each approved child's head, contract and required gate
+    invocations (gate, declared definition, cost class, permitted extra arguments), deduplicated."""
+    children = approved_children(data) if children is None else children
+    chunks, invocations = {}, {}
+    for cid, (rec, st) in sorted(children.items()):
+        gates = child_required_gates(st)
+        chunks[cid] = {"H": st["ready_review"]["H"], "contract_sha256": rec.get("contract_sha256"),
+                       "required_gates": gates}
+        for gate_id in gates:
+            gate = st["project"]["gates"][gate_id]
+            for extra in child_invocations(rec, st, gate_id):
+                key = gate_id if not extra else f"{gate_id} {' '.join(extra)}"
+                invocations.setdefault(key, {"gate": gate_id, "definition": gate_definition_id(gate),
+                                             "argv": list(gate["argv"]), "extra": list(extra),
+                                             "monetary_cost": gate.get("monetary_cost"),
+                                             "timeout_minutes": gate.get("timeout_minutes", 30),
+                                             "heartbeat_seconds": gate.get("heartbeat_seconds", 300),
+                                             "chunks": []})["chunks"].append(cid)
+    return {"chunks": chunks, "invocations": invocations}
+
+
+def combined_admission(data):
+    """The envelope admission a combined run needs: a local (time-only) gate when every required invocation is
+    declared cost-free, else a gate that may spend money."""
+    with contextlib.suppress(Exception):
+        invocations = combined_requirements(data)["invocations"].values()
+        if all(i.get("monetary_cost") == "none" for i in invocations):
+            return "local-gate"
+    return "gate"
+
+
+def combined_problem(data, combined=None):
+    """Why the recorded combined verification does not certify the current sprint state (None when it does): not
+    recorded, not passing, a chunk without a current approval, a changed head, contract or required invocation, or
+    a missing or altered gate log."""
     combined = combined if combined is not None else data.get("combined")
-    if not combined or not combined.get("passed"):
-        return False
+    if not combined:
+        return "not recorded"
+    if not combined.get("passed"):
+        return "failed: " + str(combined.get("problem") or "a required gate did not pass")
     children = approved_children(data)
-    if set(children) != {c["id"] for c in data["plan"]["chunks"]}:
-        return False
-    return combined.get("heads") == {cid: st["ready_review"]["H"] for cid, (_, st) in children.items()}
+    missing = [c["id"] for c in data["plan"]["chunks"] if c["id"] not in children]
+    if missing:
+        return "no current approval of chunk(s) " + ", ".join(missing)
+    try:
+        now = combined_requirements(data, children)
+    except (KeyError, OSError, ValueError) as exc:
+        return f"the current requirements could not be derived ({type(exc).__name__})"
+    recorded = combined.get("requirements") or {}
+    if {c: v["H"] for c, v in now["chunks"].items()} != combined.get("heads"):
+        return "stale: a chunk's approved head changed since"
+    if recorded.get("chunks") != now["chunks"]:
+        return "stale: a chunk's contract or required gates changed since"
+    if sorted(recorded.get("invocations") or {}) != sorted(now["invocations"]):
+        return "stale: the required gate invocations changed since"
+    for key in now["invocations"]:
+        result = (combined.get("gates") or {}).get(key) or {}
+        log = Path(str(result.get("log") or ""))
+        if not result.get("passed"):
+            return f"the recorded result of {key} is missing or not passing"
+        if not log.is_file() or sha256_file(log) != result.get("log_sha256"):
+            return f"the log of {key} is missing or altered"
+    return None
+
+
+def combined_current(data, combined=None):
+    """Whether the recorded combined verification still certifies the current sprint state."""
+    return combined_problem(data, combined) is None
+
+
+def child_freshness_problems(git, rec, state, data):
+    """Why a child's approval is not current now (network: the child's branch and dependencies are observed): the
+    branch must still be at the reviewed head or a controller archive successor of it, and its dependencies
+    reconciled."""
+    ready = state["ready_review"]
+    live = git.remote_head(rec["branch"])
+    if not live:
+        return [f"chunk branch {rec['branch']} is not on the remote"]
+    if not git.ok("cat-file", "-e", f"{live}^{{commit}}"):
+        with contextlib.suppress(CommandError, OSError, subprocess.SubprocessError):
+            git.fetch(rec["branch"])
+    problems = []
+    if live != ready["H"]:
+        ok, why = check_archive_only(git, ready["H"], live, state["project"]["transcript_dir"], state["pr"]["number"],
+                                     state.get("archived", {}))
+        if not ok:
+            problems.append(f"chunk branch {rec['branch']} moved to {short(live)} after the reviewed "
+                            f"{short(ready['H'])}: " + "; ".join(why[:3]))
+    problems += child_dependency_problems(data, state)
+    return problems
 
 
 def combined_verification(folder, sleep=time.sleep):
-    """Verify the resulting sprint state before the sprint is reported complete: every chunk's approved head must be
-    present in one tree (the head that contains all the others, or a temporary merge of them onto the first chunk's
-    target), on which the union of the children's required gates runs in a disposable detached worktree. The result is
-    recorded in the sprint (and accounted as an operation); it never changes a child enrollment."""
+    """Verify the resulting sprint state before the sprint is reported complete. Every child's approval must be
+    current (its branch at the reviewed head or a controller archive successor, its dependencies reconciled), and
+    every approved head present in one tree: the head that contains all the others, or a temporary merge of them onto
+    the first chunk's target. On that clean tree each distinct required gate invocation the children qualified with
+    (the gate's declared argv plus each qualifying argument list) runs in a disposable detached worktree, with the
+    ordinary gate safeguards: admission against the envelope immediately before each launch, a charged and process-
+    bound operation, heartbeats, the children's runtime locks honoured at the deadline, and the commit and cleanliness
+    check after each run. The result, with the requirements it covers, is recorded in the sprint; it never changes a
+    child enrollment, and its worktree is removed only once no process it started is alive."""
     sprint = Sprint(folder)
     data = sprint.load()
     children = approved_children(data)
@@ -7483,21 +7874,24 @@ def combined_verification(folder, sleep=time.sleep):
     for cid, (rec, st) in children.items():  # every head must be reachable locally
         if not git.ok("cat-file", "-e", f"{heads[cid]}^{{commit}}"):
             git.fetch(rec["branch"])
-    gates = {}
-    for cid, (_, st) in children.items():
-        cps = st["plan"]["checkpoints"]
-        for gate_id in sorted(set(project_required_gates(st["project"])) | set(cps[-1].get("required_gates", []))):
-            gates.setdefault(gate_id, st["project"]["gates"][gate_id])
+    stale = [p for cid, (rec, st) in sorted(children.items()) for p in child_freshness_problems(git, rec, st, data)]
+    if stale:
+        raise UsageError("combined verification was not run: a child approval is not current: " + "; ".join(stale))
+    requirements = combined_requirements(data, children)
+    lock_paths = sorted({x for _, st in children.values() for x in (st["project"].get("runtime_lock_paths") or [])})
+    restoring = lambda: any(Path(expand(x)).exists() for x in lock_paths)  # noqa: E731
     top = next((h for h in heads.values() if all(git.is_ancestor(o, h) for o in heads.values())), None)
-    with sprint.update("sprint verify-combined") as ledger:
-        problem = envelope_problem(ledger, "gate")
+    with sprint.update("sprint verify-combined") as ledger:  # preparation is substantive work: charged and admitted
+        problem = envelope_problem(ledger, "local-gate")
         if problem:
             raise UsageError(f"combined verification was not run: {problem}")
         n = Sprint.begin(ledger, "combined", None, "combined verification of " + ", ".join(
             f"{cid}@{short(h)}" for cid, h in sorted(heads.items())), "sprint verify-combined")
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     work = Path(folder) / "combined" / f"work-{uuid.uuid4().hex[:8]}"
-    record = {"at": now_iso(), "heads": heads, "gates": {}, "passed": False}
-    outcome = "completed"
+    live = LiveLog(Path(folder) / "combined" / "live.log")
+    record = {"at": now_iso(), "heads": heads, "requirements": requirements, "gates": {}, "passed": False}
+    outcome, survivors = "completed", []
     try:
         if top:
             record.update(method="one head contains every chunk", commit=top)
@@ -7514,17 +7908,72 @@ def combined_verification(folder, sleep=time.sleep):
                     record.update(problem=f"chunk {cid} ({short(heads[cid])}) does not merge cleanly with the others")
                     raise UsageError(record["problem"])
             record["commit"] = wgit.head()
-        for gate_id, gate in sorted(gates.items()):
-            argv = [a.replace("{repo_root}", str(work)) for a in gate["argv"]]
-            t0 = time.monotonic()
-            code, out, err, failed = stream_process(argv, str(work), gate.get("timeout_minutes", 30) * 60, lambda row: None)
+        with sprint.update("sprint verify-combined") as ledger:
+            Sprint.end(ledger, n, "completed (preparation)")
+        n = None
+        wgit = Git(work)
+        for key, inv in sorted(requirements["invocations"].items()):
+            admission = "local-gate" if inv.get("monetary_cost") == "none" else "gate"
+            with sprint.update("sprint verify-combined") as ledger:  # admitted immediately before this launch
+                problem = envelope_problem(ledger, admission)
+                op = None if problem else Sprint.begin(ledger, "gate", None, f"combined {key} on {short(record['commit'])}",
+                                                       "sprint verify-combined")
+            if problem:
+                record.update(problem=f"stopped before {key}: {problem}")
+                outcome = "completed, not passing"
+                break
+            argv = [a.replace("{repo_root}", str(work)) for a in inv["argv"]] + \
+                [a.replace("{repo_root}", str(work)) for a in inv["extra"]]
+            started_pid, t0 = [], time.monotonic()
+
+            def attach(pid, op=op):
+                started_pid.append(pid)
+                with contextlib.suppress(UsageError, OSError):
+                    with sprint.update("sprint verify-combined") as ledger:
+                        Sprint.attach(ledger, op, pid)
+
+            def heartbeat(elapsed, quiet, phase="running", key=key):
+                live.line(f"combined {key}: {phase} after {round(elapsed / 60, 1)} min"
+                          + (f" (no output for {round(quiet / 60, 1)} min)" if quiet >= inv["heartbeat_seconds"] else ""))
+            live.line(f"combined {key} started on {short(record['commit'])}: " + " ".join(argv))
+            gate_outcome = "completed"
+            try:
+                code, out, err, failed = stream_process(argv, str(work), inv["timeout_minutes"] * 60,
+                                                        lambda row, key=key: live.line(f"combined {key} | {row}"),
+                                                        may_terminate=lambda: not restoring(), heartbeat=heartbeat,
+                                                        heartbeat_s=inv["heartbeat_seconds"], on_start=attach)
+            except BaseException as exc:
+                gate_outcome = f"ended by {type(exc).__name__}"
+                raise
+            finally:
+                alive = [p for p in started_pid if pid_alive(p)]
+                survivors += alive
+                with sprint.update("sprint verify-combined") as ledger:
+                    if alive:  # the process outlives this launcher: the operation stays open (charged)
+                        rec_op = next((o for o in ledger["accounting"]["operations"] if o["id"] == op), {})
+                        rec_op.update(unwound_while_running=gate_outcome, launcher_done=True)
+                    else:
+                        Sprint.end(ledger, op, gate_outcome if gate_outcome != "completed" else
+                                   ("completed" if code == 0 and not failed else "completed, not passing"))
+            unchanged = wgit.head() == record["commit"] and wgit.clean()
             text, _ = sanitize((out + err) if failed != "timeout" else "timed out", strict=False)
-            log = Path(folder) / "combined" / f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{gate_id}.log"
-            write_text(log, text)
-            record["gates"][gate_id] = {"argv": argv, "exit_code": code, "passed": code == 0 and not failed,
-                                        "duration_s": round(time.monotonic() - t0, 1), "log": str(log),
-                                        "log_sha256": sha256_file(log)}
-        record["passed"] = all(g["passed"] for g in record["gates"].values())  # no required gate: the merge alone
+            log = Path(folder) / "combined" / f"{stamp}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', key)}.log"
+            write_text(log, text + ("" if unchanged else "\n[agent-review: the gate changed the combined tree; this "
+                                                         "result cannot pass]\n"))
+            record["gates"][key] = {"gate": inv["gate"], "argv": argv, "chunks": inv["chunks"], "exit_code": code,
+                                    "worktree_unchanged": unchanged, "passed": code == 0 and not failed and unchanged,
+                                    "duration_s": round(time.monotonic() - t0, 1), "log": str(log),
+                                    "log_sha256": sha256_file(log)}
+            live.line(f"combined {key} finished: exit {code}, tree unchanged {unchanged}")
+            if not unchanged:  # later gates would test a changed tree: nothing after this qualifies
+                record.update(problem=f"{key} changed the combined tree (HEAD or tracked files)")
+                break
+        complete = set(record["gates"]) == set(requirements["invocations"])
+        stale = [p for cid, (rec, st) in sorted(children.items()) for p in child_freshness_problems(git, rec, st, data)]
+        if stale:  # a long run: the approvals must still be current when the result is recorded
+            record["problem"] = "a child approval changed during the run: " + "; ".join(stale)
+        record["passed"] = complete and not stale and not record.get("problem") and \
+            all(g["passed"] for g in record["gates"].values())
         outcome = "completed" if record["passed"] else "completed, not passing"
     except UsageError:
         outcome = "completed, not passing"
@@ -7533,10 +7982,14 @@ def combined_verification(folder, sleep=time.sleep):
         outcome = f"ended by {type(exc).__name__}"
         raise
     finally:
-        with contextlib.suppress(Exception):
-            git("worktree", "remove", "--force", str(work))
+        if survivors:  # a started process is still alive: its worktree stays until it is gone
+            record["worktree_left"] = str(work)
+        else:
+            with contextlib.suppress(Exception):
+                git("worktree", "remove", "--force", str(work))
         with sprint.update("sprint verify-combined") as ledger:
-            Sprint.end(ledger, n, outcome)
+            if n is not None:
+                Sprint.end(ledger, n, outcome)
             ledger.setdefault("combined_history", []).append(record)
             ledger["combined"] = record
     return record
@@ -7584,6 +8037,8 @@ def sprint_progress(folder):
                 row["state"] = "enrolling"
             elif stale:
                 row["state"] = "dependency_changed"
+            elif unknown:  # readiness is not established while dependency evidence is missing locally
+                row["state"] = "dependency_unknown"
             elif handoff:
                 row["state"] = "ready_for_owner_review"
                 ready.add(chunk["id"])
@@ -7609,11 +8064,11 @@ def sprint_progress(folder):
     remaining += [f"unresolved {rid}: {why}" for rid, why in parked.items()]
     remaining += [f"carried finding {key} is not yet assigned to a required criterion" for key in uncarried]
     combined = data.get("combined")
-    combined_ok = combined_current(data)
+    combined_why = combined_problem(data)
+    combined_ok = combined_why is None
     if not combined_ok:
-        remaining.append("combined verification of the resulting sprint state ("
-                         + ("not recorded" if not combined else "failed" if not combined.get("passed")
-                            else "stale: a chunk's approved head changed since") + ")")
+        remaining.append(f"combined verification of the resulting sprint state ({combined_why})")
+    combined_refusal = envelope_problem(data, combined_admission(data)) if not combined_ok else None
     order = [c for c in chunks if c["state"] != "ready_for_owner_review"]
     problem = envelope_problem(data, "developer")
     if uncarried:
@@ -7622,6 +8077,8 @@ def sprint_progress(folder):
     elif not order and parked:
         nxt = ("owner decision: unresolved parent requirement(s) " + ", ".join(sorted(parked)) + " must be assigned "
                "(`sprint replan`) or explicitly decided before the sprint can complete")
+    elif not order and not combined_ok and combined_refusal:  # the same decision the command would make
+        nxt = f"owner decision before combined verification can run: {combined_refusal}"
     elif not order and not combined_ok:
         nxt = f"combined verification of the resulting sprint state (`sprint verify-combined --sprint {data['sprint_id']}`)"
     elif not order:
@@ -7634,6 +8091,9 @@ def sprint_progress(folder):
             nxt = f"owner decision: {problem}"
         elif c["state"] == "dependency_changed":
             nxt = f"reconcile chunk {c['chunk']}: " + "; ".join(c["dependency_problems"])
+        elif c["state"] == "dependency_unknown":
+            nxt = (f"establish chunk {c['chunk']}'s dependency evidence locally (fetch the dependency branches; status "
+                   "never fetches): " + "; ".join(c["dependency_unknown"]))
         elif c["state"] == "stopped":
             nxt = f"owner decision for chunk {c['chunk']} ({c['enrollment']}): {c['status_reason']}"
         elif c["state"] in ("in_progress", "enrolling"):
@@ -7648,7 +8108,12 @@ def sprint_progress(folder):
     return {"sprint": data["sprint_id"], "title": plan["title"], "plan_revision": data["plan_revision"],
             "mission": {"sha256": data["mission"]["sha256"], "snapshot": data["mission"]["snapshot"]},
             "sprint_complete": len(ready) == len(chunks) and not parked and not uncarried and combined_ok,
-            "combined_verification": combined, "children_ready_for_owner_review": sorted(ready), "chunks": chunks,
+            "combined_verification": combined and {**combined, "current": combined_ok,
+                                                   **({"stale_because": combined_why} if not combined_ok else {}),
+                                                   "freshness": "last verified result; child branch currency is "
+                                                                "certified by `sprint verify-combined`, not by this "
+                                                                "local status"},
+            "children_ready_for_owner_review": sorted(ready), "chunks": chunks,
             "requirements": requirements, "carried_findings": carried, "uncarried_findings": uncarried,
             "remaining_obligations": remaining, "work_envelope": env,
             "hard_limits": {"review_rounds": data["hard_limits"].get("review_rounds"),
@@ -8042,7 +8507,38 @@ def load_project_effective(name_or_path, root=HERE):
     unknown = sorted(set(project_required_gates(cfg)) - set(cfg.get("gates") or {}))
     if unknown:
         raise UsageError(f"{path} requires undeclared gates: {unknown}")
+    problems = gate_config_problems(cfg)
+    if problems:
+        raise UsageError(f"{path}: " + "; ".join(problems))
     return cfg, machine_identity(profile)
+
+
+def verify_summary(receipt):
+    """What `verify` prints: the receipt's outcome and, for carried evidence, the run it came from (the commit the gate
+    actually executed on, that run's receipt and time), so a reused receipt never reads as a new execution."""
+    out = {k: receipt.get(k) for k in ("gate", "candidate", "exit_code", "worktree_unchanged", "passed", "duration_s",
+                                       "log")}
+    reused = receipt.get("reused_from")
+    if isinstance(reused, dict):
+        out.update(executed="no: evidence carried from an earlier run",
+                   reused_from={k: reused.get(k) for k in ("ran_on", "receipt", "receipt_sha256", "ran_at",
+                                                            "changed_paths", "scope", "reason")})
+    return out
+
+
+def gate_config_problems(cfg):
+    """Malformed optional gate settings: a clerical reuse scope is a list of non-empty path patterns (a scalar would be
+    read character by character), and a heartbeat interval is a positive number of seconds."""
+    problems = []
+    for gid, gate in sorted((cfg.get("gates") or {}).items()):
+        scope = gate.get("reuse_when_only_changed")
+        if scope is not None and (not isinstance(scope, list) or not scope
+                                  or any(not isinstance(x, str) or not x.strip() for x in scope)):
+            problems.append(f"gate {gid}: reuse_when_only_changed must be a non-empty list of path patterns")
+        beat = gate.get("heartbeat_seconds")
+        if beat is not None and (isinstance(beat, bool) or not isinstance(beat, (int, float)) or beat <= 0):
+            problems.append(f"gate {gid}: heartbeat_seconds must be a positive number")
+    return problems
 
 
 def load_project(name_or_path, root=HERE):
@@ -8386,7 +8882,9 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     if pr.get("reviewRequests"):
         raise UsageError("PR has requested reviewers; the workflow requires none")
     # the handoff's GitHub operations are exercised now, before substantial work; the result is reported, not hidden
-    prerequisites = {"handoff": handoff_capability(gh, target, git.remote_head(target), attempts=2, backoff=(5,))}
+    attempts, backoff = retry_policy(cfg)  # the project's retry policy, the same one finalization applies
+    prerequisites = {"handoff": handoff_capability(gh, target, git.remote_head(target), attempts=attempts,
+                                                   backoff=backoff)}
     limits = dict(cfg["limits"])
     if args.max_rounds and not policy_ctx:
         limits["max_review_rounds_per_checkpoint"] = int(args.max_rounds)
@@ -9744,8 +10242,7 @@ def dispatch(args, root=HERE):
                     raise UsageError("verify refused: " + "; ".join(problems))
                 receipt = controller.run_gate(args.gate, args.extra, reuse_from=getattr(args, "reuse_from", None),
                                               reason=getattr(args, "reason", None))
-            print(json.dumps({k: receipt[k] for k in ("gate", "candidate", "exit_code", "worktree_unchanged",
-                                                      "passed", "duration_s", "log")}, indent=2))
+            print(json.dumps(verify_summary(receipt), indent=2))
             return EXIT_OK if receipt["passed"] else EXIT_BLOCKED
         if args.command == "check-project":
             cfg, machine = load_project_effective(args.project)
