@@ -1211,8 +1211,11 @@ included. Each review round is reserved in the sprint's own round records
 under its lock before the request exists, and the reservation consumes
 capacity from that moment until its own enrollment settles it (accepted, or
 released when the request is superseded, withdrawn or cancelled, or was never
-saved after an interruption); no sibling ever infers from another child's
-state that a reservation is free, so two children cannot spend the same last
+saved after an interruption; the owning enrollment settles its own
+reservations before any count check, and a child whose state records it
+cancelled holds no capacity even if its settlement was interrupted); no
+sibling ever infers from another child's unsaved state that a reservation is
+free, so two children cannot spend the same last
 round and a lost child's recorded rounds still count. The request holding a
 reservation may finish (a failed attempt is resumed within the existing
 attempt rules without an extension). An enrollment limit (`enroll
@@ -1220,8 +1223,9 @@ attempt rules without an extension). An enrollment limit (`enroll
 `policy.hard_limit_history` and in the sprint's binding of the enrollment)
 counts that enrollment's completed reviews across all its checkpoints. A
 change is saved first as a durable intent in the enrollment, then written to
-the sprint's binding, then completed; an interrupted change is completed by
-the next `resume` (one grant, both copies equal). Zero or negative values are
+the sprint's binding, then completed; the pending value governs from the
+moment it is saved, and an interrupted change is completed by the next
+`resume`, `review` or developer dispatch (one grant, both copies equal). Zero or negative values are
 refused. The stop reason names the scope with its counts and the one
 extension that applies to it (`sprint set-hard-limit --sprint <id> --rounds
 N` for the sprint limit, `resume --max-rounds N` for the enrollment's), and a
@@ -1313,10 +1317,14 @@ currency there compares recorded heads, and evidence missing locally is
 reported as unknown, not as a change): every requirement's portions and
 state, each chunk's child state
 (`planned`, `enrolling`, `in_progress`, `stopped`, `dependency_changed`,
-`dependency_unknown`, `approved_pending_finalization`,
+`dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`,
 `ready_for_owner_review`; a dependency is compared at its latest recorded
-branch head, the handoff archive commit once it handed off, and missing local
-evidence keeps the child from counting as ready), replaced enrollments,
+branch head, the handoff archive commit once it handed off or its latest
+confirmed archive push, the dependency identities from the sprint's binding,
+and missing local evidence or an unreadable dependency state keeps the child
+from counting as ready; the next action recommends `resume` to publish a
+validated verdict and an owner decision once the sprint's hard limit is
+spent), replaced enrollments,
 carried and still uncarried findings (for a standalone mission, each finding's
 lineage across replacement enrollments), remaining obligations, the
 envelope and the next action that is permitted now (for example a replan that
