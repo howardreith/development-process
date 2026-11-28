@@ -5335,7 +5335,8 @@ class Controller:
             ctx = {"sprint": sprint, "chunk": "main", "implicit": True}
             reserve_sprint_enrollment(ctx, s["enrollment_id"], self.dir, s["branch"])
             bind_sprint_enrollment(ctx, s["enrollment_id"], self.dir, s["branch"], s["target"], s["pr"]["number"],
-                                   Path(s["mission"]["snapshot"]))
+                                   Path(s["mission"]["snapshot"]), {"review_rounds": hard_max_rounds,
+                                                                    "developer_invocations": None})
             with self.txn():
                 if s.get("last_report_for") and s.get("phase") in ("develop", "review"):
                     s.update(last_report_for=None, develop_context="needs_report")
