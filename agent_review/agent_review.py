@@ -106,7 +106,9 @@ def amendment_limitations(text):
     order (a later decision supersedes an earlier one): `LIMITATION GRANT <criterion>: <what is verified instead>`
     grants a limitation of that criterion as `amendment:<revision>`; `LIMITATION WITHDRAW <criterion>` withdraws any
     limitation of it (granted or in the contract); `CONTRACT LIMITATION WITHDRAW <n>` withdraws contract limitation n.
-    Each decision is a whole line inside one owner amendment entry; nothing else in the text is interpreted."""
+    A contract exception, once withdrawn, stays withdrawn: a later grant authorizes only itself (`withdrawn` records
+    contract authority, independently of `grants`). Each decision is a whole line inside one owner amendment entry;
+    nothing else in the text is interpreted."""
     grants, withdrawn, withdrawn_contract = {}, set(), set()
     for m in AMENDMENT_ENTRY_RE.finditer(text or ""):
         revision = int(m.group(1))
@@ -115,7 +117,6 @@ def amendment_limitations(text):
             g = LIMITATION_GRANT_RE.match(line)
             if g:
                 grants[g.group(1)] = revision
-                withdrawn.discard(g.group(1))
                 continue
             w = LIMITATION_WITHDRAW_RE.match(line)
             if w:
@@ -151,10 +152,26 @@ def blob_line_count(repo, commit, rel):
 
 
 def blob_lines(repo, commit, rel, first=None, last=None):
+    """The bytes of lines first..last of a committed blob, split on LF only (the boundaries blob_line_count counts)."""
     data = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{commit}:{rel}"], capture_output=True,
                           check=False, timeout=60).stdout
-    lines = data.splitlines(keepends=True)
+    lines = [x + b"\n" for x in data.split(b"\n")]
+    if data.endswith(b"\n") or not data:
+        lines.pop()
+    else:
+        lines[-1] = lines[-1][:-1]
     return b"".join(lines[(first - 1) if first else 0:last if last else None])
+
+
+def canonical_rel(rel):
+    """A repository-relative path in one spelling (`./a//b` -> `a/b`); None for an absolute, drive-qualified,
+    backslashed or parent-escaping path, which names no file of the candidate."""
+    if not rel or rel.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", rel) or "\\" in rel:
+        return None
+    parts = [x for x in rel.split("/") if x not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
 
 
 class Stop(Exception):
@@ -3466,10 +3483,15 @@ class Controller:
             return f"{ref!r} is not a reference of the form " + ", ".join(f"{k}:<...>" for k in kinds)
         if kind == "commit" and not re.fullmatch(r"[0-9a-f]{40}", value):
             return f"{ref}: name the full 40-character commit, not a moving or abbreviated name"
+        if kind == "gate" and value not in (self.cfg.get("gates") or {}):
+            return f"{ref}: the project declares no gate {value!r}"
         if kind == "path":
             rel, hashmark, fragment = value.partition("#")
             if not rel:
                 return f"{ref}: no file is named"
+            if canonical_rel(rel) is None:
+                return f"{ref}: name a file of the repository by its relative path (no absolute path, drive, backslash " \
+                       "or `..`)"
             if hashmark:
                 m = re.fullmatch(r"L([1-9]\d*)(?:-L([1-9]\d*))?", fragment)
                 if not m or int(m.group(2) or m.group(1)) < int(m.group(1)):
@@ -3498,6 +3520,7 @@ class Controller:
                 else f"{ref}: not in the candidate's history"
         if kind == "path":
             rel, hashmark, fragment = value.partition("#")
+            rel = canonical_rel(rel)
             if self.git("cat-file", "-t", f"{head}:{rel}", check=False) != "blob":
                 return f"{ref}: not a file in {short(head)}"
             if hashmark:
@@ -3600,8 +3623,9 @@ class Controller:
             problems += refs(e["evidence_refs"], evidence_kinds, f"{label} evidence_refs",
                              1 if disp in ("met", "authorized_limitation") else 0)
             if disp == "met" and c.get("evidence") == "execution" and not any(
-                    str(r).startswith("gate:") and (not candidate_ok or not self.reference_problem(r, head, ("gate",)))
-                    for r in e["evidence_refs"]):
+                    str(r).startswith("gate:") and not (self.reference_problem(r, head, ("gate",)) if candidate_ok
+                                                        else self.reference_syntax_problem(r, ("gate",)))
+                    for r in e["evidence_refs"]):  # only a declared (and, with a usable candidate, passing) gate counts
                 problems.append(f"{label}: this criterion requires execution evidence of the candidate (a passing "
                                 "controller-run `gate:<id>` receipt)")
             if disp == "not_applicable":
@@ -3665,18 +3689,59 @@ class Controller:
                     out.append((gate, path, data, log))
         return out
 
+    def manifest_entry(self, gate, path, data, log, head):
+        """One delivered observation: its receipt identity, outcome and normalized log."""
+        return {"gate": gate, "receipt": path.name, "log_sha256": data.get("log_sha256"),
+                "argv_id": argv_id(data.get("argv") or []), "passed": not self.receipt_problems(path, data, head),
+                "exit_code": data.get("exit_code"), "recorded_at": data.get("recorded_at"),
+                "observation": normalized_log_digest(log)}
+
     def evidence_manifest(self, head):
-        return [{"gate": gate, "receipt": path.name, "log_sha256": data.get("log_sha256"),
-                 "argv_id": argv_id(data.get("argv") or []), "passed": not self.receipt_problems(path, data, head),
-                 "observation": normalized_log_digest(log)} for gate, path, data, log in self.delivered_evidence(head)]
+        return [self.manifest_entry(gate, path, data, log, head)
+                for gate, path, data, log in self.delivered_evidence(head)]
+
+    def deliver_evidence(self, head, folder):
+        """Copy the shared selection into the reviewer's `folder` and return the manifest built from the copies: a
+        pair is kept only when the copied receipt is still the controller's receipt for this candidate and gate (name,
+        candidate, argument list, log name) and the copied log matches its digest; any other pair is removed from the
+        reviewer's inputs. The copies are the record of what the reviewer holds."""
+        manifest = []
+        for gate, path, _data, log in self.delivered_evidence(head):
+            folder.mkdir(exist_ok=True)
+            receipt_copy, log_copy = folder / path.name, folder / log.name
+            shutil.copy2(path, receipt_copy)
+            shutil.copy2(log, log_copy)
+            try:
+                copied = read_json(receipt_copy)
+            except (OSError, ValueError):
+                copied = None
+            if not isinstance(copied, dict) or copied.get("candidate") != head or copied.get("gate") != gate or \
+                    copied.get("log") != log.name or not isinstance(copied.get("argv"), list) or \
+                    f"-a{argv_id(copied['argv'])}-" not in path.name or \
+                    sha256_file(log_copy) != copied.get("log_sha256"):
+                receipt_copy.unlink(missing_ok=True)
+                log_copy.unlink(missing_ok=True)
+                continue
+            manifest.append(self.manifest_entry(gate, receipt_copy, copied, log_copy, head))
+        return manifest
 
     def assessed_receipts(self):
         """Receipts a reviewer already received: every accepted round's delivered manifest (and, in a standalone
-        replacement, those of the reviews its carried findings came from)."""
+        replacement, those of the reviews its carried findings came from). An accepted round recorded before
+        manifests existed is treated conservatively: every receipt of its candidate stamped by its acceptance counts
+        as assessed."""
         seen = set((self.state.get("recovery_base") or {}).get("assessed_receipts") or [])
         for r in self.state.get("rounds", []):
-            if r.get("status") == "accepted":
-                seen.update(x["receipt"] for x in r.get("evidence_manifest") or [])
+            if r.get("status") != "accepted":
+                continue
+            if r.get("evidence_manifest") is not None:
+                seen.update(x["receipt"] for x in r["evidence_manifest"])
+                continue
+            accepted = parse_iso(r.get("accepted_at")) if r.get("accepted_at") else None
+            for path, _data, ident in self.gate_receipts(r["H"]):
+                stamp = receipt_stamp(ident.get("stamp"))
+                if accepted is None or stamp is None or stamp < accepted + dt.timedelta(seconds=1):
+                    seen.add(path.name)
         return seen
 
     def last_accepted_round(self):
@@ -3695,10 +3760,14 @@ class Controller:
         return {p for p in raw.split("\0") if p}
 
     def new_gate_evidence(self, ref, head):
-        """A passing receipt for the candidate that no reviewer has received yet (by receipt identity, never by
-        time): an observation produced since the repair was last assessed."""
+        """A passing receipt for the candidate produced by an execution after the repair was last assessed: never a
+        receipt a reviewer already received (receipt identity), and only one stamped after the last accepted review's
+        whole second (a restored older log is not a new execution)."""
         gate, seen = str(ref)[5:], self.assessed_receipts()
+        last = self.last_accepted_round()
+        since = parse_iso(last["accepted_at"]) + dt.timedelta(seconds=1) if last and last.get("accepted_at") else None
         return any(x["gate"] == gate and x["passed"] and x["receipt"] not in seen
+                   and (since is None or (receipt_stamp(x.get("recorded_at")) or since) > since)
                    for x in self.evidence_manifest(head))
 
     def diagnosis_problems(self, fid, entry, diag, head, required=True, candidate_ok=True):
@@ -3734,11 +3803,14 @@ class Controller:
         """What a cited `path:` or `commit:` reference observes, resolved: the cited lines' bytes, or the commit's
         patch (None for an empty commit, which observes nothing). Equivalent citations compare equal."""
         kind, _, value = str(ref).partition(":")
-        if kind == "path":
+        if kind == "path":  # canonical path and explicit range: a whole file is its full range
             rel, _, fragment = value.partition("#")
+            rel = canonical_rel(rel)
             m = re.fullmatch(r"L([1-9]\d*)(?:-L([1-9]\d*))?", fragment) if fragment else None
-            first, last = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (None, None)
-            return "path:" + rel + ":" + sha256_bytes(blob_lines(self.state["repo_root"], head, rel, first, last))
+            lines = blob_line_count(self.state["repo_root"], head, rel)
+            first, last = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (1, lines)
+            return f"path:{rel}#L{first}-L{last}:" + sha256_bytes(
+                blob_lines(self.state["repo_root"], head, rel, first, last))
         if kind == "commit":
             patch = self.git("show", "--format=", "--no-ext-diff", value, check=False)
             return "commit:" + sha256_text(patch) if patch.strip() else None
@@ -3751,11 +3823,13 @@ class Controller:
         and commits observe (resolved, so equivalent citations compare equal; implementation references only name the
         source and are excluded), the finding dispositions and, for a consultation, its question."""
         manifest = self.evidence_manifest(head) if manifest is None else manifest
-        gates = sorted([x["gate"], x["argv_id"], x["observation"]] for x in manifest)
+        gates = sorted([x["gate"], x["argv_id"], bool(x["passed"]), x.get("exit_code"), x["observation"]]
+                       for x in manifest)  # the outcome is part of the observation
         cited = sorted({str(r) for e in report["coverage"] for r in e["evidence_refs"]}
                        | {str(r) for d in report["dispositions"]
                           for r in d["verification_refs"] + list((d.get("diagnosis") or {}).get("evidence_refs") or [])})
-        observed = sorted({i for i in (self.evidence_identity(r, head) for r in cited) if i})
+        valid = [r for r in cited if self.reference_problem(r, head, ("gate", "path", "commit")) is None]
+        observed = sorted({i for i in (self.evidence_identity(r, head) for r in valid) if i})  # never a rejected one
         return sha256_text(canonical_json({
             "tree": self.git("rev-parse", f"{head}^{{tree}}"), "contract": self.state["mission"]["sha256"],
             "instructions": self.current_instructions(), "gates": gates, "cited": observed,
@@ -3788,6 +3862,10 @@ class Controller:
         if current != head:
             return [f"the branch moved to {short(current)} after the request for {short(head)}; report the current "
                     "candidate"]
+        pushed = self.git.remote_head(self.state["branch"])
+        if pushed != head:
+            return [f"the pushed branch is at {short(pushed)}, not the requested candidate {short(head)}; report the "
+                    "current candidate"]
         problems = list(self.dependency_problems(head))
         if report["submission"] == "formal":
             problems += [f"required gate without a passing receipt on the candidate: {g}" for g in self.missing_gates(head)]
@@ -3800,10 +3878,18 @@ class Controller:
         it. The round records the identity of what its reviewer receives."""
         report, manifest = rnd.get("report") or {}, rnd.get("evidence_manifest") or []
         problems = []
-        if report.get("submission") == "formal":
-            passed = {x["gate"] for x in manifest if x["passed"]}
-            problems += [f"required gate {g}: no passing receipt reached the reviewer's inputs intact"
-                         for g in self.required_gates() if g not in passed]
+        held = {x["receipt"] for x in manifest if x["passed"]}
+        status = self.gate_status(rnd["H"])
+
+        def delivered(gate):  # the full gate rule: every latest argument-list receipt passing, each one delivered
+            ok, paths = status.get(gate, (False, []))
+            return ok and bool(paths) and all(path.name in held for path in paths)
+        cited = {str(r)[5:] for r in [r for e in report.get("coverage", []) for r in e.get("evidence_refs", [])]
+                 + [r for d in report.get("dispositions", []) for r in (d.get("verification_refs") or [])
+                    + list((d.get("diagnosis") or {}).get("evidence_refs") or [])] if str(r).startswith("gate:")}
+        needed = (set(self.required_gates()) if report.get("submission") == "formal" else set()) | cited
+        problems += [f"gate {g}: its passing receipts did not all reach the reviewer's inputs intact"
+                     for g in sorted(needed) if not delivered(g)]
         fingerprint = self.submission_fingerprint(report, rnd["H"], manifest)
         repeated = self.identical_failed_submission(fingerprint)
         if repeated:
@@ -3917,8 +4003,16 @@ class Controller:
                  and self.binding_of(rnd, "amendments") == amendments)  # nor under another amended task
         if not reuse:
             if rnd:
+                withdraw = self.policy is not None and rnd["status"] in ("requested", "reviewing")
+                if withdraw:
+                    self.retire_request(rnd, f"the candidate is now {short(candidate['H'])}, not the requested "
+                                             f"{short(rnd['H'])}")  # a reloaded, announced request is withdrawn
                 rnd["status"] = "superseded"
                 self.state["active_round"] = None
+                if withdraw:  # the withdrawal is persisted and published before anything else happens
+                    self.save()
+                    self.settle_sprint_rounds()
+                    self.settle_publications()
             if self.state.get("last_report_for") != candidate["H"]:
                 self.state["develop_context"] = "needs_report"
                 self.transition("develop", f"no accepted developer report for candidate {short(candidate['H'])}")
@@ -4245,15 +4339,16 @@ class Controller:
             (rnd_dir / "owner-amendments.md").write_bytes(data)
             names.append("owner-amendments.md")
         receipts = []
-        delivered = self.delivered_evidence(rnd["H"])  # latest intact receipts, pass or fail (the shared selection)
-        for _gate, path, _data, log in delivered:
-            receipts += [path, log]
-        rnd["evidence_manifest"] = self.evidence_manifest(rnd["H"]) if self.policy is not None else None
+        if self.policy is None:  # legacy: latest intact receipts, pass or fail, copied as before
+            for _gate, path, _data, log in self.delivered_evidence(rnd["H"]):
+                receipts += [path, log]
         if self.state["mode"] == "foreground":
             # An interactive session's log mixes unrelated work; only controller-run gate receipts are supplied.
+            named = [p.name for p in receipts if p.suffix == ".json"] if self.policy is None else \
+                [x["receipt"] for x in self.evidence_manifest(rnd["H"])]
             transcript = ("# Developer tool transcript\n\nForeground session: the whole-session log is withheld because "
                           "it mixes unrelated work. Controller-run gate receipts bound to this candidate are in "
-                          "`evidence/`: " + (", ".join(p.name for p in receipts if p.suffix == ".json") or "none") + ".\n")
+                          "`evidence/`: " + (", ".join(named) or "none") + ".\n")
         else:
             transcript, _ = sanitize(self.developer.tool_transcript(self.state["developer"]["session_id"],
                                                                     rnd.get("evidence_since") or self.state["created_at"]),
@@ -4273,16 +4368,12 @@ class Controller:
             raise Stop("BLOCKED", "the reviewer's copy of the owner guidance does not match its digest")
         if amendments_sha and sha256_file(inbox / "owner-amendments.md") != amendments_sha:
             raise Stop("BLOCKED", "the reviewer's copy of the owner amendments does not match its digest")
-        if receipts:
+        if self.policy is not None:  # one selection, copied and verified: the copies are the round's record
+            rnd["evidence_manifest"] = self.deliver_evidence(rnd["H"], inbox / "evidence")
+        elif receipts:
             (inbox / "evidence").mkdir()
             for path in receipts:
                 shutil.copy2(path, inbox / "evidence" / path.name)
-            if rnd.get("evidence_manifest") is not None:  # what the reviewer actually holds
-                held = {x["receipt"] for x in rnd["evidence_manifest"]
-                        if (inbox / "evidence" / x["receipt"]).is_file()
-                        and sha256_file(inbox / "evidence" / str(read_json(inbox / "evidence" / x["receipt"])
-                                                                .get("log"))) == x["log_sha256"]}
-                rnd["evidence_manifest"] = [x for x in rnd["evidence_manifest"] if x["receipt"] in held]
         shutil.copy2(self.state["mission"]["snapshot"], inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix))
         parent = self.parent_mission_snapshot()
         if parent:  # a sprint child: the parent mission is context beside the child contract (the mission)
@@ -4795,13 +4886,19 @@ class Controller:
                          + ("; may be justified as not applicable" if c["allow_not_applicable"] else "")
                          + ("; needs a passing gate receipt for the candidate" if c.get("evidence") == "execution" else "")
                          + ")" for c in self.checkpoint_criteria())
-        limits = [f"  - `contract-limitation:{i}` authorizes a limitation of: {', '.join(x['criteria'])}"
-                  for i, x in enumerate(self.checkpoint.get("limitations") or [], 1) if isinstance(x, dict)]
         due, trigger = self.diagnosis_due(), int(self.diagnostics()["repair_trigger"])
         try:
-            grants = self.effective_limitations()["grants"]
+            effective = self.effective_limitations()
         except Stop:
-            grants = {}
+            effective = {"grants": {}, "withdrawn": set(), "withdrawn_contract": set()}
+        grants = effective["grants"]
+        limits = []  # only the contract exceptions still in effect after the owner's amendments
+        for i, x in enumerate(self.checkpoint.get("limitations") or [], 1):
+            if not isinstance(x, dict) or i in effective["withdrawn_contract"]:
+                continue
+            still = [c for c in x["criteria"] if c not in effective["withdrawn"]]
+            if still:
+                limits.append(f"  - `contract-limitation:{i}` authorizes a limitation of: {', '.join(still)}")
         bounds = []
         try:
             data = self.sprint.load()
@@ -4854,7 +4951,9 @@ class Controller:
                "recorded after the last review or a file this correction changed). A copied or previously reviewed "
                "diagnosis is refused.\n" if due else
                f"- `diagnosis`: required only once a finding's corrections were rejected {trigger} times (none is due "
-               "now); a diagnosis supplied anyway is validated like a required one.\n")
+               "now). A diagnosis supplied before it is due is checked for complete, distinct fields, resolvable "
+               "references and reuse of a reviewed diagnosis; the new-recovery-output requirement applies only to a "
+               "due diagnosis.\n")
             + ("- `convergence`: required now in a formal submission (a consultation needs none; the review count "
                "reached the diagnostic threshold of "
                f"{self.diagnostics()['convergence_rounds']}): assess verified fixes, remaining failures, regressions and "
@@ -4924,10 +5023,17 @@ class Controller:
         if rnd.get("convergence_due"):
             lines.append("The review count reached the convergence threshold, so the controller required the "
                          "`convergence` assessment in the report. Judge it against the findings history.")
+        admitted = {e["criterion_id"]: e["disposition"] for e in (rnd.get("report") or {}).get("coverage", [])}
         executed = [c["id"] for c in self.checkpoint_criteria() if c.get("evidence") == "execution"]
-        if executed:
-            lines.append("Criteria needing a passing gate receipt for the candidate: " + ", ".join(executed) + " "
-                         "(receipts are in `.agent-review-inputs/evidence/`).")
+        met = [cid for cid in executed if admitted.get(cid) == "met"]
+        limited = [cid for cid in executed if admitted.get(cid) == "authorized_limitation"]
+        if met:
+            lines.append("Criteria reported met that need a passing gate receipt for the candidate: " + ", ".join(met)
+                         + " (receipts are in `.agent-review-inputs/evidence/`).")
+        if limited:
+            lines.append("Execution criteria admitted under an authorized limitation (no execution receipt is "
+                         "required; judge what was verified instead against the cited authority): "
+                         + ", ".join(limited) + ".")
         if rnd.get("consultation"):
             lines.append("This round is a labeled CONSULTATION on a design question, not a formal ready-candidate "
                          "submission: answer it with findings (non-blocking findings are allowed here) and the decision "
@@ -6670,19 +6776,33 @@ def canonical_json(obj):
 
 
 
-INCIDENTAL_LOG_PATTERNS = (  # metadata a rerun changes without a new observation
-    re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?"),  # ISO timestamps
+ISO_TIME = r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?"
+INCIDENTAL_LOG_PATTERNS = (  # run metadata a rerun changes without a new observation (never a result value)
+    # a log line's leading timestamp prefix ("2026-11-28T20:00:00Z INFO ...")
+    re.compile(rf"^(\s*\[?){ISO_TIME}(\]?)(?=\s)", re.M),
+    # a line that only stamps the run ("started 2026-...", "at: 2026-...", "finished at 2026-...")
+    re.compile(rf"^(\s*(?:started|finished|ended|began|run at|ran at|at|time|timestamp|date)\s*[:=]?\s*){ISO_TIME}"
+               r"(\s*)$", re.M | re.I),
     re.compile(r"^(Ran \d+ tests? in )\d+(?:\.\d+)?s$", re.M),  # the standard unittest runner's wall time
 )
 
 
 def normalized_log_digest(log):
-    """Digest of a gate log with only incidental metadata replaced (timestamps, the test runner's elapsed time);
-    measured values (a latency, a count) remain part of the observation."""
+    """Digest of a gate log with only run metadata replaced (a line's leading timestamp, a line that only stamps the
+    run, the unittest runner's elapsed time); measured values and timestamp-valued results (a latency, a count, an
+    expiry time) remain part of the observation."""
     text = Path(log).read_text(encoding="utf-8", errors="replace")
-    text = INCIDENTAL_LOG_PATTERNS[0].sub("<time>", text)
-    text = INCIDENTAL_LOG_PATTERNS[1].sub(r"\1<elapsed>s", text)
+    text = INCIDENTAL_LOG_PATTERNS[0].sub(r"\1<time>\2", text)
+    text = INCIDENTAL_LOG_PATTERNS[1].sub(r"\1<time>\2", text)
+    text = INCIDENTAL_LOG_PATTERNS[2].sub(r"\1<elapsed>s", text)
     return sha256_text(text)
+
+
+def receipt_stamp(stamp):
+    """A receipt's controller-written stamp (`%Y%m%dT%H%M%S%fZ`) as UTC time, or None."""
+    if not re.fullmatch(r"\d{8}T\d{12}Z", str(stamp or "")):
+        return None
+    return dt.datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=dt.timezone.utc)
 
 
 def diagnosis_digest(diag):
@@ -8380,6 +8500,8 @@ def standalone_replacement(args, data, sprint, chunk_id):
             base = {"H": accepted[-1]["H"], "enrollment": rec["enrollment_id"],
                     "assessed_receipts": sorted({x["receipt"] for r in accepted for x in r.get("evidence_manifest") or []}
                                                 | set((state.get("recovery_base") or {}).get("assessed_receipts") or []))}
+        else:  # no newer review: the base it inherited still describes the carried findings
+            base = state.get("recovery_base")
     return data["standalone_plan"], mission, {"sprint": sprint, "chunk": "main", "implicit": True,
                                               "replacement": True, "carried_findings": carried,
                                               "recovery_base": base, "plan_sha256": data["plan_sha256"]}

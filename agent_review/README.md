@@ -1333,15 +1333,21 @@ requires the developer report schema `agent-review.developer.v2`
   `LIMITATION GRANT <criterion>: <what is verified instead>`; a later owner
   amendment line `LIMITATION WITHDRAW <criterion>` withdraws any limitation of
   the criterion and `CONTRACT LIMITATION WITHDRAW <n>` withdraws contract
-  limitation n, so only the effective amended contract authorizes; other
-  amendment text never excuses a criterion), or `unmet` (never for a required
-  criterion in a formal submission). Reference forms are exact: `gate:<id>`
-  names a passing controller-run receipt for the candidate; `path:` names a
-  file (blob) in the candidate, optionally `#L<n>` or `#L<n>-L<m>` within its
-  exact lines (an empty fragment is refused); `commit:` is a full 40-character
-  commit in the candidate's history; every supplied reference must resolve,
-  whatever the disposition, and its form is checked even when the report's
-  candidate is stale. Execution evidence is a
+  limitation n; a withdrawn contract exception stays withdrawn, and a later
+  grant authorizes only itself (`amendment:<revision>`), so only the
+  effective amended contract authorizes and the developer prompt lists exactly
+  those authorities; other amendment text never excuses a criterion), or
+  `unmet` (never for a required criterion in a formal submission). Reference
+  forms are exact: `gate:<id>` names a passing controller-run receipt of a gate
+  the project declares; `path:` names a file (blob) in the candidate by its
+  repository-relative path (absolute, drive-qualified, backslashed or `..`
+  paths are refused; `./a` and `a` are the same file), optionally `#L<n>` or
+  `#L<n>-L<m>` within its exact LF-separated lines (an empty fragment is
+  refused); `commit:` is a full 40-character commit in the candidate's
+  history; every supplied reference must resolve, whatever the disposition,
+  and its form (including the declared gate name and the path form) is checked
+  even when the report's candidate is stale. A reference that fails validation
+  is never resolved further (it reaches no Git command). Execution evidence is a
   controller-run gate receipt, which the reviewer receives with its log; local
   files outside the candidate are not accepted as evidence (a `file:`
   citation in the free-text `evidence_refs` is published by name only). A
@@ -1367,10 +1373,16 @@ advanced, the branch moved past the candidate, schema no longer applicable)
 is returned to development with the reasons, its request is withdrawn on the
 PR, and nothing is launched; an intact validated result is still published
 without a new review. After the reviewer's inputs are prepared, what was
-actually delivered decides: the round records the delivered gate evidence
-(each gate's latest intact receipts, passing or failing), a formal submission
-needs a passing delivered receipt for every required gate, and the duplicate
-check below runs on that delivered evidence immediately before the launch. No
+actually delivered decides: the shared selection (each gate's latest intact
+receipts, passing or failing) is copied into the reviewer's inputs, each copy
+is verified (the receipt still names this candidate, gate, argument list and
+log, and the log matches its digest; any other pair is removed), and the
+round's record is built from those copies. Every gate the report cites, and
+for a formal submission every required gate, must have all of its latest
+argument-list receipts passing and delivered; the pushed branch must still be
+the candidate before every attempt (a request found superseded by a moved
+candidate, also after a reload, is withdrawn on the PR); and the duplicate
+check below runs on the delivered evidence immediately before the launch. No
 report-retry counter is involved:
 the developer corrects the report and submits again. The controller checks
 completeness, identity and that references exist and are current; it cannot
@@ -1398,10 +1410,16 @@ its verification were insufficient, the property to preserve, the changed
 approach with its neighboring cases, and `evidence_refs` produced by that
 approach: at least one must be a new output of the recovery (a passing gate
 receipt for the candidate that no reviewer has received, by receipt identity,
-or a file this correction changed since the last reviewed candidate, compared
-by exact path); observations already assessed may only support it. A
-diagnosis supplied before it is due is validated the same way, including the
-refusal of one a review already assessed. A diagnosis is required only for a
+and that was stamped after the last accepted review, so a restored older log
+is not a new execution; an accepted round recorded before delivered evidence
+was recorded counts every receipt of its candidate stamped by its acceptance
+as assessed; or a file this correction changed since the last reviewed
+candidate, compared by exact path); observations already assessed may only
+support it. A diagnosis supplied before it is due is checked for complete,
+distinct fields, resolvable references and reuse of a diagnosis a review
+already assessed; the new-recovery-output requirement applies only to a due
+diagnosis. A standalone replacement whose predecessor completed no review
+keeps the reviewed candidate it inherited. A diagnosis is required only for a
 `fixed` disposition of a due finding (a rebuttal needs none) and the
 convergence assessment only in a formal submission; the reviewer is told
 exactly what admission required of the report it reviews. Blank fields, the same text in several fields, missing evidence or a
@@ -1424,11 +1442,14 @@ review of this checkpoint already reviewed without passing (same source tree,
 so an empty commit does not count; same contract and owner instructions; the
 same delivered evidence, meaning the gate receipts the reviewer receives
 (each gate's latest intact receipts for the candidate, passing or failing,
-with only ISO timestamps and the unittest runner's elapsed time normalized, so
-a timestamp-only rerun compares equal while a changed measurement such as a
-latency does not) and what the cited evidence paths and commits observe
-(resolved: the cited lines' bytes, a commit's patch; equivalent citations of
-the same lines compare equal, an empty commit observes nothing, and
+with their outcome, and with only run metadata normalized: a log line's
+leading timestamp, a line that only stamps the run, and the unittest runner's
+elapsed time; so a timestamp-only rerun compares equal while a changed
+measurement, a timestamp-valued result such as an expiry time, or the same
+output with another outcome does not) and what the cited evidence paths and
+commits observe (resolved: the canonical path, the cited line range and its
+bytes, a commit's patch; a whole file equals its full range, the same text on
+other lines is other evidence, an empty commit observes nothing, and
 implementation references only name the source and do not count); the same
 finding dispositions; for a consultation, the same question) is refused
 before dispatch, at admission and again on the delivered evidence
