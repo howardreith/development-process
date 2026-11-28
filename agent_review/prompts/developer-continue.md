@@ -67,4 +67,6 @@ When done, return the structured report (`$report_schema`) with
 `checkpoint_id` `$checkpoint_id`, a disposition for every pending finding,
 validation results and `runtime_restoration`.
 
+$plan_notes
+
 $report_rules

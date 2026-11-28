@@ -1157,7 +1157,9 @@ is refused, and so is any enrollment once the envelope is exhausted. A refused
 enrollment releases its reservation and removes any claim it wrote, restoring
 the valid claim it overwrote (for example a completed handoff's) byte for
 byte. Until the claims and the binding are complete the enrollment's state is
-`ENROLLING`: an enrolling process that died, before or after the sprint
+`ENROLLING` (the `enroll` command prints the resulting status and reason and
+exits non-zero when enrollment completed `BLOCKED`): an enrolling process that
+died, before or after the sprint
 binding was written, leaves an abandoned enrollment (not live) that a later
 `enroll` of the branch replaces normally (its draft PR is named in the
 abandoned state and reused with `--pr`). Development is handed to the child
@@ -1214,8 +1216,10 @@ under its lock before the request exists, and the reservation consumes
 capacity from that moment until its own enrollment settles it (accepted, or
 released when the request is superseded, withdrawn or cancelled, or was never
 saved after an interruption; the owning enrollment settles its own
-reservations before any count check, and a child whose state records it
-cancelled holds no capacity even if its settlement was interrupted); no
+reservations before any count check (also when an owner amendment retires a
+request), and a child whose state records it cancelled holds no capacity for
+its unaccepted requests even if its settlement was interrupted, while its
+accepted reviews stay charged); no
 sibling ever infers from another child's unsaved state that a reservation is
 free, so two children cannot spend the same last
 round and a lost child's recorded rounds still count. The request holding a
@@ -1230,8 +1234,10 @@ moment it is saved, and an interrupted change is completed by the next
 `resume`, `review` or developer dispatch (one grant, both copies equal). Zero or negative values are
 refused. The stop reason names the scope with its counts and the one
 extension that applies to it (`sprint set-hard-limit --sprint <id> --rounds
-N` for the sprint limit, `resume --max-rounds N` for the enrollment's), and a
-published request counts its own reserved round once. The legacy
+N --reason ...` for the sprint limit, `resume --max-rounds N` for the
+enrollment's); when some counted rounds are other requests' live reservations
+the stop also says that waiting for one to be released and retrying needs no
+limit change; a published request counts its own reserved round once. The legacy
 stop for "the same blocking findings on an unchanged candidate" does not apply
 to policy 2: an identical failing resubmission is refused before dispatch
 instead (below), and the same source with new evidence is a legitimate review.
@@ -1414,11 +1420,13 @@ its verification were insufficient, the property to preserve, the changed
 approach with its neighboring cases, and `evidence_refs` produced by that
 approach: at least one must be a new output of the recovery (a passing gate
 receipt for the candidate that no reviewer has received, by receipt identity,
-and that was stamped after the last accepted review, so a restored older log
-is not a new execution; an accepted round recorded before delivered evidence
+and that was stamped after the last accepted review (recorded with
+microseconds, so an execution later in the same second counts), so a
+restored older log is not a new execution; an accepted round recorded before delivered evidence
 was recorded counts every receipt of its candidate stamped by its acceptance
 as assessed; or a file this correction changed since the last reviewed
-candidate, compared by exact path); observations already assessed may only
+candidate, compared by its canonical repository path); observations already
+assessed may only
 support it. A diagnosis supplied before it is due is checked for complete,
 distinct fields, resolvable references and reuse of a diagnosis a review
 already assessed; the new-recovery-output requirement applies only to a due
@@ -1446,9 +1454,11 @@ review of this checkpoint already reviewed without passing (same source tree,
 so an empty commit does not count; same contract and owner instructions; the
 same delivered evidence, meaning the gate receipts the reviewer receives
 (each gate's latest intact receipts for the candidate, passing or failing,
-with their outcome, and with only run metadata normalized: a log line's
-leading timestamp, a line that only stamps the run, and the unittest runner's
-elapsed time; so a timestamp-only rerun compares equal while a changed
+with their outcome, and with only run metadata normalized: a timestamp that
+prefixes text on the same log line, a line that only stamps the run (`at`,
+`started`, `finished at`, `time:` and similar labels before a timestamp), and
+the unittest runner's elapsed time; a timestamp alone on its line, or after
+any other label, stays part of the observation; so a timestamp-only rerun compares equal while a changed
 measurement, a timestamp-valued result such as an expiry time, or the same
 output with another outcome does not) and what the cited evidence paths and
 commits observe (resolved: the canonical path, the cited line range and its
@@ -1492,10 +1502,12 @@ currency there compares recorded heads, and evidence missing locally is
 reported as unknown, not as a change): every requirement's portions and
 state, each chunk's child state
 (`planned`, `enrolling`, `in_progress`, `stopped`, `dependency_changed`,
-`dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`,
+`dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`
+(administrative recovery of any child is recommended before a grant),
 `ready_for_owner_review`; a dependency is compared at its latest recorded
 branch head, the handoff archive commit once it handed off or its latest
-confirmed archive push, the dependency identities from the sprint's binding,
+confirmed archive push of the candidate under review (after a reopening, the
+newer reported candidate), the dependency identities from the sprint's binding,
 and missing local evidence or an unreadable dependency state keeps the child
 from counting as ready; the next action recommends `resume` to publish a
 validated verdict and an owner decision once the sprint's hard limit is
