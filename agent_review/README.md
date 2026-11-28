@@ -252,6 +252,45 @@ A gate that runs much slower on the new machine (for example while antivirus
 scans the test suite's temporary Git repositories) needs a larger
 `timeout_minutes` in a user-local copy of its project config.
 
+### Known limitations of the machine-portability release (PR #9)
+
+PR #9 was merged by owner decision on 2026-11-28 without a final
+`ready_for_owner_review` verdict: the review stopped at its 12-round cap with
+the findings below open (the full exchange is on the PR and archived, as of
+round 12, in `docs/agent-reviews/pr-9/`). Everything else in this
+section was reviewed and verified. The open cases all concern how an
+**explicit executable path** in a project config is matched on Windows; bare
+command names (`claude`, `codex`) and full paths to an existing `.exe`/`.cmd`
+are not affected.
+
+- **R12-F1: an explicit native file with a custom suffix can lose to a
+  sibling wrapper.** If a project names `C:/tools/codex.bin` (a native program
+  whose suffix is not in `PATHEXT`) and `C:/tools/codex.bin.cmd` also exists,
+  enrollment selects and pins the `.cmd` wrapper. Workaround: give native
+  executables a standard extension (`.exe`), or make sure no `<name>.cmd` /
+  `<name>.bat` sibling exists.
+- **R12-F2: a non-executable file starting with `MZ` at a command stem is
+  treated as a native program.** The check reads only the first two bytes, so
+  an extensionless file at a stem such as `tools/codex` that merely begins
+  with `MZ` is pinned permanently, and a `codex.cmd` installed later is not
+  found for that enrollment. Workaround: do not leave such files at the stem,
+  or configure the wrapper's full filename.
+- **R12-F3 (test only): `test_a_text_launcher_at_enrollment_leaves_the_stem_open`
+  inherits the host's `PATHEXT`.** On a host whose `PATHEXT` lists an entry
+  ahead of `.CMD` that also matches a file at the stem, the test could reach
+  the wrong file. It passes on the default Windows list.
+- **Design limit behind these findings.** Selection for explicit relative and
+  extensionless paths uses heuristics (anchoring, PATHEXT completion, a
+  native-program check) that review kept finding new corners of. The
+  recommended follow-up is to drop them: accept only a bare command name
+  (PATH lookup) or a full path to an existing file, used exactly as written.
+- **Bootstrap on this machine (DESKTOP).** Enrollments made with the
+  controller installed before this release (package `85dece1c…`) still let
+  Codex inherit the user-level `CODEX_HOME`; their commands need
+  `CODEX_HOME="$HOME/.codex"` until they are activated onto this release
+  (an owner decision between runs). New enrollments made after installing this
+  release do not.
+
 ## Onboarding a repository
 
 ```powershell
