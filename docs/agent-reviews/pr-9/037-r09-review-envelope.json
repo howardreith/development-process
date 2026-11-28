@@ -1,0 +1,152 @@
+{
+  "B": "a6aa2b1fcfa0f946d94183acca36b2b5ddd04c0b",
+  "H": "eb14b7c9ad870ee0e503b0334e261712613f139f",
+  "M": "a6aa2b1fcfa0f946d94183acca36b2b5ddd04c0b",
+  "amendment_revision": null,
+  "amendment_sha256": "none",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 483.2,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.166.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.2-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.2-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 997376,
+        "input_tokens": 1115676,
+        "output_tokens": 16660,
+        "reasoning_output_tokens": 12200,
+        "total_tokens": 1132336
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.2-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a2225f-0235-7770-af0c-a6c596153e38",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "machine-portability-mission",
+    "sha256": "6b125c2849bcc2eed764f9c2d28fded4181581c739f03c1675ff4305971acf7d"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-machine-portability-20261127213301-ca87\\rounds\\r09\\envelope-1.json",
+  "pr": 9,
+  "project_sha256": "c4ce96d0385a7285f21711b992815e994cc2c96e6eb7ab77fe81365657ba46c9",
+  "protocol": "agent-review.v1",
+  "publication": "r09-review",
+  "published": [
+    {
+      "comment_id": 7240152112,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/9#issuecomment-7240152112"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-machine-portability-20261127213301-ca87-r09-1c22e4",
+  "response_sha256": "f7e8a62fc5eaa9b28fa652ef8ef028c639fc4d288f34289a5e236ab9806b18db",
+  "result": {
+    "candidate_commit": "eb14b7c9ad870ee0e503b0334e261712613f139f",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "changes_required",
+    "decision_rationale": "Both round 8 fixes are verified. One pinning defect remains. A fresh controller can replace the executable filename saved at enrollment when its custom suffix disappears from PATHEXT.\n\nContinuation for Claude\n\nCarry the distinction between a selected file and an unresolved command stem through to role launch. A selected file should be used by its saved filename. Preserve late installation for unresolved stems, PATH lookup for bare commands, and legacy enrollment behavior. Exercise the custom-suffix case in R9-F1 through enrollment and reload, then run the required unit gate through verify on the pushed correction.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "The local remote-tracking reflog records the candidate push at 13:18:28 UTC. The controller started the unit gate on that commit at 13:18:33 UTC. It exited 0 with 364 tests run, one opt-in live smoke skipped, and the worktree unchanged. The log SHA-256 matches the receipt.",
+        "The gate log records passes for both round 8 regressions, late installation, explicit executable names, child CODEX_HOME, profile validation and drift, onboarding defaults, and machine diagnostics."
+      ],
+      "inspected": [
+        "The fixed request, mission and digest, repository instructions, full five-file feature diff, round 8 dispositions, and correction diff from 44d6fd8 to eb14b7c.",
+        "The controller's unit receipt and log, the executable-selection fixtures, and the paths from project loading through enrollment, role launch, and provenance lookup."
+      ],
+      "limitations": [
+        "The unit fixtures use real Git repositories and controller state with simulated model and GitHub boundaries. The supplied evidence contains no live run on the second machine.",
+        "The foreground tool transcript was withheld. The separately reported 41-test focused run has no independent record in the review packet."
+      ],
+      "required_gaps": [
+        "R9-F1 needs an enrollment-and-reload observation showing that a selected filename remains exact after its custom suffix is removed from PATHEXT."
+      ],
+      "source_inspection_only": [
+        "Normal reviews and preflight use the same CodexReviewer launch methods. Child CODEX_HOME and rollout lookup both derive from the reviewer's configured home.",
+        "R9-F1 follows from the saved absolute filename passing through with_pathext a second time. The supplied gate exercises extension reordering and explicit .exe names, but does not exercise removal of a selected custom suffix."
+      ]
+    },
+    "findings": [
+      {
+        "acceptance_ids": [
+          "3"
+        ],
+        "actual": "Enrollment stores the full codex.bin filename. On reload, resolve_exe(..., literal=True) passes that absolute filename to with_pathext. With .BIN absent, has_executable_suffix treats it as a stem, and the matcher returns codex.bin.cmd even though codex.bin still exists.",
+        "blocking_rationale": "A change to the calling shell can select a different reviewer while the pinned project digest and both executable files stay the same.",
+        "blocks_readiness": true,
+        "category": "defect",
+        "expected": "The fresh reviewer uses the codex.bin filename selected and stored at enrollment.",
+        "id": "R9-F1",
+        "location": {
+          "file": "agent_review/agent_review.py",
+          "line": 254
+        },
+        "priority": "P2",
+        "requested_correction": "Use the saved filename directly when enrollment selected a concrete executable. Keep extension matching at launch for an anchored stem whose tool was absent at enrollment.",
+        "requested_evidence": "Enroll with a native fixture executable named codex.bin and a distinguishable codex.bin.cmd alongside it. Remove .BIN from PATHEXT, reload the enrollment, and verify the fresh reviewer selects codex.bin. Retain the passing order-reversal, explicit .exe, and late-install cases.",
+        "title": "Resume can reinterpret a pinned executable with a custom suffix",
+        "trigger": "Configure reviewer.executable as tools\\codex with .BIN in PATHEXT and both tools\\codex.bin and tools\\codex.bin.cmd present. Resume with .CMD still listed and .BIN removed."
+      }
+    ],
+    "prior_finding_assessments": [
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R8-F1",
+        "rationale": "Enrollment now stores the selected codex.cmd filename. The gated test reverses .CMD and .BAT precedence, reloads from another directory, and receives the original wrapper's 'codex-cli cmd' version response. R9-F1 concerns how a saved custom suffix is interpreted at launch."
+      },
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R8-F2",
+        "rationale": "The relative and bare .exe cases now set PATHEXT explicitly with both .EXE and .CMD present. The gate records the test passing, including its assertion that the double-suffixed wrapper received no calls."
+      }
+    ],
+    "request_id": "devproc-claude-machine-portability-20261127213301-ca87-r09-1c22e4",
+    "round": 9,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "Machine profiles override the three permitted settings. Enrollments retain the effective configuration and report profile drift. Codex children receive the configured home, and the onboarding commands and setup guide expose the machine settings. Executable pinning remains incomplete for R9-F1.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "After correction and rereview, decide whether to install the reviewed version and whether to refresh any existing enrollment."
+      ],
+      "scope_reviewed": "All seven machine-portability requirements at the final checkpoint, with particular attention to the round 8 corrections and the role launchers that consume the saved executable.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 9,
+  "validated_at": "2026-11-28T13:44:24Z",
+  "workflow_fingerprint": "6d613defe7bfe2f01a5818a2cd41b281965f438c45a0ca37ce15957e4dcffe19"
+}
