@@ -494,6 +494,49 @@ On exhausted retries, inaccessible model/runtime, repeated disagreement, no
 progress, or the review-round cap, preserve work and return a precise BLOCKED
 or PAUSED report. Avoid automatic model downgrades and open-ended review loops.
 
+### 10A. Policy 2: sprints, one work envelope, observable readiness
+
+New enrollments use policy 2 by default (shipped project configs declare
+`work_envelope_hours`); legacy enrollments keep every rule above unchanged
+until the owner adopts policy 2 between runs (`adopt-policy`, with an explicit
+future allowance and preserved history). The operating guide
+([agent_review/README.md](../agent_review/README.md), "Sprints, child PRs and
+the work envelope") is the detailed reference. Behaviorally:
+
+- A sprint may contain several PRs. The parent sprint record holds the agreed
+  requirements, their allocation to child chunks (with portions when a
+  requirement is split) and one work envelope. Every required requirement
+  stays assigned to a chunk or listed as unresolved; replanning cannot drop
+  or weaken one, cannot change a live child's contract in place, and must
+  carry a replaced child's open findings into a required criterion.
+- Each child PR is reviewed against its own frozen contract (purpose,
+  criteria, dependency identity, verification, limitations, remaining sprint
+  obligations); the parent mission is context. A child ready for owner review
+  is not a complete sprint: completion also needs every child ready and a
+  combined verification of the resulting state. A stacked child loses
+  readiness when its dependency advances until the change is merged forward
+  and reviewed.
+- Review rounds, finding age and developer invocations are diagnostics, not
+  stops. Only the work envelope (active elapsed time, recorded before dispatch
+  and shared by every child; explicit idle pauses only when nothing runs) and
+  owner-chosen hard limits withdraw authority; bounded retries and watchdogs
+  for failing or hung external operations remain.
+- A formal submission must be finished: the developer report
+  (`agent-review.developer.v2`) maps every criterion to a disposition with
+  resolvable references, carries repair records, and passes the required
+  gates for the candidate; structural gaps return to the developer before any
+  review. After two rejected corrections of one finding the next correction
+  needs a new, specific diagnosis; an identical failing resubmission is
+  refused before review; a labeled consultation never passes.
+- The builder owns design, implementation, verification and repair batches;
+  the reviewer owns independent assessment (violated requirement, trigger,
+  consequence, evidence, what would establish a correction), and its suggested
+  approaches are advisory.
+- Handoff capabilities (GitHub check inventory) are exercised at enrollment and
+  rechecked at finalization; implementation/review, verification and
+  finalization readiness are separate, so an administrative failure preserves
+  a valid approval and recovery finalizes without a new review.
+
 ## 11. Readiness rules
 
 `AWAITING_OWNER_REVIEW` requires all of the following:

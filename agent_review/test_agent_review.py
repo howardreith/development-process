@@ -325,6 +325,7 @@ class Env:
                    state_root=str(root / "state"), runtime_lock_paths=[str(root / "runtime.lock")])
         cfg["limits"].update(retry_backoff_seconds=[0, 0], uncertain_send_window_seconds=0)
         cfg["required_gates"] = []  # fixtures opt into gates through their plan (or override this explicitly)
+        cfg.pop("work_envelope_hours", None)  # legacy unless a fixture opts into policy 2 (or overrides this)
         for key, value in (cfg_overrides or {}).items():
             cfg[key] = value
         for rel, data in (extra_wf_files or {}).items():
@@ -11730,6 +11731,269 @@ class CombinedVerificationTests(SprintFixture, OwnerFlowFixture, unittest.TestCa
         b.save()
         self.assertFalse(ar.sprint_progress(env.sprint.dir)["sprint_complete"])
         self.assertIn("stale", "; ".join(ar.sprint_progress(env.sprint.dir)["remaining_obligations"]))
+
+
+class AdoptionTests(OwnerFlowFixture, unittest.TestCase):
+    """M8/T17: legacy records stay readable and pinned; installation or activation grants no authority; a supported
+    idle adoption preserves history, needs an explicit future allowance and discloses renewed readiness."""
+
+    def adopt(self, env, hours=4.0, reason="owner adopts policy 2", hard=None):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = ar.main(["adopt-policy", "--enrollment", ar.read_json(env.dir / "state.json")["enrollment_id"],
+                            "--allowance-hours", str(hours), "--reason", reason]
+                           + (["--hard-max-rounds", str(hard)] if hard else []), root=env.wf)
+        return code, out.getvalue()
+
+    def test_a_legacy_enrollment_keeps_its_authority_until_an_explicit_idle_adoption(self):
+        env = Env("headless", max_rounds=1)
+        self.addCleanup(env.cleanup)
+        env.developer.script = [self.work("a.txt", "phase-1")]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        code, out = self.run_command(env.controller())
+        self.assertEqual(ar.EXIT_BLOCKED, code)
+        self.assertIn("review-round cap reached", out["reason"])  # the legacy cap still applies
+        ctl = env.controller()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ctl.activate()  # a new workflow version grants no new authority: still legacy, still capped
+        self.assertIsNone(env.controller().policy)
+        self.assertEqual("agent-review.state.v1", self.state(env)["schema_version"])
+        before = self.state_bytes(env)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ar.EXIT_USAGE, ar.main(["adopt-policy", "--enrollment", self.state(env)["enrollment_id"],
+                                                     "--allowance-hours", "0", "--reason", "x"], root=env.wf))
+        self.assertIn("must be a positive number", err.getvalue())
+        self.assertEqual(before, self.state_bytes(env))  # an invalid adoption changes nothing
+        self.assertFalse((Path(os.environ["AGENT_REVIEW_HOME"]) / "sprints").exists())
+        code, printed = self.adopt(env)
+        self.assertEqual(ar.EXIT_OK, code, printed)
+        s = self.state(env)
+        self.assertEqual(("agent-review.state.v2", 2, "adopt-policy"),
+                         (s["schema_version"], s["policy"]["version"], s["policy"]["adopted_by"]))
+        history = s["policy"]["legacy_history"]
+        self.assertEqual(({"phase-1": 1}, 1, 1), (history["rounds_completed"], history["developer_invocations"],
+                                                  history["limits"]["max_review_rounds_per_checkpoint"]))
+        self.assertIn("unknown: legacy enrollments did not record active time", history["active_time_before_adoption"])
+        self.assertEqual(["R1-F1"], s["pending_findings"])  # findings, IDs and evidence are untouched
+        self.assertEqual(1, len(s["rounds"]))
+        self.assertTrue(any("agent-review.developer.v2" in r for r in s["policy"]["renewals"]))
+        sprint = ar.Sprint(ar.find_sprint(s["policy"]["sprint"]["id"])).load()
+        self.assertEqual(14400, sprint["allowance"]["active_seconds"])  # exactly the explicit future allowance
+        self.assertIn("BLOCKED", history["status_at_adoption"])
+        code, again = self.adopt(env)  # adoption is not repeatable: the record stays as it is
+        self.assertEqual(ar.EXIT_USAGE, code)
+        # the owner's ordinary resume now continues past the old cap under the envelope
+        env.developer.script = [self.work("b.txt", "phase-1", [fixed("R1-F1", "HEAD")])]
+        env.reviewer.script = [{"decision": "checkpoint_passed", "assessments": [("R1-F1", "fix_verified")]},
+                               {"decision": "ready_for_owner_review"}]
+        env.developer.script.append(self.work("c.txt", "final"))
+        code, out = self.resume(env.controller(), "continue under policy 2")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]), out)
+
+    def test_adoption_is_refused_at_an_unsafe_boundary(self):
+        env = Env("headless")
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        ctl.state["developer"]["active_pid"] = os.getpid()  # simulated: a live developer process
+        ctl.save()
+        before = self.state_bytes(env)
+        code, _ = self.adopt(env)
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertEqual(before, self.state_bytes(env))
+
+    def test_a_policy_two_state_is_versioned_so_a_legacy_reader_cannot_reinterpret_it(self):
+        env = Env("foreground", defer_enroll=True)
+        self.addCleanup(env.cleanup)
+        env.dir, state = ar.enroll(env.args(allowance_hours=2.0), github=env.gh, root=env.wf, developer=env.developer)
+        self.assertEqual("agent-review.state.v2", state["schema_version"])
+        damaged = dict(state, schema_version="agent-review.state.v1")  # policy-2 content under the legacy label
+        ar.atomic_write_json(env.dir / "state.json", damaged)
+        with self.assertRaises(ar.UsageError):
+            env.controller()
+
+
+class AtomicAdjustmentTests(OwnerFlowFixture, SprintFixture, unittest.TestCase):
+    """M8/T19: an owner approach change with a budget grant is validated together and saved together; a failing
+    validation changes nothing and launches nothing under stale guidance."""
+
+    def test_guidance_and_an_allowance_grant_apply_together_or_not_at_all(self):
+        env = self.sprint_env(mode="headless", allowance=1.0)
+        env.developer.script = [self.work("a.txt", "final")]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        env.reviewer.during_run = lambda: self.exhaust(env)
+        code, out = self.run_command(env.controller())
+        self.assertIn("work envelope exhausted", out["reason"])
+        guidance = self.doc(env, "approach.md", "Owner guidance: repair the root cause in feature.txt only.\n")
+        before = self.state_bytes(env)
+        with self.assertRaises(ar.UsageError) as refused:  # guidance alone cannot run past the exhausted envelope
+            self.resume(env.controller(), "new approach", guidance=guidance)
+        self.assertIn("work envelope exhausted", str(refused.exception))
+        with self.assertRaises(ar.UsageError):  # an invalid grant refuses the whole command
+            self.resume(env.controller(), "new approach", guidance=guidance, extend_hours=-1)
+        self.assertEqual(before, self.state_bytes(env))
+        self.assertEqual(1, len(env.developer.calls))  # nothing launched under the old or the new approach
+        env.reviewer.during_run = None
+        seen = {}
+
+        def corrected(e):
+            seen["prompt"] = e.developer.calls[-1]["prompt"]
+            return self.work("b.txt", "final", [fixed("R1-F1", "HEAD")])(e)
+        env.developer.script = [corrected]
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        code, out = self.resume(env.controller(), "new approach with more time", guidance=guidance, extend_hours=3)
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]), out)
+        self.assertIn("repair the root cause in feature.txt only", seen["prompt"])  # the first launch had the guidance
+        data = self.sprint_data(env)
+        self.assertEqual(3600 + 3 * 3600, data["allowance"]["active_seconds"])
+        self.assertEqual(1, sum(1 for g in data["allowance"]["grants"] if g.get("id")))  # applied exactly once
+        self.assertIsNone(self.state(env)["policy"].get("pending_grant"))
+
+    def test_a_legacy_enrollment_keeps_refusing_guidance_with_a_budget_change(self):
+        env = Env("headless")
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        ctl.state.update(status="PAUSED", status_reason="simulated stop")
+        ctl.save()
+        guidance = self.doc(env, "g.md", "approach\n")
+        with self.assertRaises(ar.UsageError) as refused:
+            self.resume(env.controller(), "x", guidance=guidance, max_rounds=9)
+        self.assertIn("budget change", str(refused.exception))
+        with self.assertRaises(ar.UsageError) as refused:
+            self.resume(env.controller(), "x", extend_hours=2)
+        self.assertIn("--extend-hours applies to policy-2 enrollments", str(refused.exception))
+
+
+class DefaultPolicyTests(OwnerFlowFixture, unittest.TestCase):
+    """M8 defaults: shipped projects enroll under policy 2 with their reviewed envelope; legacy stays an explicit
+    owner choice; owner-chosen hard limits remain expressible."""
+
+    def test_shipped_defaults_enroll_policy_two_and_legacy_is_explicit(self):
+        for path in sorted((HERE / "projects").glob("*.json")):
+            with self.subTest(project=path.name):
+                self.assertEqual(24, ar.read_json(path)["work_envelope_hours"])
+        env = Env("foreground", defer_enroll=True, cfg_overrides={"work_envelope_hours": 24})
+        self.addCleanup(env.cleanup)
+        env.dir, state = ar.enroll(env.args(max_rounds=7), github=env.gh, root=env.wf, developer=env.developer)
+        self.assertEqual((2, 7), (state["policy"]["version"], state["policy"]["hard_limits"]["review_rounds"]))
+        sprint = ar.Sprint(ar.find_sprint(state["policy"]["sprint"]["id"])).load()
+        self.assertEqual(24 * 3600, sprint["allowance"]["active_seconds"])
+        legacy = Env("foreground", defer_enroll=True, cfg_overrides={"work_envelope_hours": 24})
+        self.addCleanup(legacy.cleanup)
+        legacy.dir, lstate = ar.enroll(legacy.args(legacy_limits=True), github=legacy.gh, root=legacy.wf,
+                                       developer=legacy.developer)
+        self.assertNotIn("policy", lstate)
+        with self.assertRaises(ar.UsageError):
+            ar.enroll(legacy.args(legacy_limits=True, allowance_hours=2.0), github=legacy.gh, root=legacy.wf,
+                      developer=legacy.developer)
+
+
+class DisposableInstallTests(unittest.TestCase):
+    """M8/T18 rollout: the candidate installs into a disposable location beside an older version; enrollments stay
+    pinned; rolling the pointer back leaves both versions intact. Nothing touches C:\\Dev\\agent-review."""
+
+    def test_install_upgrade_and_rollback_in_a_disposable_location(self):
+        root = Path(tempfile.gettempdir()) / f"agent-review-install-{uuid.uuid4().hex[:8]}"
+        root.mkdir()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        patcher = mock.patch.dict(os.environ, {"AGENT_REVIEW_HOST_DIR": str(root / "host")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        old = root / "old-source"
+        shutil.copytree(HERE, old, ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        (old / "prompts" / "reviewer.md").write_text((old / "prompts" / "reviewer.md").read_text(encoding="utf-8")
+                                                     + "\n<!-- simulated previous release -->\n", encoding="utf-8")
+        new = root / "new-source"
+        shutil.copytree(HERE, new, ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        dest = root / "agent-review"
+        old_fp = ar.install(dest, old)
+        new_fp = ar.install(dest, new)
+        self.assertNotEqual(old_fp, new_fp)
+        self.assertEqual(new_fp, ar.read_json(dest / "current.json")["fingerprint"])
+        versions = sorted(p.name for p in (dest / "versions").iterdir())
+        self.assertEqual(2, len(versions))
+        installed = Path(ar.read_json(dest / "current.json")["path"])
+        self.assertEqual(new_fp, ar.workflow_fingerprint(installed))  # the installed copy verifies its manifest
+        self.assertTrue((installed / "developer-report.v2.schema.json").is_file())
+        rolled = ar.install(dest, old)  # rollback: the pointer returns; both immutable versions remain
+        self.assertEqual(old_fp, rolled)
+        self.assertEqual(old_fp, ar.read_json(dest / "current.json")["fingerprint"])
+        self.assertEqual(versions, sorted(p.name for p in (dest / "versions").iterdir()))
+
+
+class EndToEndSprintTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """T01 end to end (simulated models and GitHub, real controller): two finished PR chunks share one allowance; a
+    repeated defect triggers diagnosis; each child is approved against its own contract; A's approval lets B start
+    with no owner checkpoint; an administrative failure preserves A's approval; the status distinguishes child
+    completion from sprint completion until the combined state is verified."""
+
+    mode = "foreground"
+
+    def candidate(self, ctl, work, branch, name, text, dispositions_fn=lambda sha: [], diag=None):
+        sha = self.commit_at(work, name, text, f"work: {name}", branch)
+        self.assertTrue(ctl.run_gate("quick")["passed"])
+        data = report_at(work, "final", dispositions_fn(sha), folder=ctl.dir)
+        if diag:
+            for d in data["dispositions"]:
+                if d["finding_id"] == "R1-F1":
+                    d["diagnosis"] = diag
+        return data
+
+    def review(self, ctl, data):
+        self.assertIsNone(ctl.accept_report(data))
+        ctl.transition("review", "t")
+        return ctl.review_round()
+
+    def test_a_sprint_of_two_finished_prs_from_enrollment_to_completion(self):
+        env = self.sprint_env(allowance=6.0, cfg_overrides={"gates": {"quick": dict(QUICK_GATE)},
+                                                            "required_gates": ["quick"]})
+        a, br = env.controller(), env.branch
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1"), finding("R1-F2")]}]
+        self.review(a, self.candidate(a, env.work, br, "a1.txt", "1\n"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected"), ("R1-F2", "fix_verified")]}]
+        self.review(a, self.candidate(a, env.work, br, "a2.txt", "2\n",
+                                      lambda sha: [fixed("R1-F1", sha), fixed("R1-F2", sha)]))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.review(a, self.candidate(a, env.work, br, "a3.txt", "3\n", lambda sha: [fixed("R1-F1", sha)]))
+        self.assertEqual(["R1-F1"], a.diagnosis_due())  # two rejected corrections: diagnosis, not an owner stop
+        error = a.accept_report(self.candidate(a, env.work, br, "a4.txt", "4\n", lambda sha: [fixed("R1-F1", sha)]))
+        self.assertIn("needs a `diagnosis`", error)
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("ready_for_owner_review", self.review(a, self.candidate(
+            a, env.work, br, "a5.txt", "5\n", lambda sha: [fixed("R1-F1", sha)], diag=diagnosis())))
+        env.gh.required_checks = lambda branch: (_ for _ in ()).throw(gh_error("HTTP 403: Resource not accessible"))
+        with self.assertRaises(ar.Stop):  # an administrative failure after approval
+            a.finalize()
+        a.state.update(status="BLOCKED", status_reason="simulated: hosted-check inventory unavailable (403)")
+        a.save()
+        self.assertEqual(("approved", "blocked"), (a.status()["readiness"]["implementation_review"]["state"],
+                                                   a.status()["readiness"]["finalization"]["state"]))
+        progress = ar.sprint_progress(env.sprint.dir)
+        self.assertEqual("approved_pending_finalization", progress["chunks"][0]["state"])
+        # A's approval lets B start now; no owner merge or checkpoint is needed
+        folder, work = self.stacked_child(env)
+        b = self.child_controller(env, folder)
+        env.gh.required_checks = lambda branch: []  # access restored
+        code, out = self.resume(env.controller(), "GitHub access restored")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]), out)
+        self.assertEqual(4, len(env.reviewer.calls))  # A: four reviews, none repeated for the finalization
+        git(work, "fetch", "--quiet", "origin")  # A's archive commit is a dependency change: merge it forward
+        git(work, "merge", "--quiet", "--no-edit", f"origin/{br}")
+        git(work, "push", "--quiet", "origin", "HEAD:refs/heads/codex/feature-b")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review(b, self.candidate(b, work, "codex/feature-b", "b2.txt",
+                                                                                   "b\n")))
+        self.assertEqual("AWAITING_OWNER_REVIEW", b.finalize())
+        shared = b.status()["policy"]["work_envelope"]
+        self.assertEqual(6 * 3600, shared["allowance_s"])
+        self.assertEqual(len([o for o in self.sprint_data(env)["accounting"]["operations"]
+                              if o["kind"] == "review"]), 5)  # both children's reviews in one shared ledger
+        text = b.handoff_markdown()
+        self.assertIn("children ready for owner review: A, B", text)
+        self.assertIn("complete **false**", text)  # two ready children are not yet a complete sprint
+        self.assertTrue(ar.combined_verification(env.sprint.dir)["passed"])
+        self.assertIn("complete **true**", b.handoff_markdown())
+        self.assertTrue(env.gh.pr(7)["isDraft"] and env.gh.pr(8)["isDraft"])  # both stay drafts for the owner
 
 
 if __name__ == "__main__":

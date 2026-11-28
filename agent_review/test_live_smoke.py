@@ -86,9 +86,22 @@ def smoke_machine_config(base):
     return effective["developer"], effective["reviewer"]
 
 
+SPRINT_PLAN = {"schema_version": "agent-review.sprint-plan.v1", "title": "Live smoke sprint",
+               "requirements": [{"id": "R1", "text": "A tested calculator helper", "required": True}],
+               "chunks": [{"id": "calc", "title": "Calculator helper", "purpose": "The complete fixture mission.",
+                           "criteria": [{"id": "C1", "required": True, "evidence": "execution",
+                                         "text": "calc.add(a, b) returns the sum; test_calc.py covers integers and a "
+                                                 "negative number and passes through the required unit gate.",
+                                         "satisfies": [{"requirement": "R1"}]},
+                                        {"id": "C2", "required": True,
+                                         "text": "The change is minimal and pushed through the guarded push.",
+                                         "satisfies": [{"requirement": "R1"}]}],
+                           "verification": ["the unit gate on the candidate"]}]}
+
+
 @unittest.skipUnless(os.environ.get("AGENT_REVIEW_LIVE") == "1", "live model smoke; set AGENT_REVIEW_LIVE=1")
 class LiveHeadlessSmoke(unittest.TestCase):
-    def test_real_models_headless_cycle_with_simulated_github(self):
+    def fixture(self, **env_kw):
         base = ar.read_json(Path(__file__).resolve().parent / "projects" / "kingmaker-gunslinger.json")
         machine_developer, machine_reviewer = smoke_machine_config(base)
         developer = dict(machine_developer, permissions=EXTRA_PERMISSIONS, soft_deadline_minutes=30)
@@ -106,11 +119,55 @@ class LiveHeadlessSmoke(unittest.TestCase):
         shim.write_text(f'@"{sys.executable}" "{shim_dir / "fake_gh.py"}" %*\n', encoding="utf-8")
         env = Env("headless", cfg_overrides={"push_command": None, "developer": developer, "limits": limits,
                                              "instructions": [], "gates": gates, "gh": str(shim),
-                                             "reviewer": machine_reviewer},
-                  plan=PLAN, mission_text=MISSION, extra_files={".gitignore": "__pycache__/\n"})
+                                             "reviewer": machine_reviewer, **env_kw.pop("cfg", {})},
+                  mission_text=MISSION, extra_files={".gitignore": "__pycache__/\n"}, **env_kw)
         self.addCleanup(env.cleanup)
         (shim_dir / "fake-gh.json").write_text(json.dumps({"origin": str(env.origin), "branch": env.branch,
                                                            "repo": "owner/repo", "actor": "owner"}), encoding="utf-8")
+        return env
+
+    def test_real_models_policy2_sprint_child_with_simulated_github(self):
+        """Policy 2 with real models: a sprint child's contract, the v2 report contract and its admission, the
+        complete-child review and the shared envelope ledger. GitHub is simulated."""
+        env = self.fixture(defer_enroll=True)
+        cfg = ar.load_project(str(env.wf / "projects" / "test.json"), env.wf)
+        sprint = ar.Sprint.create("live-smoke-sprint", cfg, SPRINT_PLAN, env.mission, 1.0)
+        env.dir, _ = ar.enroll(env.args(mode="headless", plan=None, mission=None, sprint="live-smoke-sprint",
+                                        chunk="calc"), github=env.gh, root=env.wf, developer=None)
+        ctl = ar.Controller(env.dir, github=env.gh, sleep=time.sleep, workflow_root=env.wf)
+        started = time.monotonic()
+        try:
+            outcome = ctl.run_loop()
+        except ar.Stop as stop:
+            outcome = f"{stop.status}: {stop.reason}"
+        reports = [r["report"] for r in ctl.state.get("reports", [])]
+        ledger = ar.read_json(sprint.path)
+        summary = {"outcome": outcome, "duration_s": round(time.monotonic() - started),
+                   "reports": reports, "notes": ctl.state.get("notes"),
+                   "rounds": [{k: r.get(k) for k in ("round", "status", "decision", "H", "contract", "attempts")}
+                              for r in ctl.state["rounds"]],
+                   "findings": ctl.state.get("findings"), "simulated_github_headings": env.gh.headings(),
+                   "sprint_operations": ledger["accounting"]["operations"],
+                   "sprint_progress": ar.sprint_progress(sprint.dir)}
+        out = os.environ.get("AGENT_REVIEW_LIVE_OUT")
+        if out:
+            Path(out).mkdir(parents=True, exist_ok=True)
+            Path(out, "live-smoke-policy2-summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(json.dumps({k: summary[k] for k in ("outcome", "duration_s", "simulated_github_headings", "rounds")},
+                         indent=2))
+        self.assertEqual("AWAITING_OWNER_REVIEW", outcome)
+        accepted = [r for r in reports if r.get("status") == "checkpoint_ready"][-1]
+        self.assertEqual("agent-review.developer.v2", accepted["schema_version"])
+        self.assertEqual({"C1", "C2"}, {e["criterion_id"] for e in accepted["coverage"]})
+        self.assertEqual(ctl.state["policy"]["contract"]["sha256"],
+                         ctl.state["rounds"][-1]["contract"]["chunk_contract"])
+        kinds = [o["kind"] for o in ledger["accounting"]["operations"]]
+        self.assertIn("developer", kinds)
+        self.assertIn("review", kinds)
+        self.assertEqual(["calc"], summary["sprint_progress"]["children_ready_for_owner_review"])
+
+    def test_real_models_headless_cycle_with_simulated_github(self):
+        env = self.fixture(plan=PLAN)
         ctl = ar.Controller(env.dir, github=env.gh, sleep=time.sleep, workflow_root=env.wf)
         started = time.monotonic()
         try:

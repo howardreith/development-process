@@ -72,6 +72,7 @@
       120
     ]
   },
+  "work_envelope_hours": 24,
   "runtime_lock_paths": [
     "C:/Dev/KingmakerGunslingerLab/compatibility-state/compatibility.lock",
     "C:/Dev/KingmakerBuffPlannerLab/runtime-state/deployment.lock",

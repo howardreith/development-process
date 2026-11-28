@@ -32,6 +32,9 @@ from pathlib import Path, PureWindowsPath
 
 PROTOCOL = "agent-review.v1"
 STATE_SCHEMA = "agent-review.state.v1"
+# A policy-2 enrollment's state is versioned separately, so a controller that does not know policy 2 (for example
+# after a rollback) refuses it instead of silently applying the legacy limits to it.
+STATE_SCHEMA_V2 = "agent-review.state.v2"
 REVIEW_SCHEMA_FILE = "review-result.v1.schema.json"
 REPORT_SCHEMA_FILE = "developer-report.v1.schema.json"
 REPORT_V2_SCHEMA_FILE = "developer-report.v2.schema.json"  # policy-2 enrollments: coverage, repairs, diagnosis
@@ -1734,7 +1737,9 @@ class Controller:
         self.state = read_json(self.state_path)
         if not isinstance(self.state, dict):
             raise UsageError(f"the enrollment state {self.state_path} is not a JSON object; repair it under supervision")
-        if self.state.get("schema_version") != STATE_SCHEMA:
+        version = self.state.get("schema_version")
+        if version not in (STATE_SCHEMA, STATE_SCHEMA_V2) or (version == STATE_SCHEMA_V2) != isinstance(
+                self.state.get("policy"), dict):
             raise UsageError("unsupported enrollment state version")
         self._migrate()
         self.cfg = self.state["project"]
@@ -1867,11 +1872,28 @@ class Controller:
     def sprint(self):
         return Sprint(self.policy["sprint"]["dir"]) if self.policy else None
 
-    def envelope_refusal(self):
-        """Policy 2: why development or review may not continue now (an exhausted envelope), or None."""
+    def envelope_refusal(self, extra_hours=0):
+        """Policy 2: why development or review may not continue now (an exhausted envelope), or None. extra_hours
+        evaluates an owner grant being admitted in the same command, before it is applied."""
         if not self.policy:
             return None
-        return envelope_problem(self.sprint.load())
+        self.apply_pending_grant()
+        data = self.sprint.load()
+        if extra_hours:
+            data["allowance"]["active_seconds"] += round(float(extra_hours) * 3600)
+        return envelope_problem(data)
+
+    def apply_pending_grant(self):
+        """An owner grant recorded with a resume (`--extend-hours`) is applied to the sprint before anything is
+        dispatched; it is idempotent by grant id, so an interruption between the two writes never loses or doubles
+        it."""
+        grant = (self.policy or {}).get("pending_grant")
+        if not grant:
+            return
+        self.sprint.extend(grant["hours"], grant["reason"], grant_id=grant["id"])
+        self.policy.pop("pending_grant", None)
+        self.policy.setdefault("grants_applied", []).append({**grant, "applied_at": now_iso()})
+        self.save()
 
     @contextlib.contextmanager
     def sprint_operation(self, kind, detail):
@@ -1881,6 +1903,7 @@ class Controller:
         if not self.policy:
             yield {}
             return
+        self.apply_pending_grant()
         with self.sprint.update(kind) as data:
             reconcile_operations(data)
             problem = envelope_problem(data)
@@ -2376,7 +2399,8 @@ class Controller:
                 return f"the ownership claim {claim} does not name enrollment {expected_id} at {self.dir}"
         return None
 
-    def admit_guidance(self, guidance, max_rounds=None, resend_undelivered=False, expected_id=None, kind="guidance"):
+    def admit_guidance(self, guidance, max_rounds=None, resend_undelivered=False, expected_id=None, kind="guidance",
+                       extend_hours=None):
         """Everything `resume --guidance` (or, with kind="amendments", `resume --amend-mission`) checks before it may
         change anything, read-only and under the writer lock: target binding, eligibility, then the identity/workflow/
         mission guard. Any failure is a refusal (UsageError): state.json, the STOP file, counters and publications
@@ -2398,7 +2422,7 @@ class Controller:
                 if problem:
                     raise UsageError(f"{option} refused: {problem}")
                 if kind == "guidance":
-                    self.guidance_refusal(guidance, max_rounds, resend_undelivered)
+                    self.guidance_refusal(guidance, max_rounds, resend_undelivered, extend_hours)
                 else:
                     document = self.amendment_refusal(guidance, max_rounds, resend_undelivered)
             except (Stop, CommandError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
@@ -2463,7 +2487,7 @@ class Controller:
         if admission:
             admission["lock"].__exit__()
 
-    def guidance_refusal(self, guidance, max_rounds=None, resend_undelivered=False):
+    def guidance_refusal(self, guidance, max_rounds=None, resend_undelivered=False, extend_hours=None):
         """Eligibility for `resume --guidance`, read-only: raises UsageError (nothing changes) unless the enrollment is
         a headless, idle BLOCKED or PAUSED enrollment in the develop phase with budget left and nothing outstanding.
         Every document, including the current revision's exact bytes, is refused in every other state. An invalid
@@ -2478,7 +2502,7 @@ class Controller:
                              f"phase; this enrollment is {s['status']} in phase {s['phase']}. Nothing was captured or "
                              "changed")
         current = self.guidance_record()
-        if max_rounds is not None and int(max_rounds) != self.round_cap():
+        if max_rounds is not None and int(max_rounds) != self.round_cap() and not self.policy:
             raise UsageError("--guidance cannot be combined with a budget change (--max-rounds); guidance never "
                              "changes a budget. Change it with an ordinary `resume --max-rounds` as a separate owner "
                              "decision. Nothing was captured or changed")
@@ -2504,7 +2528,9 @@ class Controller:
                              + ", ".join(unsettled + [o.get("op", "?") for o in s.get("public_ops") or []]
                                          + (["archive commit"] if s.get("archive_pending") else []))
                              + "). Nothing was captured or changed")
-        limit = self.round_cap()
+        # policy 2: an owner budget change in the same command is validated with the guidance and applied with it,
+        # so the old approach is never dispatched between two administrative commands (legacy: refused, as before)
+        limit = int(max_rounds) if self.policy and max_rounds is not None else self.round_cap()
         if self.budget_exhausted(limit):
             raise UsageError(f"--guidance refused: the {self.cap_label()} for {self.checkpoint['id']} is exhausted "
                              f"({s['rounds_completed'].get(self.checkpoint['id'], 0)}/{limit}); guidance never "
@@ -2514,8 +2540,8 @@ class Controller:
         if cap is not None and s["developer"]["invocations"] >= cap:
             raise UsageError(f"--guidance refused: the developer invocation budget is exhausted "
                              f"({s['developer']['invocations']}/{cap})")
-        problem = self.envelope_refusal()
-        if problem:  # policy 2: guidance never accompanies an allowance grant either
+        problem = self.envelope_refusal(extra_hours=extend_hours or 0)
+        if problem:  # policy 2: an exhausted envelope needs the grant in the same command (--extend-hours)
             raise UsageError(f"--guidance refused: {problem}. Nothing was captured or changed")
         problem = self.guidance_problem(current) if current else None
         if problem:  # never replaced or repaired by a new document; recovery is supervised
@@ -4922,6 +4948,98 @@ class Controller:
         self.seed_records_ledger()
         return {"activated": new, "previous": old, "invalidated": invalidated}
 
+    def adoption_refusal(self):
+        """Why this enrollment cannot adopt policy 2 now (None: it can). Adoption is an owner decision at an idle
+        boundary between runs: no live developer, reviewer attempt, open round, helper, pending publication, archive
+        or runtime transaction."""
+        s = self.state
+        if self.policy:
+            return "the enrollment already uses policy 2"
+        if s["status"] == "CANCELLED":
+            return "the enrollment is cancelled"
+        dev = s["developer"]
+        if pid_alive(dev.get("active_pid")):
+            return f"developer session {dev['session_id']} is still running"
+        if dev.get("launch") and not dev["launch"].get("returned"):
+            return f"developer invocation {dev['launch'].get('n')} has no recorded return; resume reconciles it first"
+        active = self.active()
+        if active:
+            return f"review round {active['round']} is still open ({active['status']}); adopt between rounds"
+        unsettled = sorted(k for k, pub in s.get("publications", {}).items()
+                           if pub.get("state") not in ("posted", "superseded", "withdrawn")
+                           or any(q.get("posting_since") and not q.get("comment_id") for q in pub.get("parts", [])))
+        if unsettled or s.get("public_ops") or s.get("archive_pending"):
+            return "publication or public work is pending or of uncertain delivery: " + ", ".join(
+                unsettled + [o.get("op", "?") for o in s.get("public_ops") or []]
+                + (["archive commit"] if s.get("archive_pending") else []))
+        if self.runtime_active():
+            return "a runtime transaction lock exists"
+        return None
+
+    def adopt_policy(self, allowance_hours, reason, hard_max_rounds=None):
+        """Adopt policy 2 for a legacy enrollment, between runs (owner decision). The legacy state is preserved: review
+        history, finding IDs, counts and evidence stay as they are; known usage is recorded and the active time before
+        adoption, which legacy enrollments never recorded, is labeled unknown. The remaining allowance is not derived
+        from the legacy counts: the owner gives an explicit future allowance. Readiness that the new policy evaluates
+        differently is listed for renewal. A refusal changes nothing."""
+        problem = self.adoption_refusal()
+        if problem:
+            raise RefusedUnchanged(f"adopt-policy refused: {problem}. Nothing was changed")
+        if _blank(reason):
+            raise RefusedUnchanged("adopt-policy needs --reason; nothing was changed")
+        try:
+            _positive_number(allowance_hours, "--allowance-hours")
+            if hard_max_rounds is not None and (isinstance(hard_max_rounds, bool) or not isinstance(hard_max_rounds, int)
+                                                or hard_max_rounds <= self.state["rounds_completed"].get(
+                                                    self.checkpoint["id"], 0)):
+                raise UsageError("--hard-max-rounds must be a whole number above the rounds already spent")
+        except UsageError as exc:
+            raise RefusedUnchanged(f"adopt-policy refused: {exc}. Nothing was changed")
+        s = self.state
+        sprint = implicit_sprint(s["enrollment_id"] + "-adopted", self.cfg, s["plan"], Path(s["mission"]["snapshot"]),
+                                 allowance_hours)
+        try:
+            renewals = []
+            if s.get("last_report_for") and s.get("phase") in ("develop", "review"):
+                renewals.append(f"the accepted v1 report for {short(s['last_report_for'])} is not reused: the next "
+                                "review needs an agent-review.developer.v2 report (coverage and repair records)")
+            else:
+                renewals.append("the next developer report must be agent-review.developer.v2")
+            if s.get("ready_review"):
+                renewals.append(f"the accepted ready review of {short(s['ready_review']['H'])} stays approved; "
+                                "finalization rechecks readiness as before")
+            history = {"limits": dict(s["limits"]), "rounds_completed": dict(s["rounds_completed"]),
+                       "developer_invocations": s["developer"]["invocations"],
+                       "review_attempts": sum(len(r.get("attempts", [])) + len(r.get("earlier_attempts", []))
+                                              for r in s.get("rounds", [])),
+                       "developer_cost_usd_recorded": round(sum(e.get("cost_usd") or 0 for e in s["developer"].get(
+                           "log", []) if isinstance(e.get("cost_usd"), (int, float))), 4) or None,
+                       "enrolled_at": s["created_at"], "adopted_at": now_iso(),
+                       "active_time_before_adoption": f"unknown: legacy enrollments did not record active time "
+                                                      f"(enrollment span {s['created_at']} to adoption)",
+                       "status_at_adoption": [s["status"], s.get("status_reason")]}
+            bind_sprint_enrollment({"sprint": sprint, "chunk": "main", "implicit": True}, s["enrollment_id"], self.dir,
+                                   s["branch"], s["target"], s["pr"]["number"], Path(s["mission"]["snapshot"]))
+            with self.txn():
+                if s.get("last_report_for") and s.get("phase") in ("develop", "review"):
+                    s.update(last_report_for=None, develop_context="needs_report")
+                    if s["phase"] == "review":
+                        self.transition("develop", "policy 2 adopted: a v2 report is required", save=False)
+                s["policy"] = {"version": POLICY_VERSION, "adopted_at": history["adopted_at"],
+                               "adopted_by": "adopt-policy", "reason": reason,
+                               "sprint": {"id": sprint.sprint_id, "dir": str(sprint.dir), "chunk": "main"},
+                               "contract": None,
+                               "hard_limits": {"review_rounds": hard_max_rounds, "developer_invocations": None},
+                               "diagnostics": dict(POLICY_DIAGNOSTICS), "legacy_history": history,
+                               "renewals": renewals}
+                s["schema_version"] = STATE_SCHEMA_V2
+                self.transition(s["phase"], f"owner adopted policy 2: {reason} (allowance {allowance_hours} h; "
+                                            "legacy history preserved)", save=False)
+        except BaseException:
+            shutil.rmtree(sprint.dir, ignore_errors=True)  # nothing else was changed
+            raise
+        return {"adopted": True, "sprint": sprint.sprint_id, "renewals": renewals, "legacy_history": history}
+
     def settle_after_activation(self):
         if self.state.get("public_ops") or any(p["state"] == "pending" for p in self.state.get("publications", {}).values()):
             self.verify_inputs()
@@ -4935,16 +5053,17 @@ class Controller:
             known.update(self.state["archived"])
             atomic_write_json(ledger, known)
 
-    def resume(self, reason, max_rounds=None, resend_undelivered=False, guidance=None, amendment=None):
+    def resume(self, reason, max_rounds=None, resend_undelivered=False, guidance=None, amendment=None, extend_hours=None):
         """Owner-initiated continuation after a stop; counters and session persist. With guidance (a document read by
         read_guidance) or an owner amendment message, every eligibility check runs before anything changes, and the
         captured snapshot and its selection persist in the same transaction as the resume itself."""
         if guidance is not None and amendment is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
+        self.admit_extension(extend_hours, amendment)
         if amendment is not None:
             return self._resume_with_amendment(reason, max_rounds, resend_undelivered, amendment)
         if guidance is not None:
-            return self._resume_with_guidance(reason, max_rounds, resend_undelivered, guidance)
+            return self._resume_with_guidance(reason, max_rounds, resend_undelivered, guidance, extend_hours)
         if resend_undelivered:  # the owner checked the PR: parts still absent may be sent again
             for key, pub in self.state.get("publications", {}).items():
                 for part in pub["parts"]:
@@ -4970,7 +5089,7 @@ class Controller:
         limit = int(max_rounds) if max_rounds is not None else authorized
         cp, spent = self.checkpoint["id"], self.state["rounds_completed"].get(self.checkpoint["id"], 0)
         if self.state["phase"] in ("develop", "review"):
-            problem = self.envelope_refusal()
+            problem = self.envelope_refusal(extra_hours=extend_hours or 0)
             if problem:  # policy 2: no development or review resumes past the shared envelope; nothing changes
                 raise RefusedUnchanged(f"resume refused: {problem}. Nothing was changed")
         if self.state["phase"] in ("develop", "review") and self.budget_exhausted(limit):
@@ -4990,27 +5109,44 @@ class Controller:
                                 "after its interrupted recovery." if restored else
                                 "Queued corrections, if any, were sent; the enrollment's status was not changed."))
         self.stop_path.unlink(missing_ok=True)
-        self._resume_updates(reason, max_rounds)
+        with self.txn():
+            self._resume_updates(reason, max_rounds, extend_hours=extend_hours)
         return self._continue_after_resume()
 
-    def _resume_with_guidance(self, reason, max_rounds, resend_undelivered, guidance):
+    def admit_extension(self, extend_hours, amendment=None):
+        """`resume --extend-hours H`: an owner grant to a policy-2 sprint's work envelope, admitted before anything
+        changes (refused with nothing changed otherwise)."""
+        if extend_hours is None:
+            return
+        if not self.policy:
+            raise RefusedUnchanged("--extend-hours applies to policy-2 enrollments (a legacy budget changes with "
+                                   "--max-rounds). Nothing was changed")
+        if amendment is not None:
+            raise RefusedUnchanged("--extend-hours cannot accompany --amend-mission; nothing was changed")
+        try:
+            _positive_number(extend_hours, "--extend-hours")
+        except UsageError as exc:
+            raise RefusedUnchanged(f"{exc}; nothing was changed")
+
+    def _resume_with_guidance(self, reason, max_rounds, resend_undelivered, guidance, extend_hours=None):
         """Admission (read-only, holding the helper lock) unless the command path already admitted this document; then
         the content file is written (unreferenced), the stop request is consumed exactly as by an ordinary resume, and
         the selection, any due permission rebinding and the resume persist in one state save. A new revision clears
         the current report and ready bindings, so a fresh developer report is required even on an unchanged commit."""
         admission = getattr(self, "_guidance_admission", None)
         if not admission or admission.get("kind") != "guidance" or admission["sha256"] != guidance["sha256"]:
-            self.admit_guidance(guidance, max_rounds, resend_undelivered)
+            self.admit_guidance(guidance, max_rounds, resend_undelivered, extend_hours=extend_hours)
         try:
             self.stage_guidance(guidance)
             self.stop_path.unlink(missing_ok=True)
-            with self.txn():
+            with self.txn():  # policy 2: the approach and any budget change are validated together and saved together
                 self.rebind_settings_if_needed()
                 rec, new = self.select_guidance(guidance, reason)
                 if new:
                     self.state.update(last_report_for=None, ready_review=None)
                 self._resume_updates(reason, max_rounds, f"; owner guidance revision {rec['revision']} sha256 "
-                                     f"{short(rec['sha256'])} " + ("captured" if new else "unchanged (identical content)"))
+                                     f"{short(rec['sha256'])} " + ("captured" if new else "unchanged (identical content)"),
+                                     extend_hours=extend_hours)
         finally:
             self.release_guidance_admission()
         return self._continue_after_resume()
@@ -5169,7 +5305,7 @@ class Controller:
             return self.finalize()
         return "ACTIVE (foreground: continue with `review --report`)"
 
-    def _resume_updates(self, reason, max_rounds, note=""):
+    def _resume_updates(self, reason, max_rounds, note="", extend_hours=None):
         active = self.active()
         if active and active["status"] in ("requested", "reviewing"):
             self.reconcile_reviewer_attempt(active, self.dir / "rounds" / f"r{active['round']:02d}")
@@ -5184,6 +5320,10 @@ class Controller:
             else:
                 self.state["limits"]["max_review_rounds_per_checkpoint"] = int(max_rounds)
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
+        if extend_hours is not None:  # applied to the sprint before any dispatch (apply_pending_grant), idempotently
+            self.policy["pending_grant"] = {"id": uuid.uuid4().hex, "hours": float(extend_hours), "reason": reason,
+                                            "recorded_at": now_iso()}
+            note += f"; owner grant of {extend_hours} h to the work envelope"
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
                 entry["rounds_open"] = 0  # the owner reviewed the disagreement; counting restarts from here
@@ -6636,13 +6776,16 @@ class Sprint:
             spans.append({"start": now_iso(), "end": None, "opened_by": reason})
             return True
 
-    def extend(self, hours, reason):
+    def extend(self, hours, reason, grant_id=None):
         seconds = round(_positive_number(hours, "--hours") * 3600)
         if _blank(reason):
             raise UsageError("--reason is required for an allowance grant")
         with self.update("sprint extend") as data:
+            if grant_id and any(g.get("id") == grant_id for g in data["allowance"]["grants"]):
+                return data["allowance"]["active_seconds"]  # already applied
             data["allowance"]["active_seconds"] += seconds
-            data["allowance"]["grants"].append({"at": now_iso(), "seconds": seconds, "reason": reason})
+            data["allowance"]["grants"].append({"at": now_iso(), "seconds": seconds, "reason": reason,
+                                                **({"id": grant_id} if grant_id else {})})
             return data["allowance"]["active_seconds"]
 
     def replan(self, plan, reason):
@@ -7027,6 +7170,8 @@ def check_policy(cfg):
         for key, value in required.items():
             if cfg[role].get(key) != value:
                 raise UsageError(f"project {role}.{key} is {cfg[role].get(key)!r}; owner policy requires {value!r}")
+    if "work_envelope_hours" in cfg:
+        _positive_number(cfg["work_envelope_hours"], "work_envelope_hours")
 
 
 MACHINE_SCHEMA = "agent-review.machine.v1"
@@ -7312,6 +7457,12 @@ def enroll(args, github=None, root=HERE, developer=None):
                          "created")
     if allowance is not None:
         _positive_number(allowance, "--allowance-hours")
+    if getattr(args, "legacy_limits", False) and (sprint_id or allowance is not None):
+        raise UsageError("--legacy-limits keeps the legacy limits; it cannot be combined with --sprint or "
+                         "--allowance-hours. Nothing was created")
+    if not sprint_id and allowance is None and not getattr(args, "legacy_limits", False) and \
+            cfg.get("work_envelope_hours") is not None:
+        allowance = cfg["work_envelope_hours"]  # the project's reviewed default: policy 2 with this envelope
     plan = load_plan(args.plan, root) if not sprint_id else None
     git = Git(args.worktree)
     top = git.toplevel()
@@ -7494,7 +7645,8 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     if args.max_rounds and not policy_ctx:
         limits["max_review_rounds_per_checkpoint"] = int(args.max_rounds)
     state = {
-        "schema_version": STATE_SCHEMA, "protocol": PROTOCOL, "enrollment_id": enrollment_id,
+        "schema_version": STATE_SCHEMA_V2 if policy_ctx else STATE_SCHEMA, "protocol": PROTOCOL,
+        "enrollment_id": enrollment_id,
         "project_id": cfg["project_id"], "project": cfg, "machine_profile": machine, "plan": plan, "mode": args.mode,
         "foreground_session": foreground_session,
         "repo_root": top, "branch": branch, "target": target,
@@ -7937,7 +8089,8 @@ def init_project(args, root=HERE, github_factory=GitHub):
                       "permissions": {"allow": [r for cmd in args.allow for r in (f"Bash({cmd}*)", f"PowerShell({cmd}*)")],
                                       "deny": []}},
         "reviewer": {**shipped["reviewer"], **(machine.get("reviewer") or {}), **POLICY["reviewer"]},
-        "limits": shipped["limits"], "runtime_lock_paths": [],
+        "limits": shipped["limits"], "work_envelope_hours": shipped.get("work_envelope_hours", 24),
+        "runtime_lock_paths": [],
     }
     if args.push_command:
         cfg["push_command"] = json.loads(args.push_command)
@@ -8437,7 +8590,7 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
 
 
 def resume_command(controller, reason, max_rounds=None, resend_undelivered=False, guidance_file=None,
-                   enrollment_id=None, guidance=None, amendment_file=None, amendment=None):
+                   enrollment_id=None, guidance=None, amendment_file=None, amendment=None, extend_hours=None):
     """The owner's `resume`. With --guidance or --amend-mission, the document is read, decoded and hashed before the
     lock is taken; under the lock, the owner-selected enrollment ID, eligibility and the identity/workflow/mission
     guard are checked read-only before anything may change: a refusal (exit 4) changes nothing."""
@@ -8448,8 +8601,8 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
     if guidance is not None and amendment is not None:
         raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
     document, kind = (amendment, "amendments") if amendment is not None else (guidance, "guidance")
-    precheck = (lambda: controller.admit_guidance(document, max_rounds, resend_undelivered, enrollment_id, kind=kind)) \
-        if document is not None else None
+    precheck = (lambda: controller.admit_guidance(document, max_rounds, resend_undelivered, enrollment_id, kind=kind,
+                                                  extend_hours=extend_hours)) if document is not None else None
     if document is not None:
         try:  # the writer lock is anchored in the worktree's git dir: an unavailable worktree is a setup refusal
             controller.git("rev-parse", "--absolute-git-dir")
@@ -8460,7 +8613,8 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
     before = {}
 
     def _resume():
-        return controller.resume(reason, max_rounds, resend_undelivered, guidance=guidance, amendment=amendment)
+        return controller.resume(reason, max_rounds, resend_undelivered, guidance=guidance, amendment=amendment,
+                                 extend_hours=extend_hours)
 
     def _extra(_result):
         out = controller.newly_accepted_review(before.get("accepted")) if foreground else {}
@@ -8603,6 +8757,9 @@ def build_parser():
     p.add_argument("--allowance-hours", type=float, dest="allowance_hours",
                    help="policy 2 for a standalone mission: an implicit one-chunk sprint with this owner-agreed work "
                         "envelope (active elapsed hours)")
+    p.add_argument("--legacy-limits", action="store_true", dest="legacy_limits",
+                   help="an explicit owner choice of the legacy policy (per-checkpoint round cap, no-progress stops, "
+                        "invocation budget) instead of the project's default work envelope")
     p.add_argument("--mode", choices=["headless", "foreground"], default=None,
                    help="foreground (default inside an interactive Claude session: that session develops) or headless "
                         "(unattended; must be chosen explicitly). Omitted outside a Claude session: refused")
@@ -8644,6 +8801,8 @@ def build_parser():
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),
                             ("status", "show enrollment status"), ("stop", "request a safe stop at the next boundary"),
                             ("activate", "accept a reviewed new workflow version for this enrollment"),
+                            ("adopt-policy", "owner, between runs: move a legacy enrollment to policy 2 with an explicit "
+                                             "future work envelope (history preserved)"),
                             ("review", "foreground: submit a developer report and run one review round"),
                             ("finalize", "archive records, check readiness, post owner handoff"),
                             ("archive", "commit pending transcript records (transcript-only commit)"),
@@ -8656,6 +8815,12 @@ def build_parser():
             p.add_argument("--report", required=True)
         if name == "activate":
             p.add_argument("--refresh-project", help="also replace the pinned project config with this reviewed one")
+        if name == "adopt-policy":
+            p.add_argument("--allowance-hours", type=float, required=True, dest="allowance_hours",
+                           help="the explicit future work envelope (legacy enrollments recorded no active time)")
+            p.add_argument("--reason", required=True)
+            p.add_argument("--hard-max-rounds", type=int, dest="hard_max_rounds",
+                           help="optional owner-chosen hard review-round limit")
         if name == "stop":
             p.add_argument("--reason", default="owner request")
         if name == "cancel":
@@ -8673,6 +8838,9 @@ def build_parser():
             p.add_argument("--reason", required=True,
                            help="audit note: what the owner changed or decided (recorded in status and the transition "
                                 "log; not an instruction to either agent)")
+            p.add_argument("--extend-hours", type=float, dest="extend_hours",
+                           help="policy 2, owner: grant this many active hours to the sprint's work envelope in the "
+                                "same command (with --guidance: validated and saved together, before any dispatch)")
             p.add_argument("--resend-undelivered", action="store_true",
                            help="after checking the PR: re-send parts whose earlier delivery was ambiguous and absent")
             p.add_argument("--guidance", metavar="FILE",
@@ -8807,7 +8975,7 @@ def dispatch(args, root=HERE):
                 raise UsageError(f"{INSTRUCTION_KINDS[kind]['option']} refused before any change: "
                                  f"{getattr(exc, 'reason', exc)}")
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
-                                  enrollment_id=args.enrollment,
+                                  enrollment_id=args.enrollment, extend_hours=getattr(args, "extend_hours", None),
                                   **({"guidance": document} if kind == "guidance" else {"amendment": document}))
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
         if args.command == "status":
@@ -8846,7 +9014,16 @@ def dispatch(args, root=HERE):
             print(json.dumps(result, indent=2))
             return EXIT_OK
         if args.command == "resume":
-            return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered)
+            return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
+                                  extend_hours=getattr(args, "extend_hours", None))
+        if args.command == "adopt-policy":
+            with controller.lock("adopt-policy"):
+                controller.reload()
+                controller.assert_claims()
+                with controller.helper_lock("adopt-policy"):  # no push/verify helper may be running
+                    result = controller.adopt_policy(args.allowance_hours, args.reason, args.hard_max_rounds)
+            print(json.dumps({**result, **controller.status()}, indent=2))
+            return EXIT_OK
         if controller.state["status"] in ("BLOCKED", "PAUSED", "AWAITING_OWNER_REVIEW") and \
                 args.command not in ("archive", "cancel"):
             raise UsageError(f"enrollment is {controller.state['status']}: {controller.state.get('status_reason')}; "

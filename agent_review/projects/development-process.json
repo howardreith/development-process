@@ -62,6 +62,7 @@
       120
     ]
   },
+  "work_envelope_hours": 24,
   "runtime_lock_paths": [],
   "gates": {
     "unit": {

@@ -856,7 +856,7 @@ either agent.
 | Permissions, models, required gates, budgets or project policy must change | Use the existing explicit operation under the owner's actual authorization (`resume --max-rounds`, re-enrollment, between-run `activate`). Neither guidance nor an amendment applies these changes. |
 | An instruction arrives while an agent is working | Save it as pending, `stop`, wait until `status` shows the run stopped (not `ACTIVE`, `developer_running` false, `lock_holder` null), then apply it (`--amend-mission` for a task change, `--guidance` for an approach change in `develop`). Foreground: wait for the running `review`/`finalize`/`verify` command to return (its locks refuse the amendment meanwhile), then apply it. There is no live injection into a running agent. |
 | The background run exits | Inspect its result. At `AWAITING_OWNER_REVIEW`, verify with `status --remote` and notify the owner here (item 6 above); otherwise report the exact stop and the next decision. |
-| A budget is exhausted, or the same approach has repeatedly failed | Report the concrete blocker, the actual counters, and the specific owner decision that can advance the run (below). No automatic resume or cap increase. |
+| A budget is exhausted, or the same approach has repeatedly failed | Legacy enrollments: report the concrete blocker, the actual counters, and the specific owner decision that can advance the run (below). No automatic resume or cap increase. Policy 2: counts do not stop the work; a repeated failure requires the developer's diagnosis (no owner stop), and only an exhausted work envelope or an owner-chosen hard limit needs an owner decision (`resume --extend-hours H`, alone or with `--guidance`, or `resume --max-rounds N` for a hard limit). |
 
 **No-progress stop versus exhausted budget.** These are different stops, but
 they can coincide, so always check the counters in `status`:
@@ -1372,6 +1372,69 @@ is never terminated for silence: only its configured deadline ends it (and
 never during a configured runtime restoration). An interrupted run keeps its
 marker (an unanswered run fails its gate) and its time stays charged.
 
+### Defaults, adoption and rollout (policy 2)
+
+**Defaults.** Every shipped project config (and every config `init-project`
+writes) declares `"work_envelope_hours": 24`: an enrollment made without
+`--sprint` or `--allowance-hours` gets policy 2 with an implicit one-chunk
+sprint of that envelope. The legacy policy remains an explicit owner choice
+with `enroll --legacy-limits`; an owner-chosen hard review-round limit stays
+expressible with `--max-rounds` (and `sprint create --hard-max-rounds`). A
+machine-local config without `work_envelope_hours` keeps enrolling legacy, so
+nothing changes silently.
+
+**Versioned state.** A policy-2 enrollment's `state.json` is
+`agent-review.state.v2`; legacy enrollments stay `agent-review.state.v1`. A
+controller that does not know policy 2 (for example after a rollback) refuses
+a v2 state ("unsupported enrollment state version") instead of applying the
+legacy limits to it, and this controller refuses a state whose label and
+policy disagree.
+
+**Existing enrollments.** Installing this version never changes an active
+enrollment: each stays pinned to its installed version, and `activate` moves
+it to the new version's code *without* changing its policy (a legacy
+enrollment keeps its round cap, no-progress rules and invocation budget).
+Adoption is a separate, explicit owner decision at an idle boundary between
+runs:
+
+```powershell
+python $ar adopt-policy --enrollment <id> --allowance-hours <H> --reason "..." [--hard-max-rounds N]
+```
+
+It is refused, changing nothing, while a developer or reviewer runs, a round
+is open, a helper holds the enrollment, a publication or archive is pending,
+or a runtime transaction is active; or when the enrollment already uses
+policy 2 or is cancelled. On success it creates the enrollment's implicit
+sprint with exactly the given future allowance (legacy enrollments never
+recorded active time, so none is derived from their counts), records
+`policy.legacy_history` (the legacy limits, review rounds, developer
+invocations, review attempts, any recorded developer cost, the enrollment
+span, the status at adoption, and `active_time_before_adoption: unknown ...`),
+keeps every round, finding ID, assessment, evidence receipt, guidance and
+amendment unchanged, and lists `policy.renewals`: the next report must be
+`agent-review.developer.v2` (an accepted v1 report not yet reviewed is not
+reused), while an accepted ready review stays approved and finalization
+rechecks readiness as before. A legacy enrollment stopped by its round cap or
+no-progress rule continues with an ordinary `resume` after adoption.
+
+**Atomic approach and budget change (headless).** For a policy-2 enrollment,
+`resume --reason ... --guidance FILE --extend-hours H` (and, for an
+owner-chosen hard limit, `--max-rounds N`) validates the guidance, the grant
+and the limit together before anything changes; if any part is invalid,
+nothing is captured, granted or launched. On success the guidance selection,
+the hard limit and the grant are saved in one state transaction; the grant is
+applied to the sprint (idempotently, by grant ID) before anything is
+dispatched, so the old approach is never launched between two administrative
+commands. `resume --extend-hours H` alone grants time and resumes. Legacy
+enrollments keep their rules (guidance never accompanies a budget change).
+Foreground sessions receive approach changes directly from the owner, as
+before; the envelope, readiness and report rules are the same in both modes.
+
+**Rollout.** The reviewed installation, eligibility, compatibility checks
+and rollback are in
+[planning/complete-chunks/ROLLOUT.md](../planning/complete-chunks/ROLLOUT.md).
+Live installation and adoption are owner actions.
+
 ## First-release scope and limitations
 
 The supported workflow (owner addendum 3, `planning/AGENT-REVIEW-SETUP-OWNER-ADDENDUM-3.md`):
@@ -1410,7 +1473,7 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | GitHub | The existing `gh` login (ADMIN on every onboarded repository) is reused; no new tokens, Actions, webhooks or status writes. The token is not branch-limited, so the controller enforces repository, PR number, same-repository head, head/base, draft state, the actor at every mutation, and the author of every posted comment. |
 | Push | Repository wrapper where configured (Gunslinger, Buff Planner), otherwise the guarded helper: live enrollment in development, open draft PR, enrolled branch matching the project's prefix, clean tree, every effective push URL approved, fast-forward, no credential patterns in the feature diff, never force. |
 | Headless developer | `settings/developer.base.json` + project extras, composed and hash-pinned per enrollment; `--permission-mode dontAsk`. Reads anywhere; edits only inside the worktree; git inspection/add/`commit -m/-F` (no amend/no-verify); the `push` (when no wrapper) and `verify` helpers for its own enrollment; the project's validation commands. Denied: direct push, `gh`, history rewriting, network fetchers, every other controller subcommand, edits to transcripts, `.claude/`, `AGENTS.md`, `CLAUDE.md`, plus per-project deploy/publish/production paths. The prompt lists the allowed prefixes. Running tests and builds the developer writes is inherent to development; the boundary is no blanket shell, no bypass mode and no GitHub writes. |
-| Foreground session | The owner's own Claude Code settings and interactive approvals; the enrollment's headless permission profile is **not** applied. User-level allowances in `~/.claude-personal/settings.json` cover the controller's `status`, `review`, `finalize`, `archive`, `stop` and `push` subcommands (owner-authorized 2026-11-20). `run`, `resume` (including `--amend-mission`), `enroll`, `activate`, `install`, `cancel` and `init-project` stay owner-initiated. The controller verifies the session's recorded model, effort and permission mode (not `bypassPermissions`) at enrollment, at every review and in `status`. |
+| Foreground session | The owner's own Claude Code settings and interactive approvals; the enrollment's headless permission profile is **not** applied. User-level allowances in `~/.claude-personal/settings.json` cover the controller's `status`, `review`, `finalize`, `archive`, `stop` and `push` subcommands (owner-authorized 2026-11-20). `run`, `resume` (including `--amend-mission` and `--extend-hours`), `enroll`, `activate`, `adopt-policy`, `install`, `cancel`, `init-project` and `sprint create|extend|replan` stay owner-initiated (an agent never grants itself allowance); `sprint status`, `sprint pause`, `sprint resume-work`, `sprint verify-combined` and `status --handoff` are supervisor operations. The controller verifies the session's recorded model, effort and permission mode (not `bypassPermissions`) at enrollment, at every review and in `status`. |
 | Reviewer | Read-only filesystem sandbox, restricted network, approvals `never`, user config ignored (no MCP servers, plugins, hooks), connectors/browser/computer-use/image generation disabled; any sub-agent call invalidates the review. `~/.codex/config.toml` is untouched. |
 
 ## Recovery
@@ -1426,6 +1489,8 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | No progress (`no progress: …`) | BLOCKED with a visible status comment | Check `rounds_completed` against `round_limit` (no progress can fall on the last round). With budget left: read the outstanding findings, then either `resume --reason … --guidance <file>` to change the approach or `resume --reason …`. Either restarts the no-progress counting. With no rounds left: handle it as the round-cap row |
 | Round cap (`review-round cap reached`, or no progress on the last round) | BLOCKED with a visible status comment | Owner budget decision: `resume --reason … --max-rounds N`. This continues the run immediately; guidance cannot be added in the same command. To change the approach as well, `stop` the continued run, wait, then `resume --guidance` |
 | Developer invocation budget exhausted | BLOCKED (`developer invocation budget exhausted`) | Separate owner decision. No `resume` option raises it (`--max-rounds` does not), and guidance is refused. Use the existing re-enrollment procedure |
+| Work envelope exhausted (policy 2) | BLOCKED (`work envelope exhausted`); nothing new is dispatched; candidate, findings, evidence and usage preserved | Owner decision: `resume --reason … --extend-hours H` (with `--guidance FILE` too when the approach should change: both are validated and applied together), or `sprint extend` then `resume`. Finalizing an approved child needs no grant |
+| Owner-selected hard review-round cap (policy 2) | BLOCKED (`owner-selected hard review-round cap reached`) | `resume --reason … --max-rounds N` (a new owner-chosen hard limit, recorded in `policy.hard_limit_history`); with `--guidance` it is validated and applied together |
 | Owner guidance snapshot missing or altered, or selection invalid | BLOCKED before any launch; `--guidance` refuses | Restore the identical captured bytes to the snapshot path (`status` shows path and digest; integrity must read `intact`), then ordinary `resume`. A damaged selection record needs supervised state repair or re-enrollment |
 | Developer `blocked` / `needs_owner_decision` | Dispositions published; BLOCKED / PAUSED | Decide, `resume --reason` |
 | Operational error (git/gh/process/decoding/filesystem) | Persisted PAUSED and posted when identity is established. A filesystem error is posted by type and errno only; the local `status` reason names the path | Fix, `resume` |
