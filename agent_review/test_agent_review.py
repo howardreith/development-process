@@ -2504,8 +2504,12 @@ class RoundFourRegressionTests(Base):
         env.gh.edit_body = edit_then_request_reviewer
         with self.assertRaises(ar.Stop):
             ctl.finalize()
-        self.assertNotEqual("AWAITING_OWNER_REVIEW", ar.read_json(env.dir / "state.json")["status"])
-        self.assertIn("superseded", env.gh.body)
+        saved = ar.read_json(env.dir / "state.json")
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", saved["status"])
+        # an administrative condition (requested reviewers), not a change to the reviewed work: the handoff is
+        # withheld and the accepted review stands until recovery
+        self.assertIn("withheld", env.gh.body)
+        self.assertIsNotNone(saved["ready_review"])
 
     def test_required_checks_sharing_a_context_all_must_pass(self):
         """R1-F6."""
