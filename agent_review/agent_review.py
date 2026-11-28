@@ -1775,6 +1775,73 @@ class Controller:
     def limits(self):
         return self.state["limits"]
 
+    # -- policy 2: counts are diagnostic; the sprint's work envelope bounds the work -----------------------------
+    @property
+    def policy(self):
+        """The enrollment's policy record, or None for a legacy enrollment (its limits and stops are unchanged)."""
+        return self.state.get("policy")
+
+    def round_cap(self):
+        """The review-round count that stops review: the legacy per-checkpoint limit, or under policy 2 only an
+        owner-chosen hard limit (None: no count stop)."""
+        if self.policy is None:
+            return int(self.limits["max_review_rounds_per_checkpoint"])
+        cap = (self.policy.get("hard_limits") or {}).get("review_rounds")
+        return int(cap) if cap is not None else None
+
+    def invocation_cap(self):
+        if self.policy is None:
+            return int(self.limits["max_developer_invocations"])
+        cap = (self.policy.get("hard_limits") or {}).get("developer_invocations")
+        return int(cap) if cap is not None else None
+
+    def round_count_text(self, checkpoint_id, ahead=0):
+        """'n/limit' (legacy, or a policy-2 hard limit) or 'n (no count limit: policy 2 work envelope)'."""
+        n = self.state["rounds_completed"].get(checkpoint_id, 0) + ahead
+        cap = self.round_cap()
+        return f"{n}/{cap}" if cap is not None else f"{n} (no count limit: policy 2 work envelope)"
+
+    def cap_label(self):
+        return "owner-selected hard review-round limit" if self.policy else "review-round budget"
+
+    @property
+    def sprint(self):
+        return Sprint(self.policy["sprint"]["dir"]) if self.policy else None
+
+    def envelope_refusal(self):
+        """Policy 2: why development or review may not continue now (an exhausted envelope), or None."""
+        if not self.policy:
+            return None
+        return envelope_problem(self.sprint.load())
+
+    @contextlib.contextmanager
+    def sprint_operation(self, kind, detail):
+        """Policy 2: record a substantive operation in the sprint ledger before it is dispatched (refusing it with a
+        persisted BLOCKED stop when the envelope does not allow it) and close it afterwards, whatever happens. Legacy
+        enrollments are not accounted."""
+        if not self.policy:
+            yield {}
+            return
+        with self.sprint.update(kind) as data:
+            reconcile_operations(data)
+            problem = envelope_problem(data)
+            if not problem:
+                n = Sprint.begin(data, kind, self.state["enrollment_id"], detail, kind)
+        if problem:
+            raise Stop("BLOCKED", problem)
+        result, outcome = {}, "completed"
+        try:
+            yield result
+        except BaseException as exc:
+            outcome = f"ended by {type(exc).__name__}: {getattr(exc, 'reason', exc)}"[:300]
+            raise
+        finally:
+            try:
+                with self.sprint.update(kind) as data:
+                    Sprint.end(data, n, result.get("outcome", outcome), result.get("cost_usd"))
+            except (UsageError, OSError) as exc:  # reconciled later from the recorded pid (charged meanwhile)
+                self.state.setdefault("notes", []).append(f"{now_iso()} sprint operation {n} not closed: {exc}")
+
     def lock(self, command):
         return writer_lock(self.cfg["repository"], self.state["branch"], self.state["repo_root"], command)
 
@@ -2352,7 +2419,7 @@ class Controller:
                              f"phase; this enrollment is {s['status']} in phase {s['phase']}. Nothing was captured or "
                              "changed")
         current = self.guidance_record()
-        if max_rounds is not None and int(max_rounds) != int(self.limits["max_review_rounds_per_checkpoint"]):
+        if max_rounds is not None and int(max_rounds) != self.round_cap():
             raise UsageError("--guidance cannot be combined with a budget change (--max-rounds); guidance never "
                              "changes a budget. Change it with an ordinary `resume --max-rounds` as a separate owner "
                              "decision. Nothing was captured or changed")
@@ -2378,15 +2445,19 @@ class Controller:
                              + ", ".join(unsettled + [o.get("op", "?") for o in s.get("public_ops") or []]
                                          + (["archive commit"] if s.get("archive_pending") else []))
                              + "). Nothing was captured or changed")
-        limit = int(self.limits["max_review_rounds_per_checkpoint"])
+        limit = self.round_cap()
         if self.budget_exhausted(limit):
-            raise UsageError(f"--guidance refused: the review-round budget for {self.checkpoint['id']} is exhausted "
+            raise UsageError(f"--guidance refused: the {self.cap_label()} for {self.checkpoint['id']} is exhausted "
                              f"({s['rounds_completed'].get(self.checkpoint['id'], 0)}/{limit}); guidance never "
                              "accompanies a budget extension (extend it with an ordinary `resume --max-rounds` as a "
                              "separate owner decision)")
-        if s["developer"]["invocations"] >= self.limits["max_developer_invocations"]:
+        cap = self.invocation_cap()
+        if cap is not None and s["developer"]["invocations"] >= cap:
             raise UsageError(f"--guidance refused: the developer invocation budget is exhausted "
-                             f"({s['developer']['invocations']}/{self.limits['max_developer_invocations']})")
+                             f"({s['developer']['invocations']}/{cap})")
+        problem = self.envelope_refusal()
+        if problem:  # policy 2: guidance never accompanies an allowance grant either
+            raise UsageError(f"--guidance refused: {problem}. Nothing was captured or changed")
         problem = self.guidance_problem(current) if current else None
         if problem:  # never replaced or repaired by a new document; recovery is supervised
             raise UsageError(f"--guidance refused: {problem}. Nothing was captured or changed")
@@ -2464,7 +2535,7 @@ class Controller:
         if (s.get("last_report") or {}).get("runtime_restoration") == "pending":
             raise UsageError(f"{option} refused: the last developer report declares a runtime restoration still "
                              "pending; it must finish (and be reported) first. Nothing was captured or changed")
-        if max_rounds is not None and int(max_rounds) != int(self.limits["max_review_rounds_per_checkpoint"]):
+        if max_rounds is not None and int(max_rounds) != self.round_cap():
             raise UsageError(f"{option} cannot be combined with a budget change (--max-rounds); an amendment never "
                              "changes a budget. Change it with an ordinary `resume --max-rounds` as a separate owner "
                              "decision. Nothing was captured or changed")
@@ -2916,7 +2987,7 @@ class Controller:
                 f"{reason}\n\n"
                 f"- Enrollment: `{self.state['enrollment_id']}`\n"
                 f"- Phase: `{self.state.get('phase')}`; rounds completed for this checkpoint: "
-                f"{self.state['rounds_completed'].get(cp['id'], 0)}/{self.limits['max_review_rounds_per_checkpoint']}\n"
+                f"{self.round_count_text(cp['id'])}\n"
                 f"- Inspect: `python C:/Dev/agent-review/agent_review.py status --enrollment {self.state['enrollment_id']}`\n\n"
                 f"_Posted by the agent-review controller through the owner's GitHub account. Automated status; "
                 f"not a human review._\n")
@@ -3105,15 +3176,21 @@ class Controller:
         if self.state["mode"] == "foreground":  # anything past here can record a request or launch a reviewer
             self.require_foreground_launcher()
         completed = self.state["rounds_completed"].get(cp["id"], 0)
-        if completed >= self.limits["max_review_rounds_per_checkpoint"]:
-            raise Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
-                                  f"({completed}/{self.limits['max_review_rounds_per_checkpoint']})")
+        cap = self.round_cap()
+        if cap is not None and completed >= cap:
+            raise Stop("BLOCKED", f"{'owner-selected hard ' if self.policy else ''}review-round cap reached for "
+                                  f"{cp['id']} ({completed}/{cap})")
+        problem = self.envelope_refusal()
+        if problem:  # policy 2: nothing new is requested or launched once the envelope is exhausted
+            raise Stop("BLOCKED", problem)
         if rnd and rnd["status"] in ("requested", "reviewing"):
             self.reconcile_reviewer_attempt(rnd, self.dir / "rounds" / f"r{rnd['round']:02d}")  # before any supersession
         candidate = self.capture_candidate()
         self.verify_transcripts(candidate["H"])
         self.verify_transcript_delta(candidate["M"], candidate["H"])
         contract = {"workflow": self.state["workflow"]["fingerprint"], "project": project_digest(self.cfg)}
+        if (self.policy or {}).get("contract"):  # a sprint child: its frozen chunk contract is part of the request
+            contract["chunk_contract"] = self.policy["contract"]["sha256"]
         guidance = self.current_binding()
         amendments = self.current_binding("amendments")
         reuse = (rnd and rnd["status"] in ("requested", "reviewing") and rnd["H"] == candidate["H"]
@@ -3222,6 +3299,14 @@ class Controller:
         except UsageError as exc:
             raise Stop("BLOCKED", f"the reviewer for round {rnd['round']} could not be prepared ({exc}); no attempt "
                                   "was opened and no reviewer was launched") from exc
+        # policy 2: accounted in the sprint ledger before the attempt is opened (an exhausted envelope opens none)
+        with self.sprint_operation("review", f"round {rnd['round']} attempt {rnd.get('attempt_seq', 0) + 1} for "
+                                             f"{short(rnd['H'])}") as op:
+            envelope = self._review_attempt(rnd, rnd_dir, guidance_rec, reviewer)
+            op["outcome"] = "completed" if envelope["ok"] else "rejected: " + "; ".join(envelope["reasons"])[:200]
+            return envelope
+
+    def _review_attempt(self, rnd, rnd_dir, guidance_rec, reviewer):
         rnd["attempt_seq"] = n = rnd.get("attempt_seq", 0) + 1  # monotonic across owner-granted budgets
         attempt = {"n": n, "started": now_iso()}
         attempt_started_epoch = time.time()
@@ -3415,12 +3500,40 @@ class Controller:
             for path in receipts:
                 shutil.copy2(path, inbox / "evidence" / path.name)
         shutil.copy2(self.state["mission"]["snapshot"], inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix))
+        parent = self.parent_mission_snapshot()
+        if parent:  # a sprint child: the parent mission is context beside the child contract (the mission)
+            shutil.copy2(parent, inbox / ("parent-mission" + parent.suffix))
         return {"diff": inbox / "feature.diff", "names": inbox / "changed-files.txt",
                 "prior": inbox / "prior-findings.json", "report": inbox / "developer-report.json",
                 "mission": inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix),
                 "guidance": inbox / "owner-guidance.md" if guidance_rec else None,
                 "amendments": inbox / "owner-amendments.md" if amendments_sha else None,
                 "diff_lines": diff.count("\n") + 1}
+
+    def parent_mission_snapshot(self):
+        """A sprint child's parent mission snapshot, verified against the sprint record (None for other enrollments)."""
+        if not (self.policy or {}).get("contract"):
+            return None
+        mission = self.sprint.load()["mission"]
+        path = Path(mission["snapshot"])
+        if not path.is_file() or sha256_file(path) != mission["sha256"]:
+            raise Stop("BLOCKED", f"the parent mission snapshot of sprint {self.policy['sprint']['id']} is missing or "
+                                  "changed")
+        return path
+
+    def dependency_problems(self, head):
+        """A stacked sprint child: dependency branches that advanced beyond `head` (their change is not reconciled)."""
+        out = []
+        for dep in ((self.policy or {}).get("contract") or {}).get("dependencies") or []:
+            now = self.git.remote_head(dep["branch"])
+            if now and now != dep["head"] and not self.git.is_ancestor(now, head):
+                if not self.git.ok("cat-file", "-e", f"{now}^{{commit}}"):
+                    self.git.fetch(dep["branch"])
+                if not self.git.is_ancestor(now, head):
+                    out.append(f"dependency changed: chunk {dep['chunk']} branch {dep['branch']} is at {short(now)}, "
+                               f"which the candidate {short(head)} does not contain; merge it here, re-verify and "
+                               "submit for review")
+        return out
 
     def validate_review(self, rnd, result_path, info, prov, stderr_path):
         reasons, fatal = [], False
@@ -3654,16 +3767,19 @@ class Controller:
             previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
                         and r["checkpoint_id"] == rnd["checkpoint_id"]]
             blocking_now = sorted(fid for fid in open_ids if ledger[fid]["blocks_readiness"])
-            stuck = [fid for fid in blocking_now if ledger[fid]["rounds_open"] >= self.limits["no_progress_rounds"]]
+            # policy 2: finding age is a diagnostic, never a stop (the work envelope bounds the work)
+            stuck = [] if self.policy else \
+                [fid for fid in blocking_now if ledger[fid]["rounds_open"] >= self.limits["no_progress_rounds"]]
+            cap = self.round_cap()
             if previous and previous[-1]["H"] == rnd["H"] and sorted(
                     fid for fid in previous[-1].get("open_findings", []) if ledger[fid]["blocks_readiness"]) == blocking_now:
                 stop = Stop("BLOCKED", "no progress: the same blocking findings remain on an unchanged candidate")
             elif stuck:
                 stop = Stop("BLOCKED", f"no progress: {', '.join(stuck)} open for "
                                        f"{self.limits['no_progress_rounds']} consecutive reviews")
-            elif self.state["rounds_completed"][cp["id"]] >= self.limits["max_review_rounds_per_checkpoint"]:
-                stop = Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
-                                       f"({self.state['rounds_completed'][cp['id']]}/{self.limits['max_review_rounds_per_checkpoint']}); "
+            elif cap is not None and self.state["rounds_completed"][cp["id"]] >= cap:
+                stop = Stop("BLOCKED", f"{'owner-selected hard ' if self.policy else ''}review-round cap reached for "
+                                       f"{cp['id']} ({self.state['rounds_completed'][cp['id']]}/{cap}); "
                                        "findings are preserved for an owner-authorized extension")
             self.state["develop_context"] = "findings"
             self.transition("develop", f"round {rnd['round']} requires changes", save=False)
@@ -3730,8 +3846,7 @@ class Controller:
                  f"| Owner amendments | {self.guidance_label(rnd.get('amendment_sha256'), rnd.get('amendment_revision'))} |",
                  f"| Developer observed | {self.provenance_line(rnd.get('developer_provenance'))} |",
                  f"| Reviewer requested | Codex `{rev['model']}`, effort `{rev['effort']}`, read-only sandbox |",
-                 f"| Round budget | {self.state['rounds_completed'].get(rnd['checkpoint_id'], 0) + 1} of "
-                 f"{self.limits['max_review_rounds_per_checkpoint']} |",
+                 f"| Round budget | {self.round_count_text(rnd['checkpoint_id'], 1).replace('/', ' of ', 1)} |",
                  "", f"**Scope:** {self.checkpoint['scope']}", "",
                  "**Exit conditions:**", *[f"- {c}" for c in self.checkpoint["exit_conditions"]], ""]
         if report:
@@ -3989,6 +4104,16 @@ class Controller:
             raise UsageError("gates run on a committed candidate: commit (and push) first")
         head = self.git.head()
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + extra
+        try:  # policy 2: accounted before it runs; an exhausted envelope refuses the gate (a helper never stops the run)
+            with self.sprint_operation("gate", f"{gate_id} on {short(head)}") as op:
+                receipt = self._run_gate(gate_id, gate, head, argv)
+                op["outcome"] = "completed" if receipt["passed"] else \
+                    f"completed, not passing (exit {receipt['exit_code']})"
+                return receipt
+        except Stop as stop:
+            raise UsageError(f"gate {gate_id} was not run: {stop.reason}") from stop
+
+    def _run_gate(self, gate_id, gate, head, argv):
         started, t0 = now_iso(), time.monotonic()
         start_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         pending = self.dir / "evidence" / (f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}"
@@ -4030,10 +4155,15 @@ class Controller:
         self.assert_no_active_developer()
         self.settle_publications()
         if self.budget_exhausted():
-            raise Stop("BLOCKED", f"review-round budget for {self.checkpoint['id']} is exhausted; no further development "
+            raise Stop("BLOCKED", f"{self.cap_label()} for {self.checkpoint['id']} is exhausted; no further development "
                                   "is dispatched without an owner-authorized extension")
-        if dev["invocations"] >= self.limits["max_developer_invocations"]:
-            raise Stop("BLOCKED", f"developer invocation budget exhausted ({dev['invocations']})")
+        cap = self.invocation_cap()
+        if cap is not None and dev["invocations"] >= cap:
+            raise Stop("BLOCKED", f"{'owner-selected hard ' if self.policy else ''}developer invocation "
+                                  f"{'limit reached' if self.policy else 'budget exhausted'} ({dev['invocations']})")
+        problem = self.envelope_refusal()
+        if problem:  # policy 2: checked before any charge; sprint_operation re-checks under the sprint lock
+            raise Stop("BLOCKED", problem)
         guidance_rec, guidance_text = self.require_guidance(self.current_binding())  # before any charge or launch
         amend_rec, amend_text = self.require_guidance(self.current_binding("amendments"), "amendments")
         continuation = self.continuation_section()  # authenticated before any charge or launch
@@ -4091,15 +4221,6 @@ class Controller:
         log_dir = self.dir / "developer"
         log_dir.mkdir(parents=True, exist_ok=True)
         write_text(log_dir / f"prompt-{n:03d}.md", prompt)
-        # Charge the budget and record launch intent before dispatch.
-        # active_pid is cleared in the same save: assert_no_active_developer established that any earlier process is
-        # gone, and a start is attributed to this invocation only by its own callback (launch["pid"])
-        dev.update(invocations=n, active_pid=None,
-                   launch={"n": n, "at": now_iso(), "resume": resume, "returned": False,
-                           **(self.guidance_binding() if guidance_rec else {}),
-                           **(self.guidance_binding("amendments") if amend_rec else {})})
-        self.save()
-
         def on_start(pid):
             dev["active_pid"] = pid
             dev["launch"]["pid"] = pid
@@ -4108,12 +4229,24 @@ class Controller:
         def on_soft_deadline():
             write_text(self.stop_path, f"soft deadline reached for developer invocation {n} ({now_iso()})\n")
 
-        out = self.developer.run(prompt, dev["session_id"], resume, self.state["repo_root"],
-                                 log_dir / f"stream-{n:03d}.jsonl", log_dir / f"stderr-{n:03d}.txt",
-                                 self.cfg["developer"]["soft_deadline_minutes"] * 60, on_start,
-                                 on_soft_deadline=on_soft_deadline,
-                                 grace_s=self.cfg["developer"].get("grace_minutes", 60) * 60,
-                                 protected=self.runtime_active)
+        # policy 2: the sprint ledger records the operation before anything is charged or dispatched
+        with self.sprint_operation("developer", f"invocation {n}") as op:
+            # Charge the budget and record launch intent before dispatch.
+            # active_pid is cleared in the same save: assert_no_active_developer established that any earlier process
+            # is gone, and a start is attributed to this invocation only by its own callback (launch["pid"])
+            dev.update(invocations=n, active_pid=None,
+                       launch={"n": n, "at": now_iso(), "resume": resume, "returned": False,
+                               **(self.guidance_binding() if guidance_rec else {}),
+                               **(self.guidance_binding("amendments") if amend_rec else {})})
+            self.save()
+            out = self.developer.run(prompt, dev["session_id"], resume, self.state["repo_root"],
+                                     log_dir / f"stream-{n:03d}.jsonl", log_dir / f"stderr-{n:03d}.txt",
+                                     self.cfg["developer"]["soft_deadline_minutes"] * 60, on_start,
+                                     on_soft_deadline=on_soft_deadline,
+                                     grace_s=self.cfg["developer"].get("grace_minutes", 60) * 60,
+                                     protected=self.runtime_active)
+            if isinstance(out.get("cost_usd"), (int, float)):
+                op["cost_usd"] = out["cost_usd"]  # a list-price estimate on subscription auth, recorded as reported
         dev.update(active_pid=None, started=True)
         dev["launch"]["returned"] = True
         for rec in (guidance_rec, amend_rec):
@@ -4248,8 +4381,10 @@ class Controller:
         return "CANCELLED"
 
     def budget_exhausted(self, limit=None):  # noqa: D401
-        limit = limit or self.limits["max_review_rounds_per_checkpoint"]
-        return self.state["rounds_completed"].get(self.checkpoint["id"], 0) >= limit
+        """Whether the review-round count stops work: against `limit`, else the effective cap (a policy-2 enrollment
+        without an owner-chosen hard limit never exhausts a count)."""
+        limit = limit or self.round_cap()
+        return limit is not None and self.state["rounds_completed"].get(self.checkpoint["id"], 0) >= limit
 
     def check_stop_request(self):
         if self.stop_path.exists():
@@ -4258,6 +4393,15 @@ class Controller:
     def run_loop(self):
         if self.state["mode"] != "headless":
             raise UsageError("this enrollment uses foreground mode; use `review --report` and `finalize`")
+        try:
+            return self._run_loop()
+        finally:
+            if self.policy:  # the headless run is not running any more: idle unless another operation of the sprint is
+                with contextlib.suppress(UsageError, OSError):
+                    self.sprint.pause(f"headless run of {self.state['enrollment_id']} returned; no mission operation "
+                                      "running", automatic=True)
+
+    def _run_loop(self):
         correction = None
         while True:
             self.check_stop_request()
@@ -4385,14 +4529,18 @@ class Controller:
                 self.state.update(status="AWAITING_OWNER_REVIEW", status_reason="handoff verified current on resume")
                 self.save()
                 return "AWAITING_OWNER_REVIEW (the handoff is still current)"
-            self.reopen(moved, int(max_rounds) if max_rounds is not None else
-                        int(self.limits["max_review_rounds_per_checkpoint"]), extend_to=max_rounds)
+            self.reopen(moved, int(max_rounds) if max_rounds is not None else self.round_cap(), extend_to=max_rounds)
         if self.state["phase"] == "cancelled":
             raise UsageError("enrollment was cancelled")
-        authorized = int(self.limits["max_review_rounds_per_checkpoint"])  # the persisted authorized limit
+        # the persisted authorized limit (policy 2: an owner-chosen hard limit, or None when no count stops the work)
+        authorized = self.round_cap()
         # the limit this resume proposes (admitted by admit_round_limit), or the authorized one when none is given
         limit = int(max_rounds) if max_rounds is not None else authorized
         cp, spent = self.checkpoint["id"], self.state["rounds_completed"].get(self.checkpoint["id"], 0)
+        if self.state["phase"] in ("develop", "review"):
+            problem = self.envelope_refusal()
+            if problem:  # policy 2: no development or review resumes past the shared envelope; nothing changes
+                raise RefusedUnchanged(f"resume refused: {problem}. Nothing was changed")
         if self.state["phase"] in ("develop", "review") and self.budget_exhausted(limit):
             if not self.budget_exhausted(authorized):
                 # a proposed limit at or below the rounds already spent, while the authorized budget is not spent:
@@ -4550,7 +4698,7 @@ class Controller:
             return
         cp = self.checkpoint["id"]
         spent = self.state["rounds_completed"].get(cp, 0)
-        authorized = int(self.limits["max_review_rounds_per_checkpoint"])
+        authorized = self.round_cap()
         if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
             raise RefusedUnchanged(f"--max-rounds {max_rounds} is not a positive whole number; the authorized limit "
                                    f"stays {authorized}. Nothing was changed")
@@ -4559,9 +4707,9 @@ class Controller:
                                    f"spent for {cp}; the authorized limit stays {authorized}. Nothing was changed")
 
     def budget_block_reason(self):
-        return (f"review-round budget for {self.checkpoint['id']} is exhausted "
+        return (f"{self.cap_label()} for {self.checkpoint['id']} is exhausted "
                 f"({self.state['rounds_completed'].get(self.checkpoint['id'], 0)}/"
-                f"{self.limits['max_review_rounds_per_checkpoint']}); the owner amendment is applied but no further "
+                f"{self.round_cap()}); the owner amendment is applied but no further "
                 "development is authorized without an explicit owner extension (`resume --max-rounds N`)")
 
     def _continue_after_resume(self):
@@ -4575,9 +4723,9 @@ class Controller:
         if self.state["phase"] in ("develop", "review") and self.budget_exhausted():
             # the same rule headless applies before dispatching development: an amendment applied after the last
             # allowed round stays recorded (and its corrections published) but authorizes no further work
-            raise Stop("BLOCKED", f"review-round budget for {self.checkpoint['id']} is exhausted "
+            raise Stop("BLOCKED", f"{self.cap_label()} for {self.checkpoint['id']} is exhausted "
                                   f"({self.state['rounds_completed'].get(self.checkpoint['id'], 0)}/"
-                                  f"{self.limits['max_review_rounds_per_checkpoint']}); the owner amendment is applied "
+                                  f"{self.round_cap()}); the owner amendment is applied "
                                   "but no further development is authorized without an explicit owner extension "
                                   "(`resume --max-rounds N`)")
         if self.state["phase"] == "review":
@@ -4597,7 +4745,12 @@ class Controller:
             active["earlier_attempts"] = active.get("earlier_attempts", []) + active["attempts"]
             active["attempts"] = []
         if max_rounds is not None:
-            self.state["limits"]["max_review_rounds_per_checkpoint"] = int(max_rounds)
+            if self.policy:  # policy 2: --max-rounds is the owner's explicit choice of a hard review-round limit
+                self.policy.setdefault("hard_limits", {})["review_rounds"] = int(max_rounds)
+                self.policy.setdefault("hard_limit_history", []).append(
+                    {"at": now_iso(), "review_rounds": int(max_rounds), "reason": reason})
+            else:
+                self.state["limits"]["max_review_rounds_per_checkpoint"] = int(max_rounds)
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
@@ -4907,8 +5060,11 @@ class Controller:
             reasons.append(problem)
         base_now = self.git.fetch(self.state["target"])
         merge_base = self.git("merge-base", ready["H"], base_now)
+        dependency = self.dependency_problems(ready["H"])
         if merge_base != ready["M"]:
             reasons.append(f"merge base moved {short(ready['M'])} -> {short(merge_base)}; the reviewed comparison is stale")
+        elif dependency:  # a stacked child: an upstream change needs reconciliation, not a silently kept approval
+            reasons += dependency
         elif base_now != ready["B"]:
             notes.append(f"target {self.state['target']} advanced {short(ready['B'])} -> {short(base_now)} after review; "
                          f"the reviewed diff M={short(ready['M'])}..H is unchanged (recorded reconciliation). Rebase "
@@ -5034,8 +5190,8 @@ class Controller:
             self.retire_receipts(f"Handoff not current: {stop.reason}")
             raise
         reasons, notes = self.readiness(archive_head)
-        if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
-               for r in reasons):
+        if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed",
+                             "dependency changed")) for r in reasons):
             self.invalidate_ready("; ".join(reasons))
         if reasons:
             self.retire_receipts("Not ready for owner review: " + "; ".join(reasons))
@@ -5193,12 +5349,15 @@ class Controller:
         """Retire the handoff. Receipt corrections, the cleared handoff, the develop phase, the resulting status
         (BLOCKED when the round budget is exhausted) and the queued public updates persist in one save."""
         exhausted = self.budget_exhausted(limit)
-        status, reason = ("BLOCKED", f"handoff superseded ({moved}) and the review-round budget for "
+        status, reason = ("BLOCKED", f"handoff superseded ({moved}) and the {self.cap_label()} for "
                                      f"{self.checkpoint['id']} is exhausted; resume with a larger --max-rounds") \
             if exhausted else ("ACTIVE", f"handoff superseded: {moved}")
         with self.txn():
             if extend_to is not None:  # the owner-authorized limit persists in the same save as the status it justifies
-                self.state["limits"]["max_review_rounds_per_checkpoint"] = int(extend_to)
+                if self.policy:
+                    self.policy.setdefault("hard_limits", {})["review_rounds"] = int(extend_to)
+                else:
+                    self.state["limits"]["max_review_rounds_per_checkpoint"] = int(extend_to)
             self.retire_receipts(f"Handoff superseded: {moved}")
             if self.state.get("handoff") or self.state.get("ready_review"):
                 self.state.setdefault("superseded_handoffs", []).append({**(self.state.get("handoff") or {}),
@@ -5317,6 +5476,26 @@ class Controller:
                            f"`activate --enrollment {self.state['enrollment_id']} --refresh-project <project>`")
         return out
 
+    def policy_status(self):
+        """Policy 2, read-only: hard limits, diagnostics and the sprint's work envelope (no lock is taken)."""
+        p = self.policy
+        rounds = self.state["rounds_completed"].get(self.checkpoint["id"], 0)
+        out = {"version": p.get("version"), "sprint": p["sprint"]["id"], "chunk": p["sprint"].get("chunk"),
+               "contract_sha256": (p.get("contract") or {}).get("sha256"), "hard_limits": p.get("hard_limits"),
+               "diagnostics": p.get("diagnostics"),
+               "convergence_inspection_due": rounds >= int((p.get("diagnostics") or POLICY_DIAGNOSTICS).get(
+                   "convergence_rounds", POLICY_DIAGNOSTICS["convergence_rounds"])),
+               "counts_are_diagnostic": "review rounds, finding age and developer invocations do not stop work under "
+                                        "policy 2; only the owner-chosen hard limits listed here and the work envelope "
+                                        "do"}
+        try:
+            data = self.sprint.load()
+            out["work_envelope"] = envelope_summary(data)
+            out["envelope_problem"] = envelope_problem(data)
+        except UsageError as exc:
+            out["work_envelope"] = {"problem": str(exc)}
+        return out
+
     def status(self, remote=False):
         s = self.state
         lock = self.lock("status")
@@ -5332,7 +5511,7 @@ class Controller:
             "enrollment": s["enrollment_id"], "status": s["status"], "status_reason": s.get("status_reason"),
             "phase": s["phase"], "mode": s["mode"], "pr": s["pr"]["url"], "branch": s["branch"],
             "checkpoint": self.checkpoint["id"], "checkpoint_type": self.checkpoint["type"],
-            "rounds_completed": s["rounds_completed"], "round_limit": self.limits["max_review_rounds_per_checkpoint"],
+            "rounds_completed": s["rounds_completed"], "round_limit": self.round_cap(),
             "last_round": {k: s["rounds"][-1].get(k) for k in ("round", "status", "decision", "H")} if s["rounds"] else None,
             "open_findings": sorted(f for f, e in s.get("findings", {}).items() if e["status"] == "open"),
             "developer_session": s["developer"]["session_id"], "developer_invocations": s["developer"]["invocations"],
@@ -5351,6 +5530,8 @@ class Controller:
         out["guidance"] = self.guidance_status()
         out["amendments"] = self.guidance_status("amendments")
         out["live_log"] = str(self.live_path)  # readable progress (tail it); never evidence
+        if self.policy:
+            out["policy"] = self.policy_status()
         if s["mode"] == "foreground":
             out["foreground_session"] = self.foreground_session_status()
             try:
@@ -5372,6 +5553,603 @@ class Controller:
             except Exception as exc:
                 out["handoff_current"] = f"unknown: {exc}"
         return out
+
+
+# --------------------------------------------------------------------------- sprints and the work envelope (policy 2)
+#
+# Policy 2 (new enrollments opt in with `enroll --sprint/--chunk`, or `--allowance-hours` for a standalone mission): a
+# parent sprint record owns the agreed requirements, their allocation to child PR chunks and one shared work envelope
+# of active elapsed time. Review rounds, finding age and developer invocations are diagnostics there, not stops; only an
+# owner-chosen hard limit, recorded as such, still stops. An enrollment without a `policy` member is legacy: its limits
+# and stops are exactly as before.
+
+SPRINT_SCHEMA = "agent-review.sprint.v1"
+SPRINT_PLAN_SCHEMA = "agent-review.sprint-plan.v1"
+POLICY_VERSION = 2
+POLICY_DIAGNOSTICS = {"repair_trigger": 2, "convergence_rounds": 8}
+SPRINT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,100}$")
+ITEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$")
+SPRINT_LOCK_WAIT_S = 30
+
+
+def sprints_root() -> Path:
+    return agent_home() / "sprints"
+
+
+def find_sprint(value) -> Path:
+    if not isinstance(value, str) or not SPRINT_ID_RE.match(value):
+        raise UsageError(f"invalid sprint id {value!r}")
+    folder = sprints_root() / value
+    if not (folder / "sprint.json").is_file():
+        raise UsageError(f"no sprint {value} under {sprints_root()}")
+    return folder
+
+
+def _blank(value):
+    return not isinstance(value, str) or not value.strip()
+
+
+def _positive_number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or not value > 0:
+        raise UsageError(f"{label} must be a positive number")
+    return float(value)
+
+
+def canonical_json(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def sprint_plan_problems(plan):
+    """Why a sprint plan cannot be accepted (empty: valid). Every required parent requirement must be satisfied by a
+    required criterion of some chunk or be listed as unresolved, and a requirement satisfied in more than one chunk must
+    state each chunk's portion."""
+    if not isinstance(plan, dict) or plan.get("schema_version") != SPRINT_PLAN_SCHEMA:
+        return [f"not an {SPRINT_PLAN_SCHEMA} document"]
+    problems = [f"unknown member {k!r}" for k in sorted(set(plan) - {"schema_version", "title", "requirements",
+                                                                     "chunks", "unresolved", "notes"})]
+    if _blank(plan.get("title")):
+        problems.append("title is blank")
+    reqs = plan.get("requirements")
+    if not isinstance(reqs, list) or not reqs:
+        return problems + ["requirements must be a non-empty list"]
+    known = {}
+    for r in reqs:
+        if not isinstance(r, dict) or set(r) - {"id", "text", "required"} or not ITEM_ID_RE.match(str(r.get("id"))) \
+                or _blank(r.get("text")) or not isinstance(r.get("required"), bool):
+            problems.append(f"malformed requirement {str(r)[:120]} (id, text, required)")
+            continue
+        if r["id"] in known:
+            problems.append(f"duplicate requirement id {r['id']}")
+        known[r["id"]] = r
+    chunks = plan.get("chunks")
+    if not isinstance(chunks, list) or not chunks:
+        return problems + ["chunks must be a non-empty list"]
+    seen_chunks, seen_criteria, satisfied = [], set(), {}
+    for c in chunks:
+        if not isinstance(c, dict) or not ITEM_ID_RE.match(str(c.get("id"))):
+            problems.append(f"malformed chunk {str(c)[:120]}")
+            continue
+        cid = c["id"]
+        extra = set(c) - {"id", "title", "purpose", "criteria", "depends_on", "verification", "limitations",
+                          "required_gates"}
+        if extra:
+            problems.append(f"chunk {cid}: unknown members {sorted(extra)}")
+        if cid in seen_chunks:
+            problems.append(f"duplicate chunk id {cid}")
+        for key in ("title", "purpose"):
+            if _blank(c.get(key)):
+                problems.append(f"chunk {cid}: {key} is blank")
+        lists_ok = True
+        for key in ("depends_on", "verification", "limitations", "required_gates"):
+            if not isinstance(c.get(key, []), list) or any(_blank(x) for x in c.get(key, [])):
+                problems.append(f"chunk {cid}: {key} must be a list of non-blank strings")
+                lists_ok = False
+        for dep in c.get("depends_on", []) if lists_ok else []:
+            if dep not in seen_chunks:
+                problems.append(f"chunk {cid}: depends on {dep!r}, which is not an earlier chunk")
+        seen_chunks.append(cid)
+        criteria = c.get("criteria")
+        if not isinstance(criteria, list) or not criteria:
+            problems.append(f"chunk {cid}: criteria must be a non-empty list")
+            continue
+        for k in criteria:
+            if not isinstance(k, dict) or not ITEM_ID_RE.match(str(k.get("id"))) or _blank(k.get("text")) or \
+                    not isinstance(k.get("required"), bool) or \
+                    set(k) - {"id", "text", "required", "satisfies", "allow_not_applicable", "resolves_findings"}:
+                problems.append(f"chunk {cid}: malformed criterion {str(k)[:120]} (id, text, required, satisfies, "
+                                "allow_not_applicable, resolves_findings)")
+                continue
+            if k["id"] in seen_criteria:
+                problems.append(f"duplicate criterion id {k['id']}")
+            seen_criteria.add(k["id"])
+            if not isinstance(k.get("allow_not_applicable", False), bool):
+                problems.append(f"criterion {k['id']}: allow_not_applicable must be a boolean")
+            if not isinstance(k.get("resolves_findings", []), list) or \
+                    any(_blank(x) for x in k.get("resolves_findings", [])):
+                problems.append(f"criterion {k['id']}: resolves_findings must be a list of finding keys")
+            satisfies = k.get("satisfies", [])
+            if not isinstance(satisfies, list):
+                problems.append(f"criterion {k['id']}: satisfies must be a list")
+                continue
+            for s in satisfies:
+                if not isinstance(s, dict) or set(s) - {"requirement", "portion"} or s.get("requirement") not in known \
+                        or not isinstance(s.get("portion", ""), str):
+                    problems.append(f"criterion {k['id']}: malformed or unknown satisfied requirement {str(s)[:120]}")
+                    continue
+                if k["required"]:
+                    satisfied.setdefault(s["requirement"], []).append((cid, k["id"], s.get("portion", "")))
+    unresolved = plan.get("unresolved", [])
+    if not isinstance(unresolved, list):
+        problems.append("unresolved must be a list")
+        unresolved = []
+    parked = set()
+    for u in unresolved:
+        if not isinstance(u, dict) or set(u) - {"requirement", "reason"} or u.get("requirement") not in known \
+                or _blank(u.get("reason")):
+            problems.append(f"malformed unresolved item {str(u)[:120]} (requirement, reason)")
+            continue
+        parked.add(u["requirement"])
+    for rid, r in known.items():
+        portions = satisfied.get(rid, [])
+        if r["required"] and not portions and rid not in parked:
+            problems.append(f"required requirement {rid} is assigned to no required criterion and is not listed as "
+                            "unresolved")
+        if len({cid for cid, _, _ in portions}) > 1:
+            for cid, kid, portion in portions:
+                if _blank(portion):
+                    problems.append(f"requirement {rid} spans several chunks: criterion {kid} (chunk {cid}) must "
+                                    "state its portion")
+    return problems
+
+
+def sprint_chunk(plan, chunk_id):
+    return next((c for c in plan["chunks"] if c["id"] == chunk_id), None)
+
+
+def read_child_state(rec):
+    """A child enrollment's state, read-only; a placeholder with status 'unknown' when it cannot be read or does not
+    belong to the recorded enrollment."""
+    try:
+        state = read_json(Path(rec["dir"]) / "state.json")
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"status": "unknown", "error": "state unreadable"}
+    if not isinstance(state, dict) or state.get("enrollment_id") != rec.get("enrollment_id"):
+        return {"status": "unknown", "error": "state does not belong to this enrollment"}
+    return state
+
+
+def live_chunk_enrollment(data, chunk_id):
+    """The chunk's newest enrollment that is not cancelled, or None. An unreadable child counts as live (ownership
+    needs inspection, never "available")."""
+    for rec in reversed(data.get("chunks", {}).get(chunk_id, {}).get("enrollments", [])):
+        if read_child_state(rec).get("status") != "CANCELLED":
+            return rec
+    return None
+
+
+def open_obligation_findings(state):
+    """Findings of an enrollment that still carry an obligation: open blocking findings and unresolved defects."""
+    return {fid: e for fid, e in (state.get("findings") or {}).items()
+            if e.get("status") != "resolved" and (e.get("blocks_readiness") or e.get("category") == "defect"
+                                                  or e.get("correctness_obligation"))}
+
+
+def pending_carried_findings(data):
+    """{finding key: summary} for every obligation-carrying finding of a cancelled (replaced) child enrollment: the
+    findings a plan must carry, keyed `<chunk>/<enrollment>:<finding>`."""
+    out = {}
+    for chunk_id, entry in sorted((data.get("chunks") or {}).items()):
+        for rec in entry.get("enrollments", []):
+            state = read_child_state(rec)
+            if state.get("status") != "CANCELLED":
+                continue
+            for fid, e in sorted(open_obligation_findings(state).items()):
+                out[f"{chunk_id}/{rec['enrollment_id']}:{fid}"] = {
+                    "title": e.get("title"), "category": e.get("category"), "blocks_readiness": e.get("blocks_readiness")}
+    return out
+
+
+def carried_by(plan):
+    return {key for c in plan["chunks"] for k in c["criteria"] if k["required"] for key in k.get("resolves_findings", [])}
+
+
+def sprint_replan_problems(data, plan):
+    """Why a new plan revision cannot replace the current one: its own problems, a dropped, weakened or reworded parent
+    requirement, a changed contract of a chunk whose enrollment is live, or an open finding of a replaced child that no
+    required criterion of the new plan carries."""
+    problems = sprint_plan_problems(plan)
+    if problems:
+        return problems
+    new_reqs = {r["id"]: r for r in plan["requirements"]}
+    for r in data["plan"]["requirements"]:
+        now = new_reqs.get(r["id"])
+        if not now:
+            problems.append(f"parent requirement {r['id']} would be dropped (an owner decision, not a replan)")
+        elif r["required"] and not now["required"]:
+            problems.append(f"required parent requirement {r['id']} would become optional")
+        elif now["text"] != r["text"]:
+            problems.append(f"parent requirement {r['id']} would change its text (an owner decision, not a replan)")
+    for chunk in data["plan"]["chunks"]:
+        rec = live_chunk_enrollment(data, chunk["id"])
+        if rec and canonical_json(sprint_chunk(plan, chunk["id"])) != canonical_json(chunk):
+            problems.append(f"chunk {chunk['id']} has a live enrollment ({rec['enrollment_id']}); its contract cannot "
+                            "change in place. Cancel that enrollment first (its open findings are then carried)")
+    carried = carried_by(plan)
+    for key in pending_carried_findings(data):
+        if key not in carried:
+            problems.append(f"open finding {key} of a replaced child is not carried by a required criterion of the new "
+                            "plan (resolves_findings)")
+    return problems
+
+
+def render_chunk_contract(data, chunk, target, dependencies):
+    """The child contract (the enrollment's mission document): complete acceptance for this child, with the parent as
+    context and the remaining sprint obligations assigned elsewhere."""
+    plan, sid = data["plan"], data["sprint_id"]
+    reqs = {r["id"]: r for r in plan["requirements"]}
+    carried = pending_carried_findings(data)
+    lines = [f"# Child contract: chunk {chunk['id']} - {chunk['title']}", "",
+             f"Sprint `{sid}` ({plan['title']}), plan revision {data['plan_revision']} (sha256 "
+             f"`{data['plan_sha256']}`).",
+             f"Parent mission: `{Path(data['mission']['snapshot']).name}` (sha256 `{data['mission']['sha256']}`), "
+             "supplied to both roles as context.", "",
+             "This document is the complete acceptance contract for this child PR. The parent mission supplies context "
+             "and its common rules (authority, safeguards, the shared work envelope) still bind; functional acceptance "
+             "here is limited to the criteria below. Work the sprint assigns to other chunks is not a defect in this "
+             "child unless this chunk's own criteria or existing behavior require it.", "",
+             "## Purpose", "", chunk["purpose"], "", "## Base and dependencies", "", f"- Target branch: `{target}`"]
+    for dep in dependencies:
+        lines.append(f"- Depends on chunk {dep['chunk']}: branch `{dep['branch']}` at `{dep['head']}` when this child "
+                     f"was enrolled (enrollment `{dep['enrollment_id']}`). Review compares against that base; if the "
+                     "dependency advances, merge it here and re-verify before owner readiness.")
+    if not dependencies:
+        lines.append("- No dependency on another chunk.")
+    lines += ["", "## Acceptance criteria", ""]
+    for k in chunk["criteria"]:
+        lines.append(f"- **{k['id']}** ({'required' if k['required'] else 'optional'}"
+                     + ("; may be justified as not applicable" if k.get("allow_not_applicable") else "")
+                     + f"): {k['text']}")
+        for s in k.get("satisfies", []):
+            lines.append(f"  - satisfies {s['requirement']} ({reqs[s['requirement']]['text'][:160]})"
+                         + (f"; portion: {s['portion']}" if s.get("portion") else ""))
+        for key in k.get("resolves_findings", []):
+            info = carried.get(key) or {}
+            lines.append(f"  - resolves carried finding `{key}`" + (f": {info['title']}" if info.get("title") else ""))
+    lines += ["", "## Verification", ""] + ([f"- {v}" for v in chunk.get("verification", [])]
+                                            or ["- The project's required gates."])
+    if chunk.get("required_gates"):
+        lines.append("- Required gates added by this chunk: " + ", ".join(f"`{g}`" for g in chunk["required_gates"]))
+    lines += ["", "## Established limitations", ""] + ([f"- {x}" for x in chunk.get("limitations", [])] or ["- none"])
+    lines += ["", "## Remaining sprint obligations (assigned to other chunks)", ""]
+    others = [c for c in plan["chunks"] if c["id"] != chunk["id"]]
+    for c in others:
+        req_ids = sorted({s["requirement"] for k in c["criteria"] for s in k.get("satisfies", [])})
+        lines.append(f"- Chunk {c['id']} ({c['title']}): criteria " + ", ".join(k["id"] for k in c["criteria"])
+                     + (f"; satisfies {', '.join(req_ids)}" if req_ids else ""))
+    for u in plan.get("unresolved", []):
+        lines.append(f"- Unresolved: {u['requirement']} ({u['reason']})")
+    if not others and not plan.get("unresolved"):
+        lines.append("- none (this is the only chunk)")
+    return "\n".join(lines) + "\n"
+
+
+def chunk_plan(data, chunk, contract_name):
+    """The child's plan: one final checkpoint whose exit conditions are exactly the chunk's criteria."""
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{data['sprint_id']}-{chunk['id']}".lower()).strip("-")
+    checkpoint = {"id": "final", "type": "final", "scope": chunk["purpose"],
+                  "exit_conditions": [f"{k['id']} ({'required' if k['required'] else 'optional'}): {k['text']}"
+                                      for k in chunk["criteria"]],
+                  "criteria": json.loads(json.dumps(chunk["criteria"]))}
+    if chunk.get("required_gates"):
+        checkpoint["required_gates"] = list(chunk["required_gates"])
+    return {"schema_version": "agent-review.plan.v1", "mission_id": slug,
+            "title": f"Chunk {chunk['id']}: {chunk['title']}",
+            "notes": (f"Child PR chunk {chunk['id']} of sprint {data['sprint_id']}. The mission ({contract_name}) is this "
+                      "child's complete acceptance contract; the parent mission is context (developer: "
+                      f"{data['mission']['snapshot']}; reviewer: .agent-review-inputs/parent-mission"
+                      f"{Path(data['mission']['snapshot']).suffix}). Other chunks' work is not a defect here unless this "
+                      "contract or existing behavior requires it."),
+            "checkpoints": [checkpoint]}
+
+
+def metering_summary(data):
+    """Recorded cost data. Unknown cost is reported as unavailable, never as zero."""
+    ops = [op for op in data["accounting"].get("operations", []) if op.get("ended_at")]
+    known = [op["cost_usd"] for op in ops if isinstance(op.get("cost_usd"), (int, float))
+             and not isinstance(op.get("cost_usd"), bool)]
+    return {"usd_recorded": round(sum(known), 4) if known else None, "operations_with_cost": len(known),
+            "operations_without_cost": len(ops) - len(known),
+            "note": "cost is unavailable for operations without it (foreground session work; reviewer attempts report "
+                    "tokens only); they are not counted as zero"}
+
+
+def envelope_summary(data, now=None):
+    """Work-envelope accounting from the sprint ledger. Active elapsed time is the sum of the active spans, an open span
+    charged up to now, so any interval without a recorded idle pause (including a crash or an unobserved gap) is
+    charged. Parallel operations count once (wall time)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    acct = data["accounting"]
+    used = 0.0
+    for span in acct["spans"]:
+        end = parse_iso(span["end"]) if span.get("end") else now
+        used += max(0.0, (end - parse_iso(span["start"])).total_seconds())
+    allowance = data["allowance"]["active_seconds"]
+    durations = {}
+    for op in acct.get("operations", []):
+        if op.get("ended_at") and op.get("outcome") == "completed":
+            durations.setdefault(op["kind"], []).append(op.get("duration_s") or 0)
+    return {"allowance_s": allowance, "used_s": round(used), "remaining_s": max(0, round(allowance - used)),
+            "exhausted": used >= allowance, "paused": not acct["spans"] or bool(acct["spans"][-1].get("end")),
+            "open_operations": [{k: op.get(k) for k in ("id", "kind", "enrollment", "detail", "started_at", "pid", "host")}
+                                for op in acct.get("operations", []) if not op.get("ended_at")],
+            "operations_recorded": len(acct.get("operations", [])),
+            "observed_median_s": {k: sorted(v)[len(v) // 2] for k, v in sorted(durations.items())},
+            "monetary_ceiling_usd": data["allowance"].get("monetary_ceiling_usd"), "cost": metering_summary(data)}
+
+
+def envelope_problem(data):
+    """Why no new substantive operation may be dispatched (None: the envelope allows it)."""
+    env = envelope_summary(data)
+    if env["exhausted"]:
+        return (f"work envelope exhausted for sprint {data['sprint_id']}: {env['used_s']} of {env['allowance_s']} "
+                "active seconds used; no new substantive work is dispatched. The candidate, findings, evidence and usage "
+                f"are preserved; an owner may grant more time (`sprint extend --sprint {data['sprint_id']} --hours H "
+                "--reason ...`), then `resume`")
+    ceiling = env["monetary_ceiling_usd"]
+    if ceiling is not None:
+        cost = env["cost"]
+        if cost["operations_without_cost"]:
+            return (f"sprint {data['sprint_id']} has a monetary ceiling of {ceiling} USD but cost data is unavailable "
+                    f"for {cost['operations_without_cost']} recorded operation(s); the ceiling cannot be shown to hold, "
+                    "so nothing new is dispatched")
+        if (cost["usd_recorded"] or 0) >= ceiling:
+            return f"the monetary ceiling of {ceiling} USD is reached for sprint {data['sprint_id']}"
+    return None
+
+
+def reconcile_operations(data):
+    """Close operations whose recorded process on this host is gone: they were interrupted. Their time stays charged
+    (the span that covers them is never refunded). Returns the closed operation ids."""
+    closed = []
+    for op in data["accounting"].get("operations", []):
+        if not op.get("ended_at") and op.get("host") == socket.gethostname() and not pid_alive(op.get("pid")):
+            op.update(ended_at=now_iso(), outcome="interrupted (process gone; reconciled)")
+            closed.append(op["id"])
+    return closed
+
+
+class Sprint:
+    """A parent sprint record (`<agent home>/sprints/<id>/sprint.json`) shared by its child enrollments. Updates take
+    the sprint's own OS lock, always after any enrollment lock (never the reverse), and write atomically."""
+
+    def __init__(self, folder):
+        self.dir = Path(folder)
+        self.path = self.dir / "sprint.json"
+
+    @property
+    def sprint_id(self):
+        return self.dir.name
+
+    def load(self):
+        try:
+            data = read_json(self.path)
+        except (OSError, ValueError) as exc:
+            raise UsageError(f"sprint record {self.path} is unreadable ({exc})")
+        if not isinstance(data, dict) or data.get("schema_version") != SPRINT_SCHEMA or \
+                data.get("sprint_id") != self.sprint_id:
+            raise UsageError(f"{self.path} is not the sprint record of {self.sprint_id}")
+        return data
+
+    @contextlib.contextmanager
+    def update(self, command):
+        """Read-modify-write under the sprint lock; nothing is written if the body raises."""
+        lock = Lock(self.dir / "sprint.lock", command)
+        deadline = time.monotonic() + SPRINT_LOCK_WAIT_S
+        while True:
+            try:
+                lock.__enter__()
+                break
+            except LockUnavailable:
+                raise
+            except UsageError as exc:  # another short ledger update holds it: wait briefly
+                if time.monotonic() > deadline:
+                    raise UsageError(f"sprint {self.sprint_id} ledger stayed locked: {exc}")
+                time.sleep(0.2)
+        try:
+            data = self.load()
+            yield data
+            data["updated_at"] = now_iso()
+            atomic_write_json(self.path, data)
+        finally:
+            lock.__exit__()
+
+    @classmethod
+    def create(cls, sprint_id, cfg, plan, mission, allowance_hours, monetary_ceiling_usd=None, hard_max_rounds=None,
+               standalone=False):
+        problems = sprint_plan_problems(plan)
+        if problems:
+            raise UsageError("sprint plan refused: " + "; ".join(problems))
+        seconds = round(_positive_number(allowance_hours, "--allowance-hours") * 3600)
+        if monetary_ceiling_usd is not None:
+            _positive_number(monetary_ceiling_usd, "--monetary-ceiling-usd")
+        if hard_max_rounds is not None and (isinstance(hard_max_rounds, bool) or not isinstance(hard_max_rounds, int)
+                                            or hard_max_rounds < 1):
+            raise UsageError("a hard review-round limit must be a positive whole number")
+        mission = Path(mission).resolve()
+        if not mission.is_file():
+            raise UsageError(f"mission not found: {mission}")
+        folder = sprints_root() / sprint_id
+        folder.mkdir(parents=True)
+        try:
+            raw = mission.read_bytes()
+            snapshot = folder / "mission" / mission.name
+            atomic_write_bytes(snapshot, raw)
+            digest, created = sha256_text(canonical_json(plan)), now_iso()
+            atomic_write_json(folder / "sprint.json", {
+                "schema_version": SPRINT_SCHEMA, "sprint_id": sprint_id, "created_at": created,
+                "repository": cfg["repository"], "project_id": cfg["project_id"], "standalone": standalone,
+                "mission": {"path": str(mission), "sha256": sha256_bytes(raw), "snapshot": str(snapshot)},
+                "plan": plan, "plan_sha256": digest, "plan_revision": 1,
+                "revisions": [{"revision": 1, "sha256": digest, "at": created, "reason": "sprint created"}],
+                "allowance": {"active_seconds": seconds, "monetary_ceiling_usd": monetary_ceiling_usd,
+                              "grants": [{"at": created, "seconds": seconds, "reason": "initial owner allowance"}]},
+                "hard_limits": {"review_rounds": hard_max_rounds, "developer_invocations": None},
+                "chunks": {},
+                "accounting": {"spans": [{"start": created, "end": None, "opened_by": "sprint created"}],
+                               "operations": [], "next_op": 1, "pauses": []},
+                "updated_at": created})
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        return cls(folder)
+
+    # -- accounting (callers hold update()) --------------------------------------------------------------------
+    @staticmethod
+    def begin(data, kind, enrollment_id, detail, command):
+        """Record an operation before it is dispatched. A dispatch while paused reopens active time first."""
+        acct = data["accounting"]
+        if not acct["spans"] or acct["spans"][-1].get("end"):
+            acct["spans"].append({"start": now_iso(), "end": None, "opened_by": f"{command}: {kind} dispatched"})
+        n = acct.get("next_op", 1)
+        acct["next_op"] = n + 1
+        acct["operations"].append({"id": n, "kind": kind, "enrollment": enrollment_id, "detail": detail,
+                                   "pid": os.getpid(), "host": socket.gethostname(), "started_at": now_iso(),
+                                   "ended_at": None})
+        return n
+
+    @staticmethod
+    def end(data, n, outcome, cost_usd=None):
+        op = next((o for o in data["accounting"]["operations"] if o["id"] == n), None)
+        if op and not op.get("ended_at"):
+            ended = now_iso()
+            op.update(ended_at=ended, outcome=outcome,
+                      duration_s=round((parse_iso(ended) - parse_iso(op["started_at"])).total_seconds()))
+            if cost_usd is not None:
+                op["cost_usd"] = cost_usd
+
+    # -- owner and supervisor operations -----------------------------------------------------------------------
+    def pause(self, reason, automatic=False):
+        """Record an idle pause: only when no mission operation is running. Returns whether a pause was recorded."""
+        if _blank(reason):
+            raise UsageError("--reason is required for an idle pause")
+        with self.update("sprint pause") as data:
+            reconcile_operations(data)
+            running = [op for op in data["accounting"]["operations"] if not op.get("ended_at")]
+            spans = data["accounting"]["spans"]
+            if running:
+                if automatic:
+                    return False
+                raise UsageError("an idle pause excludes only time in which no mission operation runs; still running: "
+                                 + ", ".join(f"#{op['id']} {op['kind']} ({op['enrollment']}, since {op['started_at']})"
+                                             for op in running) + ". Nothing was changed")
+            if not spans or spans[-1].get("end"):
+                if automatic:
+                    return False
+                raise UsageError(f"sprint {self.sprint_id} is already paused; nothing was changed")
+            spans[-1].update(end=now_iso(), closed_by=reason)
+            data["accounting"].setdefault("pauses", []).append({"at": spans[-1]["end"], "reason": reason,
+                                                                "automatic": automatic})
+            return True
+
+    def resume_work(self, reason):
+        if _blank(reason):
+            raise UsageError("--reason is required")
+        with self.update("sprint resume-work") as data:
+            spans = data["accounting"]["spans"]
+            if spans and not spans[-1].get("end"):
+                return False
+            spans.append({"start": now_iso(), "end": None, "opened_by": reason})
+            return True
+
+    def extend(self, hours, reason):
+        seconds = round(_positive_number(hours, "--hours") * 3600)
+        if _blank(reason):
+            raise UsageError("--reason is required for an allowance grant")
+        with self.update("sprint extend") as data:
+            data["allowance"]["active_seconds"] += seconds
+            data["allowance"]["grants"].append({"at": now_iso(), "seconds": seconds, "reason": reason})
+            return data["allowance"]["active_seconds"]
+
+    def replan(self, plan, reason):
+        if _blank(reason):
+            raise UsageError("--reason is required for a plan revision")
+        with self.update("sprint replan") as data:
+            problems = sprint_replan_problems(data, plan)
+            if problems:
+                raise UsageError("plan revision refused; nothing was changed: " + "; ".join(problems))
+            digest = sha256_text(canonical_json(plan))
+            if digest == data["plan_sha256"]:
+                raise UsageError("the plan is unchanged; nothing was recorded")
+            rev = data["plan_revision"] + 1
+            data.update(plan=plan, plan_sha256=digest, plan_revision=rev)
+            data["revisions"].append({"revision": rev, "sha256": digest, "at": now_iso(), "reason": reason})
+            return rev
+
+
+def sprint_progress(folder):
+    """Parent progress generated from persisted state only (the sprint record and each child's state.json, read-only):
+    requirement allocation and completion, child readiness, remaining obligations, carried findings, the envelope and
+    the next permitted action. A child ready for owner review is not a complete sprint."""
+    data = Sprint(folder).load()
+    env = envelope_summary(data)
+    plan = data["plan"]
+    chunks, ready, started = [], set(), set()
+    for chunk in plan["chunks"]:
+        records = data.get("chunks", {}).get(chunk["id"], {}).get("enrollments", [])
+        live = live_chunk_enrollment(data, chunk["id"])
+        row = {"chunk": chunk["id"], "title": chunk["title"], "depends_on": chunk.get("depends_on", []),
+               "criteria": [k["id"] for k in chunk["criteria"]],
+               "replaced_enrollments": [r["enrollment_id"] for r in records if r is not live]}
+        if not live:
+            row["state"] = "planned"
+        else:
+            started.add(chunk["id"])
+            child = read_child_state(live)
+            handoff = child.get("status") == "AWAITING_OWNER_REVIEW" and bool(child.get("handoff"))
+            row.update(enrollment=live["enrollment_id"], branch=live["branch"], target=live["target"],
+                       contract_sha256=live["contract_sha256"], status=child.get("status"), phase=child.get("phase"),
+                       pr=(child.get("pr") or {}).get("url"), rounds_completed=child.get("rounds_completed"),
+                       open_findings=sorted(f for f, e in (child.get("findings") or {}).items()
+                                            if e.get("status") == "open"),
+                       review_approved=bool(child.get("ready_review")),
+                       state="ready_for_owner_review" if handoff else
+                       "approved_pending_finalization" if child.get("ready_review") else "in_progress")
+            if handoff:
+                ready.add(chunk["id"])
+        chunks.append(row)
+    parked = {u["requirement"]: u["reason"] for u in plan.get("unresolved", [])}
+    requirements = []
+    for r in plan["requirements"]:
+        portions = [{"chunk": c["id"], "criterion": k["id"], "portion": s.get("portion") or None}
+                    for c in plan["chunks"] for k in c["criteria"] if k["required"]
+                    for s in k.get("satisfies", []) if s["requirement"] == r["id"]]
+        owners = {p["chunk"] for p in portions}
+        state = ("unresolved" if r["id"] in parked else "in_reviewed_chunks" if owners and owners <= ready
+                 else "in_progress" if owners & started else "planned")
+        requirements.append({"id": r["id"], "required": r["required"], "state": state, "portions": portions,
+                             **({"unresolved_reason": parked[r["id"]]} if r["id"] in parked else {})})
+    remaining = [f"chunk {c['chunk']}: {c['state']}" for c in chunks if c["chunk"] not in ready]
+    remaining += [f"unresolved {rid}: {why}" for rid, why in parked.items()]
+    remaining.append("combined verification of the resulting sprint state (not recorded)")
+    active = [c for c in chunks if c["state"] in ("in_progress", "approved_pending_finalization")]
+    planned = [c for c in chunks if c["state"] == "planned"]
+    if active:
+        c = active[0]
+        nxt = (f"finalize chunk {c['chunk']} ({c['enrollment']})" if c["state"] == "approved_pending_finalization"
+               else f"continue chunk {c['chunk']} ({c['enrollment']}: {c['status']}/{c['phase']})")
+    elif planned:
+        eligible = [c for c in planned if set(c["depends_on"]) <= started]
+        nxt = f"enroll chunk {eligible[0]['chunk']}" if eligible else f"enroll chunk {planned[0]['chunk']}"
+    else:
+        nxt = "combined verification of the resulting sprint state, then the owner's review"
+    if env["exhausted"] and not (active and active[0]["state"] == "approved_pending_finalization"):
+        nxt = f"owner decision: the work envelope is exhausted (`sprint extend`); otherwise {nxt} is not dispatched"
+    return {"sprint": data["sprint_id"], "title": plan["title"], "plan_revision": data["plan_revision"],
+            "mission": {"sha256": data["mission"]["sha256"], "snapshot": data["mission"]["snapshot"]},
+            "sprint_complete": False, "children_ready_for_owner_review": sorted(ready), "chunks": chunks,
+            "requirements": requirements, "carried_findings": pending_carried_findings(data),
+            "remaining_obligations": remaining, "work_envelope": env, "hard_limits": data.get("hard_limits"),
+            "next_action": nxt}
 
 
 # --------------------------------------------------------------------------- enrollment
@@ -5839,7 +6617,19 @@ def enroll(args, github=None, root=HERE, developer=None):
         raise UsageError("enrollment refused; nothing was created: " + "; ".join(unstable))
     if cfg.get("enrollment_allowed") is False:  # the repository's own instructions forbid this workflow's actions
         raise UsageError(f"project {cfg['project_id']} does not allow enrollment: {cfg.get('enrollment_blocked_reason')}")
-    plan = load_plan(args.plan, root)
+    sprint_id, chunk_id = getattr(args, "sprint", None), getattr(args, "chunk", None)
+    allowance = getattr(args, "allowance_hours", None)
+    if bool(sprint_id) != bool(chunk_id):
+        raise UsageError("--sprint and --chunk are given together (a sprint child PR); nothing was created")
+    if sprint_id and (args.plan or args.mission or allowance is not None):
+        raise UsageError("a sprint child takes its plan, contract and work envelope from the sprint: omit --plan, "
+                         "--mission and --allowance-hours; nothing was created")
+    if not sprint_id and not (args.plan and args.mission):
+        raise UsageError("--plan and --mission are required (or --sprint with --chunk for a sprint child); nothing was "
+                         "created")
+    if allowance is not None:
+        _positive_number(allowance, "--allowance-hours")
+    plan = load_plan(args.plan, root) if not sprint_id else None
     git = Git(args.worktree)
     top = git.toplevel()
     branch = git.branch()
@@ -5862,9 +6652,15 @@ def enroll(args, github=None, root=HERE, developer=None):
         problems = foreground_session_problems(developer.session_provenance(foreground_session), cfg["developer"])
         if problems:
             raise UsageError("foreground enrollment refused; nothing was created: " + "; ".join(problems))
-    mission = Path(args.mission).resolve()
-    if not mission.is_file():
-        raise UsageError(f"mission not found: {mission}")
+    policy_ctx = None
+    if sprint_id:  # a child PR: its contract is derived from the sprint and frozen as the enrollment's mission
+        plan, mission, policy_ctx = sprint_child_contract(args, cfg, git, sprint_id, chunk_id)
+    else:
+        mission = Path(args.mission).resolve()
+        if not mission.is_file():
+            raise UsageError(f"mission not found: {mission}")
+        if allowance is not None:  # a standalone mission under policy 2: an implicit one-chunk sprint
+            policy_ctx = {"implicit": True, "allowance_hours": allowance}
     with writer_lock(cfg["repository"], branch, top, "enroll"):
         reg = registry_path(cfg["repository"], branch)
         marker = Path(git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
@@ -5886,16 +6682,91 @@ def enroll(args, github=None, root=HERE, developer=None):
         enrollment_id = f"{cfg['project_id']}-{slug}-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}"
         folder = state_root / enrollment_id
         folder.mkdir()
+        created_sprint = None
         try:
+            if policy_ctx and policy_ctx.get("implicit"):
+                created_sprint = implicit_sprint(enrollment_id, cfg, plan, mission, policy_ctx["allowance_hours"])
+                policy_ctx.update(sprint=created_sprint, chunk="main", hard_limits=dict(created_sprint.load()["hard_limits"]))
             return _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root,
-                                foreground_session, machine)
+                                foreground_session, machine, policy_ctx)
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)  # a refused enrollment leaves no partial state
+            if created_sprint:
+                shutil.rmtree(created_sprint.dir, ignore_errors=True)
             raise
 
 
+def implicit_sprint(enrollment_id, cfg, plan, mission, allowance_hours):
+    """The one-chunk parent of a standalone policy-2 mission: its enrolled plan and mission stay the contract."""
+    sprint_plan = {"schema_version": SPRINT_PLAN_SCHEMA, "title": plan.get("title", plan["mission_id"]),
+                   "requirements": [{"id": "mission", "required": True,
+                                     "text": f"The complete enrolled mission {mission.name} (sha256 "
+                                             f"{sha256_file(mission)}) under plan {plan['mission_id']}"}],
+                   "chunks": [{"id": "main", "title": plan.get("title", plan["mission_id"]),
+                               "purpose": "The complete standalone mission; its enrolled plan is the contract.",
+                               "criteria": [{"id": "mission-complete", "required": True,
+                                             "text": "Every checkpoint of the enrolled plan passes independent review "
+                                                     "against the mission.",
+                                             "satisfies": [{"requirement": "mission"}]}]}]}
+    return Sprint.create(re.sub(r"[^a-z0-9-]+", "-", enrollment_id.lower())[:100].strip("-"), cfg, sprint_plan, mission, allowance_hours, standalone=True)
+
+
+def sprint_child_contract(args, cfg, git, sprint_id, chunk_id):
+    """(plan, contract path, policy context) for enrolling a sprint's chunk. Refused (nothing created) when the chunk
+    already has a live enrollment, an open finding of a replaced child is not carried by the current plan, or a
+    dependency has no live enrollment. The contract names the dependency heads observed now and is written once,
+    content-addressed, into the sprint folder."""
+    sprint = Sprint(find_sprint(sprint_id))
+    data = sprint.load()
+    if data["repository"] != cfg["repository"]:
+        raise UsageError(f"sprint {sprint_id} belongs to {data['repository']}, not {cfg['repository']}; nothing was "
+                         "created")
+    chunk = sprint_chunk(data["plan"], chunk_id)
+    if not chunk:
+        raise UsageError(f"sprint {sprint_id} plan revision {data['plan_revision']} has no chunk {chunk_id!r}; nothing "
+                         "was created")
+    live = live_chunk_enrollment(data, chunk_id)
+    if live:
+        raise UsageError(f"chunk {chunk_id} already has a live enrollment ({live['enrollment_id']}); nothing was created")
+    uncarried = sorted(set(pending_carried_findings(data)) - carried_by(data["plan"]))
+    if uncarried:
+        raise UsageError("open findings of a replaced child are not carried by the current plan: " + ", ".join(uncarried)
+                         + ". Record a plan revision that carries them (`sprint replan`) first; nothing was created")
+    dependencies = []
+    for dep in chunk.get("depends_on", []):
+        rec = live_chunk_enrollment(data, dep)
+        head = git.remote_head(rec["branch"]) if rec else None
+        if not rec or not head:
+            raise UsageError(f"chunk {chunk_id} depends on chunk {dep}, which has no live enrollment with a pushed "
+                             "branch; enroll it first. Nothing was created")
+        dependencies.append({"chunk": dep, "branch": rec["branch"], "head": head, "enrollment_id": rec["enrollment_id"]})
+    target = args.target or cfg["default_target_branch"]
+    if dependencies:
+        target = dependencies[-1]["branch"]  # stacked: the review base is the last dependency's branch
+        if args.target and args.target != target:
+            raise UsageError(f"chunk {chunk_id} is stacked on chunk {dependencies[-1]['chunk']}: its target is "
+                             f"{target}, not {args.target}; nothing was created")
+        for dep in dependencies[:-1]:
+            if not git.ok("merge-base", "--is-ancestor", dep["head"], dependencies[-1]["head"]):
+                raise UsageError(f"dependency {dep['chunk']} ({short(dep['head'])}) is not contained in the target "
+                                 f"{target}; a child has one base. Nothing was created")
+        args.target = target
+    text = render_chunk_contract(data, chunk, target, dependencies)
+    digest = sha256_text(text)
+    contract = sprint.dir / "contracts" / f"{chunk_id}-{digest[:16]}.md"
+    if contract.exists():
+        if sha256_file(contract) != digest:
+            raise UsageError(f"the content-addressed contract {contract} exists with other content; nothing was created")
+    else:
+        atomic_write_bytes(contract, text.encode("utf-8"))
+    return chunk_plan(data, chunk, contract.name), contract, {
+        "sprint": sprint, "chunk": chunk_id, "contract_sha256": digest, "dependencies": dependencies,
+        "hard_limits": dict(data["hard_limits"]), "plan_revision": data["plan_revision"],
+        "plan_sha256": data["plan_sha256"]}
+
+
 def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root, foreground_session,
-                 machine=None):
+                 machine=None, policy_ctx=None):
     snapshot = folder / "mission" / mission.name
     snapshot.parent.mkdir()
     shutil.copy2(mission, snapshot)
@@ -5935,7 +6806,7 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     if pr.get("reviewRequests"):
         raise UsageError("PR has requested reviewers; the workflow requires none")
     limits = dict(cfg["limits"])
-    if args.max_rounds:
+    if args.max_rounds and not policy_ctx:
         limits["max_review_rounds_per_checkpoint"] = int(args.max_rounds)
     state = {
         "schema_version": STATE_SCHEMA, "protocol": PROTOCOL, "enrollment_id": enrollment_id,
@@ -5953,6 +6824,19 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         "publications": {}, "archived": {}, "archived_keys": [], "archive_pending": None,
         "created_at": now_iso(), "transitions": [],
     }
+    if policy_ctx:  # policy 2: counts are diagnostic; only owner-chosen hard limits (sprint, or --max-rounds) stop
+        hard = dict(policy_ctx["hard_limits"])
+        if args.max_rounds:
+            hard["review_rounds"] = int(args.max_rounds)
+        child = not policy_ctx.get("implicit")
+        state["policy"] = {
+            "version": POLICY_VERSION, "adopted_at": now_iso(), "adopted_by": "enroll",
+            "sprint": {"id": policy_ctx["sprint"].sprint_id, "dir": str(policy_ctx["sprint"].dir),
+                       "chunk": policy_ctx["chunk"]},
+            "contract": {"sha256": policy_ctx["contract_sha256"], "path": str(mission),
+                         "plan_revision": policy_ctx["plan_revision"], "dependencies": policy_ctx["dependencies"]}
+            if child else None,
+            "hard_limits": hard, "diagnostics": dict(POLICY_DIAGNOSTICS)}
     ledger = records_ledger_path(cfg["repository"], number)
     if ledger.exists():  # records an earlier (cancelled) enrollment wrote for this PR stay recognized
         head = git.head()
@@ -5963,6 +6847,8 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
                              + ", ".join(broken[:5]))
         state["archived"].update(known)
     atomic_write_json(folder / "state.json", state)
+    if policy_ctx:
+        bind_sprint_enrollment(policy_ctx, enrollment_id, folder, branch, target, number, mission)
     # state_dir: the absolute location for `list`, which runs from anywhere. folder is already absolute (the state
     # root is resolved at enrollment, R13-F1), so dir and state_dir agree for new claims; list still accepts older
     # claims that carry only dir.
@@ -5971,6 +6857,24 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     atomic_write_json(reg, claim)
     atomic_write_json(Path(git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json", claim)
     return folder, state
+
+
+def bind_sprint_enrollment(ctx, enrollment_id, folder, branch, target, number, mission):
+    """Record the new child in its sprint, re-checking under the sprint lock that the chunk is still free and that the
+    plan the contract was derived from is still current (a concurrent replan or enrollment refuses this one)."""
+    chunk = ctx["chunk"]
+    with ctx["sprint"].update("enroll") as data:
+        if not ctx.get("implicit"):
+            live = live_chunk_enrollment(data, chunk)
+            if live:
+                raise UsageError(f"chunk {chunk} was enrolled concurrently ({live['enrollment_id']}); nothing was created")
+            if data["plan_sha256"] != ctx["plan_sha256"]:
+                raise UsageError(f"sprint {data['sprint_id']} was replanned while this child was being enrolled; "
+                                 "nothing was created")
+        data.setdefault("chunks", {}).setdefault(chunk, {"enrollments": []})["enrollments"].append({
+            "enrollment_id": enrollment_id, "dir": str(folder), "branch": branch, "target": target, "pr": number,
+            "contract_sha256": ctx.get("contract_sha256") or sha256_file(mission), "contract_path": str(mission),
+            "dependencies": ctx.get("dependencies") or [], "plan_revision": data["plan_revision"], "at": now_iso()})
 
 
 # --------------------------------------------------------------------------- preflight
@@ -6545,6 +7449,8 @@ def watch_enrollment(folder, emit=print, once=False, interval=2.0, stall_minutes
         with contextlib.suppress(Exception):
             checkpoint = state["plan"]["checkpoints"][int(state.get("checkpoint_index") or 0)]["id"]
         limit = (state.get("limits") or {}).get("max_review_rounds_per_checkpoint", "?")
+        if isinstance(state.get("policy"), dict):  # policy 2: only an owner-chosen hard limit is a count limit
+            limit = (state["policy"].get("hard_limits") or {}).get("review_rounds") or "no count limit"
         done = (state.get("rounds_completed") or {}).get(checkpoint, 0) if checkpoint else "?"
         gate_text = ""
         if gate:
@@ -6919,6 +7825,45 @@ def review_command(controller, report_path):
                    on_locked=lambda: before.update(accepted=controller.accepted_rounds()))  # before any guard
 
 
+def sprint_command(args, root=HERE):
+    """`sprint create|status|pause|resume-work|extend|replan`. Status is read-only; the others change only the sprint
+    record, under its lock, and refuse with nothing changed when invalid."""
+    if args.action == "create":
+        cfg = load_project(args.project, root)
+        plan = _json_file(args.plan)
+        if plan is None:
+            raise UsageError(f"sprint plan {args.plan} is missing or not JSON")
+        sprint_id = args.sprint_id or "{}-{}-{}".format(
+            re.sub(r"[^a-z0-9]+", "-", str(plan.get("title") or "sprint").lower()).strip("-")[:60] or "sprint",
+            dt.datetime.now().strftime("%Y%m%d%H%M%S"), uuid.uuid4().hex[:4])
+        if not SPRINT_ID_RE.match(sprint_id):
+            raise UsageError(f"invalid sprint id {sprint_id!r}")
+        if (sprints_root() / sprint_id).exists():
+            raise UsageError(f"sprint {sprint_id} already exists")
+        sprint = Sprint.create(sprint_id, cfg, plan, Path(args.mission), args.allowance_hours, args.monetary_ceiling_usd,
+                               args.hard_max_rounds)
+        print(json.dumps({"sprint": sprint.sprint_id, "dir": str(sprint.dir), **sprint_progress(sprint.dir)}, indent=2))
+        return EXIT_OK
+    sprint = Sprint(find_sprint(args.sprint))
+    if args.action == "status":
+        print(json.dumps(sprint_progress(sprint.dir), indent=2))
+        return EXIT_OK
+    if args.action == "pause":
+        sprint.pause(args.reason)
+    elif args.action == "resume-work":
+        if not sprint.resume_work(args.reason):
+            raise UsageError(f"sprint {sprint.sprint_id} is not paused; nothing was changed")
+    elif args.action == "extend":
+        sprint.extend(args.hours, args.reason)
+    elif args.action == "replan":
+        plan = _json_file(args.plan)
+        if plan is None:
+            raise UsageError(f"sprint plan {args.plan} is missing or not JSON")
+        sprint.replan(plan, args.reason)
+    print(json.dumps(sprint_progress(sprint.dir), indent=2))
+    return EXIT_OK
+
+
 def main(argv=None, root=HERE):
     parser = build_parser()
     return dispatch(parser.parse_args(argv), root)
@@ -6957,16 +7902,49 @@ def build_parser():
     p = sub.add_parser("enroll", help="enroll a branch, draft PR, mission and plan")
     p.add_argument("--project", required=True)
     p.add_argument("--worktree", required=True)
-    p.add_argument("--plan", required=True)
-    p.add_argument("--mission", required=True)
+    p.add_argument("--plan", help="plan name or path (not with --sprint)")
+    p.add_argument("--mission", help="mission file (not with --sprint)")
+    p.add_argument("--sprint", help="policy 2: enroll a child PR of this sprint (with --chunk); its plan, contract and "
+                                    "work envelope come from the sprint")
+    p.add_argument("--chunk", help="with --sprint: the chunk this child PR implements")
+    p.add_argument("--allowance-hours", type=float, dest="allowance_hours",
+                   help="policy 2 for a standalone mission: an implicit one-chunk sprint with this owner-agreed work "
+                        "envelope (active elapsed hours)")
     p.add_argument("--mode", choices=["headless", "foreground"], default=None,
                    help="foreground (default inside an interactive Claude session: that session develops) or headless "
                         "(unattended; must be chosen explicitly). Omitted outside a Claude session: refused")
     p.add_argument("--pr", type=int)
     p.add_argument("--title")
     p.add_argument("--target")
-    p.add_argument("--max-rounds", type=int)
+    p.add_argument("--max-rounds", type=int, help="legacy: the per-checkpoint review-round limit; policy 2: an "
+                                                  "owner-chosen hard review-round limit")
     p.add_argument("--state-root")
+    p = sub.add_parser("sprint", help="policy 2: parent sprints, child chunks and the shared work envelope")
+    actions = p.add_subparsers(dest="action", required=True)
+    q = actions.add_parser("create", help="owner: create a sprint from a sprint plan and its parent mission")
+    q.add_argument("--project", required=True)
+    q.add_argument("--plan", required=True, help="an agent-review.sprint-plan.v1 JSON file")
+    q.add_argument("--mission", required=True, help="the parent mission (snapshotted and hashed)")
+    q.add_argument("--allowance-hours", type=float, required=True, dest="allowance_hours",
+                   help="the owner-agreed work envelope: active elapsed hours shared by every child")
+    q.add_argument("--monetary-ceiling-usd", type=float, dest="monetary_ceiling_usd",
+                   help="optional explicit monetary ceiling; dispatch stops when cost data cannot show it holds")
+    q.add_argument("--hard-max-rounds", type=int, dest="hard_max_rounds",
+                   help="optional owner-chosen hard review-round limit per child checkpoint")
+    q.add_argument("--id", dest="sprint_id", help="sprint id (default: derived from the plan title and time)")
+    q = actions.add_parser("status", help="read-only: parent progress, children, requirements, envelope, next action")
+    q.add_argument("--sprint", required=True)
+    for action, help_text in (("pause", "record an idle pause (refused while a mission operation runs)"),
+                              ("resume-work", "end an idle pause: active time is charged again"),
+                              ("extend", "owner: grant more active time to the work envelope"),
+                              ("replan", "record a plan revision (every required requirement stays assigned)")):
+        q = actions.add_parser(action, help=help_text)
+        q.add_argument("--sprint", required=True)
+        q.add_argument("--reason", required=True)
+        if action == "extend":
+            q.add_argument("--hours", type=float, required=True)
+        if action == "replan":
+            q.add_argument("--plan", required=True)
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),
                             ("status", "show enrollment status"), ("stop", "request a safe stop at the next boundary"),
@@ -7107,6 +8085,8 @@ def dispatch(args, root=HERE):
         if args.command == "list":
             print(json.dumps(list_enrollments(), indent=2))
             return EXIT_OK
+        if args.command == "sprint":
+            return sprint_command(args)
         if args.command == "enroll":
             folder, state = enroll(args)
             print(json.dumps({"enrollment": state["enrollment_id"], "dir": str(folder), "pr": state["pr"]["url"],
