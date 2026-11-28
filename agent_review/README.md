@@ -1324,18 +1324,24 @@ requires the developer report schema `agent-review.developer.v2`
   chunk's criteria; otherwise one per exit condition, `<checkpoint>.<n>`), with
   `disposition` `met` (`implementation_refs` of the form `path:`/`commit:` and
   `evidence_refs` of the form `gate:<id>` with a passing controller receipt
-  for the candidate, `path:`, `file:<absolute path>` or `commit:`),
-  `not_applicable` (only where the contract allows it, with a justifying
-  `note`), `authorized_limitation` (evidence of what was verified instead, a
-  `note`, and an `authorization` that is a `contract-limitation:<n>` whose
-  owner-agreed sprint-plan entry is `{"text", "criteria"}` listing the
-  criterion; amendment text or a plain-string limitation never excuses a
-  criterion), or `unmet` (never for a required criterion in a formal
-  submission). Reference forms are exact: `gate:<id>` names a passing
-  controller-run receipt for the candidate; `path:` names a file (blob) in the
-  candidate, optionally `#L<n>` or `#L<n>-L<m>` within its lines; `commit:` is a
-  full 40-character commit in the candidate's history; every supplied
-  reference must resolve, whatever the disposition. Execution evidence is a
+  for the candidate, `path:` or `commit:`), `not_applicable` (only where the
+  contract allows it, with a justifying `note`), `authorized_limitation`
+  (evidence of what was verified instead, a `note`, and an `authorization`:
+  a `contract-limitation:<n>` whose owner-agreed sprint-plan entry is
+  `{"text", "criteria"}` listing the criterion, or `amendment:<revision>` where
+  that owner amendment (`resume --amend-mission`) holds the whole line
+  `LIMITATION GRANT <criterion>: <what is verified instead>`; a later owner
+  amendment line `LIMITATION WITHDRAW <criterion>` withdraws any limitation of
+  the criterion and `CONTRACT LIMITATION WITHDRAW <n>` withdraws contract
+  limitation n, so only the effective amended contract authorizes; other
+  amendment text never excuses a criterion), or `unmet` (never for a required
+  criterion in a formal submission). Reference forms are exact: `gate:<id>`
+  names a passing controller-run receipt for the candidate; `path:` names a
+  file (blob) in the candidate, optionally `#L<n>` or `#L<n>-L<m>` within its
+  exact lines (an empty fragment is refused); `commit:` is a full 40-character
+  commit in the candidate's history; every supplied reference must resolve,
+  whatever the disposition, and its form is checked even when the report's
+  candidate is stale. Execution evidence is a
   controller-run gate receipt, which the reviewer receives with its log; local
   files outside the candidate are not accepted as evidence (a `file:`
   citation in the free-text `evidence_refs` is published by name only). A
@@ -1357,9 +1363,14 @@ report is stale, so those problems are reported in the same refusal. The
 same conditions are checked again immediately before every reviewer launch
 for the report (a new request, a resumed or reused request, and each retry):
 a report that no longer qualifies (gate evidence altered, dependency
-advanced, schema no longer applicable) is returned to development with the
-reasons, its request is withdrawn on the PR, and nothing is launched; an
-intact validated result is still published without a new review. No
+advanced, the branch moved past the candidate, schema no longer applicable)
+is returned to development with the reasons, its request is withdrawn on the
+PR, and nothing is launched; an intact validated result is still published
+without a new review. After the reviewer's inputs are prepared, what was
+actually delivered decides: the round records the delivered gate evidence
+(each gate's latest intact receipts, passing or failing), a formal submission
+needs a passing delivered receipt for every required gate, and the duplicate
+check below runs on that delivered evidence immediately before the launch. No
 report-retry counter is involved:
 the developer corrects the report and submits again. The controller checks
 completeness, identity and that references exist and are current; it cannot
@@ -1369,13 +1380,16 @@ reviewer verifies the claims.
 **Repeated unsuccessful repairs.** A correction attempt is a `fixed`
 disposition answered with `fix_rejected` or `still_open` by the review that
 assessed that report (each accepted assessment records the disposition it
-answered, whatever the round numbers; history written before that member
-existed is paired with the preceding round's disposition); the round that
-discovered a finding is not one. Under policy 2 the finding's disposition
+answered; history written before that member existed takes it from the report
+that accepted round reviewed, else the latest earlier disposition, whatever
+requests were superseded in between); the round that discovered a finding is
+not one. Under policy 2 the finding's disposition
 history is recorded once, when the review assessing it is accepted, so a
 replayed or interrupted submission never duplicates it, and a cancelled
-standalone enrollment's replacement carries each open finding's assessments,
-dispositions and diagnoses with it. After two rejected corrections of the same finding (the project's
+standalone enrollment's replacement carries each open finding's assessments
+(with the disposition each answered), dispositions and diagnoses with it,
+and the candidate they were last reviewed on, so the replacement's first
+correction can cite the files it changed. After two rejected corrections of the same finding (the project's
 `policy_diagnostics.repair_trigger`, recorded per enrollment under
 `policy.diagnostics`), its
 next correction must carry a `diagnosis`: the remaining failure (shown through
@@ -1383,10 +1397,14 @@ the production path or a faithful fixture), why the previous correction and
 its verification were insufficient, the property to preserve, the changed
 approach with its neighboring cases, and `evidence_refs` produced by that
 approach: at least one must be a new output of the recovery (a passing gate
-receipt for the candidate recorded after the last review, or a file this
-correction changed since the last reviewed candidate, compared by exact
-path); observations already assessed may only support it. A diagnosis
-supplied before it is due is validated the same way. Blank fields, the same text in several fields, missing evidence or a
+receipt for the candidate that no reviewer has received, by receipt identity,
+or a file this correction changed since the last reviewed candidate, compared
+by exact path); observations already assessed may only support it. A
+diagnosis supplied before it is due is validated the same way, including the
+refusal of one a review already assessed. A diagnosis is required only for a
+`fixed` disposition of a due finding (a rebuttal needs none) and the
+convergence assessment only in a formal submission; the reviewer is told
+exactly what admission required of the report it reviews. Blank fields, the same text in several fields, missing evidence or a
 diagnosis identical to one a review already assessed for that finding are
 refused (a diagnosis counts as used only once a review assessed it, so
 resubmitting an unreviewed report is not a copy). Ordinary
@@ -1404,13 +1422,17 @@ for more rounds.
 **Identical resubmission.** A report whose submission matches one an earlier
 review of this checkpoint already reviewed without passing (same source tree,
 so an empty commit does not count; same contract and owner instructions; the
-same current evidence, meaning the gate receipts the reviewer would receive
-(each gate's latest verified receipts for the candidate, with only ISO
-timestamps and unit-bearing durations normalized, so a timestamp-only rerun
-compares equal while a changed measurement does not) and the cited evidence
-paths and commits (implementation references only name the source and do not
-count); the same finding dispositions; for a consultation, the same question)
-is refused before dispatch. Rewording prose is not new evidence. The
+same delivered evidence, meaning the gate receipts the reviewer receives
+(each gate's latest intact receipts for the candidate, passing or failing,
+with only ISO timestamps and the unittest runner's elapsed time normalized, so
+a timestamp-only rerun compares equal while a changed measurement such as a
+latency does not) and what the cited evidence paths and commits observe
+(resolved: the cited lines' bytes, a commit's patch; equivalent citations of
+the same lines compare equal, an empty commit observes nothing, and
+implementation references only name the source and do not count); the same
+finding dispositions; for a consultation, the same question) is refused
+before dispatch, at admission and again on the delivered evidence
+immediately before the reviewer launch. Rewording prose is not new evidence. The
 same source with new evidence (a gate run that observes something different,
 or an evidence file answering an evidence gap) is reviewed normally. A
 cosmetic source edit changes the tree and passes this mechanical check; the
