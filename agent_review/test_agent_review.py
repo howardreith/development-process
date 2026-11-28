@@ -207,6 +207,7 @@ class FakeDeveloper:
         self.exe = "simulated-claude"  # SIMULATED executable (resolved before any charge)
         self.shown = []  # SIMULATED tool results in the foreground session's transcript: (timestamp, text, is_error)
         self.transcript_error = None  # SIMULATED: an OSError raised when the transcript is read
+        self.launched = []  # sessions actually launched (after the controller's launch authorization)
 
     @property
     def requested(self):
@@ -240,6 +241,11 @@ class FakeDeveloper:
     def run(self, prompt, session_id, resume, cwd, log_path, stderr_path, soft_deadline_s, on_start=None,
             on_soft_deadline=None, grace_s=0, protected=None):
         self.calls.append({"session_id": session_id, "resume": resume, "prompt": prompt})
+        if getattr(self, "preparation", None):  # SIMULATED: work the boundary does before creating the process
+            self.preparation()
+        if getattr(self, "before_launch", None):  # the controller's last authorization, as ClaudeDeveloper calls it
+            self.before_launch()
+        self.launched.append(session_id)
         Path(stderr_path).write_text("", encoding="utf-8")
         self.sessions.add(session_id)
         action = self.script.pop(0)
@@ -11110,7 +11116,8 @@ class WorkEnvelopeTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         self.assertGreaterEqual(restarted.status()["policy"]["work_envelope"]["used_s"], used)
         with env.sprint.update("test crash") as data:  # an operation whose process died in a crash
             n = ar.Sprint.begin(data, "gate", b.state["enrollment_id"], "unit on candidate", "verify")
-            data["accounting"]["operations"][-1]["pids"] = [2 ** 30]  # simulated: no such process exists
+            data["accounting"]["operations"][-1].update(pids=[2 ** 30, 2 ** 30 - 1], launch="started")  # simulated:
+            # its launcher and the gate process it recorded no longer exist
         spans_before = len(self.sprint_data(env)["accounting"]["spans"])
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         self.submit_at(b, work)
@@ -11365,17 +11372,21 @@ class SprintRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         with self.assertRaises(ar.UsageError) as refused:
             env.sprint.pause("idle?")
         self.assertIn("still running", str(refused.exception))
-        with env.sprint.update("test") as data:
-            data["accounting"]["operations"][-1]["pids"] = [2 ** 30, 2 ** 30 - 1]  # now every process is gone
+        with env.sprint.update("test") as data:  # now every process is gone, the started one included
+            data["accounting"]["operations"][-1]["pids"] = [2 ** 30, 2 ** 30 - 1]
         self.assertTrue(env.sprint.pause("idle"))
         op = next(o for o in self.sprint_data(env)["accounting"]["operations"] if o["id"] == n)
         self.assertTrue(op["outcome"].startswith("interrupted"))
 
     def test_r1_f9_a_monetary_ceiling_refuses_unboundable_model_calls_from_the_start(self):
         env = self.sprint_env(monetary_ceiling_usd=2.0,
-                              cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": []})
+                              cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A, monetary_cost="none"),
+                                                       "smoke": dict(QUICK_GATE_A)}, "required_gates": []})
         ctl = env.controller()
-        self.assertTrue(ctl.run_gate("quick")["passed"])  # local gates have no monetary cost
+        with self.assertRaises(ar.UsageError) as refused:  # a gate that may launch paid services is not run
+            ctl.run_gate("smoke")
+        self.assertIn("does not declare", str(refused.exception))
+        self.assertTrue(ctl.run_gate("quick")["passed"])  # a gate declared free of monetary cost runs
         self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
         ctl.transition("review", "t")
         with self.assertRaises(ar.Stop) as stop:
@@ -11482,6 +11493,237 @@ class SprintRoundTwoTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
 
 
 QUICK_GATE_A = {"argv": ["python", "-c", "print('quick gate ok')"], "timeout_minutes": 2}
+
+
+class SprintRoundThreeTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """Chunk A review round 2 corrections, through the real enrollment, review, gate, finalize and sprint paths.
+    Claude, Codex and GitHub are the labeled simulations above."""
+
+    mode = "foreground"
+
+    def approved_a(self, env):
+        a = env.controller()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.submit_at(a, env.work)
+        a.finalize()
+        return a
+
+    def test_r1_f1_dependency_is_rechecked_at_dispatch_and_a_replaced_dependency_retires_readiness(self):
+        env = self.sprint_env()
+        a = self.approved_a(env)
+        folder, work = self.stacked_child(env)
+        b = self.child_controller(env, folder)
+        self.assertIsNone(b.accept_report(report_at(work, "final", folder=folder)))
+        self.commit_at(env.work, "feature.txt", "A moves after B's admission\n", "A advances", env.branch)
+        b.transition("review", "t")
+        self.assertEqual("needs_report", b.review_round())  # not dispatched on the stale base
+        self.assertEqual([], [c for c in env.reviewer.calls if "chunk B" in c["mission"].decode()])
+        self.assertIn("dependency changed: chunk A", "; ".join(b.state["dispatch_refusal"]))
+        git(work, "fetch", "--quiet", "origin")
+        git(work, "merge", "--quiet", "--no-edit", f"origin/{env.branch}")
+        git(work, "push", "--quiet", "origin", "HEAD:refs/heads/codex/feature-b")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit_at(b, work))
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(a, "cancel", lambda: a.cancel("replace A"), mutate=False)
+        with self.assertRaises(ar.Stop) as stop:
+            b.finalize()
+        self.assertIn("dependency replaced: chunk A", stop.exception.reason)
+        self.assertIsNone(b.state["ready_review"])  # retired for a replaced dependency, not only an advanced one
+
+    def test_r1_f2_a_portion_stays_registered_while_its_requirement_is_unresolved(self):
+        env = self.sprint_env()
+        parked = fixture_sprint_plan()
+        parked["chunks"][1]["criteria"].pop(1)
+        parked["unresolved"] = [{"requirement": "R-S", "reason": "feature docs need an owner decision"}]
+        self.assertEqual(2, env.sprint.replan(parked, "park the feature-docs portion"))
+        cleared = json.loads(json.dumps(parked))
+        cleared.pop("unresolved")
+        with self.assertRaises(ar.UsageError) as refused:
+            env.sprint.replan(cleared, "clear without reassigning")
+        self.assertIn("'feature section' of R-S", str(refused.exception))
+        optional_split = fixture_sprint_plan()  # allocations across chunks need portions even when optional
+        optional_split["chunks"][1]["criteria"][1].update(required=False)
+        optional_split["chunks"][1]["criteria"][1]["satisfies"][0]["portion"] = ""
+        self.assertTrue(any("must state its portion" in x for x in ar.sprint_plan_problems(optional_split)))
+
+    def test_r1_f5_an_interrupted_or_failed_claim_installation_never_strands_the_branch(self):
+        env = self.sprint_env()
+        a = env.controller()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(a, "cancel", lambda: a.cancel("re-enroll"), mutate=False)
+        reg = ar.registry_path("owner/repo", env.branch)
+        original = ar.atomic_write_json
+
+        def failing(path, obj):
+            if Path(path).name == "agent-review-enrollment.json":
+                raise OSError(28, "simulated: no space left for the worktree claim")
+            return original(path, obj)
+        with mock.patch.object(ar, "atomic_write_json", failing):
+            with self.assertRaises(OSError):
+                ar.enroll(env.args(plan=None, mission=None, sprint=self.SPRINT, chunk="A"), github=env.gh, root=env.wf,
+                          developer=env.developer)
+        self.assertFalse(reg.exists() and ar.read_json(reg).get("enrollment_id") != a.state["enrollment_id"])
+        self.assertIsNone(ar.live_chunk_enrollment(self.sprint_data(env), "A"))  # the reservation was released
+        folder, state = ar.enroll(env.args(plan=None, mission=None, sprint=self.SPRINT, chunk="A"), github=env.gh,
+                                  root=env.wf, developer=env.developer)
+        self.assertEqual("ACTIVE", state["status"])
+        crashed = ar.read_json(folder / "state.json")  # simulated: the process died after state, before completion
+        crashed.update(status="ENROLLING", enrolling={"pid": 2 ** 30, "host": socket.gethostname(), "at": ar.now_iso()})
+        ar.atomic_write_json(folder / "state.json", crashed)
+        with env.sprint.update("test") as data:
+            rec = data["chunks"]["A"]["enrollments"][-1]
+            rec.update(reserved=True, pid=2 ** 30, host=socket.gethostname())
+        _, again = ar.enroll(env.args(plan=None, mission=None, sprint=self.SPRINT, chunk="A"), github=env.gh,
+                             root=env.wf, developer=env.developer)
+        self.assertEqual("ACTIVE", again["status"])
+
+    def test_r1_f6_a_gate_a_chunk_requires_cannot_be_redefined(self):
+        plan = fixture_sprint_plan()
+        plan["chunks"][1]["required_gates"] = ["quick"]
+        env = self.sprint_env(plan=plan, cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": []})
+        self.approved_a(env)
+        changed = ar.read_json(env.wf / "projects" / "test.json")
+        changed["gates"]["quick"]["argv"] = ["python", "-c", "print('weaker')"]
+        ar.atomic_write_json(env.wf / "projects" / "test.json", changed)
+        with self.assertRaises(ar.UsageError) as refused:
+            self.stacked_child(env)
+        self.assertIn("gate_definitions", str(refused.exception))
+        bad = fixture_sprint_plan()
+        bad["chunks"][1]["required_gates"] = ["undeclared"]
+        with self.assertRaises(ar.UsageError):
+            env.sprint.replan(bad, "require an undeclared gate")
+
+    def test_r1_f8_an_unverifiable_launch_stays_charged_until_the_owner_reconciles_it(self):
+        env = self.sprint_env()
+        with env.sprint.update("test") as data:
+            n = ar.Sprint.begin(data, "gate", "x", "launcher died before recording its process", "verify")
+            data["accounting"]["operations"][-1]["pids"] = [2 ** 30]
+        with self.assertRaises(ar.UsageError):
+            env.sprint.pause("idle?")
+        op = next(o for o in self.sprint_data(env)["accounting"]["operations"] if o["id"] == n)
+        self.assertTrue(op["uncertain"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ar.EXIT_OK, ar.main(["sprint", "reconcile-operation", "--sprint", self.SPRINT, "--id",
+                                                  str(n), "--reason", "inspected: nothing was running"], root=env.wf))
+        self.assertTrue(env.sprint.pause("idle"))
+
+    def test_r1_f10_no_foreground_work_is_handed_back_or_opened_past_the_envelope(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        env.reviewer.during_run = lambda: self.exhaust(env)
+        with self.assertRaises(ar.Stop) as stop:
+            self.submit_at(ctl, env.work)
+        self.assertIn("work envelope exhausted", stop.exception.reason)
+        self.assertEqual("BLOCKED", self.state(env)["status"])
+        self.assertEqual("accepted", self.state(env)["rounds"][-1]["status"])  # the review itself is kept
+        env.reviewer.during_run = None
+        with self.assertRaises(ar.UsageError):  # no new child opens on an exhausted sprint
+            self.stacked_child(env)
+        env.sprint.pause("owner away") if not ar.envelope_summary(self.sprint_data(env))["paused"] else None
+        with self.assertRaises(ar.UsageError):
+            env.sprint.resume_work("back")
+
+    def test_r1_f14_damaged_policy_or_binding_never_grants_authority(self):
+        env = self.sprint_env()
+        state = self.state(env)
+        for label, damaged in (("missing limit key", {**state["policy"], "hard_limits": {}}),
+                               ("missing contract", {k: v for k, v in state["policy"].items() if k != "contract"})):
+            with self.subTest(label):
+                ar.atomic_write_json(env.dir / "state.json", dict(state, policy=damaged))
+                with self.assertRaises(ar.UsageError):
+                    env.controller()
+        lifted = json.loads(json.dumps(state))
+        lifted["policy"]["contract"] = None  # a child pretending to be standalone
+        ar.atomic_write_json(env.dir / "state.json", lifted)
+        self.assertIn("contract does not match", env.controller().envelope_refusal())
+        capped = json.loads(json.dumps(state))
+        capped["policy"]["hard_limits"]["review_rounds"] = 5  # the sprint never recorded this limit
+        ar.atomic_write_json(env.dir / "state.json", capped)
+        ctl = env.controller()
+        self.assertIn("hard limits do not match", ctl.envelope_refusal())
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
+        ctl.transition("review", "t")
+        with self.assertRaises(ar.Stop):
+            ctl.review_round()
+        self.assertEqual([], env.reviewer.calls)
+
+    def test_r1_f15_standalone_and_unresolved_progress_point_to_permitted_actions(self):
+        env = Env("foreground", defer_enroll=True)
+        self.addCleanup(env.cleanup)
+        env.dir, state = ar.enroll(env.args(allowance_hours=2.0), github=env.gh, root=env.wf, developer=env.developer)
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertIsNone(ctl.accept_report(report(env, "phase-1")))
+        ctl.transition("review", "t")
+        ctl.review_round()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(ctl, "cancel", lambda: ctl.cancel("replace"), mutate=False)
+        progress = ar.sprint_progress(ar.find_sprint(state["policy"]["sprint"]["id"]))
+        self.assertEqual([], progress["uncarried_findings"])
+        self.assertIn("re-enroll the standalone mission", progress["next_action"])
+
+    def test_r2_f1_two_children_cannot_spend_the_same_last_sprint_round(self):
+        env = self.sprint_env(hard_max_rounds=2)
+        a = self.approved_a(env)
+        folder, work = self.stacked_child(env)
+        b = self.child_controller(env, folder)
+        with env.sprint.update("test") as data:  # simulated: a sibling's request holds the last round right now
+            data["review_rounds"].append({"enrollment": a.state["enrollment_id"], "round": 99, "request_id": "held",
+                                          "status": "accepted"})
+        self.assertIsNone(b.accept_report(report_at(work, "final", folder=folder)))
+        b.transition("review", "t")
+        with self.assertRaises(ar.Stop) as stop:
+            b.review_round()
+        self.assertIn("limit of sprint fixture-sprint reached (2/2)", stop.exception.reason)
+        shutil.rmtree(a.dir / "rounds", ignore_errors=True)
+        (a.dir / "state.json").write_text("{damaged", encoding="utf-8")  # known spending survives a lost child
+        self.assertEqual(2, ar.sprint_rounds_spent(self.sprint_data(env)))
+
+    def test_r2_f2_f4_f6_reservations_and_status_use_recorded_identities_only(self):
+        env = self.sprint_env()
+        with env.sprint.update("test") as data:  # simulated: B is being enrolled right now (this live process)
+            data["chunks"]["B"] = {"enrollments": [{"enrollment_id": "t-b-enrolling", "dir": str(env.root / "b"),
+                                                    "branch": "codex/b", "reserved": True, "pid": os.getpid(),
+                                                    "host": socket.gethostname(), "at": ar.now_iso()}]}
+        progress = ar.sprint_progress(env.sprint.dir)  # no KeyError on an unbound reservation
+        self.assertEqual("enrolling", progress["chunks"][1]["state"])
+        self.assertIsNone(ar.bound_chunk_enrollment(self.sprint_data(env), "B"))
+        with mock.patch.object(ar.Git, "remote_head", side_effect=AssertionError("status must not use the network")), \
+                mock.patch.object(ar.Git, "fetch", side_effect=AssertionError("status must not fetch")):
+            ar.sprint_progress(env.sprint.dir)
+        rec = self.sprint_data(env)["chunks"]["A"]["enrollments"][0]
+        self.assertEqual(1, rec["plan_revision"])
+
+    def test_r2_f5_the_developer_launch_is_authorized_again_after_preparation(self):
+        env = self.sprint_env(mode="headless")
+        env.developer.preparation = lambda: self.exhaust(env)  # simulated: a long transcript read before launch
+        env.developer.script = [self.work("a.txt", "final")]
+        code, out = self.run_command(env.controller())
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertIn("work envelope exhausted", out["reason"])
+        self.assertEqual([], env.developer.launched)
+        launch = self.state(env)["developer"]["launch"]
+        self.assertEqual((True, False), (launch["returned"], launch["launched"]))
+
+    def test_r2_f7_hard_limit_recovery_names_the_right_scope(self):
+        env = self.sprint_env(hard_max_rounds=1)
+        a = self.approved_a(env)
+        self.assertIn("sprint total 1 of an owner hard limit 1", a.round_count_text("final"))
+        a.state.update(status="AWAITING_OWNER_REVIEW")
+        self.commit_at(env.work, "late.txt", "late\n", "late change", env.branch)
+        with self.assertRaises(ar.Stop) as stop:
+            a.resume("owner reopens")
+        self.assertIn("sprint set-hard-limit", stop.exception.reason)
+        self.assertIn("limit of sprint fixture-sprint", stop.exception.reason)
+
+    def test_r1_f19_the_allowance_reconciliation_is_a_reviewable_record(self):
+        record = HERE.parent / "planning" / "complete-chunks" / "ALLOWANCE-RECONCILIATION.md"
+        text = record.read_text(encoding="utf-8")
+        for needle in ("24 h", "2026-11-28T16:17:18Z", "devproc-claude-complete-chunks-a-20261128114625-b8b6",
+                       "Remaining"):
+            self.assertIn(needle, text)
 
 
 if __name__ == "__main__":

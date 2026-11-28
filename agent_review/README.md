@@ -1123,9 +1123,12 @@ of `{"requirement", "portion"}`, optional `allow_not_applicable` and
 every required requirement is satisfied by a required criterion of some chunk
 or is listed as unresolved, and a requirement satisfied in more than one chunk
 must state each chunk's `portion`. Decomposition never makes required work
-optional. The sprint records the project it was created under (identity,
-default target, required gates and their definitions); a child enrolled under
-another project configuration with different settings is refused.
+optional. A requirement allocated to more than one chunk (by any criterion,
+required or optional) needs each portion stated. The sprint records the
+project it was created under (identity, default target, required gates and
+the definition of every declared gate); a child enrolled under another
+project configuration with different settings is refused, and a chunk can
+only require gates the sprint's project declares.
 
 **Child contract.** `enroll --sprint --chunk` derives the child's contract
 from the sprint and freezes it, content-addressed, under
@@ -1143,9 +1146,12 @@ not acceptance). A child reaches `ready_for_owner_review` against its own
 contract; later chunks need not exist yet. Enrollment reserves the chunk under
 the sprint lock before any PR is created or found; a competing enrollment, a
 concurrent replan, or a branch or PR already belonging to another live child
-is refused, and a refused enrollment releases its reservation (an enrolling
-process that died before writing state leaves an abandoned reservation, which
-no longer counts as live).
+is refused, and so is any enrollment once the envelope is exhausted. A refused
+enrollment releases its reservation and removes any claim it already wrote.
+Until the claims and the binding are complete the enrollment's state is
+`ENROLLING`: an enrolling process that died leaves an abandoned reservation
+(not live) and a state that a later enrollment of the branch replaces (its
+draft PR, if one was created, is named there and can be reused with `--pr`).
 
 **Stacked children.** A chunk with `depends_on` targets the dependency's
 enrolled branch (the last listed dependency; earlier ones must be contained
@@ -1166,7 +1172,9 @@ revision (the full plan of every revision stays in the record). It is refused,
 changing nothing, when it would drop, reword or make optional a parent
 requirement, leave a previously required *portion* of a requirement without
 required work (move it to another chunk under the same portion, or list the
-requirement as unresolved), change the contract of a chunk whose enrollment
+requirement as unresolved; the sprint keeps a registry of every required
+portion, so clearing an unresolved requirement later needs all of them
+assigned again), change the contract of a chunk whose enrollment
 is live (cancel that enrollment first), or leave any open finding of a
 cancelled (replaced) child, whatever its category, without a required
 criterion that carries it (`resolves_findings`:
@@ -1190,9 +1198,13 @@ soft deadline and grace period, gate timeouts. An owner can still choose a
 **hard** review-round limit at two scopes: a sprint limit (`sprint create
 --hard-max-rounds N`, raised with `sprint set-hard-limit --rounds N --reason
 ...`) counts the completed reviews of every child, replaced children
-included; an enrollment limit (`enroll --max-rounds N`, raised with `resume
---max-rounds N`, recorded in `policy.hard_limit_history`) counts that
-enrollment's completed reviews across all its checkpoints. Zero or negative
+included; each review round is reserved in the sprint's own round records
+under its lock before the request exists, so two children cannot spend the
+same last round, and a lost child's recorded rounds still count. An
+enrollment limit (`enroll --max-rounds N`, raised with `resume --max-rounds
+N`, recorded in `policy.hard_limit_history` and in the sprint's binding of
+the enrollment) counts that enrollment's completed reviews across all its
+checkpoints. Zero or negative
 values are refused. The stop reason names the scope ("owner-selected hard
 review-round limit of sprint ..." or "... of this enrollment"). The stop for
 the same blocking findings on an unchanged candidate remains until the
@@ -1213,10 +1225,16 @@ headless developer invocation, reviewer attempt and gate run is recorded in
 the sprint ledger under the sprint's lock before it is dispatched, bound to
 the process it starts (the Claude, Codex or gate process, not only the
 launcher), and closed afterwards; an operation is reconciled as interrupted
-only when every recorded process is gone (its time stays charged, never
-twice; an operation recorded on another host stays open). The reviewer's
-dispatch is authorized again after its inputs are prepared and immediately
-before launch. Opening a new
+only when its work verifiably stopped: every recorded process is gone and the
+started process was recorded or its launch token (the developer's session
+id, the reviewer's snapshot path) matches no running process. Anything else
+stays open (its time charged, never twice) and is marked `uncertain` once its
+launcher is gone; the owner closes it after inspection with `sprint
+reconcile-operation --sprint <id> --id N --reason ...`, which is refused
+while a recorded process runs. An operation recorded on another host stays
+open. The reviewer's and the headless developer's dispatch is authorized
+again after their preparation and immediately before the process is created
+(the reviewer's also rechecks a stacked child's dependency). Opening a new
 child, a new session, a restart, `resume`, cancellation or re-enrollment never
 replenishes the envelope; only `sprint extend --hours H --reason ...` (an
 owner grant) does.
@@ -1236,11 +1254,16 @@ is never reported because time ran out.
 unavailable, never as zero; operations that recorded token usage are counted
 separately. A time-only envelope proceeds without cost data. With
 `--monetary-ceiling-usd`, no model call (developer invocation or reviewer
-attempt) is dispatched, because its spend cannot be bounded before it runs;
-local gate runs proceed until recorded costs reach the ceiling.
+attempt) is dispatched, because its spend cannot be bounded before it runs,
+and a gate runs only when the reviewed project config declares
+`"monetary_cost": "none"` for it (a gate such as `live-smoke` or
+`permissions` launches paid models); those run until recorded costs reach the
+ceiling. Reported developer token figures (`model_usage`) and reviewer usage
+are kept with their operations and summed under `cost.token_figures_recorded`.
 
 **Owner boundary.** `sprint create`, `extend`, `set-hard-limit`, `replan`,
-`pause` and `resume-work` are owner or supervisor operations: the headless
+`pause`, `resume-work` and `reconcile-operation` are owner or supervisor
+operations (`resume-work` is refused once the envelope is exhausted): the headless
 developer's permission base denies every `sprint` subcommand, and the
 controller refuses them from a developer's helper environment whatever a
 project's allowlist says.
@@ -1251,13 +1274,19 @@ candidate with its passing gates and receipts, diagnostics and the envelope:
 allowance, used, remaining, paused, open operations, observed median
 durations, cost).
 `sprint status` is generated from the sprint record and each child's state
-(read-only): every requirement's portions and state, each chunk's child state
+(read-only and local: it never contacts the remote or fetches; dependency
+currency there compares recorded heads, and evidence missing locally is
+reported as unknown, not as a change): every requirement's portions and
+state, each chunk's child state
 (`planned`, `enrolling`, `in_progress`, `stopped`, `dependency_changed`,
 `approved_pending_finalization`, `ready_for_owner_review`), replaced
 enrollments, carried and still uncarried findings, remaining obligations, the
 envelope and the next action that is permitted now (for example a replan that
-must carry findings before a replacement enrolls, or the owner decision a
-stopped child needs). A child ready for
+must carry findings before a replacement enrolls, re-enrolling a cancelled
+standalone mission, the owner decision a stopped child or an unresolved
+requirement needs). Work is authorized only while the enrollment's policy
+record matches the sprint's binding of it (chunk, contract digest, hard
+limits); a damaged copy of either authorizes nothing. A child ready for
 owner review is not a complete sprint: `sprint_complete` stays false until
 every child is ready and the combined resulting state is verified.
 
