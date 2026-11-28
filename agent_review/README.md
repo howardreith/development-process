@@ -1214,8 +1214,12 @@ under its lock before the request exists, and the reservation consumes
 capacity from that moment until its own enrollment settles it (accepted, or
 released when the request is superseded, withdrawn or cancelled, or was never
 saved after an interruption; the owning enrollment settles its own
-reservations before any count check (also when an owner amendment retires a
-request), and a child whose state records it cancelled holds no capacity for
+reservations before any count check, and a decision taken before a
+settlement (an owner amendment retiring a request) projects the enrollment's
+own rows from its in-memory state, writing nothing to the sprint until the
+child's change is committed and settling from that committed outcome (a
+failed settlement is repeated by the next one); a child whose state records
+it cancelled holds no capacity for
 its unaccepted requests even if its settlement was interrupted, while its
 accepted reviews stay charged); no
 sibling ever infers from another child's unsaved state that a reservation is
@@ -1258,14 +1262,22 @@ only when its work verifiably stopped: every recorded process is gone and the
 started process was recorded or its launch token (the developer's session
 id, the reviewer's snapshot path) matches no running process. Anything else
 stays open (its time charged, never twice) and is marked `uncertain` once its
-launcher is gone. A started process is bound to the operation before
-anything else is recorded, and an operation that unwinds while its process
-still runs, or whose launch cannot be shown absent, stays open (charged). The
+launcher is gone. A started process is captured in-process at once and
+attached to the ledger off the supervision path; an operation that unwinds
+while its process still runs, or whose launch cannot be shown absent, stays
+open (charged) with the outcome, cost and usage its launcher reported, which
+the later reconciliation keeps. A gate's declaration (argv, timeout) is
+validated before any operation is recorded, and a failure before process
+creation closes its operation. Gate output is captured by readers that never
+wait on the progress display or the ledger, so a blocked terminal or a busy
+ledger never delays a gate's deadline or its evidence. The
 owner closes an uncertain operation after inspection with `sprint
 reconcile-operation --sprint <id> --id N --reason ...`, which is refused
 while a recorded process runs or its launch token matches a running process.
-An idle pause is also refused while a child's runtime lock (a protected
-restoration) exists. An operation recorded on another host stays open. The
+An idle pause is also refused while a live child's runtime lock (a protected
+restoration) exists or its developer reported a restoration as pending; a
+policy-2 child with a pending restoration cannot be cancelled until the
+restoration is completed and reported. An operation recorded on another host stays open. The
 reviewer's, the headless developer's and a gate's dispatch is authorized
 again after their preparation, immediately before the process is created:
 the reviewer's first rechecks a stacked child's dependency (which can wait on
