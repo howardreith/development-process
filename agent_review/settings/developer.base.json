@@ -108,7 +108,9 @@
       "Bash(python {helper} init-project*)",
       "PowerShell(python {helper} init-project*)",
       "Bash(python {helper} preflight*)",
-      "PowerShell(python {helper} preflight*)"
+      "PowerShell(python {helper} preflight*)",
+      "Bash(python {helper} sprint*)",
+      "PowerShell(python {helper} sprint*)"
     ]
   }
 }
