@@ -3134,7 +3134,8 @@ class Controller:
         schema = json.loads(self.files[self.report_schema_file])
         errors = validate_schema(report, schema)
         if errors:
-            return f"report does not match {schema['properties']['schema_version']['enum'][0]}: " + "; ".join(errors[:8])
+            shown = errors if self.policy is not None else errors[:8]  # policy 2: every schema problem at once
+            return f"report does not match {schema['properties']['schema_version']['enum'][0]}: " + "; ".join(shown)
         cp = self.checkpoint
         if report["checkpoint_id"] != cp["id"]:
             return f"report is for checkpoint {report['checkpoint_id']}, but the active checkpoint is {cp['id']}"
@@ -3170,64 +3171,73 @@ class Controller:
         if report["status"] == "paused":
             raise Stop("PAUSED", f"developer paused: {report['summary']}")
         head = self.git.head()
+        problems = []  # independent problems are reported together (legacy: the first one, as before)
+        consultation = self.policy is not None and report.get("submission") == "consultation"
         if report["candidate_commit"] != head:
-            return f"candidate_commit {report['candidate_commit']} is not the worktree HEAD {head}"
+            problems.append(f"candidate_commit {report['candidate_commit']} is not the worktree HEAD {head}")
         failing = [v["command"] for v in report["validation"] if v["required"] and v["result"] != "pass"]
-        if failing:
-            return "required validation is not passing: " + "; ".join(failing) + " (fix it or report blocked)"
+        if failing and not consultation:  # a consultation may disclose failing validation it asks about
+            problems.append("required validation is not passing: " + "; ".join(failing) + " (fix it or report blocked)")
         dependency = self.dependency_problems(head)
         if dependency:  # policy 2, stacked child: a stale base is never reviewed
-            return "the candidate does not reconcile its dependency: " + "; ".join(dependency)
+            problems.append("the candidate does not reconcile its dependency: " + "; ".join(dependency))
         missing_gates = self.missing_gates(head)  # controller-run receipts, not report text
-        if missing_gates:
-            return ("the checkpoint requires passing controller-run gates on this candidate: " + ", ".join(missing_gates)
-                    + f" (run `verify --enrollment {self.state['enrollment_id']} --gate <id>`)")
+        if missing_gates and not consultation:
+            problems.append("the checkpoint requires passing controller-run gates on this candidate: "
+                            + ", ".join(missing_gates) + f" (run `verify --enrollment {self.state['enrollment_id']} "
+                            "--gate <id>`)")
         pending = set(self.state.get("pending_findings", []))
         ledger = self.state.get("findings", {})
         disposed = [d["finding_id"] for d in report["dispositions"]]
         if len(disposed) != len(set(disposed)):
-            return "duplicate dispositions for the same finding"
+            problems.append("duplicate dispositions for the same finding")
         if pending - set(disposed):
-            return "missing dispositions for findings: " + ", ".join(sorted(pending - set(disposed)))
+            problems.append("missing dispositions for findings: " + ", ".join(sorted(pending - set(disposed))))
         unknown = set(disposed) - set(ledger)
         if unknown:
-            return "dispositions reference unknown findings: " + ", ".join(sorted(unknown))
+            problems.append("dispositions reference unknown findings: " + ", ".join(sorted(unknown)))
         for item in report["dispositions"]:
-            entry = ledger[item["finding_id"]]
+            entry = ledger.get(item["finding_id"])
+            if entry is None:
+                continue
             if item["disposition"] == "deferred_optional" and (entry["blocks_readiness"] or
                                                                entry.get("correctness_obligation") or
                                                                entry.get("category") == "defect"):
-                return (f"{item['finding_id']} blocks readiness or is an actionable correctness finding and cannot "
-                        "be deferred as optional")
+                problems.append(f"{item['finding_id']} blocks readiness or is an actionable correctness finding and "
+                                "cannot be deferred as optional")
             if item["disposition"] == "fixed":
                 if not item["commits"]:
-                    return f"{item['finding_id']} is marked fixed without a commit"
+                    problems.append(f"{item['finding_id']} is marked fixed without a commit")
                 for commit in item["commits"]:
                     if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.git.is_ancestor(commit, head):
-                        return f"{item['finding_id']} cites {commit}, which is not in the candidate history"
+                        problems.append(f"{item['finding_id']} cites {commit}, which is not in the candidate history")
+        if problems and self.policy is None:
+            return problems[0]
         fingerprint = None
-        if self.policy:  # policy 2: readiness is observable before any formal review is dispatched (M3, M4)
-            problems = self.admission_problems(report, head)
-            fingerprint = self.submission_fingerprint(report, head)
-            earlier = self.identical_failed_submission(fingerprint)
-            if earlier:
-                problems.append(
-                    f"identical resubmission: round {earlier} already reviewed the same source tree, contract, owner "
-                    "instructions, evidence and finding dispositions and required changes; another review of it cannot "
-                    "change the outcome. Make a real correction or add materially new evidence (a new gate run with "
-                    "different scope, or an evidence file) that answers the open evidence gap")
+        if self.policy is not None:  # policy 2: readiness is observable before any formal review is dispatched
+            if report["candidate_commit"] == head:
+                problems += self.admission_problems(report, head)
+                fingerprint = self.submission_fingerprint(report, head)
+                earlier = self.identical_failed_submission(fingerprint)
+                if earlier:
+                    problems.append(
+                        f"identical resubmission: round {earlier} already reviewed the same source tree, contract, "
+                        "owner instructions, current evidence and finding dispositions"
+                        + (" and question" if consultation else "") + " without passing it; another review cannot "
+                        "change the outcome. Make a real correction or add materially new evidence that answers the "
+                        "open evidence gap")
             if problems:
                 return "the report is not ready for review (nothing was dispatched): " + "; ".join(problems)
         for item in report["dispositions"]:
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
-            if item.get("diagnosis"):  # kept so that a copied diagnosis is recognized later
-                ledger[item["finding_id"]].setdefault("diagnosis_digests", []).append(diagnosis_digest(item["diagnosis"]))
-        if self.policy and report.get("convergence"):
-            self.state.setdefault("convergence_notes", []).append(
-                {"round": self.last_round_no(), "sha256": sha256_text(normalize_body(report["convergence"]))})
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
                           last_report_fingerprint=fingerprint,
+                          last_report_captured=[rec for rec, _ in (self.captured_evidence(r, head) for r in sorted({
+                              str(x) for e in report.get("coverage", []) for x in e["evidence_refs"]} | {
+                              str(x) for d in report["dispositions"] for x in (d.get("verification_refs") or [])
+                              + list((d.get("diagnosis") or {}).get("evidence_refs") or [])})
+                              if r.startswith("file:")) if rec],
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
                                                 "guidance_sha256": report_binding[1]},
@@ -3251,9 +3261,43 @@ class Controller:
         return [{"id": f"{cp['id']}.{i}", "required": True, "allow_not_applicable": False, "evidence": None}
                 for i, _ in enumerate(cp["exit_conditions"], 1)]
 
+    def diagnostics(self):
+        return {**POLICY_DIAGNOSTICS, **((self.policy or {}).get("diagnostics") or {})}
+
+    def captured_evidence(self, ref, head):
+        """(record, problem) for a `file:` reference: one bounded read of an absolute regular file, captured
+        content-addressed into the enrollment's evidence folder (the reviewer receives exactly these bytes). It counts as
+        an execution observation of the candidate only when its content names the full candidate commit (`bound`)."""
+        cache = self.__dict__.setdefault("_captured", {})
+        if (ref, head) in cache:
+            return cache[(ref, head)]
+        path = Path(str(ref)[5:].strip())
+        result = (None, None)
+        try:
+            if not path.is_absolute() or not path.is_file():
+                result = (None, f"{ref}: not an existing regular file named by an absolute path")
+            else:
+                with open(path, "rb") as handle:
+                    data = handle.read(EVIDENCE_FILE_MAX_BYTES + 1)
+                if len(data) > EVIDENCE_FILE_MAX_BYTES:
+                    result = (None, f"{ref}: larger than {EVIDENCE_FILE_MAX_BYTES} bytes")
+                else:
+                    digest = sha256_bytes(data)
+                    dest = self.dir / "evidence" / "captured" / f"{digest[:16]}-{re.sub(r'[^A-Za-z0-9._-]', '_', path.name)[:60]}"
+                    if not dest.exists():
+                        atomic_write_bytes(dest, data)
+                    result = ({"ref": ref, "sha256": digest, "name": path.name, "captured": str(dest),
+                               "bound": head.encode("ascii") in data}, None)
+        except OSError as exc:
+            result = (None, f"{ref}: could not be read ({type(exc).__name__})")
+        cache[(ref, head)] = result
+        return result
+
     def reference_problem(self, ref, head, kinds):
-        """Why a typed report reference does not resolve for the candidate (None: it does). The controller checks that
-        the reference exists and is current; it cannot check that the prose citing it is true."""
+        """Why a typed report reference does not resolve for the candidate (None: it does). Git references must name
+        immutable objects of the right type; `path:` names a file (blob) in the candidate, optionally with a line
+        fragment `#L<n>` or `#L<n>-L<m>`. The controller checks that the reference exists and is current, not that the
+        prose citing it is true."""
         kind, _, value = str(ref).partition(":")
         value = value.strip()
         if kind not in kinds or not value:
@@ -3262,18 +3306,18 @@ class Controller:
             return None if self.gate_status(head).get(value, (False, []))[0] else \
                 f"{ref}: no passing controller-run receipt for gate {value} on {short(head)}"
         if kind == "commit":
+            if not re.fullmatch(r"[0-9a-f]{40}", value):
+                return f"{ref}: name the full 40-character commit, not a moving or abbreviated name"
             return None if self.git.ok("cat-file", "-e", f"{value}^{{commit}}") and self.git.is_ancestor(value, head) \
                 else f"{ref}: not in the candidate's history"
         if kind == "path":
-            rel = value.split("#", 1)[0]
-            return None if self.git.ok("cat-file", "-e", f"{head}:{rel}") else f"{ref}: not a file in {short(head)}"
+            rel, _, fragment = value.partition("#")
+            if fragment and not re.fullmatch(r"L\d+(-L\d+)?", fragment):
+                return f"{ref}: a fragment must be #L<n> or #L<n>-L<m>"
+            kind_of = self.git("cat-file", "-t", f"{head}:{rel}", check=False) if rel else ""
+            return None if kind_of == "blob" else f"{ref}: not a file in {short(head)}"
         if kind == "file":
-            path = Path(value)
-            if not path.is_absolute() or not path.is_file():
-                return f"{ref}: not an existing file named by an absolute path"
-            if path.stat().st_size > EVIDENCE_FILE_MAX_BYTES:
-                return f"{ref}: larger than {EVIDENCE_FILE_MAX_BYTES} bytes"
-            return None
+            return self.captured_evidence(ref, head)[1]
         if kind == "finding":
             return None if value in self.state.get("findings", {}) else f"{ref}: no such finding"
         if kind == "amendment":
@@ -3292,27 +3336,54 @@ class Controller:
                             + ", ".join(f"{k}:<...>" for k in kinds))
         return problems
 
+    def is_execution_evidence(self, ref, head):
+        """A controller-run gate receipt for the candidate, or a captured file that names the candidate commit."""
+        if str(ref).startswith("gate:"):
+            return not self.reference_problem(ref, head, ("gate",))
+        if str(ref).startswith("file:"):
+            record, problem = self.captured_evidence(ref, head)
+            return bool(record and not problem and record["bound"])
+        return False
+
+    def authorization_problem(self, auth, criterion):
+        """Why an authorization does not apply to this criterion: a contract limitation must list the criterion; an
+        owner amendment must name it."""
+        kind, _, value = str(auth).partition(":")
+        if kind == "contract-limitation" and value.isdigit():
+            limits = self.checkpoint.get("limitations") or []
+            entry = limits[int(value) - 1] if 1 <= int(value) <= len(limits) else None
+            if not isinstance(entry, dict) or criterion not in (entry.get("criteria") or []):
+                return (f"{auth} does not apply to criterion {criterion}: only a limitation that lists the criterion "
+                        "can authorize it")
+        if kind == "amendment":
+            rec = next((r for r in (self.state.get("amendments") or {}).get("revisions", [])
+                        if str(r.get("revision")) == value), None)
+            data = self.read_guidance_snapshot(rec["sha256"], "amendments") if rec else None
+            if data is None or criterion.encode("utf-8") not in data:
+                return f"{auth} does not name criterion {criterion}, so it cannot authorize a limitation of it"
+        return None
+
     def failed_repairs(self, entry):
-        """Correction attempts on this finding the reviewer rejected: a `fixed` disposition answered by fix_rejected or
-        still_open. The round that discovered the finding is not a repair attempt."""
-        fixed_rounds = {d.get("round") for d in entry.get("dispositions", []) if d.get("disposition") == "fixed"}
+        """Correction attempts on this finding the reviewer rejected: an assessment (fix_rejected or still_open) of a
+        report whose disposition of it was `fixed`, as recorded on the assessment when its round was accepted. The
+        round that discovered the finding is not a repair attempt; renumbered or replaced requests do not matter."""
         return sum(1 for a in entry.get("assessments", [])
-                   if a.get("assessment") in ("fix_rejected", "still_open") and a.get("round", 0) - 1 in fixed_rounds)
+                   if a.get("answered") == "fixed" and a.get("assessment") in ("fix_rejected", "still_open"))
 
     def diagnosis_due(self):
         """Pending findings whose next correction needs the repeated-repair diagnosis (M4)."""
-        trigger = int(((self.policy or {}).get("diagnostics") or POLICY_DIAGNOSTICS).get("repair_trigger", 2))
+        trigger = int(self.diagnostics()["repair_trigger"])
         ledger = self.state.get("findings", {})
         return sorted(fid for fid in self.state.get("pending_findings", [])
                       if fid in ledger and self.failed_repairs(ledger[fid]) >= trigger)
 
     def convergence_due(self):
-        limit = int(((self.policy or {}).get("diagnostics") or POLICY_DIAGNOSTICS).get("convergence_rounds", 8))
-        return self.state["rounds_completed"].get(self.checkpoint["id"], 0) >= limit
+        return self.state["rounds_completed"].get(self.checkpoint["id"], 0) >= int(
+            self.diagnostics()["convergence_rounds"])
 
     def admission_problems(self, report, head):
-        """Every structural reason a policy-2 report cannot request review (M3 1-6, M4), returned together so the
-        developer corrects them at once. A consultation may leave criteria unmet; a formal submission may not."""
+        """The policy-2 structural reasons a report cannot request review (M3 1-6, M4), returned together. A
+        consultation may leave criteria unmet; a formal submission may not."""
         problems = []
         formal = report["submission"] == "formal"
         if report["contract_sha256"] != self.state["mission"]["sha256"]:
@@ -3335,22 +3406,29 @@ class Controller:
                     problems.append(f"criterion {cid} has no coverage entry")
                 continue
             disp, label = e["disposition"], f"criterion {cid} ({e['disposition']})"
-            if disp == "met":
-                problems += self.refs_problems(e["implementation_refs"], head, ("path", "commit"),
-                                               f"{label} implementation_refs")
-                problems += self.refs_problems(e["evidence_refs"], head, evidence_kinds, f"{label} evidence_refs")
-                if c.get("evidence") == "execution" and not any(str(r).startswith(("gate:", "file:"))
-                                                                 for r in e["evidence_refs"]):
-                    problems.append(f"{label}: this criterion requires execution evidence (gate:<id> or file:<log>)")
-            elif disp == "not_applicable":
+            minimum_impl = 1 if disp == "met" else 0
+            minimum_evidence = 1 if disp in ("met", "authorized_limitation") else 0
+            problems += self.refs_problems(e["implementation_refs"], head, ("path", "commit"),
+                                           f"{label} implementation_refs", minimum_impl)
+            problems += self.refs_problems(e["evidence_refs"], head, evidence_kinds, f"{label} evidence_refs",
+                                           minimum_evidence)
+            if disp == "met" and c.get("evidence") == "execution" and \
+                    not any(self.is_execution_evidence(r, head) for r in e["evidence_refs"]):
+                problems.append(f"{label}: this criterion requires execution evidence of the candidate (a passing "
+                                "`gate:<id>` receipt, or a `file:` log whose content names the candidate commit)")
+            if disp == "not_applicable":
                 if not c["allow_not_applicable"]:
                     problems.append(f"{label}: the contract does not allow this criterion to be not applicable")
                 if _blank(e["note"]):
                     problems.append(f"{label}: the note must justify it")
             elif disp == "authorized_limitation":
-                problems += self.refs_problems([e["authorization"]] if e["authorization"] else [], head,
-                                               ("contract-limitation", "amendment"), f"{label} authorization")
-                problems += self.refs_problems(e["evidence_refs"], head, evidence_kinds, f"{label} evidence_refs", 0)
+                auth = e["authorization"]
+                problems += self.refs_problems([auth] if auth else [], head, ("contract-limitation", "amendment"),
+                                               f"{label} authorization")
+                if auth and not self.reference_problem(auth, head, ("contract-limitation", "amendment")):
+                    problem = self.authorization_problem(auth, cid)
+                    if problem:
+                        problems.append(f"{label}: {problem}")
                 if _blank(e["note"]):
                     problems.append(f"{label}: the note must state the limitation and what was verified instead")
             elif disp == "unmet":
@@ -3364,15 +3442,18 @@ class Controller:
         due = set(self.diagnosis_due())
         for d in report["dispositions"]:
             fid = d["finding_id"]
-            if d["disposition"] != "fixed":
-                continue
-            for key in ("failure", "correction", "verification"):
-                if _blank(d[key]):
-                    problems.append(f"{fid} (fixed): `{key}` is blank; a repair record names the failure, the correction "
-                                    "and how it was verified")
-            problems += self.refs_problems(d["verification_refs"], head, evidence_kinds, f"{fid} (fixed) verification_refs")
-            if fid in due:
-                problems += self.diagnosis_problems(fid, ledger.get(fid, {}), d.get("diagnosis"), head)
+            if d["disposition"] == "fixed":
+                for key in ("failure", "correction", "verification"):
+                    if _blank(d[key]):
+                        problems.append(f"{fid} (fixed): `{key}` is blank; a repair record names the failure, the "
+                                        "correction and how it was verified")
+                problems += self.refs_problems(d["verification_refs"], head, evidence_kinds,
+                                               f"{fid} (fixed) verification_refs")
+                if fid in due:
+                    problems += self.diagnosis_problems(fid, ledger.get(fid, {}), d.get("diagnosis"), head)
+            else:  # references supplied with another disposition must still resolve
+                problems += self.refs_problems(d["verification_refs"], head, evidence_kinds,
+                                               f"{fid} ({d['disposition']}) verification_refs", 0)
         if formal and self.convergence_due():
             note = report.get("convergence")
             seen = {n["sha256"] for n in self.state.get("convergence_notes", [])}
@@ -3383,6 +3464,13 @@ class Controller:
             elif sha256_text(normalize_body(note)) in seen:
                 problems.append("`convergence` repeats an earlier assessment word for word; state the current one")
         return problems
+
+    def recovery_outputs(self, head):
+        """Paths the candidate changed since the last reviewed candidate: what a recovery produced."""
+        accepted = [r for r in self.state.get("rounds", []) if r.get("status") == "accepted"]
+        if not accepted:
+            return set()
+        return {p for p in self.git("diff", "--name-only", "--no-renames", accepted[-1]["H"], head).splitlines() if p}
 
     def diagnosis_problems(self, fid, entry, diag, head):
         if not isinstance(diag, dict):
@@ -3397,36 +3485,70 @@ class Controller:
         filled = [t for t in texts if t]
         if len(set(filled)) < len(filled):
             problems.append(f"{fid} diagnosis: the same text is repeated across fields")
-        problems += self.refs_problems(diag.get("evidence_refs") or [], head, ("gate", "file", "path"),
-                                       f"{fid} diagnosis evidence_refs")
+        refs = diag.get("evidence_refs") or []
+        problems += self.refs_problems(refs, head, ("gate", "file", "path"), f"{fid} diagnosis evidence_refs")
+        changed = self.recovery_outputs(head)
+        produced = [r for r in refs if self.is_execution_evidence(r, head)
+                    or (str(r).startswith("path:") and str(r)[5:].partition("#")[0] in changed)]
+        if refs and not produced:
+            problems.append(f"{fid} diagnosis evidence_refs: none is an output of this recovery (a passing gate receipt "
+                            "or a bound execution log for this candidate, or a file this correction changed); earlier "
+                            "material can only support it")
         if diagnosis_digest(diag) in entry.get("diagnosis_digests", []):
-            problems.append(f"{fid} diagnosis: identical to an earlier diagnosis of this finding; a repeated failure "
-                            "needs a new one")
+            problems.append(f"{fid} diagnosis: identical to an earlier reviewed diagnosis of this finding; a repeated "
+                            "failure needs a new one")
         return problems
 
     def submission_fingerprint(self, report, head):
-        """Identity of what a review would judge: the source tree (an empty commit is the same source), contract and
-        owner instructions, the evidence (passing gate runs by gate and argument list, and the content of cited
-        evidence files) and the finding dispositions. Prose is excluded: rewording is not new evidence."""
-        gates = sorted({f"{ident['gate']}:{ident['argv']}" for path, data, ident in self.gate_receipts(head)
-                        if not data.get("damaged") and not self.receipt_problems(path, data, head)})
-        refs = [r for e in report["coverage"] for r in e["evidence_refs"]]
+        """Identity of what a review would judge: the source tree (an empty commit is the same source), contract and owner
+        instructions, the current evidence (each gate's latest receipts for the candidate with their observed output,
+        digits normalized so timestamp-only reruns compare equal; the captured content of cited files; cited commits),
+        the finding dispositions and, for a consultation, its question. Prose is otherwise excluded."""
+        gates = []
+        for gate, (ok, paths) in sorted(self.gate_status(head).items()):
+            for path in paths:
+                data = read_json(path)
+                log = path.with_name(str(data.get("log")))
+                text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+                gates.append([gate, argv_id(data.get("argv") or []), bool(data.get("passed")),
+                              sha256_text(re.sub(r"\d+", "#", text))])
+        refs = [r for e in report["coverage"] for r in e["evidence_refs"] + e["implementation_refs"]]
         refs += [r for d in report["dispositions"]
                  for r in d["verification_refs"] + list((d.get("diagnosis") or {}).get("evidence_refs") or [])]
-        files = sorted({sha256_file(r[5:]) for r in refs if str(r).startswith("file:") and Path(r[5:]).is_file()})
+        files = sorted({(self.captured_evidence(r, head)[0] or {}).get("sha256", "unreadable")
+                        for r in refs if str(r).startswith("file:")})
+        commits = sorted({str(r) for r in refs if str(r).startswith("commit:")})
         return sha256_text(canonical_json({
             "tree": self.git("rev-parse", f"{head}^{{tree}}"), "contract": self.state["mission"]["sha256"],
-            "instructions": self.current_instructions(), "gates": gates, "files": files,
+            "instructions": self.current_instructions(), "gates": gates, "files": files, "commits": commits,
             "dispositions": sorted([d["finding_id"], d["disposition"]] for d in report["dispositions"]),
-            "submission": report["submission"]}))
+            "submission": report["submission"],
+            "question": sha256_text(normalize_body(report["summary"])) if report["submission"] == "consultation"
+            else None}))
 
     def identical_failed_submission(self, fingerprint):
-        """The round that already reviewed exactly this submission and required changes, or None."""
+        """The accepted round that already reviewed exactly this submission without passing it, or None."""
         for r in self.state.get("rounds", []):
-            if r.get("status") == "accepted" and r.get("decision") == "changes_required" and \
+            if r.get("status") == "accepted" and r.get("decision") in ("changes_required", "blocked") and \
                     r["checkpoint_id"] == self.checkpoint["id"] and r.get("submission_fingerprint") == fingerprint:
                 return r["round"]
         return None
+
+    def dispatch_problems(self, head):
+        """Policy 2: the admission conditions rechecked when a review is about to be requested for the saved report
+        (also after a resume or a replacement request): schema, candidate, gates, dependency and structure."""
+        report = self.state.get("last_report") or {}
+        schema = json.loads(self.files[self.report_schema_file])
+        errors = validate_schema(report, schema)
+        if errors:
+            return [f"the saved report does not match {schema['properties']['schema_version']['enum'][0]}: "
+                    + "; ".join(errors[:20])]
+        if report.get("candidate_commit") != head:
+            return [f"the saved report is for {short(report.get('candidate_commit'))}, not {short(head)}"]
+        problems = list(self.dependency_problems(head))
+        if report["submission"] == "formal":
+            problems += [f"required gate without a passing receipt on the candidate: {g}" for g in self.missing_gates(head)]
+        return problems + self.admission_problems(report, head)
 
     def publish_dispositions(self, report):
         if not report["dispositions"]:
@@ -3437,6 +3559,19 @@ class Controller:
         for d in report["dispositions"]:
             commits = ", ".join(f"`{short(c)}`" for c in d["commits"]) or "—"
             lines.append(f"- **{d['finding_id']}** — `{d['disposition']}` — commits: {commits}\n  {d['evidence']}")
+            if d.get("failure") or d.get("correction") or d.get("verification"):
+                lines.append(f"  - Failure: {d.get('failure')}\n  - Correction: {d.get('correction')}\n  - "
+                             f"Verification: {d.get('verification')} ("
+                             + (", ".join(self.public_ref(r) for r in d.get("verification_refs") or []) or "-") + ")")
+            diag = d.get("diagnosis")
+            if diag:
+                lines.append("  - Diagnosis: remaining failure: " + str(diag.get("remaining_failure")) + "; why the "
+                             "previous correction was insufficient: " + str(diag.get("why_previous_insufficient"))
+                             + "; property preserved: " + str(diag.get("property_preserved")) + "; approach: "
+                             + str(diag.get("approach")) + "; neighbors: " + str(diag.get("neighbors")) + " ("
+                             + ", ".join(self.public_ref(r) for r in diag.get("evidence_refs") or []) + ")")
+        if report.get("convergence"):
+            lines.append(f"\n**Convergence assessment:** {report['convergence']}")
         lines.append(self.validation_md(report))
         lines.append(f"\n_Model-generated developer response (Claude {self.cfg['developer']['model']} / "
                      f"{self.cfg['developer']['effort']}), posted by the agent-review controller through the owner's "
@@ -3445,6 +3580,17 @@ class Controller:
         # for the same round gets its own visible comment.
         body = "\n".join(lines)
         self.publish(f"r{n:02d}-dispositions-{sha256_text(body)[:10]}", body)
+
+    def public_ref(self, ref, rnd=None):
+        """A shareable rendering of a report reference: a `file:` reference shows only its name and captured digest
+        (the private path and content stay local); everything else as written."""
+        ref = str(ref)
+        if ref.startswith("file:"):
+            recs = (rnd or {}).get("captured_evidence") or self.state.get("last_report_captured") or []
+            rec = next((r for r in recs if r.get("ref") == ref), None)
+            return f"captured file `{Path(ref[5:]).name}` sha256 `{rec['sha256'][:16]}`" if rec else \
+                f"file `{Path(ref[5:]).name}`"
+        return f"`{ref}`"
 
     @staticmethod
     def validation_md(report):
@@ -3512,6 +3658,14 @@ class Controller:
                 self.transition("develop", f"no accepted developer report under the current owner amendments "
                                            f"({self.binding_text(amendments)}) for candidate {short(candidate['H'])}")
                 return "needs_report"
+            if self.policy is not None:  # the saved report must still qualify for this candidate, now
+                refusal = self.dispatch_problems(candidate["H"])
+                if refusal:
+                    self._dispatch_refusal = refusal
+                    self.state.update(develop_context="needs_report", last_report_for=None,
+                                      dispatch_refusal=refusal)
+                    self.transition("develop", "the saved report no longer qualifies for review: " + "; ".join(refusal))
+                    return "needs_report"
             self.require_guidance(guidance)  # intact before a request is even recorded
             self.require_guidance(amendments, "amendments")
             number = len(self.state["rounds"]) + 1
@@ -3522,9 +3676,11 @@ class Controller:
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
                    "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments")}
-            if self.policy:
+            if self.policy is not None:
                 rnd.update(submission_fingerprint=self.state.get("last_report_fingerprint"),
-                           consultation=(self.state["last_report"] or {}).get("submission") == "consultation")
+                           consultation=(self.state["last_report"] or {}).get("submission") == "consultation",
+                           captured_evidence=list(self.state.get("last_report_captured") or []))
+                self.state.pop("dispatch_refusal", None)
             self.state["rounds"].append(rnd)
             self.state["active_round"] = number
             self.save()
@@ -3805,10 +3961,16 @@ class Controller:
             raise Stop("BLOCKED", "the reviewer's copy of the owner guidance does not match its digest")
         if amendments_sha and sha256_file(inbox / "owner-amendments.md") != amendments_sha:
             raise Stop("BLOCKED", "the reviewer's copy of the owner amendments does not match its digest")
-        if receipts:
+        if receipts or rnd.get("captured_evidence"):
             (inbox / "evidence").mkdir()
             for path in receipts:
                 shutil.copy2(path, inbox / "evidence" / path.name)
+        for rec in rnd.get("captured_evidence") or []:  # the exact bytes admission captured, verified
+            source = Path(rec["captured"])
+            if not source.is_file() or sha256_file(source) != rec["sha256"]:
+                raise Stop("BLOCKED", f"captured evidence {rec['name']} ({rec['sha256'][:12]}) is missing or altered")
+            (inbox / "evidence" / "captured").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, inbox / "evidence" / "captured" / source.name)
         shutil.copy2(self.state["mission"]["snapshot"], inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix))
         parent = self.parent_mission_snapshot()
         if parent:  # a sprint child: the parent mission is context beside the child contract (the mission)
@@ -4052,7 +4214,9 @@ class Controller:
         ledger = self.state.setdefault("findings", {})
         for a in result["prior_finding_assessments"]:
             entry = ledger[a["finding_id"]]
-            entry.setdefault("assessments", []).append({"round": rnd["round"], **a})
+            answered = next((d["disposition"] for d in (rnd.get("report") or {}).get("dispositions", [])
+                             if d["finding_id"] == a["finding_id"]), None)
+            entry.setdefault("assessments", []).append({"round": rnd["round"], "answered": answered, **a})
             entry["status"] = "resolved" if a["assessment"] in POSITIVE_ASSESSMENTS else "open"
         for f in result["findings"]:
             entry = ledger.setdefault(f["id"], {"first_round": rnd["round"], "rounds_open": 0})
@@ -4065,6 +4229,16 @@ class Controller:
             entry["rounds_open"] = entry.get("rounds_open", 0) + 1 if entry["status"] == "open" else 0
         open_ids = sorted(fid for fid, e in ledger.items() if e["status"] == "open")
         decision = result["decision"]
+        if self.policy is not None:  # a diagnosis or convergence note is "used" once a review has assessed it
+            reviewed = rnd.get("report") or {}
+            for d in reviewed.get("dispositions", []):
+                if d.get("diagnosis") and d["finding_id"] in ledger:
+                    digests = ledger[d["finding_id"]].setdefault("diagnosis_digests", [])
+                    if diagnosis_digest(d["diagnosis"]) not in digests:
+                        digests.append(diagnosis_digest(d["diagnosis"]))
+            if reviewed.get("convergence"):
+                self.state.setdefault("convergence_notes", []).append(
+                    {"round": rnd["round"], "sha256": sha256_text(normalize_body(reviewed["convergence"]))})
         rnd.update(status="accepted", decision=decision, open_findings=open_ids,
                    response_sha256=envelope["response_sha256"], accepted_at=now_iso())
         self.state["rounds_completed"][cp["id"]] = self.state["rounds_completed"].get(cp["id"], 0) + 1
@@ -4162,7 +4336,22 @@ class Controller:
                  "", f"**Scope:** {self.checkpoint['scope']}", "",
                  "**Exit conditions:**", *[f"- {c}" for c in self.checkpoint["exit_conditions"]], ""]
         if report:
+            if report.get("submission"):
+                lines += [f"**Submission:** `{report['submission']}`"
+                          + (" (a labeled design consultation; it cannot pass review)"
+                             if report["submission"] == "consultation" else " (a finished candidate)"), ""]
             lines += ["**Developer summary:**", "", report.get("summary", ""), self.validation_md(report)]
+            if report.get("coverage"):
+                lines += ["", "**Criterion coverage (developer-reported; references resolved by the controller):**", "",
+                          "| Criterion | Disposition | Implementation | Evidence | Note |", "|---|---|---|---|---|"]
+                for e in report["coverage"]:
+                    cells = [e["criterion_id"], e["disposition"] + (f" ({e['authorization']})" if e.get("authorization")
+                                                                    else ""),
+                             ", ".join(self.public_ref(r, rnd) for r in e["implementation_refs"]) or "-",
+                             ", ".join(self.public_ref(r, rnd) for r in e["evidence_refs"]) or "-", e["note"]]
+                    lines.append("| " + " | ".join(str(c).replace("|", "\\|").replace("\n", " ") for c in cells) + " |")
+            if report.get("convergence"):
+                lines += ["", f"**Convergence assessment:** {report['convergence']}"]
             if report.get("evidence_refs"):
                 lines += ["", "**Evidence references:**", *[f"- {e}" for e in report["evidence_refs"]]]
         if rnd["pending_findings"]:
@@ -4255,50 +4444,65 @@ class Controller:
             "later_checkpoints": "\n".join(f"- {c}" for c in later) or "- none (this is the final checkpoint)",
             "instructions": "\n".join(f"- {p}" for p in self.cfg.get("instructions", [])),
             "plan_notes": plan.get("notes", ""), "report_rules": self.report_rules(), "review_scope": "",
+            "report_schema": "agent-review.developer.v2" if self.policy is not None else "agent-review.developer.v1",
         }
 
     def report_rules(self):
         """Policy 2: what the developer's report must contain (rendered into both developer prompts); legacy: none."""
-        if not self.policy:
+        if self.policy is None:
             return ""
         crit = "\n".join(f"  - `{c['id']}` ({'required' if c['required'] else 'optional'}"
                          + ("; may be justified as not applicable" if c["allow_not_applicable"] else "")
-                         + ("; needs execution evidence" if c.get("evidence") == "execution" else "") + ")"
-                         for c in self.checkpoint_criteria())
-        due = self.diagnosis_due()
+                         + ("; needs execution evidence of the candidate" if c.get("evidence") == "execution" else "")
+                         + ")" for c in self.checkpoint_criteria())
+        limits = [f"  - `contract-limitation:{i}` authorizes: {', '.join(x['criteria'])}"
+                  for i, x in enumerate(self.checkpoint.get("limitations") or [], 1) if isinstance(x, dict)]
+        due, trigger = self.diagnosis_due(), int(self.diagnostics()["repair_trigger"])
         try:
             env = envelope_summary(self.sprint.load())
             envelope = f"{env['remaining_s']} of {env['allowance_s']} active seconds remained when this prompt was built"
         except UsageError as exc:
             envelope = f"unreadable ({exc})"
+        hard = self.round_cap()
         return (
             "## Report contract (policy 2, `agent-review.developer.v2`)\n\n"
             "Review rounds, finding age and invocation counts do not stop this work; the sprint's shared work envelope "
-            f"does ({envelope}). The controller refuses a report before any review is dispatched when its structure or "
-            "references are incomplete, and lists every problem at once. It checks that references exist and are "
-            "current, not that prose is true; the reviewer judges substance.\n\n"
+            f"does ({envelope})" + (f", and an owner-chosen hard limit of {hard} review rounds for this enrollment"
+                                    if hard is not None else "") + ". The controller refuses a report before any "
+            "review is dispatched when its structure or references are incomplete, listing every problem at once, and "
+            "checks the saved report again when a review is about to be requested. It checks that references exist and "
+            "are current, not that prose is true; the reviewer judges substance.\n\n"
             "- `submission`: `formal` when you believe the checkpoint's complete contract is finished and verified; "
-            "`consultation` only for a labeled design question (a consultation can never pass review).\n"
+            "`consultation` only for a labeled design question (it may disclose failing validation, it is told to the "
+            "reviewer as a consultation, and it can never pass review). Put the question in `summary`.\n"
             f"- `contract_sha256`: `{self.state['mission']['sha256']}` (the enrolled contract).\n"
             "- `coverage`: one entry per criterion:\n" + crit + "\n"
-            "  `met` needs `implementation_refs` (`path:<file>` or `commit:<sha>`) and `evidence_refs` (`gate:<id>` "
-            "with a passing controller receipt for the candidate, `path:`, `file:<absolute log path>` or `commit:`); "
-            "`not_applicable` only where the contract allows it, with a justifying `note`; `authorized_limitation` "
-            "needs `authorization` (`contract-limitation:<n>` or `amendment:<revision>`) and a `note`; `unmet` is never "
-            "allowed for a required criterion in a formal submission.\n"
+            "  `met` needs `implementation_refs` (`path:<file>` or a full 40-character `commit:<sha>`) and "
+            "`evidence_refs` (`gate:<id>` with a passing controller receipt for the candidate, `path:`, `commit:`, or "
+            "`file:<absolute path>`, which the controller captures and gives the reviewer; a `file:` log counts as "
+            "execution evidence only when its content names the full candidate commit). `not_applicable` only where "
+            "the contract allows it, with a justifying `note`. `authorized_limitation` needs evidence of what was "
+            "verified instead, a `note`, and an `authorization` that applies to that criterion: a contract limitation "
+            "listing it, or an owner amendment naming it" + (":\n" + "\n".join(limits) if limits else
+                                                              " (this contract lists none)") + ".\n"
+            "  `unmet` is never allowed for a required criterion in a formal submission. Every supplied reference must "
+            "resolve.\n"
             "- Every `fixed` disposition carries `failure`, `correction`, `verification` and `verification_refs`.\n"
-            + (f"- Diagnosis required now for: {', '.join(due)}. Two corrections of each were rejected: establish the "
-               "remaining failure through the production path (or a faithful fixture), why the previous correction and "
-               "its verification were insufficient, the property to preserve, a materially justified approach with the "
-               "affected neighboring cases, and evidence produced by that approach (`diagnosis.evidence_refs`). A "
-               "copied or repeated diagnosis is refused.\n" if due else
-               "- `diagnosis`: null unless a finding's corrections were rejected twice (the controller then requires "
-               "one).\n")
-            + ("- `convergence`: required now (the review count reached the diagnostic threshold): assess verified "
-               "fixes, remaining failures, regressions and failed approaches, and what changes now.\n"
+            + (f"- Diagnosis required now for: {', '.join(due)} ({trigger} or more corrections of each were rejected): "
+               "establish the remaining failure through the production path (or a faithful fixture), why the previous "
+               "correction and its verification were insufficient, the property to preserve, a materially justified "
+               "approach with the affected neighboring cases, and evidence produced by that approach "
+               "(`diagnosis.evidence_refs`: at least one output of this recovery: a passing gate receipt or a bound log "
+               "for this candidate, or a file this correction changed). A copied or previously reviewed diagnosis is "
+               "refused.\n" if due else
+               f"- `diagnosis`: null unless a finding's corrections were rejected {trigger} times (the controller then "
+               "requires one).\n")
+            + ("- `convergence`: required now (the review count reached the diagnostic threshold of "
+               f"{self.diagnostics()['convergence_rounds']}): assess verified fixes, remaining failures, regressions and "
+               "failed approaches, and what changes now.\n"
                if self.convergence_due() else "- `convergence`: null unless the controller asks for it.\n")
-            + "- An identical resubmission (same source tree, contract, evidence and dispositions as a review that "
-              "required changes) is refused; bring a real correction or materially new evidence.")
+            + "- An identical resubmission (same source tree, contract, current evidence and dispositions as a review "
+              "that did not pass) is refused; bring a real correction or materially new evidence.")
 
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
@@ -4348,6 +4552,19 @@ class Controller:
                      "records each repair; the controller verified that the structure is complete and that the "
                      "references resolve, not that the claims are true. Verify them independently; a mapping is not "
                      "proof of correctness.")
+        due, report = self.diagnosis_due(), rnd.get("report") or {}
+        diagnosed = [d["finding_id"] for d in report.get("dispositions", []) if d.get("diagnosis")]
+        if diagnosed:
+            lines.append("Repeated-repair diagnoses accompany the corrections of " + ", ".join(diagnosed) + " (each had "
+                         f"{self.diagnostics()['repair_trigger']} or more rejected corrections): judge whether the "
+                         "diagnosis is specific and whether its evidence establishes the correction.")
+        if report.get("convergence"):
+            lines.append("The review count reached the convergence threshold; the developer's `convergence` assessment "
+                         "is in the report. Judge it against the findings history.")
+        executed = [c["id"] for c in self.checkpoint_criteria() if c.get("evidence") == "execution"]
+        if executed:
+            lines.append("Criteria needing execution evidence of the candidate: " + ", ".join(executed) + ". Captured "
+                         "evidence files the report cites are in `.agent-review-inputs/evidence/captured/`.")
         if rnd.get("consultation"):
             lines.append("This round is a labeled CONSULTATION on a design question, not a formal ready-candidate "
                          "submission: answer it with findings (non-blocking findings are allowed here) and the decision "
@@ -4578,6 +4795,9 @@ class Controller:
         elif context == "needs_report":
             situation = ("The branch head changed or a review became historical. Make sure the worktree holds the "
                          "candidate you intend, validate it, and report it for review.")
+            if self.state.get("dispatch_refusal"):
+                situation += (" The saved report was not dispatched because it no longer qualifies: "
+                              + "; ".join(self.state["dispatch_refusal"]))
         elif context == "reopened":
             situation = "The owner-review handoff was superseded by a later change. Validate and report the candidate."
         elif context == "amended":
@@ -6087,10 +6307,19 @@ def sprint_plan_problems(plan):
             if _blank(c.get(key)):
                 problems.append(f"chunk {cid}: {key} is blank")
         lists_ok = True
-        for key in ("depends_on", "verification", "limitations", "required_gates"):
+        for key in ("depends_on", "verification", "required_gates"):
             if not isinstance(c.get(key, []), list) or any(_blank(x) for x in c.get(key, [])):
                 problems.append(f"chunk {cid}: {key} must be a list of non-blank strings")
                 lists_ok = False
+        limitations = c.get("limitations", [])
+        crit_ids = {k.get("id") for k in c.get("criteria") or [] if isinstance(k, dict)}
+        if not isinstance(limitations, list) or any(
+                _blank(x) if not isinstance(x, dict) else (
+                    set(x) - {"text", "criteria"} or _blank(x.get("text")) or not isinstance(x.get("criteria"), list)
+                    or not x["criteria"] or any(cr not in crit_ids for cr in x["criteria"]))
+                for x in limitations):
+            problems.append(f"chunk {cid}: limitations must be non-blank strings, or {{text, criteria}} naming the "
+                            "chunk's own criteria they authorize")
         for dep in c.get("depends_on", []) if lists_ok else []:
             if dep not in seen_chunks:
                 problems.append(f"chunk {cid}: depends on {dep!r}, which is not an earlier chunk")
@@ -6299,6 +6528,7 @@ def render_chunk_contract(data, chunk, target, dependencies):
     for k in chunk["criteria"]:
         lines.append(f"- **{k['id']}** ({'required' if k['required'] else 'optional'}"
                      + ("; may be justified as not applicable" if k.get("allow_not_applicable") else "")
+                     + ("; needs execution evidence of the candidate" if k.get("evidence") == "execution" else "")
                      + f"): {k['text']}")
         for s in k.get("satisfies", []):
             lines.append(f"  - satisfies {s['requirement']} ({reqs[s['requirement']]['text'][:200]})"
@@ -6315,7 +6545,10 @@ def render_chunk_contract(data, chunk, target, dependencies):
                                             or ["- The project's required gates."])
     if chunk.get("required_gates"):
         lines.append("- Required gates added by this chunk: " + ", ".join(f"`{g}`" for g in chunk["required_gates"]))
-    lines += ["", "## Established limitations", ""] + ([f"- {x}" for x in chunk.get("limitations", [])] or ["- none"])
+    lines += ["", "## Established limitations", ""] + (
+        [f"- [{i}] " + (f"{x['text']} (authorizes a limitation of: {', '.join(x['criteria'])})" if isinstance(x, dict)
+                        else f"{x} (context only: names no criterion it authorizes)")
+         for i, x in enumerate(chunk.get("limitations", []), 1)] or ["- none"])
     lines += ["", "## Remaining sprint obligations (assigned to other chunks)", ""]
     others = [c for c in plan["chunks"] if c["id"] != chunk["id"]]
     for c in others:
@@ -6336,7 +6569,9 @@ def chunk_plan(data, chunk, contract_name):
     """The child's plan: one final checkpoint whose exit conditions are exactly the chunk's criteria."""
     slug = re.sub(r"[^a-z0-9]+", "-", f"{data['sprint_id']}-{chunk['id']}".lower()).strip("-")
     checkpoint = {"id": "final", "type": "final", "scope": chunk["purpose"],
-                  "exit_conditions": [f"{k['id']} ({'required' if k['required'] else 'optional'}): {k['text']}"
+                  "exit_conditions": [f"{k['id']} ({'required' if k['required'] else 'optional'}"
+                                      + ("; execution evidence" if k.get("evidence") == "execution" else "")
+                                      + f"): {k['text']}"
                                       for k in chunk["criteria"]],
                   "criteria": json.loads(json.dumps(chunk["criteria"])),
                   "limitations": list(chunk.get("limitations", []))}
@@ -6967,6 +7202,12 @@ def check_policy(cfg):
         for key, value in required.items():
             if cfg[role].get(key) != value:
                 raise UsageError(f"project {role}.{key} is {cfg[role].get(key)!r}; owner policy requires {value!r}")
+    diagnostics = cfg.get("policy_diagnostics")
+    if diagnostics is not None:
+        if not isinstance(diagnostics, dict) or set(diagnostics) - set(POLICY_DIAGNOSTICS):
+            raise UsageError(f"policy_diagnostics may set only {sorted(POLICY_DIAGNOSTICS)}")
+        for key, value in diagnostics.items():
+            _positive_count(value, f"policy_diagnostics.{key}")
 
 
 MACHINE_SCHEMA = "agent-review.machine.v1"
@@ -7523,7 +7764,7 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
             "contract": {"sha256": policy_ctx["contract_sha256"], "path": str(mission),
                          "plan_revision": policy_ctx["plan_revision"], "dependencies": policy_ctx["dependencies"]}
             if child else None,
-            "hard_limits": hard, "diagnostics": dict(POLICY_DIAGNOSTICS)}
+            "hard_limits": hard, "diagnostics": {**POLICY_DIAGNOSTICS, **(cfg.get("policy_diagnostics") or {})}}
         if policy_ctx.get("carried_findings"):  # a standalone replacement: the earlier open findings stay pending
             state["findings"].update(policy_ctx["carried_findings"])
             state["pending_findings"] = sorted(policy_ctx["carried_findings"])
@@ -8532,6 +8773,10 @@ def review_command(controller, report_path):
         else:
             raise UsageError(f"phase is {controller.state['phase']}; nothing to review")
         if result == "needs_report":
+            refusal = getattr(controller, "_dispatch_refusal", None)
+            if refusal:  # a developer correction, not an owner stop: nothing was dispatched
+                raise UsageError("no review was dispatched; the report does not qualify for the current candidate: "
+                                 + "; ".join(refusal))
             raise Stop("PAUSED", "the submitted report does not match the current candidate; submit again")
         return result
 

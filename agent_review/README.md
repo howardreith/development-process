@@ -395,7 +395,9 @@ iterations need no owner relay.
    the guarded helper `push --enrollment <id>`), then run
    `verify --enrollment <id> --gate <id>` for every required gate. The review
    result's `next` names the route that applies.
-3. Write the developer report (schema `agent-review.developer.v1`, with a
+3. Write the developer report (schema `agent-review.developer.v1`, or
+   `agent-review.developer.v2` for a policy-2 enrollment (see "Readiness
+   before formal review"), with a
    disposition for every pending finding) to a file and run
    `review --enrollment <id> --report <file>`. Run it as a background task and
    follow the live log (below) while Codex reviews.
@@ -1254,8 +1256,11 @@ requires the developer report schema `agent-review.developer.v2`
 (`developer-report.v2.schema.json`; legacy enrollments keep v1). It adds:
 
 - `submission`: `formal` (a finished candidate) or `consultation` (a labeled
-  design question: the reviewer is told so, may answer with non-blocking
-  findings, and any passing decision is rejected as invalid).
+  design question, asked in `summary`: it may disclose failing required
+  validation or missing gates it asks about; candidate identity, restoration
+  and authority checks still apply; the reviewer is told so and may answer with
+  non-blocking findings; any passing decision is rejected as invalid; the PR's
+  review request shows the label).
 - `contract_sha256`: the enrolled contract's digest (a stale or foreign
   contract is refused).
 - `coverage`: one entry per criterion of the active checkpoint (a sprint
@@ -1264,11 +1269,20 @@ requires the developer report schema `agent-review.developer.v2`
   `evidence_refs` of the form `gate:<id>` with a passing controller receipt
   for the candidate, `path:`, `file:<absolute path>` or `commit:`),
   `not_applicable` (only where the contract allows it, with a justifying
-  `note`), `authorized_limitation` (`authorization`
-  `contract-limitation:<n>` from the chunk's established limitations, or
-  `amendment:<revision>`), or `unmet` (never for a required criterion in a
-  formal submission). A criterion marked `"evidence": "execution"` in the
-  sprint plan needs `gate:` or `file:` evidence.
+  `note`), `authorized_limitation` (evidence of what was verified instead, a
+  `note`, and an `authorization` that applies to that criterion: a
+  `contract-limitation:<n>` whose sprint-plan entry is `{"text", "criteria"}`
+  listing it, or an `amendment:<revision>` whose text names it), or `unmet`
+  (never for a required criterion in a formal submission). Reference forms are
+  exact: `path:` names a file (blob) in the candidate, optionally `#L<n>` or
+  `#L<n>-L<m>`; `commit:` is a full 40-character commit in the candidate's
+  history; every supplied reference must resolve, whatever the disposition.
+  A `file:` reference is read once (at most 5 MB) and captured
+  content-addressed in the enrollment's evidence folder; the reviewer receives
+  exactly those bytes (`.agent-review-inputs/evidence/captured/`) and the PR
+  shows only its name and digest. A criterion marked `"evidence": "execution"`
+  in the sprint plan needs a passing `gate:` receipt, or a captured `file:` log
+  whose content names the full candidate commit.
 - Repair records on every `fixed` disposition: `failure`, `correction`,
   `verification` and resolvable `verification_refs`.
 - `diagnosis` (M4) and `convergence`, when the controller asks for them
@@ -1279,26 +1293,41 @@ structural problem listed at once **before any reviewer is launched**: missing
 or duplicate coverage, unknown criteria, references that do not resolve for
 the candidate, required behavior presented as complete while marked unmet,
 failing or missing required gates, a stale contract or candidate, missing
-repair records or a missing diagnosis. No report-retry counter is involved:
+repair records or a missing diagnosis. The same conditions are checked again
+when a review is about to be requested for the saved report (also after a
+resume or a replacement request): a report that no longer qualifies (gate
+evidence altered, dependency advanced, schema no longer applicable) is
+returned to development with the reasons and nothing is dispatched; an intact
+validated result is still published without a new review. No report-retry
+counter is involved:
 the developer corrects the report and submits again. The controller checks
 completeness, identity and that references exist and are current; it cannot
 prove that prose is true, and a mapping is not proof of correctness. The
 reviewer verifies the claims.
 
 **Repeated unsuccessful repairs.** A correction attempt is a `fixed`
-disposition that the next review answers with `fix_rejected` or `still_open`;
-the round that discovered a finding is not one. After two rejected
-corrections of the same finding (`policy.diagnostics.repair_trigger`), its
+disposition answered with `fix_rejected` or `still_open` by the review that
+assessed that report (each accepted assessment records the disposition it
+answered, whatever the round numbers); the round that discovered a finding is
+not one. After two rejected corrections of the same finding (the project's
+`policy_diagnostics.repair_trigger`, recorded per enrollment under
+`policy.diagnostics`), its
 next correction must carry a `diagnosis`: the remaining failure (shown through
 the production path or a faithful fixture), why the previous correction and
 its verification were insufficient, the property to preserve, the changed
 approach with its neighboring cases, and `evidence_refs` produced by that
-approach. Blank fields, the same text in several fields, missing evidence or a
-diagnosis identical to an earlier one for that finding are refused. Ordinary
+approach: at least one must be an output of the recovery (a passing gate
+receipt or a bound `file:` log for this candidate, or a file this correction
+changed since the last reviewed candidate); earlier material may only support
+it. Blank fields, the same text in several fields, missing evidence or a
+diagnosis identical to one a review already assessed for that finding are
+refused (a diagnosis counts as used only once a review assessed it, so
+resubmitting an unreviewed report is not a copy). Ordinary
 development stays authorized throughout; the finding keeps its ID and full
 history, and fixing other findings never closes it. `status` lists
 `policy.diagnosis_due`. Once a checkpoint's review count reaches
-`policy.diagnostics.convergence_rounds` (8), each formal report must also carry
+`policy.diagnostics.convergence_rounds` (8; project key
+`policy_diagnostics.convergence_rounds`), each formal report must also carry
 a `convergence` assessment (verified fixes, remaining failures, regressions,
 failed approaches and what changes now) that is not a word-for-word repeat.
 If credible recovery cannot resolve an engineering blocker, the developer
@@ -1306,15 +1335,23 @@ reports that blocker (`blocked`) with the preserved state rather than asking
 for more rounds.
 
 **Identical resubmission.** A report whose submission matches one an earlier
-review of this checkpoint already rejected with `changes_required` (same
-source tree, so an empty commit does not count; same contract and owner
-instructions; same evidence, meaning the passing gate runs by gate and
-argument list and the content of cited `file:` evidence; same finding
-dispositions) is refused before dispatch. Rewording prose is not new
-evidence. The same source with new evidence (a gate run of different scope,
+review of this checkpoint already reviewed without passing (same source tree,
+so an empty commit does not count; same contract and owner instructions; the
+same current evidence, meaning each gate's latest receipts for the candidate
+with their observed output, digits normalized so that a timestamp-only rerun
+compares equal, the captured content of cited `file:` evidence and the cited
+commits; the same finding dispositions; for a consultation, the same
+question) is refused before dispatch. Rewording prose is not new evidence. The
+same source with new evidence (a gate run that observes something different,
 or an evidence file answering an evidence gap) is reviewed normally. A
 cosmetic source edit changes the tree and passes this mechanical check; the
 reviewer judges its substance.
+
+**Public record.** Each review request shows the submission kind and the
+criterion coverage table; each disposition comment shows the repair record
+(failure, correction, verification), any diagnosis and the convergence
+assessment. Both are sanitized like every published body and archived as
+before; `file:` evidence appears only by name and digest.
 
 **Roles.** Claude owns the design, implementation, self-verification,
 assessment of affected behavior and each coherent repair batch, and may rebut

@@ -62,7 +62,7 @@ only tests a neighboring condition does not establish the fix. Optional polish
 remains optional; do not grow generic recovery or compatibility infrastructure
 to satisfy speculative findings.
 
-When done, return the structured report (`agent-review.developer.v1`) with
+When done, return the structured report (`$report_schema`) with
 `status` `checkpoint_ready`, `candidate_commit` equal to the pushed clean HEAD,
 `checkpoint_id` `$checkpoint_id`, a disposition for every pending finding,
 validation results and `runtime_restoration`.
