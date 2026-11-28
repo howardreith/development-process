@@ -78,7 +78,7 @@ $allowed_commands
 
 ## Ending this invocation
 
-End by returning the structured report (schema `agent-review.developer.v1`):
+End by returning the structured report (schema `$report_schema`):
 `status` `checkpoint_ready` only when the checkpoint is committed, pushed, and
 the worktree is clean; `candidate_commit` must be the pushed HEAD;
 `checkpoint_id` must be `$checkpoint_id`; list validation and evidence

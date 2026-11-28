@@ -97,7 +97,8 @@ $review_scope
    is not a false positive. A defect that still applies under the effective
    task stays blocking whatever amendment exists.
 6. Decision rules:
-   - `changes_required`: at least one finding has `blocks_readiness: true`.
+   - `changes_required`: at least one finding has `blocks_readiness: true` (for a
+     labeled consultation only, the findings may all be non-blocking).
      `decision_rationale` then starts with a short explanation of the verdict,
      followed by a section headed `Continuation for Claude`. That section
      consolidates, for the developer's next invocation, your independent

@@ -395,7 +395,9 @@ iterations need no owner relay.
    the guarded helper `push --enrollment <id>`), then run
    `verify --enrollment <id> --gate <id>` for every required gate. The review
    result's `next` names the route that applies.
-3. Write the developer report (schema `agent-review.developer.v1`, with a
+3. Write the developer report (schema `agent-review.developer.v1`, or
+   `agent-review.developer.v2` for a policy-2 enrollment (see "Readiness
+   before formal review"), with a
    disposition for every pending finding) to a file and run
    `review --enrollment <id> --report <file>`. Run it as a background task and
    follow the live log (below) while Codex reviews.
@@ -1105,9 +1107,12 @@ python $ar enroll --project <name> --worktree <wt-A> --sprint <sprint-id> --chun
 python $ar sprint status --sprint <sprint-id>      # read-only parent progress
 # ... when A is ready for owner review, continue with B (no owner checkpoint needed):
 git -C <repo> worktree add -b claude/<feature-b> <wt-B> origin/claude/<feature-a>
+# commit B's first change (or its child mission) in <wt-B> and push the new branch, then:
 python $ar enroll --project <name> --worktree <wt-B> --sprint <sprint-id> --chunk B --mode foreground
 # a standalone mission under policy 2 (an implicit one-chunk sprint; the plan stays as given):
 python $ar enroll --project <name> --worktree <wt> --plan single --mission <MISSION.md> --allowance-hours 8 --mode foreground
+# replacing a cancelled standalone enrollment keeps its sprint, frozen mission, plan and envelope:
+python $ar enroll --project <name> --worktree <wt> --sprint <its implicit sprint id> --chunk main --mode foreground
 ```
 
 **Sprint plan** (`agent-review.sprint-plan.v1`, JSON): `title`;
@@ -1116,39 +1121,65 @@ python $ar enroll --project <name> --worktree <wt> --plan single --mission <MISS
 of `{"requirement", "portion"}`, optional `allow_not_applicable` and
 `resolves_findings`), optional `depends_on` (earlier chunk IDs),
 `verification`, `limitations` and `required_gates`; optional `unresolved`
-(`requirement`, `reason`). A plan is refused unless every required
-requirement is satisfied by a required criterion of some chunk or is listed
-as unresolved, and a requirement satisfied in more than one chunk must state
-each chunk's `portion`. Decomposition never makes required work optional.
+(`requirement`, `reason`). Identifiers are strings. A plan is refused unless
+every required requirement is satisfied by a required criterion of some chunk
+or is listed as unresolved, and a requirement satisfied in more than one chunk
+must state each chunk's `portion`. Decomposition never makes required work
+optional. The sprint records the project it was created under (identity,
+default target, required gates and their definitions); a child enrolled under
+another project configuration with different settings is refused.
 
 **Child contract.** `enroll --sprint --chunk` derives the child's contract
 from the sprint and freezes it, content-addressed, under
 `<agent home>/sprints/<id>/contracts/`: purpose, complete criteria with the
 requirement portions they satisfy, target and dependency identity,
 verification, established limitations and the remaining sprint obligations
-assigned to other chunks. It becomes the enrollment's mission; the plan is one
+assigned to other chunks (each other chunk's purpose and criteria with the
+portions they satisfy), and names the parent mission's snapshot path and
+digest (`status --instructions` prints them as `parent_mission`). It becomes
+the enrollment's mission; the plan is one
 final checkpoint whose exit conditions are exactly the chunk's criteria; its
 digest is part of every review request's contract; the parent mission is
 given to the reviewer as `.agent-review-inputs/parent-mission.md` (context,
 not acceptance). A child reaches `ready_for_owner_review` against its own
-contract; later chunks need not exist yet.
+contract; later chunks need not exist yet. Enrollment reserves the chunk under
+the sprint lock before any PR is created or found; a competing enrollment, a
+concurrent replan, or a branch or PR already belonging to another live child
+is refused, and a refused enrollment releases its reservation (an enrolling
+process that died before writing state leaves an abandoned reservation, which
+no longer counts as live).
 
 **Stacked children.** A chunk with `depends_on` targets the dependency's
 enrolled branch (the last listed dependency; earlier ones must be contained
-in it) and records its head at enrollment in the contract. Review compares
-against that base and sees the resulting tree. If the dependency advances (for
-example a correction to A after B's approval), B's readiness is invalidated
-(`dependency changed: ...`): merge the dependency forward, re-run the gates
-and submit for review again. No owner merge is needed between children.
+in it), must already contain that dependency's head when it enrolls, and
+records the dependency's enrollment and head in the contract. Review compares
+against that base and sees the resulting tree. Every report admission and
+every readiness check verifies that the candidate contains the dependency's
+*current* head and that the dependency enrollment was not replaced (an
+unchanged head is checked too). If the dependency advances (for example a
+correction to A after B's approval), B's report is returned and any readiness
+is invalidated (`dependency changed: ...`): merge the dependency forward,
+re-run the gates and submit again. If the dependency was replaced
+(`dependency replaced: ...`), re-enroll the child on the current dependency.
+No owner merge is needed between children.
 
 **Replanning** (`sprint replan --plan FILE --reason ...`) records a new plan
-revision. It is refused, changing nothing, when it would drop, reword or make
-optional a parent requirement, change the contract of a chunk whose
-enrollment is live (cancel that enrollment first), or leave an open blocking
-or defect finding of a cancelled (replaced) child without a required criterion
-that carries it (`resolves_findings`: `<chunk>/<enrollment>:<finding>`). A
-replaced chunk is re-enrolled only after its open findings are carried; they
-appear in the new contract.
+revision (the full plan of every revision stays in the record). It is refused,
+changing nothing, when it would drop, reword or make optional a parent
+requirement, leave a previously required *portion* of a requirement without
+required work (move it to another chunk under the same portion, or list the
+requirement as unresolved), change the contract of a chunk whose enrollment
+is live (cancel that enrollment first), or leave any open finding of a
+cancelled (replaced) child, whatever its category, without a required
+criterion that carries it (`resolves_findings`:
+`<chunk>/<enrollment>:<finding>`). A replaced chunk is re-enrolled only after
+its open findings are carried; the new contract shows each carried finding's
+category, priority, blocking state, expected and actual behavior, requested
+correction and acceptance links. A cancelled standalone enrollment is
+replaced with `--sprint <implicit sprint> --chunk main`: the same frozen
+mission, plan and envelope, with its open findings copied into the new
+enrollment as pending findings named `X<n>-<id>` (each must be disposed of and
+assessed again). `--allowance-hours` always starts a new, separate envelope.
 
 **Counts are diagnostic.** Under policy 2 the review-round count, finding age
 and the developer-invocation count never stop ordinary development or review
@@ -1158,13 +1189,17 @@ reports `policy.convergence_inspection_due` once the review count reaches the
 diagnostic threshold (8 by default). Watchdogs and bounded retries are
 unchanged: reviewer attempts per round, publication attempts, the developer's
 soft deadline and grace period, gate timeouts. An owner can still choose a
-**hard** review-round limit (`sprint create --hard-max-rounds`, `enroll
---max-rounds`, or `resume --max-rounds N`); it is recorded under
-`policy.hard_limits` (with `hard_limit_history`), enforced, and named
-"owner-selected hard review-round cap" in its stop reason. The legacy stop
-for "the same blocking findings on an unchanged candidate" does not apply to
-policy 2: an identical failing resubmission is refused before dispatch instead
-(below), and the same source with new evidence is a legitimate review.
+**hard** review-round limit at two scopes: a sprint limit (`sprint create
+--hard-max-rounds N`, raised with `sprint set-hard-limit --rounds N --reason
+...`) counts the completed reviews of every child, replaced children
+included; an enrollment limit (`enroll --max-rounds N`, raised with `resume
+--max-rounds N`, recorded in `policy.hard_limit_history`) counts that
+enrollment's completed reviews across all its checkpoints. Zero or negative
+values are refused. The stop reason names the scope ("owner-selected hard
+review-round limit of sprint ..." or "... of this enrollment"). The legacy
+stop for "the same blocking findings on an unchanged candidate" does not apply
+to policy 2: an identical failing resubmission is refused before dispatch
+instead (below), and the same source with new evidence is a legitimate review.
 
 **Time semantics.** The envelope is *active elapsed time*: the sum of the
 sprint's active spans, the current one charged up to now. Every interval
@@ -1175,10 +1210,16 @@ excludes time: `sprint pause --sprint <id> --reason ...` is refused while any
 mission operation is running (a stalled build is not idle), and `sprint
 resume-work` ends it. Any dispatch while paused reopens active time first, and
 a headless `run` that returns records an idle pause itself when nothing else
-is running. Every headless developer invocation, reviewer attempt and gate run
-is recorded in the sprint ledger under the sprint's lock before it is
-dispatched and closed afterwards; an operation whose process disappeared is
-reconciled as interrupted (its time stays charged, never twice). Opening a new
+is running, unless a foreground child of the sprint is active. Enrolling a
+child and any `resume` that hands work back reopen active time. Every
+headless developer invocation, reviewer attempt and gate run is recorded in
+the sprint ledger under the sprint's lock before it is dispatched, bound to
+the process it starts (the Claude, Codex or gate process, not only the
+launcher), and closed afterwards; an operation is reconciled as interrupted
+only when every recorded process is gone (its time stays charged, never
+twice; an operation recorded on another host stays open). The reviewer's
+dispatch is authorized again after its inputs are prepared and immediately
+before launch. Opening a new
 child, a new session, a restart, `resume`, cancellation or re-enrollment never
 replenishes the envelope; only `sprint extend --hours H --reason ...` (an
 owner grant) does.
@@ -1186,16 +1227,26 @@ owner grant) does.
 **Exhaustion.** When the envelope is used up, no developer invocation,
 reviewer attempt or gate run is dispatched (the run stops `BLOCKED` with
 `work envelope exhausted`) and `resume` of development or review is refused
-with nothing changed. Candidate, findings, evidence and usage are preserved;
-finalizing a child whose review already passed stays possible. Success is never
-reported because time ran out.
+with nothing changed. A foreground amendment or a reopened handoff at that
+point is recorded but stops `BLOCKED`, never `ACTIVE`. Candidate, findings,
+evidence and usage are preserved (`status` shows `policy.current_candidate`
+with its passing gates and receipts); finalizing a child whose review already
+passed, or publishing an already validated review, stays possible. Success
+is never reported because time ran out.
 
 **Metering.** Recorded costs are summed only where an operation reported one
 (the headless Claude list-price estimate); everything else is reported as
-unavailable, never as zero. A time-only envelope proceeds without cost data.
-With `--monetary-ceiling-usd`, dispatch stops when recorded costs reach the
-ceiling or when cost data is unavailable for any recorded operation (the
-ceiling cannot be shown to hold).
+unavailable, never as zero; operations that recorded token usage are counted
+separately. A time-only envelope proceeds without cost data. With
+`--monetary-ceiling-usd`, no model call (developer invocation or reviewer
+attempt) is dispatched, because its spend cannot be bounded before it runs;
+local gate runs proceed until recorded costs reach the ceiling.
+
+**Owner boundary.** `sprint create`, `extend`, `set-hard-limit`, `replan`,
+`pause` and `resume-work` are owner or supervisor operations: the headless
+developer's permission base denies every `sprint` subcommand, and the
+controller refuses them from a developer's helper environment whatever a
+project's allowlist says.
 
 ### Readiness before formal review (policy 2 report `agent-review.developer.v2`)
 
@@ -1205,8 +1256,11 @@ requires the developer report schema `agent-review.developer.v2`
 (`developer-report.v2.schema.json`; legacy enrollments keep v1). It adds:
 
 - `submission`: `formal` (a finished candidate) or `consultation` (a labeled
-  design question: the reviewer is told so, may answer with non-blocking
-  findings, and any passing decision is rejected as invalid).
+  design question, asked in `summary`: it may disclose failing required
+  validation or missing gates it asks about; candidate identity, restoration
+  and authority checks still apply; the reviewer is told so and may answer with
+  non-blocking findings; any passing decision is rejected as invalid; the PR's
+  review request shows the label).
 - `contract_sha256`: the enrolled contract's digest (a stale or foreign
   contract is refused).
 - `coverage`: one entry per criterion of the active checkpoint (a sprint
@@ -1215,11 +1269,20 @@ requires the developer report schema `agent-review.developer.v2`
   `evidence_refs` of the form `gate:<id>` with a passing controller receipt
   for the candidate, `path:`, `file:<absolute path>` or `commit:`),
   `not_applicable` (only where the contract allows it, with a justifying
-  `note`), `authorized_limitation` (`authorization`
-  `contract-limitation:<n>` from the chunk's established limitations, or
-  `amendment:<revision>`), or `unmet` (never for a required criterion in a
-  formal submission). A criterion marked `"evidence": "execution"` in the
-  sprint plan needs `gate:` or `file:` evidence.
+  `note`), `authorized_limitation` (evidence of what was verified instead, a
+  `note`, and an `authorization` that applies to that criterion: a
+  `contract-limitation:<n>` whose sprint-plan entry is `{"text", "criteria"}`
+  listing it, or an `amendment:<revision>` whose text names it), or `unmet`
+  (never for a required criterion in a formal submission). Reference forms are
+  exact: `path:` names a file (blob) in the candidate, optionally `#L<n>` or
+  `#L<n>-L<m>`; `commit:` is a full 40-character commit in the candidate's
+  history; every supplied reference must resolve, whatever the disposition.
+  A `file:` reference is read once (at most 5 MB) and captured
+  content-addressed in the enrollment's evidence folder; the reviewer receives
+  exactly those bytes (`.agent-review-inputs/evidence/captured/`) and the PR
+  shows only its name and digest. A criterion marked `"evidence": "execution"`
+  in the sprint plan needs a passing `gate:` receipt, or a captured `file:` log
+  whose content names the full candidate commit.
 - Repair records on every `fixed` disposition: `failure`, `correction`,
   `verification` and resolvable `verification_refs`.
 - `diagnosis` (M4) and `convergence`, when the controller asks for them
@@ -1230,26 +1293,41 @@ structural problem listed at once **before any reviewer is launched**: missing
 or duplicate coverage, unknown criteria, references that do not resolve for
 the candidate, required behavior presented as complete while marked unmet,
 failing or missing required gates, a stale contract or candidate, missing
-repair records or a missing diagnosis. No report-retry counter is involved:
+repair records or a missing diagnosis. The same conditions are checked again
+when a review is about to be requested for the saved report (also after a
+resume or a replacement request): a report that no longer qualifies (gate
+evidence altered, dependency advanced, schema no longer applicable) is
+returned to development with the reasons and nothing is dispatched; an intact
+validated result is still published without a new review. No report-retry
+counter is involved:
 the developer corrects the report and submits again. The controller checks
 completeness, identity and that references exist and are current; it cannot
 prove that prose is true, and a mapping is not proof of correctness. The
 reviewer verifies the claims.
 
 **Repeated unsuccessful repairs.** A correction attempt is a `fixed`
-disposition that the next review answers with `fix_rejected` or `still_open`;
-the round that discovered a finding is not one. After two rejected
-corrections of the same finding (`policy.diagnostics.repair_trigger`), its
+disposition answered with `fix_rejected` or `still_open` by the review that
+assessed that report (each accepted assessment records the disposition it
+answered, whatever the round numbers); the round that discovered a finding is
+not one. After two rejected corrections of the same finding (the project's
+`policy_diagnostics.repair_trigger`, recorded per enrollment under
+`policy.diagnostics`), its
 next correction must carry a `diagnosis`: the remaining failure (shown through
 the production path or a faithful fixture), why the previous correction and
 its verification were insufficient, the property to preserve, the changed
 approach with its neighboring cases, and `evidence_refs` produced by that
-approach. Blank fields, the same text in several fields, missing evidence or a
-diagnosis identical to an earlier one for that finding are refused. Ordinary
+approach: at least one must be an output of the recovery (a passing gate
+receipt or a bound `file:` log for this candidate, or a file this correction
+changed since the last reviewed candidate); earlier material may only support
+it. Blank fields, the same text in several fields, missing evidence or a
+diagnosis identical to one a review already assessed for that finding are
+refused (a diagnosis counts as used only once a review assessed it, so
+resubmitting an unreviewed report is not a copy). Ordinary
 development stays authorized throughout; the finding keeps its ID and full
 history, and fixing other findings never closes it. `status` lists
 `policy.diagnosis_due`. Once a checkpoint's review count reaches
-`policy.diagnostics.convergence_rounds` (8), each formal report must also carry
+`policy.diagnostics.convergence_rounds` (8; project key
+`policy_diagnostics.convergence_rounds`), each formal report must also carry
 a `convergence` assessment (verified fixes, remaining failures, regressions,
 failed approaches and what changes now) that is not a word-for-word repeat.
 If credible recovery cannot resolve an engineering blocker, the developer
@@ -1257,15 +1335,23 @@ reports that blocker (`blocked`) with the preserved state rather than asking
 for more rounds.
 
 **Identical resubmission.** A report whose submission matches one an earlier
-review of this checkpoint already rejected with `changes_required` (same
-source tree, so an empty commit does not count; same contract and owner
-instructions; same evidence, meaning the passing gate runs by gate and
-argument list and the content of cited `file:` evidence; same finding
-dispositions) is refused before dispatch. Rewording prose is not new
-evidence. The same source with new evidence (a gate run of different scope,
+review of this checkpoint already reviewed without passing (same source tree,
+so an empty commit does not count; same contract and owner instructions; the
+same current evidence, meaning each gate's latest receipts for the candidate
+with their observed output, digits normalized so that a timestamp-only rerun
+compares equal, the captured content of cited `file:` evidence and the cited
+commits; the same finding dispositions; for a consultation, the same
+question) is refused before dispatch. Rewording prose is not new evidence. The
+same source with new evidence (a gate run that observes something different,
 or an evidence file answering an evidence gap) is reviewed normally. A
 cosmetic source edit changes the tree and passes this mechanical check; the
 reviewer judges its substance.
+
+**Public record.** Each review request shows the submission kind and the
+criterion coverage table; each disposition comment shows the repair record
+(failure, correction, verification), any diagnosis and the convergence
+assessment. Both are sanitized like every published body and archived as
+before; `file:` evidence appears only by name and digest.
 
 **Roles.** Claude owns the design, implementation, self-verification,
 assessment of affected behavior and each coherent repair batch, and may rebut
@@ -1280,14 +1366,18 @@ reportable. For a sprint child the reviewer is told that the child contract
 governs and the parent mission is context.
 
 **Status.** `status --enrollment <id>` adds `policy` (version, sprint, chunk,
-contract digest, hard limits, diagnostics, the report schema, `diagnosis_due`,
-`convergence_note_due` and the envelope: allowance, used, remaining, paused,
-open operations, observed median durations, cost).
+contract digest, hard limits with the rounds spent at each scope, the current
+candidate with its passing gates and receipts, diagnostics, the report schema,
+`diagnosis_due`, `convergence_note_due` and the envelope: allowance, used,
+remaining, paused, open operations, observed median durations, cost).
 `sprint status` is generated from the sprint record and each child's state
 (read-only): every requirement's portions and state, each chunk's child state
-(`planned`, `in_progress`, `approved_pending_finalization`,
-`ready_for_owner_review`), replaced enrollments, carried findings, remaining
-obligations, the envelope and the next permitted action. A child ready for
+(`planned`, `enrolling`, `in_progress`, `stopped`, `dependency_changed`,
+`approved_pending_finalization`, `ready_for_owner_review`), replaced
+enrollments, carried and still uncarried findings, remaining obligations, the
+envelope and the next action that is permitted now (for example a replan that
+must carry findings before a replacement enrolls, or the owner decision a
+stopped child needs). A child ready for
 owner review is not a complete sprint: `sprint_complete` stays false until
 every child is ready and the combined resulting state is verified.
 
