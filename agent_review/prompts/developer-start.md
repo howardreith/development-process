@@ -51,7 +51,7 @@ $plan_notes
   final commit, run each one on the committed candidate with
   `$verify_command <gate>` (extra gate arguments, if the gate allows them,
   follow `--`). The controller runs the gate itself and records a receipt
-  bound to the commit; the review cannot start without a passing receipt for
+  bound to the commit; a formal review cannot start without a passing receipt for
   the exact candidate you report. Re-run gates after any further commit.
   Direct `git push`, `gh`, merges, rebases, resets, tags, force pushes and
   history rewrites are not available to you and are outside this assignment.
