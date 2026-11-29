@@ -1540,21 +1540,35 @@ every child is ready and the combined resulting state is verified.
 **Combined verification.** `sprint verify-combined --sprint <id>` (once every
 chunk has an approved review) checks the resulting sprint state. Its
 requirements are derived first, locally: every child must still match its
-sprint binding, each required gate must match the definition the sprint bound
+sprint binding, its required gates must be exactly the set the sprint binds
+for it (the project binding's required gates plus the chunk's own gates in the
+plan revision it was enrolled under; a child's saved list cannot drop one),
+each required gate must match the definition the sprint bound
 (its cost class is the bound one; a child cannot substitute a command, an
 argument outside the bound argument policy or a cheaper cost class), and each
 gate's qualifying argument vectors come from the child's own receipt rules
 (`gate_status`: latest run per argument list, damage and pending runs failing
 it, carried receipts revalidated); lost or unqualified evidence refuses the
 run with nothing launched, and there is no implicit fallback to the base
-command. The attempt is then numbered, recorded with its disposable worktree,
+command. Extra arguments run literally, exactly as the child qualified them;
+an argument naming the child's own worktree (or the `{repo_root}` text) has no
+faithful meaning in another tree, so certification is refused rather than
+rewritten. One run credited to several children uses the shortest of their
+declared deadlines. The attempt is then numbered, recorded with its disposable worktree,
 admitted and charged before any fetch or remote check (a paused sprint is
-reopened). It establishes that every approval is current: the verifying
-clone's origin must be an approved remote of the enrolled repository, each
+reopened); that operation stays open, charged, through the gates, the final
+freshness checks and settlement, so the sprint cannot be paused as idle while
+the command runs. It establishes that every approval is current: the verifying
+clone's origin must be an approved remote of the enrolled repository (checked
+before any fetch), each
 child branch still at its reviewed head or a controller archive successor of
 it, its dependencies reconciled, and a finalized child's PR still an open
-draft whose head is its handoff; a refusal is recorded as the current
-(failing) result, so an earlier completion is withdrawn and kept as history.
+draft whose head is its handoff, enrolled repository, branch and base (a
+retargeted PR is not current) and no requested reviewers; a refusal is recorded
+as the current (failing) result, naming each affected child, so an earlier
+completion is withdrawn and kept as history. Status lists such a child as
+`approval_not_current` (not ready) with a reconciliation action until its
+approval changes.
 When one approved
 head contains all the others (a stacked chain) that head is used, otherwise
 the approved heads are merged, in plan order, onto the first chunk's target in
@@ -1569,7 +1583,11 @@ in `<sprint>/combined/live.log` with the same timing fields as an ordinary
 gate (silence, abnormal duration against the observed median, envelope state
 and time to the deadline), the children's runtime locks honoured at the
 deadline and through an interruption (while a descendant still restores, the
-operation stays open and charged and the worktree is kept), and a commit and
+operation stays open and charged, operation reconciliation waits for the
+recorded lock, and the worktree is kept; a gate whose launcher exits while a
+descendant still restores is outstanding, never a pass, and nothing after it
+runs; a later attempt removes retained worktrees once no lock exists), and a
+commit and
 cleanliness check after each run (a gate that changes the tree fails, and
 nothing after it qualifies). Preparation (worktree and merge) is a charged operation too. The
 result records the heads, the requirements it covers (each child's contract
@@ -1579,13 +1597,17 @@ when the envelope stops the run. The worktree is removed only once no started
 process is alive; no child enrollment changes. `sprint_complete` becomes true
 only when every child is ready for owner review (with dependency evidence
 established), nothing is unresolved and the recorded combined result still
-certifies the current state: the same approved heads, contracts, required
-gates and exact invocation records (definition, arguments, cost class,
-covered children), and for each invocation a result recording that
-invocation, exit code 0, an unchanged tree and an intact log. Only the
-latest-started attempt publishes the current result; an earlier attempt that
-finishes later is kept as history only, and every attempt records its
-worktree and outcome. `sprint status` shows a stale
+certifies the current state: it is the result of the latest attempt (a newer
+attempt that is running, or that ended without publishing, for example a
+killed controller, withdraws completion), with the same approved heads,
+contracts, required gates and exact invocation records (definition,
+arguments, cost class, covered children and deadlines), a combined commit that
+contains every approved head, and for each invocation a result recording that
+invocation as executed on that commit, exit code 0, an unchanged tree and an
+intact log. An earlier attempt that finishes later is kept as history only,
+and the command's output names its own attempt (`this_attempt`, and
+`this_invocation` saying whether it is the current result; a superseded pass
+exits non-zero) separately from the current status. `sprint status` shows a stale
 or damaged result with the reason, recommends `verify-combined` only when the
 envelope would admit it, and states that it reports the last verified result
 (child branch currency is certified by `verify-combined`, not by the local
@@ -1600,7 +1622,8 @@ target's current commit. It records the result under
 `state.prerequisites.handoff` with each operation's outcome and prints it
 (`prerequisites`, `prerequisite_problems`). The capability is `verified` only
 when both operations returned a meaningful answer; a missing commit identity,
-a 403, an empty or malformed protection answer, or a null rules answer is
+a 403, an empty or malformed protection answer, a null rules answer, or a
+rule without a readable type is
 `unavailable` (with `permanent` when every failure is permanent), never "no
 required checks"; GitHub's explicit answer that nothing is required is a
 verified absence. Development and review may proceed, but finalization will
@@ -1641,8 +1664,10 @@ inventory), whether at the first check, after the handoff receipt is posted,
 after the PR description is edited, or when `resume` rechecks a completed
 handoff (the same material/administrative classification everywhere: a
 requested human reviewer, a pending required hosted check or a runtime lock
-is administrative), leaves the approval in place: any premature receipt and index are
-corrected, finalization shows `blocked`, and after access is restored an
+is administrative), leaves the approval in place: the hold is saved first,
+together with its public corrections (a premature receipt's retirement and the
+PR index), which are then delivered; if GitHub fails meanwhile the hold stays
+recorded and the next `resume` replays the corrections before anything else; finalization shows `blocked`, and after access is restored an
 ordinary `resume` finalizes the unchanged candidate without another code
 review. A changed source, dependency, contract or owner instruction still
 invalidates the affected readiness.
@@ -1659,9 +1684,12 @@ from recorded events only: findings of each checkpoint's first review by the
 category they were raised under (from the review's authenticated result,
 checked against its recorded digest; a restatement, including of a finding
 carried in from a replaced enrollment, is not a new discovery), rejected
-repairs, owner interruptions by their reason (every stop, including one
-persisted by the transaction that caused it, with its cause kept and only
-identifiers and counts removed), time from enrollment to the
+repairs, owner interruptions by their reason (each stop counted once, at the
+transition that recorded it: one persisted by its own transaction is not
+copied again, and a stop at enrollment completion is recorded too; the cause
+is kept with only identifiers and counts removed; when an earlier review result
+cannot be authenticated, its findings keep the discovery round the ledger
+recorded), time from enrollment to the
 first accepted ready review (kept when that approval is later reopened),
 findings carried in from a replaced enrollment (not discovered here), and
 defects first raised after the first review. It is not a success score.
@@ -1678,7 +1706,8 @@ those arguments on the ancestor (a newer failure, damage or unanswered run
 wins) and passed intact, the candidate has no run of its own for those
 arguments (its own execution always stands, and a later own run replaces a
 carried receipt), and every changed path (exact Git paths, read without any
-trimming) matches the scope; the only other exemption is the controller's own
+trimming, including submodule revisions whatever the local
+`diff.ignoreSubmodules` setting) matches the scope; the only other exemption is the controller's own
 authenticated records added as regular files with the recorded content (a
 mode change or modification of an existing record is not exempt). Damage of
 the gate on the ancestor whose scope is unknowable (an earlier receipt format)

@@ -1150,7 +1150,8 @@ class GitHub:
         if not isinstance(rules, list):  # an explicit empty list is "no rules"; null or anything else is unknown
             raise ValueError(f"the rulesets answer is not a rule list ({str(rules)[:120]!r})")
         for rule in rules:
-            if not isinstance(rule, dict):
+            if not isinstance(rule, dict) or not isinstance(rule.get("type"), str) or not rule["type"].strip():
+                # without a readable discriminator a rule cannot be classified as unrelated: the inventory is unknown
                 raise ValueError(f"the rulesets answer has an unreadable rule ({str(rule)[:120]!r})")
             if rule.get("type") != "required_status_checks":
                 continue
@@ -3981,13 +3982,19 @@ class Controller:
                 receipt_copy.unlink(missing_ok=True)
                 log_copy.unlink(missing_ok=True)
                 continue
-            manifest.append(self.manifest_entry(gate, receipt_copy, copied, log_copy, head))
             reused = copied.get("reused_from")
             if isinstance(reused, dict) and isinstance(reused.get("receipt"), str):
-                source = path.with_name(Path(reused["receipt"]).name)  # the executed run, for digest checks
-                with contextlib.suppress(OSError):
-                    if source.is_file():
-                        shutil.copy2(source, folder / source.name)
+                # the executed source run (receipt and its own log) travels with a carried receipt and is in place
+                # before the copy is authenticated against it; a source that cannot be delivered drops the pair
+                source = path.with_name(Path(reused["receipt"]).name)
+                try:
+                    shutil.copy2(source, folder / source.name)
+                    shutil.copy2(source.with_suffix(".log"), folder / source.with_suffix(".log").name)
+                except OSError:
+                    for f in (receipt_copy, log_copy):
+                        f.unlink(missing_ok=True)
+                    continue
+            manifest.append(self.manifest_entry(gate, receipt_copy, copied, log_copy, head))
         return manifest
 
     def assessed_receipts(self):
@@ -5639,8 +5646,9 @@ class Controller:
     def raw_changes(self, source, head):
         """[(status, old mode, new mode, exact path)] between two commits, from Git's untrimmed NUL-separated raw
         output (no rename pairing): a path may begin or end with whitespace."""
-        data = subprocess.run(["git", "-C", str(self.state["repo_root"]), "diff", "--raw", "-z", "--no-renames",
-                               "--no-abbrev", source, head], capture_output=True, check=True, timeout=120).stdout
+        data = subprocess.run(["git", "-C", str(self.state["repo_root"]), "-c", "diff.ignoreSubmodules=none", "diff",
+                               "--raw", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", "--no-ext-diff",
+                               source, head], capture_output=True, check=True, timeout=120).stdout
         fields, out = data.decode("utf-8", errors="surrogateescape").split("\0"), []
         for i in range(0, len(fields) - 1, 2):
             meta, path = fields[i], fields[i + 1]
@@ -6204,6 +6212,7 @@ class Controller:
             return self._resume_with_amendment(reason, max_rounds, resend_undelivered, amendment)
         if guidance is not None:
             return self._resume_with_guidance(reason, max_rounds, resend_undelivered, guidance)
+        self.replay_hold()  # an administrative hold's unfinished public corrections first (its state is durable)
         if resend_undelivered:  # the owner checked the PR: parts still absent may be sent again
             for key, pub in self.state.get("publications", {}).items():
                 for part in pub["parts"]:
@@ -6915,15 +6924,27 @@ class Controller:
     def hold_handoff(self, reasons, archive_head):
         """An administrative failure after the handoff was (partly) published: the premature receipt and PR index are
         corrected, the accepted review is kept, and finalization is retried with `resume` once access recovers."""
-        self.retire_receipts("Handoff not current (administrative, the approval stands): " + "; ".join(reasons))
-        with contextlib.suppress(Exception):
-            self.update_pr_body(f"handoff for `{short(archive_head)}` withheld: {'; '.join(reasons)[:300]}. The "
-                                "accepted review stands; finalization is retried after recovery.")
-        self.state.update(handoff=None, status="BLOCKED",
-                          status_reason="not ready for owner review (administrative): " + "; ".join(reasons))
-        self.transition("finalize", "handoff withheld for an administrative reason; the accepted review stands")
+        why = "not ready for owner review (administrative): " + "; ".join(reasons)
+        with self.txn():  # the hold, the preserved approval and its queued public work persist together, first
+            self.state.update(handoff=None, status="BLOCKED", status_reason=why,
+                              pending_hold={"reasons": reasons, "archive_head": archive_head, "at": now_iso()})
+            self.transition("finalize", "handoff withheld for an administrative reason; the accepted review stands",
+                            save=False)
+        self.replay_hold()
         raise Stop("BLOCKED", "not ready for owner review (administrative; the accepted review stands, `resume` "
                               "retries finalization): " + "; ".join(reasons), persisted=True)
+
+    def replay_hold(self):
+        """Deliver an administrative hold's public corrections (receipt retirement, PR index); a failure leaves the
+        recorded hold pending, and the next `resume` replays it before anything else."""
+        hold = self.state.get("pending_hold")
+        if not hold:
+            return
+        self.retire_receipts("Handoff not current (administrative, the approval stands): " + "; ".join(hold["reasons"]))
+        self.update_pr_body(f"handoff for `{short(hold['archive_head'])}` withheld: {'; '.join(hold['reasons'])[:300]}. "
+                            "The accepted review stands; finalization is retried after recovery.")
+        self.state.pop("pending_hold", None)
+        self.save()
 
     def invalidate_ready(self, why):
         self.retire_receipts(f"Ready result invalidated: {why}")
@@ -7393,8 +7414,9 @@ class Controller:
         for r in rounds:
             first = first_round.setdefault(r["checkpoint_id"], r["round"]) == r["round"]
             result = self.accepted_result(r)
-            if result is None:
+            if result is None:  # unauthenticated: its findings keep the discovery round the ledger recorded
                 unattributed.append(r["round"])
+                seen.update(fid for fid, e in (s.get("findings") or {}).items() if e.get("first_round") == r["round"])
                 continue
             for f in result.get("findings") or []:
                 if f.get("id") in seen:
@@ -8169,6 +8191,8 @@ def operation_stopped(op):
     snapshot path) matches no running process. Unverifiable is not stopped."""
     if op.get("host") != socket.gethostname():
         return False
+    if any(Path(expand(x)).exists() for x in op.get("runtime_locks") or []):
+        return False  # a protected restoration recorded with the operation is still running
     pids = op.get("pids") or [op.get("pid")]
     if op.get("launcher_done"):  # its launcher unwound and starts nothing more: only the started process counts
         pids = pids[1:]
@@ -8649,10 +8673,28 @@ def child_invocations(rec, state, gate_id, view=None):
         argv = read_json(path).get("argv") or []
         if argv[:len(base)] != base:
             raise UsageError(f"gate {gate_id} receipt {path.name} does not run the declared command")
-        extra = [a.replace(state["repo_root"], "{repo_root}") for a in argv[len(base):]]
+        extra = list(argv[len(base):])  # literal, exactly as qualified: never rewritten
+        if any(state["repo_root"] in a or "{repo_root}" in a for a in extra):
+            # an argument naming the child's own worktree (or the template text) has no faithful meaning in another
+            # tree: refused rather than rewritten
+            raise UsageError(f"gate {gate_id} receipt {path.name} has arguments that name the child's worktree "
+                             f"({extra}); combined verification cannot run them faithfully elsewhere and certifies "
+                             "nothing")
         if extra not in out:
             out.append(extra)
     return sorted(out, key=json.dumps)
+
+
+def bound_required_gates(data, cid, rec):
+    """The gates sprint `data` binds for chunk `cid`: the project-wide required gates of the sprint's project binding
+    plus the chunk's own required gates in the plan revision the child was enrolled under (None when unknown)."""
+    revision = next((r for r in data.get("revisions") or [] if r.get("revision") == rec.get("plan_revision")), None)
+    if revision is None:
+        return None
+    chunk = sprint_chunk(revision["plan"], cid)
+    if chunk is None:
+        return None
+    return sorted(set((data.get("project") or {}).get("required_gates") or []) | set(chunk.get("required_gates") or []))
 
 
 def invocation_key(gate_id, extra):
@@ -8673,6 +8715,10 @@ def combined_requirements(data, children=None):
         if problem:
             raise UsageError(f"chunk {cid}: {problem}")
         gates = child_required_gates(st)
+        expected = bound_required_gates(data, cid, rec)
+        if expected is None or gates != expected:
+            raise UsageError(f"chunk {cid}: its required gates {gates} are not the set sprint {data['sprint_id']} bound "
+                             f"for it ({expected}); nothing was launched")
         chunks[cid] = {"H": st["ready_review"]["H"], "contract_sha256": rec.get("contract_sha256"),
                        "required_gates": gates}
         view = child_view(rec, st)
@@ -8687,12 +8733,16 @@ def combined_requirements(data, children=None):
                     raise UsageError(f"chunk {cid}: gate {gate_id} arguments {extra} are outside its bound argument "
                                      "policy; nothing was launched")
                 key = invocation_key(gate_id, extra)
-                invocations.setdefault(key, {"gate": gate_id, "definition": gate_definition_id(gate),
-                                             "argv": list(gate["argv"]), "extra": list(extra),
-                                             "monetary_cost": (bound.get("gate_costs") or {}).get(gate_id),
-                                             "timeout_minutes": gate.get("timeout_minutes", 30),
-                                             "heartbeat_seconds": gate_heartbeat(gate),
-                                             "chunks": []})["chunks"].append(cid)
+                inv = invocations.setdefault(key, {"gate": gate_id, "definition": gate_definition_id(gate),
+                                                   "argv": list(gate["argv"]), "extra": list(extra),
+                                                   "monetary_cost": (bound.get("gate_costs") or {}).get(gate_id),
+                                                   "timeout_minutes": gate.get("timeout_minutes", 30),
+                                                   "heartbeat_seconds": gate_heartbeat(gate),
+                                                   "deadlines": {}, "chunks": []})
+                inv["chunks"].append(cid)
+                inv["deadlines"][cid] = gate.get("timeout_minutes", 30)
+                # one run credited to several children satisfies every covered child's deadline: the shortest
+                inv["timeout_minutes"] = min(inv["deadlines"].values())
     return {"chunks": chunks, "invocations": invocations}
 
 
@@ -8714,6 +8764,9 @@ def combined_problem(data, combined=None):
     combined = combined if combined is not None else data.get("combined")
     if not combined:
         return "not recorded"
+    latest = data.get("combined_seq", 0)
+    if combined.get("attempt") != latest:  # a newer attempt is running, or ended without publishing a result
+        return f"combined verification attempt {latest} is pending or ended without a result"
     if not combined.get("passed"):
         return "failed: " + str(combined.get("problem") or "a required gate did not pass")
     children = approved_children(data)
@@ -8731,16 +8784,40 @@ def combined_problem(data, combined=None):
         return "stale: a chunk's contract or required gates changed since"
     if recorded.get("invocations") != now["invocations"]:
         return "stale: the required gate invocations changed since"
+    commit_problem = combined_commit_problem(data, combined, now)
+    if commit_problem:
+        return commit_problem
     for key, inv in now["invocations"].items():
         result = (combined.get("gates") or {}).get(key) or {}
         log = Path(str(result.get("log") or ""))
-        if result.get("argv_template") != inv["argv"] + inv["extra"] or result.get("chunks") != inv["chunks"]:
-            return f"the recorded result of {key} does not record this invocation"
+        executed = [a.replace("{repo_root}", str(combined.get("work"))) for a in inv["argv"]] + inv["extra"]
+        if result.get("argv_template") != inv["argv"] + inv["extra"] or result.get("chunks") != inv["chunks"] \
+                or result.get("argv") != executed or result.get("commit") != combined.get("commit"):
+            return f"the recorded result of {key} does not record this invocation on the combined commit"
         if not (result.get("passed") is True and result.get("exit_code") == 0
                 and result.get("worktree_unchanged") is True):
             return f"the recorded result of {key} is missing or not passing"
         if not log.is_file() or sha256_file(log) != result.get("log_sha256"):
             return f"the log of {key} is missing or altered"
+    return None
+
+
+def combined_commit_problem(data, combined, now):
+    """Why the recorded combined commit is not the tree of the approved heads (local, read-only): it must contain
+    every approved head, and for "one head contains every chunk" be one of them."""
+    commit, heads = combined.get("commit"), list(now["chunks"][c]["H"] for c in now["chunks"])
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return "the recorded combined commit is missing"
+    if str(combined.get("method", "")).startswith("one head") and commit not in heads:
+        return "the recorded combined commit is not one of the approved heads"
+    children = approved_children(data)
+    git = Git(next(iter(children.values()))[1]["repo_root"]) if children else None
+    try:
+        if not git or not git.ok("cat-file", "-e", f"{commit}^{{commit}}") or \
+                not all(git.is_ancestor(h, commit) for h in heads):
+            return "the recorded combined commit does not contain every approved head (or is not available locally)"
+    except (CommandError, OSError, subprocess.SubprocessError):
+        return "the recorded combined commit could not be checked locally"
     return None
 
 
@@ -8770,12 +8847,17 @@ def child_freshness_problems(git, rec, state, data, gh=None):
             problems.append(f"chunk branch {rec['branch']} moved to {short(live)} after the reviewed "
                             f"{short(ready['H'])}: " + "; ".join(why[:3]))
     if gh is not None and state.get("handoff"):
-        pr = gh.pr(state["pr"]["number"])
+        number = state["pr"]["number"]
+        pr = gh.pr(number)
+        problems += [f"chunk PR #{number}: {p}" for p in pr_identity_problems(pr, state["project"]["repository"],
+                                                                             number, rec["branch"], state["target"])]
         if pr.get("state") != "OPEN" or not pr.get("isDraft"):
-            problems.append(f"chunk PR #{state['pr']['number']} is no longer an open draft ({pr.get('state')})")
+            problems.append(f"chunk PR #{number} is no longer an open draft ({pr.get('state')})")
         elif pr.get("headRefOid") != state["handoff"].get("A"):
-            problems.append(f"chunk PR #{state['pr']['number']} head {short(pr.get('headRefOid'))} is not its handoff "
+            problems.append(f"chunk PR #{number} head {short(pr.get('headRefOid'))} is not its handoff "
                             f"{short(state['handoff'].get('A'))}")
+        if pr.get("reviewRequests"):
+            problems.append(f"chunk PR #{number} has requested reviewers; the owner handoff is not current")
     problems += child_dependency_problems(data, state)
     return problems
 
@@ -8806,6 +8888,13 @@ def combined_verification(folder, sleep=time.sleep, github=None):
     gh = github or GitHub(data["repository"], first_state["project"].get("gh", "gh"))
     heads = {cid: st["ready_review"]["H"] for cid, (_, st) in children.items()}
     work = Path(folder) / "combined" / f"work-{uuid.uuid4().hex[:8]}"
+    lock_paths = sorted({x for _, st in children.values() for x in (st["project"].get("runtime_lock_paths") or [])})
+    if not any(Path(expand(x)).exists() for x in lock_paths):  # earlier retained worktrees, once safe
+        for earlier in data.get("combined_attempts") or []:
+            left = earlier.get("worktree_left")
+            if left and Path(left).exists() and earlier.get("ended_at"):  # its command finished; no lock now
+                with contextlib.suppress(Exception):
+                    git("worktree", "remove", "--force", left)
     with sprint.update("sprint verify-combined") as ledger:  # reserved, admitted and charged before remote work
         problem = envelope_problem(ledger, "local-gate")
         if problem:
@@ -8821,18 +8910,23 @@ def combined_verification(folder, sleep=time.sleep, github=None):
     live = LiveLog(Path(folder) / "combined" / "live.log")
     record = {"at": now_iso(), "attempt": attempt, "heads": heads, "requirements": requirements, "gates": {},
               "passed": False, "work": str(work)}
-    lock_paths = sorted({x for _, st in children.values() for x in (st["project"].get("runtime_lock_paths") or [])})
     restoring = lambda: any(Path(expand(x)).exists() for x in lock_paths)  # noqa: E731
     outcome, survivors, created = "completed", [], False
     median = envelope_summary(data)["observed_median_s"].get("gate")
     try:
+        if git.remote_url() not in (first_state["project"].get("allowed_remote_urls") or []):  # before any fetch
+            record["problem"] = (f"the verifying clone's origin is not an approved remote of "
+                                 f"{first_state['project'].get('repository')}")
+            raise UsageError("combined verification was not run: " + record["problem"])
         for cid, (rec, st) in children.items():  # every head must be reachable locally (charged preparation)
             if not git.ok("cat-file", "-e", f"{heads[cid]}^{{commit}}"):
                 git.fetch(rec["branch"])
-        stale = [p for cid, (rec, st) in sorted(children.items())
-                 for p in child_freshness_problems(git, rec, st, data, gh)]
-        if stale:
-            record["problem"] = "a child approval is not current: " + "; ".join(stale)
+        stale_by_child = {cid: ps for cid, (rec, st) in sorted(children.items())
+                          for ps in [child_freshness_problems(git, rec, st, data, gh)] if ps}
+        if stale_by_child:
+            record["stale_children"] = stale_by_child
+            record["problem"] = "a child approval is not current: " + "; ".join(
+                p for ps in stale_by_child.values() for p in ps)
             raise UsageError("combined verification was not run: " + record["problem"])
         top = next((h for h in heads.values() if all(git.is_ancestor(o, h) for o in heads.values())), None)
         if top:
@@ -8852,10 +8946,7 @@ def combined_verification(folder, sleep=time.sleep, github=None):
                     record.update(problem=f"chunk {cid} ({short(heads[cid])}) does not merge cleanly with the others")
                     raise UsageError(record["problem"])
             record["commit"] = wgit.head()
-        with sprint.update("sprint verify-combined") as ledger:
-            Sprint.end(ledger, n, "completed (preparation)")
-        n = None
-        wgit = Git(work)
+        wgit = Git(work)  # the command's own operation stays open until settlement (the finally below)
         for key, inv in sorted(requirements["invocations"].items()):
             if wgit.head() != record["commit"] or not wgit.clean():  # each launch starts on the clean combined commit
                 record.update(problem=f"the combined tree is not clean at {short(record['commit'])} before {key}")
@@ -8871,7 +8962,7 @@ def combined_verification(folder, sleep=time.sleep, github=None):
                 record.update(problem=f"stopped before {key}: {problem}")
                 outcome = "completed, not passing"
                 break
-            argv = [a.replace("{repo_root}", str(work)) for a in inv["argv"] + inv["extra"]]
+            argv = [a.replace("{repo_root}", str(work)) for a in inv["argv"]] + list(inv["extra"])
             started_pid, t0, timeout_s = [], time.monotonic(), inv["timeout_minutes"] * 60
 
             def attach(pid, op=op):
@@ -8911,7 +9002,8 @@ def combined_verification(folder, sleep=time.sleep, github=None):
                 with sprint.update("sprint verify-combined") as ledger:
                     if held:
                         rec_op = next((o for o in ledger["accounting"]["operations"] if o["id"] == op), {})
-                        rec_op.update(unwound_while_running=gate_outcome, launcher_done=True)
+                        rec_op.update(unwound_while_running=gate_outcome, launcher_done=True,
+                                      runtime_locks=lock_paths)  # reconciliation waits for the restoration too
                     else:
                         Sprint.end(ledger, op, gate_outcome if gate_outcome != "completed" else
                                    ("completed" if code == 0 and not failed else "completed, not passing"))
@@ -8921,14 +9013,20 @@ def combined_verification(folder, sleep=time.sleep, github=None):
                                                f"{argv_id(inv['argv'] + inv['extra'])}.log")
             write_text(log, text + ("" if unchanged else "\n[agent-review: the gate changed the combined tree; this "
                                                          "result cannot pass]\n"))
+            restoration_open = restoring()  # the launcher exited, but protected work is still running
             record["gates"][key] = {"gate": inv["gate"], "argv": argv, "argv_template": inv["argv"] + inv["extra"],
+                                    "commit": record["commit"], "deadlines": inv.get("deadlines"),
                                     "chunks": inv["chunks"], "exit_code": code, "worktree_unchanged": unchanged,
-                                    "passed": code == 0 and not failed and unchanged,
+                                    "restoration_outstanding": restoration_open,
+                                    "passed": code == 0 and not failed and unchanged and not restoration_open,
                                     "duration_s": round(time.monotonic() - t0, 1), "log": str(log),
                                     "log_sha256": sha256_file(log)}
             live.line(f"combined {key} finished: exit {code}, tree unchanged {unchanged}")
             if not unchanged:  # later gates would test a changed tree: nothing after this qualifies
                 record.update(problem=f"{key} changed the combined tree (HEAD or tracked files)")
+                break
+            if restoration_open:  # nothing later runs, and nothing is certified, while a restoration is outstanding
+                record.update(problem=f"{key} left a protected runtime restoration running; the gate is outstanding")
                 break
         complete = set(record["gates"]) == set(requirements["invocations"])
         data_now = sprint.load()  # a long run: the bindings and approvals must still be current when recorded
@@ -8936,10 +9034,12 @@ def combined_verification(folder, sleep=time.sleep, github=None):
             now_requirements = combined_requirements(data_now)
         except (UsageError, KeyError, OSError, ValueError) as exc:
             now_requirements, record["problem"] = None, f"the requirements changed during the run ({exc})"
-        stale = [p for cid, (rec, st) in sorted(approved_children(data_now).items())
-                 for p in child_freshness_problems(git, rec, st, data_now, gh)]
-        if stale:
-            record["problem"] = "a child approval changed during the run: " + "; ".join(stale)
+        stale_by_child = {cid: ps for cid, (rec, st) in sorted(approved_children(data_now).items())
+                          for ps in [child_freshness_problems(git, rec, st, data_now, gh)] if ps}
+        if stale_by_child:
+            record["stale_children"] = stale_by_child
+            record["problem"] = "a child approval changed during the run: " + "; ".join(
+                p for ps in stale_by_child.values() for p in ps)
         elif now_requirements is not None and now_requirements != requirements:
             record["problem"] = "the requirements changed during the run"
         record["passed"] = complete and not record.get("problem") and \
@@ -9023,6 +9123,12 @@ def sprint_progress(folder):
                 row["state"] = "dependency_changed"
             elif unknown:  # readiness is not established while dependency evidence is missing locally
                 row["state"] = "dependency_unknown"
+            elif child.get("ready_review") and (data.get("combined") or {}).get("attempt") == data.get("combined_seq") \
+                    and chunk["id"] in ((data.get("combined") or {}).get("stale_children") or {}) \
+                    and ((data.get("combined") or {}).get("heads") or {}).get(chunk["id"]) == child["ready_review"]["H"]:
+                # the latest combined attempt observed this approval as not current, and nothing has reconciled it
+                row["state"] = "approval_not_current"
+                row["freshness_problems"] = data["combined"]["stale_children"][chunk["id"]]
             elif handoff:
                 row["state"] = "ready_for_owner_review"
                 ready.add(chunk["id"])
@@ -9084,6 +9190,9 @@ def sprint_progress(folder):
         elif c["state"] == "verdict_pending_publication":
             nxt = (f"resume chunk {c['chunk']} ({c['enrollment']}) to publish its validated verdict (administrative: "
                    "no model call or allowance needed)")
+        elif c["state"] == "approval_not_current":
+            nxt = (f"reconcile chunk {c['chunk']} ({c['enrollment']}) before combined verification is retried: "
+                   + "; ".join(c["freshness_problems"]))
         elif c["state"] == "state_unavailable":
             nxt = (f"inspect chunk {c['chunk']}'s enrollment {c['enrollment']}: its state cannot be read, so it cannot "
                    "be continued until that state is restored")
@@ -9995,6 +10104,8 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
                 exhausted = str(exc)
         if exhausted:
             state.update(status="BLOCKED", status_reason=exhausted)
+            state.setdefault("transitions", []).append(  # the interruption, recorded at its durable transition
+                {"at": now_iso(), "from": state.get("phase"), "to": state.get("phase"), "why": f"BLOCKED: {exhausted}"})
     state["status"] = state["status"] if state["status"] == "BLOCKED" else "ACTIVE"
     state.pop("enrolling")
     atomic_write_json(folder / "state.json", state)
@@ -10926,10 +11037,13 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
                           + "; the local `status` reason names the affected path")
             if getattr(stop, "persisted", False):  # saved, with its notice queued, by the transaction that caused it
                 controller.reload()
-                controller.state.setdefault("transitions", []).append(  # the interruption itself, with its cause
-                    {"at": now_iso(), "from": controller.state.get("phase"), "to": controller.state.get("phase"),
-                     "why": f"{stop.status}: {stop.reason}", "recorded": "persisted stop"})
-                controller.save()
+                why = f"{stop.status}: {stop.reason}"
+                last = (controller.state.get("transitions") or [{}])[-1]
+                if last.get("why") != why:  # recorded once: never a second copy of a stop its transaction recorded
+                    controller.state.setdefault("transitions", []).append(  # the interruption itself, with its cause
+                        {"at": now_iso(), "from": controller.state.get("phase"), "to": controller.state.get("phase"),
+                         "why": why, "recorded": "persisted stop"})
+                    controller.save()
             else:
                 controller.note_displaced_capped_blocker()  # in the same save as the stop that displaces it
                 controller.state["status"], controller.state["status_reason"] = stop.status, stop.reason
@@ -11054,8 +11168,13 @@ def sprint_command(args, root=HERE):
         return EXIT_OK
     if args.action == "verify-combined":
         record = combined_verification(sprint.dir)  # its GitHub identity checks use the project's gh boundary
-        print(json.dumps({"combined_verification": record, **sprint_progress(sprint.dir)}, indent=2))
-        return EXIT_OK if record["passed"] else EXIT_BLOCKED
+        superseded = bool(record.get("superseded_by_later_attempt"))
+        # this invocation's own record under its own key (the status below carries the current result separately)
+        print(json.dumps({"this_attempt": record, "this_invocation": (
+            f"attempt {record.get('attempt')}: superseded by a later attempt; its result is history, not the current "
+            "result" if superseded else f"attempt {record.get('attempt')}: the current result"),
+            **sprint_progress(sprint.dir)}, indent=2))
+        return EXIT_OK if record["passed"] and not superseded else EXIT_BLOCKED
     if args.action == "pause":
         sprint.pause(args.reason)
     elif args.action == "resume-work":
