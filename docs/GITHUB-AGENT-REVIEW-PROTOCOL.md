@@ -7,7 +7,7 @@ Version 1 · November 20, 2026 · Owner: Howie Reith
 > text; wording is unchanged. The implementation and its operating guide are in
 > [AGENT-REVIEW-WORKFLOW.md](AGENT-REVIEW-WORKFLOW.md).
 
-**Purpose:** Let Claude Opus implement a mission and GPT-6.2 Astra
+**Purpose:** Let Claude Opus or interactive Codex implement a mission and GPT-6.2 Astra
 independently review it, with the full substantive exchange preserved on a
 GitHub draft PR and in committed review records. The owner reviews the
 completed candidate or receives a precise blocker. This is a specification for
@@ -17,7 +17,7 @@ the setup agent, not installed automation.
 
 | Role | Required behavior |
 |---|---|
-| Developer | Claude Opus with high effort owns implementation, focused validation, evidence collection, and finding dispositions. |
+| Developer | Claude Opus or an explicitly enrolled foreground Codex thread owns implementation, focused validation, evidence collection, and finding dispositions. Both use high effort. |
 | Reviewer | Codex with explicit model ID `gpt-6.2-astra` independently evaluates the candidate against the mission and evidence. Max reasoning effort is the owner-selected setting (raised from the initial high default on 2026-11-21). |
 | Controller | A small deterministic program owns request IDs, candidate snapshots, subprocesses, model settings, schema validation, locks, publication, retries, and readiness checks. |
 | Owner | Howie performs final product/visual review and separately controls merging and release. |
@@ -60,7 +60,13 @@ workflow version.
 
 ## 3. Model selection and provenance
 
-Use explicit launch settings for the primary developer, including resumed
+For foreground Codex the owner selects an exact model at enrollment with
+`--developer codex --developer-model <id>`. The default is `gpt-6.2-sol`.
+High effort and the selected model must be observed on every recorded turn.
+The session, model and rollout home stay pinned for that enrollment. The
+controller launches the independent reviewer in a different thread.
+
+Use explicit launch settings for the Claude developer, including resumed
 invocations: Opus and high effort. Record the resolved Opus version when the
 provider exposes it. The user selected an Opus family, so an invented version
 pin is unnecessary; Sonnet execution does not satisfy the choice.
@@ -306,7 +312,12 @@ shell or API permissions. Helpers accept validated data and fixed operations,
 not arbitrary command strings. Project-specific permissions must not overwrite
 global preferences or managed restrictions.
 
-A foreground (interactive) developer session runs under the owner's own Claude
+A foreground Codex developer uses the owner's interactive sandbox and approvals.
+The controller requires an identifiable restricted sandbox and approval policy
+in the enrolled thread's rollout at enrollment, report admission and each fresh
+review attempt. The push and gate helpers check the calling thread.
+
+A foreground Claude developer session runs under the owner's own Claude
 Code settings and approvals; the hash-pinned headless permission profile is not
 applied to it, and the controller does not claim otherwise. It verifies instead,
 from the session's CLI-recorded transcript, at enrollment, at every review and
@@ -345,7 +356,7 @@ document which mode is implemented. If setup itself is running in Claude, avoid
 recursively launching a second setup writer.
 
 Both modes are implemented. **Foreground is the default for interactive work**:
-the owner's main Claude conversation is the developer (enrolled with
+the owner's main conversation with the selected provider is the developer (enrolled with
 `--mode foreground` from that session), so the owner sees the investigation,
 edits, commands and explanations as they happen. A headless developer is used
 only when the owner explicitly asks for unattended work. In foreground:
@@ -394,8 +405,8 @@ only when the owner explicitly asks for unattended work. In foreground:
 - Section 9's verification of the session (model and effort on every logical
   main-thread turn, an identifiable permission mode) replaces the headless
   permission profile, which is not applied to an interactive session.
-- An omitted `--mode` selects foreground only inside an interactive Claude
-  session; elsewhere enrollment is refused, and unattended runs pass
+- An omitted `--mode` selects foreground only inside an interactive session
+  of the selected provider. Elsewhere enrollment is refused, and unattended Claude runs pass
   `--mode headless` explicitly.
 
 An owner can opt into a foreground sprint with complete child contracts and

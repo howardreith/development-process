@@ -1,7 +1,7 @@
-# agent-review: Claude Opus develops, Codex GPT-6.2 Astra reviews
+# agent-review: Claude or Codex develops, Codex GPT-6.2 Astra reviews
 
 A machine-level development workflow for the GitHub repositories under
-`C:\Dev`. Claude Opus (high effort) implements a mission; Codex with GPT-6.2
+`C:\Dev`. Claude Opus or interactive Codex implements a mission. Codex with GPT-6.2
 Astra (`gpt-6.2-astra`, max reasoning effort) independently reviews each
 checkpoint; a small local controller runs both, verifies every result and
 keeps the whole exchange on a GitHub **draft PR**. The owner is involved only
@@ -72,8 +72,8 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   schema and semantic validation of reviews, host-wide and worktree locks,
   idempotent publication, retries, round budgets, gate receipts, archive
   commits and readiness. It is the only component that writes to GitHub.
-- **Developer**: Claude Code. *Foreground mode* (the default for interactive
-  work): the owner's interactive Claude session is the developer, submits
+- **Developer**: Claude Code by default, or Codex with `--developer codex`.
+  In foreground mode the owner's interactive session develops, submits
   reports with `review --report` and receives each accepted review in that
   command's output; reports are bound to the session's CLI-recorded models,
   effort and permission mode. *Headless mode* (unattended missions, only on the
@@ -317,11 +317,11 @@ does (`"required_gates": ["unit"]`).
 
 ## Running a mission
 
-Normal interactive work is **foreground**: the owner's main Claude conversation
+Normal interactive work is **foreground**: the owner's main Claude or Codex conversation
 is the developer (see [Foreground development](#foreground-development-the-default-for-interactive-work)).
 Use a separate headless developer only when the owner explicitly asks for
 unattended work. An omitted `--mode` selects foreground when `enroll` runs inside an
-interactive Claude session (that session becomes the developer); outside one it
+interactive session of the selected provider (that session becomes the developer); outside one it
 is refused, so an omission never silently selects a separate headless developer.
 Unattended runs always pass `--mode headless` explicitly.
 
@@ -330,6 +330,8 @@ git -C C:/Dev/<repo> worktree add -b claude/<feature> <worktree> origin/<default
 # commit the mission file (or a first change) and push it
 # Interactive (default): run from the Claude session that will develop; it becomes the enrolled developer
 python $ar enroll  --project <name> --worktree <worktree> --plan single --mission <MISSION.md> --mode foreground
+# Interactive Codex: run from the Codex thread that will develop
+python $ar enroll --developer codex --project <name> --worktree <worktree> --plan single --mission <MISSION.md>
 python $ar status  --enrollment <id>      # foreground_session.problems must be [] (model, effort, permission mode)
 # ... develop in the conversation, commit, push, verify, then:
 python $ar review  --enrollment <id> --report <report.json>   # one Codex review; prints the accepted review
@@ -452,7 +454,26 @@ approval.
 
 ### Foreground development (the default for interactive work)
 
-In foreground mode the owner's main interactive Claude session (Opus, high
+For Codex, start the interactive developer thread with the desired model at
+**high** effort. Pass `--developer codex` to `enroll`. The model defaults to
+`gpt-6.2-sol`. To use another available model, such as `gpt-6.1-sol`,
+`gpt-6-sol` or `gpt-5.6-sol`, pass its exact ID with `--developer-model`.
+The controller binds the enrollment to `CODEX_THREAD_ID`, the developer's
+`CODEX_HOME` (default `~/.codex`) and that model. A different model needs a
+fresh thread and enrollment. The reviewer runs separately at `gpt-6.2-astra`
+with max effort in a detached read-only worktree.
+
+To check a session before enrolling, run `preflight --project <name>
+--developer codex` with the same model option. Preflight verifies the recorded
+developer model, effort, sandbox and approval settings and runs the reviewer.
+Enrollment, report admission and reviewer retries recheck the developer's
+interactive rollout. Codex uses the same push, gate, report and finalize
+commands as Claude. For owner amendments, display each requested instruction
+part through the shell tool. In Codex code mode, return the complete shell
+result with `text(await tools.exec_command({"cmd":"..."}))` so the controller
+can verify its exit code and the text delivered to the session.
+
+With the default Claude developer the owner's main interactive session (Opus, high
 effort) is the developer. It investigates, edits, tests and corrects in the
 conversation the owner is reading; the controller still owns publication,
 review rounds, gate receipts, archives and the handoff. Ordinary review
@@ -461,7 +482,7 @@ iterations need no owner relay.
 **The cycle, as the session runs it:**
 
 1. Enroll from the developing session with `--mode foreground` (the enrollment
-   binds to `CLAUDE_CODE_SESSION_ID`). Enrollment first verifies the session's
+   binds to `CLAUDE_CODE_SESSION_ID` for Claude or `CODEX_THREAD_ID` for Codex). Enrollment first verifies the session's
    CLI-recorded transcript (next paragraph) and refuses, creating nothing, if
    it does not match the owner policy. `status` shows the same check as
    `foreground_session`.

@@ -8285,6 +8285,108 @@ class ForegroundFixture(OwnerFlowFixture):
                 config / "projects" / "C--fixture" / f"{FOREGROUND_SESSION}.jsonl")
 
 
+class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
+    """Real enrollment, reports, guards and archive against a simulated interactive Codex rollout."""
+
+    def setUp(self):
+        self.env = self.fg_env()
+        ctl = self.env.controller()
+        ctl.verify_inputs()
+        ctl.cancel("fixture: enroll the Codex session")
+        self.env.developer = None
+        home = self.env.root / "codex"
+        self.rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
+        self.rollout.parent.mkdir(parents=True)
+        settings = mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID)
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.record("session_meta", id=TID, source="cli")
+
+    def record(self, kind, **payload):
+        with self.rollout.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": kind, "payload": payload, "timestamp": ar.now_iso()}) + "\n")
+
+    def turn(self, model, effort="high", sandbox="workspace-write", turn_id="simulated-turn"):
+        self.record("event_msg", type="task_started", turn_id=turn_id)
+        self.record("turn_context", turn_id=turn_id, model=model, effort=effort, approval_policy="on-request",
+                    sandbox_policy={"type": sandbox})
+
+    def enroll(self, **options):
+        args = self.env.args(developer="codex", **options)
+        self.env.dir, _ = ar.enroll(args, github=self.env.gh, root=self.env.wf)
+        return self.env.controller()
+
+    def test_default_developer_completes_review_repair_and_archive(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll(mode=None)
+        self.assertEqual([], ctl.helper_authority_problems())
+        self.assertEqual([], ctl.foreground_session_status()["problems"])
+        self.env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                                    {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.review_cmd(self.env)[1]["result"])
+        head = self.env.commit("feature.txt", "fixed\n", "repair")
+        self.env.push()
+        self.assertEqual("ready_for_owner_review", self.review_cmd(self.env, dispositions=[fixed("R1-F1", head)])[1]["result"])
+        self.assertEqual("AWAITING_OWNER_REVIEW", self.finalize_cmd(self.env)[1]["status"])
+        self.assertIn("Continuation for Codex", self.env.reviewer.calls[0]["prompt"])
+        self.assertTrue(any("Codex gpt-6.2-sol — finding dispositions" in h for h in self.env.gh.headings()))
+
+    def test_explicit_model_and_thread_binding_survive_a_new_process_and_changed_environment(self):
+        self.turn("gpt-5.6-terra")
+        with self.assertRaisesRegex(ar.UsageError, "gpt-6.2-sol"):
+            self.enroll()
+        self.enroll(developer_model="gpt-5.6-terra")
+        with mock.patch.dict(os.environ, CODEX_HOME=str(self.env.root / "other"), CODEX_THREAD_ID=TID2):
+            ctl = self.env.controller()
+            self.assertEqual([], ctl.foreground_session_status()["problems"])
+            self.assertTrue(ctl.helper_authority_problems())
+            with self.assertRaises(ar.UsageError):
+                ctl.verify_foreground_developer()
+            with self.assertRaises(ar.UsageError):
+                ctl.require_foreground_launcher()
+        self.turn("gpt-6.1-sol", turn_id="second-turn")
+        with self.assertRaisesRegex(ar.Stop, "models"):
+            self.env.controller().require_foreground_launcher()
+        self.assertFalse(self.env.reviewer.calls)
+
+    def test_incomplete_or_unrestricted_rollouts_and_headless_selection_are_refused(self):
+        self.turn("gpt-6.2-sol", sandbox="danger-full-access")
+        with self.assertRaisesRegex(ar.UsageError, "sandboxing"):
+            self.enroll()
+        with self.assertRaisesRegex(ar.UsageError, "foreground mode"):
+            self.enroll(mode="headless")
+        self.rollout.unlink()
+        self.record("session_meta", id=TID, source="cli")
+        self.turn("gpt-6.2-sol")
+        self.record("event_msg", type="task_started", turn_id="missing-context")
+        with self.assertRaisesRegex(ar.UsageError, "missing its recorded context"):
+            self.enroll()
+        self.assertFalse(ar.registry_path("owner/repo", self.env.branch).exists())
+
+    def test_amendment_delivery_uses_successful_tool_output_in_the_enrolled_thread(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        text = self.doc(self.env, "amend.md", self.A1)
+        self.resume(ctl, "owner instruction", amendment=text)
+        ctl.reload()
+        task = ctl.effective_task()
+        rec = task["amendments"]
+        body = json.dumps(task, indent=2)
+
+        def simulate_result(code, output):
+            self.record("response_item", type="custom_tool_call", name="exec", input=code, call_id="simulated")
+            self.record("response_item", type="custom_tool_call_output", call_id="simulated", output=[
+                {"type": "text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+                {"type": "text", "text": json.dumps(output)}])
+
+        call = 'text(await tools.exec_command({"cmd":"python agent_review.py status --instructions"}))'
+        simulate_result(call, {"exit_code": 1, "output": body})
+        simulate_result("text(" + json.dumps(body) + ")", {"exit_code": 0, "output": body})
+        self.assertIsNone(ctl.foreground_delivery(rec)[0])
+        simulate_result(call, {"exit_code": 0, "output": body})
+        self.assertIsNotNone(ctl.foreground_delivery(rec)[0])
+
+
 class ForegroundDevelopmentTests(ForegroundFixture, Base):
     """Foreground (main-conversation) development: the enrolled interactive session develops, `review --report`
     returns the accepted review for it to continue from, reviewer activity and gate output are readable while they
