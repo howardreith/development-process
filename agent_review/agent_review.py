@@ -3799,7 +3799,7 @@ class Controller:
             for path in paths:
                 try:  # a selected file may vanish or change between listing and reading: it is simply not delivered
                     data = read_json(path)
-                    log = path.with_suffix(".log")  # the receipt's own log (the writer gives both one stem)
+                    log = path.with_suffix(".log") if self.policy is not None else                         path.with_name(str(data.get("log")))  # policy 2: the receipt's own log (one stem)
                     raw = log.read_bytes()  # identity and observation come from these same bytes
                     if data.get("log") == log.name and sha256_bytes(raw) == data.get("log_sha256"):
                         data = dict(data, _observation=normalized_text_digest(raw.decode("utf-8", errors="replace")))
@@ -5292,7 +5292,8 @@ class Controller:
 
     def receipt_problems(self, path, data, commit):
         gate = (self.cfg.get("gates") or {}).get(data.get("gate"))
-        log = path.with_suffix(".log")  # the writer gives a receipt and its log one stem
+        # policy 2: the writer gives a receipt and its log one stem, and only that log counts; legacy unchanged
+        log = path.with_suffix(".log") if self.policy is not None else path.with_name(str(data.get("log")))
         problems = ["receipt is damaged or unreadable"] if data.get("damaged") else []
         if not gate:
             problems.append("gate is not declared by the project")
@@ -5307,7 +5308,7 @@ class Controller:
         if data.get("exit_code") != 0 or data.get("worktree_unchanged") is not True or data.get("passed") is not True:
             problems.append("did not pass")
         try:  # one guarded read: a log that vanishes between the check and the read is missing, not an error
-            intact = data.get("log") == log.name and sha256_file(log) == data.get("log_sha256")
+            intact = data.get("log") == log.name and log.is_file() and sha256_file(log) == data.get("log_sha256")
         except OSError:
             intact = False
         if not intact:
