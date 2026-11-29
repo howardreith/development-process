@@ -1467,7 +1467,8 @@ so an empty commit does not count; same contract and owner instructions; the
 same delivered evidence, meaning the gate receipts the reviewer receives
 (each gate's latest intact receipts for the candidate, passing or failing,
 with their outcome, and with only run metadata normalized: a timestamp that
-prefixes text on the same log line, a line that only stamps the run (`at`,
+recognisably prefixes a log line (bracketed, or followed by a log level such
+as `INFO`), a line that only stamps the run (`at`,
 `started`, `finished at`, `time:` and similar labels before a timestamp), and
 the unittest runner's elapsed time; a timestamp alone on its line, or after
 any other label, stays part of the observation; so a timestamp-only rerun compares equal while a changed

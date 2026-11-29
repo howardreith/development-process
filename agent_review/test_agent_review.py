@@ -14699,5 +14699,184 @@ class ReportAdmissionRoundSixTests(SprintFixture, OwnerFlowFixture, unittest.Tes
         self.assertIn("Child PR chunk A of sprint fixture-sprint", prompts[-1])  # the resumed session sees it too
 
 
+class ReportAdmissionRoundSevenTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """Chunk B review round 6 corrections: each decision from its property at the launch boundary. Claude, Codex and
+    GitHub are the labeled simulations above."""
+
+    mode = "foreground"
+
+    def announced_failed_request(self, env, ctl, gates=None):
+        if gates:
+            for g in gates:
+                ctl.run_gate(g)
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
+        ctl.transition("review", "t")
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "exit_code": 1}] * \
+            ctl.limits["max_review_attempts_per_round"]
+        with self.assertRaises(ar.Stop):
+            ctl.review_round()
+
+    def test_r1_f3_a_remote_only_advance_withdraws_through_the_command(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        self.announced_failed_request(env, ctl)
+        other = env.root / "other-clone"  # someone else pushes to the branch; the local head stays at H
+        git(env.root, "clone", "--quiet", str(env.origin), str(other))
+        git(other, "checkout", "--quiet", env.branch)
+        (other / "remote-only.txt").write_text("x\n", encoding="utf-8")
+        git(other, "add", ".")
+        git(other, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "--quiet", "-m", "remote only")
+        git(other, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        reloaded = env.controller()
+        reloaded.state.update(status="ACTIVE")
+        reloaded.save()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = ar.guarded(reloaded, "review", reloaded.review_round)
+        self.assertNotEqual(ar.EXIT_PAUSED, code)  # not an operational pause
+        saved = ar.read_json(env.dir / "state.json")
+        self.assertIn("the candidate moved", "; ".join(saved["dispatch_refusal"]))
+        self.assertEqual("superseded", saved["rounds"][-1]["status"])
+
+    def test_r1_f6_a_leading_timestamp_needs_positive_evidence(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+
+        def digest(text):
+            path = folder / f"{uuid.uuid4().hex}.log"
+            path.write_text(text, encoding="utf-8")
+            return ar.normalized_log_digest(path)
+        table = "expires_at certificate\n{} web.example\n"
+        self.assertNotEqual(digest(table.format("2026-11-28T10:00:00Z")), digest(table.format("2026-12-28T10:00:00Z")))
+        self.assertEqual(digest("2026-11-28T10:00:00Z INFO ok\n"), digest("2026-11-28T11:00:00Z INFO ok\n"))
+        self.assertEqual(digest("[2026-11-28T10:00:00Z] ok\n"), digest("[2026-11-28T11:00:00Z] ok\n"))
+
+    def test_r3_f1_r6_f2_selection_tolerates_loss_and_a_receipt_names_its_own_log(self):
+        quick = {"argv": [sys.executable, "-c", "print('ok')"], "timeout_minutes": 2}
+        env = self.sprint_env(cfg_overrides={"gates": {"req": dict(quick), "opt": dict(quick), "lost": dict(quick)},
+                                             "required_gates": ["req"]})
+        ctl = env.controller()
+        for g in ("req", "opt", "opt", "lost"):
+            ctl.run_gate(g)
+        opt = sorted((ctl.dir / "evidence").glob("gate-opt-*.json"))
+        old, new = opt[0], opt[1]
+        data = ar.read_json(new)  # the newer receipt claims the older run's log and digest
+        data.update(log=old.with_suffix(".log").name, log_sha256=ar.sha256_file(old.with_suffix(".log")))
+        ar.atomic_write_json(new, data)
+        for path in (ctl.dir / "evidence").glob("gate-lost-*.json"):
+            path.unlink()  # vanishes between the gate listing and the selection's read
+        head = git(env.work, "rev-parse", "HEAD")
+        real_status = ctl.gate_status
+
+        def listing_then_loss(commit):
+            out = real_status(commit)
+            return out
+        ctl.gate_status = listing_then_loss
+        names = [p.name for _g, p, _d, _l in ctl.delivered_evidence(head)]
+        self.assertFalse(any(n.startswith("gate-opt-") for n in names))  # never another run's log
+        self.assertFalse(any(n.startswith("gate-lost-") for n in names))
+        self.assertTrue(any(n.startswith("gate-req-") for n in names))
+
+    def test_r6_f1_a_due_diagnosis_needs_a_delivered_new_output(self):
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": [],
+                                             "policy_diagnostics": {"repair_trigger": 1, "convergence_rounds": 9}})
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.submit_at(ctl, env.work)
+        sha = env.commit("fix.txt", "fix\n", "attempt 1")
+        env.push()
+        ctl.run_gate("quick")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.submit_at(ctl, env.work, [fixed("R1-F1", sha)])
+        assessed = sorted((ctl.dir / "evidence").glob("gate-quick-*"))
+        sha2 = env.commit("attempt2.txt", "second approach\n", "attempt 2")
+        env.push()
+        ctl.run_gate("quick")  # a fresh receipt for the diagnosis, on the new candidate
+        data = report_at(env.work, "final", [{**fixed("R1-F1", sha2), "diagnosis": diagnosis("fresh", "gate:quick")}],
+                         folder=ctl.dir)
+        self.assertIsNone(ctl.accept_report(data))
+        real = ctl.deliver_evidence
+
+        def reverts_during_preparation(head, folder):  # after the dispatch check, while the inputs are copied
+            for path in (ctl.dir / "evidence").glob("gate-quick-*"):
+                if path not in assessed:
+                    path.unlink()
+            return real(head, folder)
+        ctl.deliver_evidence = reverts_during_preparation
+        ctl.transition("review", "t")
+        calls = len(env.reviewer.calls)
+        self.assertEqual("needs_report", ctl.review_round())
+        self.assertEqual(calls, len(env.reviewer.calls))
+        self.assertIn("no new output of this recovery reached the reviewer", "; ".join(ctl.state["dispatch_refusal"]))
+
+    def test_r5_f4_r6_f3_repair_commits_are_validated_and_resolved_once(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.submit_at(ctl, env.work)
+        env.commit("fix.txt", "fix\n", "attempt 1")
+        env.push()
+        head = git(env.work, "rev-parse", "HEAD")
+        nul = ctl.accept_report(report_at(env.work, "final", [fixed("R1-F1", "HEAD\x00")], folder=ctl.dir))
+        self.assertIn("is not a commit id", nul)  # refused, not an operational pause
+        real = ctl.git.is_ancestor
+        seen = []
+
+        def record(a, b):
+            seen.append(a)
+            return real(a, b)
+        ctl.git.is_ancestor = record
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", [fixed("R1-F1", "HEAD")], folder=ctl.dir)))
+        self.assertIn(head, seen)  # the ancestry check used the resolved id, which is the stored one
+        self.assertEqual([head], ctl.state["last_report"]["dispositions"][0]["commits"])
+
+    def test_r6_f4_an_unavailable_remote_at_the_last_check_closes_the_attempt(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
+        ctl.transition("review", "t")
+        real = ctl.candidate_moved
+        calls = []
+
+        def unavailable_at_launch(rnd):  # the final observation, after the inputs were prepared
+            calls.append(1)
+            raise OSError("simulated: the remote is unavailable")
+        ctl.candidate_moved = unavailable_at_launch
+        with self.assertRaises(ar.Stop):
+            ctl.review_round()
+        self.assertEqual([1], calls)
+        attempt = ar.read_json(env.dir / "state.json")["rounds"][-1]["attempts"][-1]
+        self.assertEqual((False, False), (attempt["ok"], attempt["launched"]))
+        self.assertIn("ended", attempt)
+        self.assertEqual([], env.reviewer.calls)
+
+    def test_r5_f2_a_receipt_in_the_acceptance_second_is_the_recovery_output(self):
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": [],
+                                             "policy_diagnostics": {"repair_trigger": 1, "convergence_rounds": 9}})
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.submit_at(ctl, env.work)
+        sha = env.commit("fix.txt", "fix\n", "attempt 1")
+        env.push()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.submit_at(ctl, env.work, [fixed("R1-F1", sha)])
+        receipt = ctl.run_gate("quick")
+        stamp = receipt["recorded_at"]  # e.g. 20261128T235959123456Z
+        last = ctl.state["rounds"][-1]
+        when = ar.dt.datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ")
+        earlier = when - ar.dt.timedelta(microseconds=1)
+        last["accepted_at"] = when.strftime("%Y-%m-%dT%H:%M:%SZ")  # the acceptance second is the receipt's second
+        last["accepted_stamp"] = earlier.strftime("%Y%m%dT%H%M%S%fZ")
+        self.assertEqual(last["accepted_at"][:19].replace("-", "").replace(":", ""), stamp[:15])
+        ctl.save()
+        head = git(env.work, "rev-parse", "HEAD")
+        self.assertTrue(ctl.new_gate_evidence("gate:quick", head))
+        data = report_at(env.work, "final", [{**fixed("R1-F1", sha), "diagnosis": diagnosis("same second",
+                                                                                            "gate:quick")}],
+                         folder=ctl.dir)
+        self.assertIsNone(ctl.accept_report(data))  # that receipt is the due diagnosis's recovery evidence
+
+
 if __name__ == "__main__":
     unittest.main()

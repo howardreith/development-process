@@ -3524,13 +3524,19 @@ class Controller:
                 if not item["commits"]:
                     problems.append(f"{item['finding_id']} is marked fixed without a commit")
                 for i, commit in enumerate(item["commits"]):
-                    if self.policy is not None and (not isinstance(commit, str) or commit.startswith("-")):
-                        problems.append(f"{item['finding_id']} cites {commit!r}, which is not a commit id")
+                    if self.policy is not None:  # resolved once; that full id is checked and stored
+                        if not isinstance(commit, str) or not commit or commit.startswith("-") or \
+                                any(ord(ch) < 32 for ch in commit):
+                            problems.append(f"{item['finding_id']} cites {commit!r}, which is not a commit id")
+                            continue
+                        full = self.git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False)
+                        if not re.fullmatch(r"[0-9a-f]{40}", full or "") or not self.git.is_ancestor(full, head):
+                            problems.append(f"{item['finding_id']} cites {commit}, which is not in the candidate history")
+                        else:
+                            item["commits"][i] = full
                         continue
                     if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.git.is_ancestor(commit, head):
                         problems.append(f"{item['finding_id']} cites {commit}, which is not in the candidate history")
-                    elif self.policy is not None:  # frozen to the full id: the repair history never stores a moving name
-                        item["commits"][i] = self.git("rev-parse", "--verify", f"{commit}^{{commit}}")
         if problems and self.policy is None:
             return problems[0]
         fingerprint = None
@@ -3789,10 +3795,13 @@ class Controller:
         out = []
         for gate, (_, paths) in sorted(self.gate_status(head).items()):
             for path in paths:
-                data = read_json(path)
-                log = path.with_name(str(data.get("log")))
-                if log.is_file() and sha256_file(log) == data.get("log_sha256"):
-                    out.append((gate, path, data, log))
+                try:  # a selected file may vanish or change between listing and reading: it is simply not delivered
+                    data = read_json(path)
+                    log = path.with_suffix(".log")  # the receipt's own log (the writer gives both one stem)
+                    if data.get("log") == log.name and sha256_file(log) == data.get("log_sha256"):
+                        out.append((gate, path, data, log))
+                except (OSError, ValueError, AttributeError):
+                    continue
         return out
 
     def manifest_entry(self, gate, path, data, log, head):
@@ -3826,7 +3835,8 @@ class Controller:
                 else None
             if not isinstance(copied, dict) or copied.get("schema") != "agent-review.gate-receipt.v1" or \
                     copied.get("candidate") != head or copied.get("gate") != gate or \
-                    copied.get("log") != log.name or not isinstance(copied.get("argv"), list) or not m or \
+                    copied.get("log") != path.with_suffix(".log").name or log.name != path.with_suffix(".log").name or \
+                    not isinstance(copied.get("argv"), list) or not m or \
                     m.group(2) != argv_id(copied["argv"]) or copied.get("recorded_at") != m.group(3) or \
                     not log_copy.is_file() or sha256_file(log_copy) != copied.get("log_sha256"):
                 receipt_copy.unlink(missing_ok=True)
@@ -3869,7 +3879,7 @@ class Controller:
         raw = self.git("diff", "--name-only", "-z", "--no-renames", base, head)
         return {p for p in raw.split("\0") if p}
 
-    def new_gate_evidence(self, ref, head):
+    def new_gate_evidence(self, ref, head, manifest=None):
         """A passing receipt for the candidate produced by an execution after the repair was last assessed: never a
         receipt a reviewer already received (receipt identity), and only one stamped after the last accepted review's
         whole second (a restored older log is not a new execution)."""
@@ -3880,7 +3890,7 @@ class Controller:
                                           if last and last.get("accepted_at") else None)  # older: conservative
         return any(x["gate"] == gate and x["passed"] and x["receipt"] not in seen
                    and (since is None or (receipt_stamp(x.get("recorded_at")) or since) > since)
-                   for x in self.evidence_manifest(head))
+                   for x in (self.evidence_manifest(head) if manifest is None else manifest))
 
     def diagnosis_problems(self, fid, entry, diag, head, required=True, candidate_ok=True):
         if not isinstance(diag, dict):
@@ -4000,8 +4010,7 @@ class Controller:
         required gate, and the submission as delivered must not repeat one a review already judged without passing
         it. The round records the identity of what its reviewer receives."""
         report, manifest = rnd.get("report") or {}, rnd.get("evidence_manifest") or []
-        moved = self.candidate_moved(rnd)  # at the launch boundary too: a move during input preparation
-        problems = [moved] if moved else []
+        problems = []
         held = {x["receipt"] for x in manifest if x["passed"]}
         status = self.gate_status(rnd["H"])
 
@@ -4014,6 +4023,17 @@ class Controller:
         needed = (set(self.required_gates()) if report.get("submission") == "formal" else set()) | cited
         problems += [f"gate {g}: its passing receipts did not all reach the reviewer's inputs intact"
                      for g in sorted(needed) if not delivered(g)]
+        due = set(rnd.get("diagnosis_due") or [])
+        changed = self.recovery_outputs(rnd["H"]) if due else set()
+        for d in report.get("dispositions", []):
+            if d.get("finding_id") not in due or not isinstance(d.get("diagnosis"), dict):
+                continue
+            refs = d["diagnosis"].get("evidence_refs") or []
+            if not any((str(r).startswith("gate:") and self.new_gate_evidence(r, rnd["H"], manifest))
+                       or (str(r).startswith("path:") and canonical_rel(str(r)[5:].partition("#")[0]) in changed)
+                       for r in refs):
+                problems.append(f"{d['finding_id']} diagnosis: no new output of this recovery reached the reviewer's "
+                                "inputs (a fresh receipt was not delivered, and no cited file changed)")
         fingerprint = self.submission_fingerprint(report, rnd["H"], manifest)
         repeated = self.identical_failed_submission(fingerprint)
         if repeated:
@@ -4117,9 +4137,11 @@ class Controller:
             self.reconcile_reviewer_attempt(rnd, self.dir / "rounds" / f"r{rnd['round']:02d}")  # before any supersession
         moved = self.candidate_moved(rnd) if self.policy is not None and rnd and \
             rnd["status"] in ("requested", "reviewing") else None
-        if moved and self.state.get("last_report_for") == self.git.head():
-            moved = None  # the developer already reported the new candidate: the old request is retired below and the
-            # review proceeds for the new one
+        if moved:
+            local, remote = self.git.head(), self.git.remote_head(self.state["branch"])
+            if local == remote != rnd["H"] and self.state.get("last_report_for") == local:
+                moved = None  # the developer pushed and reported a successor: the old request is retired below and the
+                # review proceeds for the new one
         if moved:  # confirmed supersession of an outstanding request (local or pushed head): withdrawn, back to work
             return self.return_to_development(rnd, [moved])
         candidate = self.capture_candidate()
@@ -4324,7 +4346,10 @@ class Controller:
             except (Stop, CommandError, subprocess.TimeoutExpired, OSError) as exc:
                 not_launched(exc, "reviewer input preparation")
             if self.policy is not None:  # what was delivered, not what was planned, decides eligibility
-                withdrawn = self.prepared_input_problems(rnd)
+                try:
+                    withdrawn = self.prepared_input_problems(rnd)
+                except (UsageError, CommandError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                    not_launched(exc, "checking the prepared reviewer inputs")
                 if withdrawn:
                     attempt.update(ended=now_iso(), ok=False, fatal=False, launched=False,
                                    reasons=["not launched: " + "; ".join(withdrawn)])
@@ -4341,6 +4366,16 @@ class Controller:
                                reasons=["not launched: the dependency changed: " + "; ".join(dependency)])
                 self.save()
                 raise StaleDependency(dependency)
+            if self.policy is not None:  # the candidate, observed last, beside launch authorization
+                try:
+                    moved = self.candidate_moved(rnd)
+                except (UsageError, CommandError, OSError, subprocess.SubprocessError) as exc:
+                    moved, problem = None, problem or f"the branch heads could not be observed ({type(exc).__name__})"
+                if moved:  # a confirmed move: the request is withdrawn (distinct from an unavailable remote)
+                    attempt.update(ended=now_iso(), ok=False, fatal=False, launched=False,
+                                   reasons=["not launched: " + moved])
+                    self.save()
+                    raise WithdrawRequest([moved])
             try:  # the envelope last, immediately before the process is created
                 problem = problem or self.envelope_refusal("review")
             except (UsageError, OSError) as exc:
@@ -6977,7 +7012,9 @@ def canonical_json(obj):
 ISO_TIME = r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?"
 INCIDENTAL_LOG_PATTERNS = (  # run metadata a rerun changes without a new observation (never a result value)
     # a log line's leading timestamp prefix ("2026-11-28T20:00:00Z INFO ...")
-    re.compile(rf"^([ \t]*\[?){ISO_TIME}(\]?)(?=[ \t]+\S)", re.M),  # followed by text on the same line
+    # a log line's timestamp prefix, recognisable as such: bracketed, or followed by a log level
+    re.compile(rf"^([ \t]*\[){ISO_TIME}(\])(?=[ \t]+\S)|^([ \t]*){ISO_TIME}()(?=[ \t]+(?:TRACE|DEBUG|INFO|NOTICE|"
+               r"WARN|WARNING|ERROR|CRITICAL|FATAL)\b)", re.M),
     # a line that only stamps the run ("started 2026-...", "at: 2026-...", "finished at 2026-...")
     re.compile(rf"^([ \t]*(?:(?:started|finished|ended|began|run|ran|time|timestamp|date)(?:[ \t]+at)?|at)[ \t]*[:=]?"
                rf"[ \t]*){ISO_TIME}([ \t]*)$", re.M | re.I),
@@ -6990,7 +7027,8 @@ def normalized_log_digest(log):
     run, the unittest runner's elapsed time); measured values and timestamp-valued results (a latency, a count, an
     expiry time) remain part of the observation."""
     text = Path(log).read_text(encoding="utf-8", errors="replace")
-    text = INCIDENTAL_LOG_PATTERNS[0].sub(r"\1<time>\2", text)
+    text = INCIDENTAL_LOG_PATTERNS[0].sub(lambda m: (m.group(1) or m.group(3) or "") + "<time>" + (m.group(2) or ""),
+                                          text)
     text = INCIDENTAL_LOG_PATTERNS[1].sub(r"\1<time>\2", text)
     text = INCIDENTAL_LOG_PATTERNS[2].sub(r"\1<elapsed>s", text)
     return sha256_text(text)
