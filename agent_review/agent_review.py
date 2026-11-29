@@ -68,7 +68,7 @@ def codex_developer_selection(args):
     if provider != "codex" or getattr(args, "mode", None) == "headless":
         raise UsageError("Codex development requires foreground mode")
     model = CODEX_DEVELOPER_MODEL if model is None else model
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", model):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
         raise UsageError("--developer-model must be an exact Codex model ID")
     home = pin_dir(os.environ.get("CODEX_HOME") or "~/.codex", "CODEX_HOME", "developer Codex home")
     return {"provider": "codex", "model": model, "effort": CODEX_DEVELOPER_EFFORT, "home": str(home)}
@@ -740,7 +740,7 @@ def foreground_session_problems(prov, dev_cfg):
         if any(m not in {"workspace-write", "read-only"} for m in modes):
             problems.append("the Codex developer must use workspace-write or read-only sandboxing on every turn")
         approvals = prov.get("approvals") or []
-        if not approvals or any(a not in {"on-request", "untrusted", "never", "on-failure"} for a in approvals):
+        if not approvals or "<invalid>" in approvals:
             problems.append("the Codex developer's approval policy is missing or unrecognized")
     elif any(m in FOREGROUND_REFUSED_PERMISSION_MODES for m in modes):
         problems.append(f"the foreground session ran with permission mode(s) {modes}, which skip permission checks; "
@@ -1468,6 +1468,7 @@ class CodexReviewer:
                 problem(f"the rollout's {key} is not an object")
                 return {}
             return value
+        turn_activity, contexts = set(), set()
         for line in rollout.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
@@ -1492,12 +1493,24 @@ class CodexReviewer:
                     problem("the rollout's session metadata names more than one thread")
                 info["cli_version"] = scalar(payload.get("cli_version"), "cli version")
             elif kind == "turn_context":
+                if payload.get("turn_id"):
+                    contexts.add(scalar(payload["turn_id"], "turn id"))
                 info["turn_models"].append(scalar(payload.get("model"), "turn model"))
                 info["turn_efforts"].append(scalar(payload.get("effort"), "turn effort"))
                 info.setdefault("turn_sandboxes", []).append(
                     scalar(obj_at(payload, "sandbox_policy").get("type"), "sandbox type") or "<missing>")
+                if "approval_policy" in payload:
+                    info.setdefault("approvals_seen", []).append(codex_approval(payload["approval_policy"]))
+                if not restricted_codex_profile(payload, reviewer=True):
+                    problem("the reviewer's turn records permissions outside its read-only restricted sandbox")
+            elif kind == "event_msg" and ptype == "model_reroute":
+                info["turn_models"].append(scalar(payload.get("to_model"), "rerouted model") or "<missing>")
+            elif kind == "event_msg" and ptype in CODEX_TURN_EVENTS:
+                turn_activity.add(scalar(payload.get("turn_id"), "turn id") or "<missing>")
             elif ptype == "thread_settings_applied":
                 settings = obj_at(payload, "thread_settings")
+                if not restricted_codex_profile(settings, reviewer=True):
+                    problem("the reviewer's applied permissions exceed its read-only restricted sandbox")
                 info.setdefault("applied_models", []).append(scalar(settings.get("model"), "model") or "<missing>")
                 info.setdefault("applied_efforts", []).append(scalar(settings.get("reasoning_effort"), "reasoning effort")
                                                               or "<missing>")
@@ -1514,6 +1527,8 @@ class CodexReviewer:
                     problem("a tool call record has no tool name")
                 elif name.split(".")[-1] in DELEGATION_TOOLS:
                     info["subagent_suspected"] = True  # a recorded delegation dispatch
+        if turn_activity - contexts:
+            problem("a recorded reviewer turn lacks its corresponding context")
         for field, seen in (("observed_model", "applied_models"), ("observed_effort", "applied_efforts")):
             values = sorted(set(info.pop(seen, [])))  # every applied setting counts; a later one cannot erase another
             info[field] = values[0] if len(values) == 1 else ("<conflicting:" + ",".join(values) + ">" if values else None)
@@ -1546,6 +1561,52 @@ def verified_rollouts(home, thread_id):
             if (_rollout_header(p) or {}).get("id") == thread_id]
 
 
+CODEX_TURN_EVENTS = {"task_started", "task_complete", "turn_aborted", "item_started", "item_completed"}
+
+
+def codex_approval(value):
+    if isinstance(value, str) and value in {"on-request", "untrusted", "never", "on-failure"}:
+        return value
+    if isinstance(value, dict) and set(value) == {"granular"}:
+        flags = value["granular"]
+        required = {"sandbox_approval", "rules", "mcp_elicitations"}
+        if (isinstance(flags, dict) and required <= flags.keys() <= required | {"request_permissions", "skill_approval"}
+                and all(isinstance(flag, bool) for flag in flags.values())):
+            return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return "<invalid>"
+
+
+def restricted_codex_profile(settings, reviewer=False):
+    """Check all explicit permission observations, including newer per-turn fields alongside the legacy sandbox."""
+    profile = settings.get("permission_profile", {})
+    if not isinstance(profile, dict):
+        return False
+    if "type" in profile and profile["type"] != "managed":
+        return False
+    sandbox = settings.get("sandbox_policy", {})
+    if not isinstance(sandbox, dict):
+        return False
+    if reviewer and (profile.get("network", "restricted") != "restricted" or sandbox.get("network_access")):
+        return False
+    for source, field, discriminator in ((profile, "file_system", "type"),
+                                         (settings, "file_system_sandbox_policy", "kind")):
+        if field not in source or (field == "file_system_sandbox_policy" and source[field] is None):
+            continue
+        filesystem = source[field]
+        if not isinstance(filesystem, dict) or filesystem.get(discriminator) != "restricted":
+            return False
+        entries = filesystem.get("entries", [])
+        if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+            return False
+        for entry in entries:
+            if entry.get("access") not in ("read", "write", "none", "deny"):
+                return False
+            if entry["access"] == "write" and (reviewer or
+                    entry.get("path") == {"type": "special", "value": {"kind": "root"}}):
+                return False
+    return True
+
+
 class CodexForeground:
     """Read the pinned interactive developer's CLI rollout. Never launch or resume that thread."""
 
@@ -1570,8 +1631,8 @@ class CodexForeground:
 
     def session_provenance(self, thread_id):
         models, efforts, modes, approvals = set(), set(), set(), set()
-        started, contexts = set(), set()
-        problems, headers = [], 0
+        activity, contexts = set(), set()
+        problems, headers, cli_version = [], 0, None
 
         def observe(values, record, key):
             value = record.get(key)
@@ -1582,37 +1643,43 @@ class CodexForeground:
                 kind, data = record["type"], record["payload"]
                 if kind == "session_meta":
                     headers += 1
+                    cli_version = data.get("cli_version")
                     if data.get("id") != thread_id or data.get("source") not in ("cli", "vscode"):
                         problems.append("the developer rollout must belong to the enrolled interactive Codex thread")
-                elif kind == "event_msg" and data.get("type") == "task_started":
-                    observe(started, data, "turn_id")
+                elif kind == "event_msg" and data.get("type") in CODEX_TURN_EVENTS:
+                    observe(activity, data, "turn_id")
+                elif kind == "event_msg" and data.get("type") == "model_reroute":
+                    observe(models, data, "to_model")
                 elif kind == "turn_context":
                     observe(contexts, data, "turn_id")
                     observe(models, data, "model")
                     observe(efforts, data, "effort")
                     sandbox = data.get("sandbox_policy")
                     observe(modes, sandbox if isinstance(sandbox, dict) else {}, "type")
-                    observe(approvals, data, "approval_policy")
+                    approvals.add(codex_approval(data.get("approval_policy")))
+                    if not restricted_codex_profile(data):
+                        problems.append("Codex recorded an unrestricted or unrecognized turn permission profile")
                 elif kind == "event_msg" and data.get("type") == "thread_settings_applied":
                     settings = data.get("thread_settings")
                     if not isinstance(settings, dict):
                         raise ValueError("invalid Codex thread settings")
                     observe(models, settings, "model")
                     observe(efforts, settings, "reasoning_effort")
-                    observe(approvals, settings, "approval_policy")
+                    approvals.add(codex_approval(settings.get("approval_policy")))
                     profile = settings.get("permission_profile")
                     filesystem = profile.get("file_system") if isinstance(profile, dict) else None
-                    if (not isinstance(filesystem, dict) or filesystem.get("type") != "restricted"
-                            or profile.get("type") != "managed"):
+                    if (not isinstance(filesystem, dict) or profile.get("type") != "managed"
+                            or not restricted_codex_profile(settings)):
                         problems.append("Codex recorded an unrecognized or unrestricted permission profile")
         except (OSError, ValueError, UsageError) as exc:
             problems.append(f"could not verify the Codex rollout ({type(exc).__name__})")
         if headers != 1 or not contexts:
             problems.append("Codex developer provenance requires one session header and recorded turn settings")
-        if "<missing>" in contexts | started or started - contexts:
+        if "<missing>" in contexts | activity or activity - contexts:
             problems.append("a Codex developer turn is missing its recorded context or identity")
         return {"found": headers == 1, "session_id": thread_id, "models": sorted(models), "efforts": sorted(efforts),
-                "permission_modes": sorted(modes), "approvals": sorted(approvals), "problems": sorted(set(problems)),
+                "permission_modes": sorted(modes), "approvals": sorted(approvals), "cli_version": cli_version,
+                "problems": sorted(set(problems)),
                 "source": "Codex interactive session rollout (CLI-recorded thread settings)"}
 
     def session_delivered_parts(self, thread_id, needle_sets, since_iso):
@@ -1621,27 +1688,30 @@ class CodexForeground:
         since = parse_iso(since_iso)
         for record in self.records(thread_id):
             stamp = parse_iso(record.get("timestamp"))
-            if record["type"] != "response_item" or not stamp or (since and stamp < since):
+            if record["type"] != "response_item" or not stamp:
                 continue
             data = record["payload"]
             call_id, kind = data.get("call_id"), data.get("type")
             if not isinstance(call_id, str) or not call_id:
                 continue
-            if kind == "function_call" and data.get("name") in ("exec_command", "shell_command"):
+            if kind == "function_call" and data.get("name") in ("exec_command", "shell_command", "write_stdin"):
                 calls[call_id] = "shell"
             elif kind == "custom_tool_call" and data.get("name") == "exec":
                 # Only the direct, unmodified shell result can attest the inner command's exit code.
-                match = re.fullmatch(r"\s*text\(await tools\.exec_command\((\{.*\})\)\);?\s*",
+                match = re.fullmatch(r"\s*text\(await tools\.(exec_command|write_stdin)\((\{.*\})\)\);?\s*",
                                      data.get("input") or "", re.DOTALL)
                 if match:
                     try:
-                        args = json.loads(match[1], object_pairs_hook=_no_duplicate_keys)
+                        args = json.loads(match[2], object_pairs_hook=_no_duplicate_keys)
                     except ValueError:
                         continue
-                    if isinstance(args, dict) and isinstance(args.get("cmd"), str):
+                    if isinstance(args, dict) and (isinstance(args.get("cmd"), str) if match[1] == "exec_command"
+                                                   else type(args.get("session_id")) is int):
                         calls[call_id] = "bridge"
             elif kind in ("function_call_output", "custom_tool_call_output"):
                 call, output = calls.pop(call_id, None), data.get("output")
+                if since and stamp < since:  # the amendment command itself starts before it captures the text
+                    continue
                 if isinstance(output, list):
                     output = "\n".join(p["text"] for p in output if isinstance(p, dict)
                                        and isinstance(p.get("text"), str))
@@ -4359,6 +4429,10 @@ class Controller:
         if not prov:
             return "not recorded"
         if "models" in prov:
+            if self.state.get("codex_developer"):
+                return (f"foreground Codex thread `{prov.get('session_id')}`, CLI {prov.get('cli_version') or 'unknown'}, "
+                        f"models {prov['models']}, effort {prov['efforts']}, sandbox {prov['permission_modes']}, "
+                        f"approvals {prov['approvals']} (CLI-recorded)")
             return (f"foreground session `{prov.get('session_id')}`: models {prov['models']}, effort {prov['efforts']}, "
                     f"permission modes {prov.get('permission_modes') or 'not recorded'} (CLI-recorded transcript; the "
                     "headless permission profile does not apply to a foreground session)")
@@ -5992,6 +6066,8 @@ class Controller:
             return {"session_id": self.state["foreground_session"],
                     "problems": [f"transcript unreadable: {type(exc).__name__}: {exc}"]}
         return {"session_id": self.state["foreground_session"], "models": prov.get("models"),
+                **({"cli_version": prov.get("cli_version"), "approvals": prov.get("approvals")}
+                   if self.state.get("codex_developer") else {}),
                 "efforts": prov.get("efforts"), "permission_modes": prov.get("permission_modes"),
                 "provider": self.developer_name, "requested_model": self.developer_policy["model"],
                 "requested_effort": self.developer_policy["effort"],

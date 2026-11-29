@@ -122,13 +122,14 @@ class FakeGitHub:
 class FakeReviewer:
     """Simulated Codex boundary. Each scripted item is a labeled simulated response."""
 
-    def __init__(self):
+    def __init__(self, effort="high"):
+        self.effort = effort
         self.script, self.calls, self.prov = [], [], {}
         self.during_run = None
 
     @property
     def requested(self):
-        return {"model": "gpt-6.2-astra", "effort": "high", "sandbox": "read-only"}
+        return {"model": "gpt-6.2-astra", "effort": self.effort, "sandbox": "read-only"}
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
             on_start=None):
@@ -152,11 +153,11 @@ class FakeReviewer:
             assert (inbox / name).is_file(), f"{name} missing from the reviewer's workspace"
         if self.during_run:
             self.during_run()
-        thread = f"thread-{len(self.calls)}"
+        thread = item.get("thread_id", f"thread-{len(self.calls)}")
         self.prov[thread] = {"rollout_found": True, "observed_model": item.get("model", "gpt-6.2-astra"),
-                             "observed_effort": item.get("effort", "high"),
+                             "observed_effort": item.get("effort", self.effort),
                              "turn_models": [item.get("model", "gpt-6.2-astra")],
-                             "turn_efforts": item.get("turn_efforts", ["high"]), "sandbox": "read-only",
+                             "turn_efforts": item.get("turn_efforts", [self.effort]), "sandbox": "read-only",
                              "approval_policy": "never", "network": "restricted", "cli_version": "simulated",
                              "usage": None, "plan_type": None, "subagent_suspected": False, "source": "SIMULATED"}
         Path(stderr_path).write_text(item.get("stderr", ""), encoding="utf-8")
@@ -8294,22 +8295,24 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         ctl.verify_inputs()
         ctl.cancel("fixture: enroll the Codex session")
         self.env.developer = None
+        self.env.reviewer = FakeReviewer(effort="max")
         home = self.env.root / "codex"
         self.rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
         self.rollout.parent.mkdir(parents=True)
         settings = mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID)
         settings.start()
         self.addCleanup(settings.stop)
-        self.record("session_meta", id=TID, source="cli")
+        self.record("session_meta", id=TID, source="cli", cli_version="0.172.0-fixture")
 
-    def record(self, kind, **payload):
+    def record(self, kind, timestamp=None, **payload):
         with self.rollout.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"type": kind, "payload": payload, "timestamp": ar.now_iso()}) + "\n")
+            stream.write(json.dumps({"type": kind, "payload": payload, "timestamp": timestamp or ar.now_iso()}) + "\n")
 
-    def turn(self, model, effort="high", sandbox="workspace-write", turn_id="simulated-turn"):
+    def turn(self, model, effort="high", sandbox="workspace-write", turn_id="simulated-turn", approval="on-request",
+             **fields):
         self.record("event_msg", type="task_started", turn_id=turn_id)
-        self.record("turn_context", turn_id=turn_id, model=model, effort=effort, approval_policy="on-request",
-                    sandbox_policy={"type": sandbox})
+        self.record("turn_context", turn_id=turn_id, model=model, effort=effort, approval_policy=approval,
+                    sandbox_policy={"type": sandbox}, **fields)
 
     def enroll(self, **options):
         args = self.env.args(developer="codex", **options)
@@ -8321,6 +8324,8 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         ctl = self.enroll(mode=None)
         self.assertEqual([], ctl.helper_authority_problems())
         self.assertEqual([], ctl.foreground_session_status()["problems"])
+        self.assertEqual(["on-request"], ctl.foreground_session_status()["approvals"])
+        self.assertEqual("0.172.0-fixture", ctl.foreground_session_status()["cli_version"])
         self.env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
                                     {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
         self.assertEqual("changes_required", self.review_cmd(self.env)[1]["result"])
@@ -8328,14 +8333,25 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         self.env.push()
         self.assertEqual("ready_for_owner_review", self.review_cmd(self.env, dispositions=[fixed("R1-F1", head)])[1]["result"])
         self.assertEqual("AWAITING_OWNER_REVIEW", self.finalize_cmd(self.env)[1]["status"])
+        final = self.state(self.env)
+        invocation = ar.read_json(final["rounds"][-1]["envelope_path"])["invocation"]
+        self.assertEqual(("gpt-6.2-astra", "max", "never"),
+                         (invocation["observed"]["observed_model"], invocation["observed"]["observed_effort"],
+                          invocation["observed"]["approval_policy"]))
+        receipt = self.env.gh.comments_list[-1]["body"]
+        self.assertIn("Codex `gpt-6.2-astra` / `max`", receipt)
+        archive = self.env.work / ctl.transcript_folder()
+        request = next(archive.glob("*r01-request.md")).read_text(encoding="utf-8")
+        self.assertIn("0.172.0-fixture", request)
+        self.assertIn("on-request", request)
         self.assertIn("Continuation for Codex", self.env.reviewer.calls[0]["prompt"])
         self.assertTrue(any("Codex gpt-6.2-sol — finding dispositions" in h for h in self.env.gh.headings()))
 
     def test_explicit_model_and_thread_binding_survive_a_new_process_and_changed_environment(self):
-        self.turn("gpt-5.6-terra")
+        self.turn("provider/gpt-oss:20b")
         with self.assertRaisesRegex(ar.UsageError, "gpt-6.2-sol"):
             self.enroll()
-        self.enroll(developer_model="gpt-5.6-terra")
+        self.enroll(developer_model="provider/gpt-oss:20b")
         with mock.patch.dict(os.environ, CODEX_HOME=str(self.env.root / "other"), CODEX_THREAD_ID=TID2):
             ctl = self.env.controller()
             self.assertEqual([], ctl.foreground_session_status()["problems"])
@@ -8348,6 +8364,64 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         with self.assertRaisesRegex(ar.Stop, "models"):
             self.env.controller().require_foreground_launcher()
         self.assertFalse(self.env.reviewer.calls)
+
+    def test_rerouted_model_and_turn_without_a_context_block_review_admission(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        self.record("event_msg", type="item_completed", turn_id="other", item={"type": "AgentMessage"})
+        with self.assertRaisesRegex(ar.Stop, "missing its recorded context"):
+            ctl.require_foreground_launcher()
+        with self.assertRaisesRegex(ar.UsageError, "missing its recorded context"):
+            self.enroll()
+        self.turn("gpt-6.2-sol", turn_id="other")
+        ctl.require_foreground_launcher()
+        self.record("event_msg", type="model_reroute", from_model="gpt-6.2-sol", to_model="gpt-6-sol")
+        with self.assertRaisesRegex(ar.Stop, "models"):
+            ctl.accept_report(report(self.env, "final"))
+
+    def test_granular_approval_and_per_turn_filesystem_are_verified(self):
+        flags = {"sandbox_approval": True, "rules": True, "mcp_elicitations": False}
+        self.turn("gpt-6.2-sol", approval={"granular": flags})
+        ctl = self.enroll()
+        self.assertIsNone(ctl.accept_report(report(self.env, "final")))
+        self.turn("gpt-6.2-sol", approval={"granular": {**flags, "rules": "true"}}, turn_id="bad-approval")
+        with self.assertRaisesRegex(ar.Stop, "approval policy"):
+            ctl.require_foreground_launcher()
+        self.turn("gpt-6.2-sol", turn_id="full-access",
+                  permission_profile={"type": "managed", "file_system": {"type": "unrestricted"}})
+        with self.assertRaisesRegex(ar.Stop, "permission profile"):
+            ctl.require_foreground_launcher()
+
+    def test_real_reviewer_rollout_reader_rejects_reroute_and_contradictory_turn_settings(self):
+        reviewer = ar.CodexReviewer({"executable": sys.executable, "codex_home": str(self.rollout.parent.parent),
+                                     "model": "gpt-6.2-astra", "effort": "max"})
+        self.record("event_msg", type="thread_settings_applied", thread_settings={
+            "model": "gpt-6.2-astra", "reasoning_effort": "max", "approval_policy": "never",
+            "permission_profile": {"type": "managed", "network": "restricted", "file_system": {"type": "restricted"}}})
+        self.turn("gpt-6.2-astra", "max", "read-only", approval="never")
+        def reasons():
+            return ar.invocation_problems({"completed": True}, reviewer.provenance(TID), reviewer.requested)[0]
+        self.assertEqual([], reasons())
+        self.turn("gpt-6.2-astra", "max", "read-only", turn_id="unsafe",
+                  permission_profile={"type": "managed", "file_system": {"type": "unrestricted"}})
+        self.assertIn("sandbox/approval", " ".join(reasons()))
+        self.assertIn("permissions", " ".join(reasons()))
+        self.record("event_msg", type="model_reroute", to_model="gpt-6.1-sol")
+        self.assertIn("reviewer model", " ".join(reasons()))
+
+    def assert_reviewer_refused(self, **simulated):
+        self.turn("gpt-6.2-sol")
+        self.enroll()
+        self.env.reviewer.script = [{"decision": "ready_for_owner_review", **simulated}]
+        code, out, _ = self.review_cmd(self.env)
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertFalse(self.state(self.env).get("ready_review"))
+
+    def test_high_effort_reviewer_is_refused(self):
+        self.assert_reviewer_refused(effort="high")
+
+    def test_developer_thread_cannot_return_a_reviewer_verdict(self):
+        self.assert_reviewer_refused(thread_id=TID)
 
     def test_incomplete_or_unrestricted_rollouts_and_headless_selection_are_refused(self):
         self.turn("gpt-6.2-sol", sandbox="danger-full-access")
@@ -8373,8 +8447,9 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         rec = task["amendments"]
         body = json.dumps(task, indent=2)
 
-        def simulate_result(code, output):
-            self.record("response_item", type="custom_tool_call", name="exec", input=code, call_id="simulated")
+        def simulate_result(code, output, started=None):
+            self.record("response_item", timestamp=started, type="custom_tool_call", name="exec",
+                        input=code, call_id="simulated")
             self.record("response_item", type="custom_tool_call_output", call_id="simulated", output=[
                 {"type": "text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
                 {"type": "text", "text": json.dumps(output)}])
@@ -8383,8 +8458,29 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         simulate_result(call, {"exit_code": 1, "output": body})
         simulate_result("text(" + json.dumps(body) + ")", {"exit_code": 0, "output": body})
         self.assertIsNone(ctl.foreground_delivery(rec)[0])
-        simulate_result(call, {"exit_code": 0, "output": body})
-        self.assertIsNotNone(ctl.foreground_delivery(rec)[0])
+        simulate_result(call, {"exit_code": 0, "output": body}, started="2001-01-01T00:00:00Z")
+        submission = report(self.env, "final")
+        submission["evidence_refs"] = [rec["report_citation"]]
+        self.assertIsNone(ctl.accept_report(submission))
+
+    def test_amended_report_accepts_completion_of_a_yielded_shell_command(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        self.record("response_item", type="function_call", name="exec_command", call_id="start",
+                    arguments=json.dumps({"cmd": "python agent_review.py resume --amend-mission update.md"}))
+        self.resume(ctl, "owner instruction", amendment=self.doc(self.env, "update.md", self.A1))
+        ctl.reload()
+        task = ctl.effective_task()
+        self.record("response_item", type="function_call_output", call_id="start",
+                    output="Process running with session ID 42\nOutput:\n")
+        self.assertIsNone(ctl.foreground_delivery(task["amendments"])[0])
+        self.record("response_item", type="function_call", name="write_stdin", call_id="poll",
+                    arguments=json.dumps({"session_id": 42, "chars": ""}))
+        self.record("response_item", type="function_call_output", call_id="poll",
+                    output="Chunk ID: 123\nWall time: 1 second\nProcess exited with code 0\nFinal output:\n" + json.dumps(task))
+        submission = report(self.env, "final")
+        submission["evidence_refs"] = [task["amendments"]["report_citation"]]
+        self.assertIsNone(ctl.accept_report(submission))
 
 
 class ForegroundDevelopmentTests(ForegroundFixture, Base):
