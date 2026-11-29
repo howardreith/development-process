@@ -13,6 +13,7 @@ are real and consume subscription quota.
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -155,6 +156,18 @@ class LiveHeadlessSmoke(unittest.TestCase):
                    "developer_provenance": ctl.state.get("last_report_provenance"),
                    "gate_receipts": sorted(p.name for p in (env.dir / "evidence").glob("gate-unit-*.json")),
                    "sprint_progress": ar.sprint_progress(sprint.dir)}
+        here = Path(ar.__file__).resolve().parent  # the controller under test, distinct from the fixture's candidate
+        summary["controller"] = {
+            "commit": subprocess.run(["git", "-C", str(here), "rev-parse", "HEAD"], capture_output=True,
+                                     text=True).stdout.strip(),
+            "uncommitted_changes": bool(subprocess.run(["git", "-C", str(here), "status", "--porcelain", "--", "."],
+                                                       capture_output=True, text=True).stdout.strip()),
+            "workflow_fingerprint": ctl.state["workflow"]["fingerprint"]}
+        summary["fixture_candidate"] = summary["candidate"]
+        summary["final_verdict"] = (ctl.state["rounds"][-1].get("decision") if ctl.state["rounds"] else None)
+        summary["accepted_coverage"] = ([r for r in reports if r.get("status") == "checkpoint_ready"] or [{}])[-1]             .get("coverage")
+        envelopes = sorted((env.dir / "rounds").glob("r*/envelope-*.json"))
+        summary["reviewer_provenance"] = (ar.read_json(envelopes[-1]).get("invocation") or {}).get("observed")             if envelopes else None
         out = os.environ.get("AGENT_REVIEW_LIVE_OUT")
         if out:
             Path(out).mkdir(parents=True, exist_ok=True)

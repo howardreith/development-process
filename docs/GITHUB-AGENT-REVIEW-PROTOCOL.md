@@ -536,9 +536,10 @@ the work envelope") is the detailed reference. Behaviorally:
   approaches are advisory.
 - An owner adjustment of a stopped policy-2 child (new approach, more time,
   an enrollment hard limit) is one command, validated completely before any
-  change and saved together; the grant keeps one identity across replays and
-  reaches the shared sprint before the next work that needs it; a saved limit
-  governs dispatch at once. Limits are scoped: `--max-rounds` is the
+  change; the grant has one durable identity (enrollment, hours, reason), is
+  credited to the shared sprint first and idempotently, and the child's
+  approach, limit and resume are then saved together; a saved limit governs
+  dispatch at once. Limits are scoped: `--max-rounds` is the
   enrollment's own, `sprint set-hard-limit` the sprint-wide one, and a stop
   names which was reached. Adoption runs only at an idle boundary through the
   activated policy-capable package and is recoverable when interrupted.

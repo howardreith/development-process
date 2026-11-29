@@ -93,8 +93,11 @@ refused with nothing changed at an unsafe boundary.
 
 1. `python <dest>/agent_review.py install --dest <dest> --rollback` points
    the launcher back at the exact package that was current before the last
-   switch (each `install` records it in `current.json` as `previous`, and the
-   version is verified against its manifest before the switch). Installing
+   switch (each `install` records it in `current.json` as `previous`,
+   including an installation of the earlier fingerprint-keyed layout). It is
+   refused, changing nothing, unless the destination is an installation the
+   installer owns and the previous version has its intact `MANIFEST.json`,
+   whose files, fingerprint and package digest verify against the record. Installing
    the previous reviewed source again (for example `e97f3c8`, the
    machine-portability release) has the same effect. Both versions stay on
    disk.

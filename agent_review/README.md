@@ -1294,8 +1294,13 @@ request was saved withdraws the request (on the PR too), releases its
 reserved round and returns the child to development to merge forward, verify
 and report again; no owner action is needed. Opening a new
 child, a new session, a restart, `resume`, cancellation or re-enrollment never
-replenishes the envelope; only `sprint extend --hours H --reason ...` (an
-owner grant) does.
+replenishes the envelope; only an owner grant (`sprint extend --hours H
+--reason ...`, or `resume --extend-hours`) does. Every policy-2 enrollment of
+a branch is recorded in a host-wide branch history beside the enrollment
+registry (independent of the agent home, kept through cancellation); a
+default (configured `work_envelope_hours`) enrollment of a branch with
+history is refused and names the sprint to continue, and a recorded sprint
+whose record cannot be read refuses it too.
 
 **Exhaustion.** When the envelope is used up, no developer invocation,
 reviewer attempt or gate run is dispatched (the run stops `BLOCKED` with
@@ -1755,10 +1760,17 @@ reviewer, no open round, no helper, settled publications, no runtime lock and
 no reported pending restoration; a foreground enrollment must have stopped
 (`BLOCKED`, `PAUSED`, awaiting owner review) unless the enrolled session
 itself adopts between its commands. The project's `policy_diagnostics` apply
-as for a new policy-2 enrollment. An adoption interrupted after its sprint was
-staged is retried with the same command: the staged sprint (attributed to that
-exact enrollment) is rolled back, never used, and created again with the
-allowance given now; any other directory is left alone. `adopt-policy` is an
+as for a new policy-2 enrollment. The adoption's sprint is written privately
+and published whole (one rename), under an id distinct for every enrollment.
+An interrupted adoption is retried with the same command: a published sprint
+attributed to that exact adoption is reused, never deleted, so anything
+recorded there meanwhile survives (a retry with a different
+`--allowance-hours` is refused; grant more with `sprint extend`); any other
+directory is left alone. The enrolled branch must be checked out from an
+approved origin, and the runtime boundary (no lock, no reported pending
+restoration) is checked again immediately before the policy change is
+committed; a refusal there keeps the enrollment legacy and removes a sprint
+the attempt itself created. `adopt-policy` is an
 owner command: the headless permission base denies it and the controller
 refuses it from a developer's helper environment.
 
@@ -1782,24 +1794,26 @@ no-progress rule continues with an ordinary `resume` after adoption.
 `resume --reason ... --guidance FILE --extend-hours H` (and, for an
 owner-chosen hard limit, `--max-rounds N`) validates the guidance, the grant
 and the limit together before anything changes; if any part is invalid,
-nothing is captured, granted or launched. On success the guidance selection,
-the hard limit and the grant are saved in one state transaction; the grant is
-applied to the sprint (idempotently, by grant ID) before anything is
-dispatched, so the old approach is never launched between two administrative
-commands. `resume --extend-hours H` alone grants time and resumes. Every part
-of a grant (a finite amount of at least one second and at most 10000 hours,
-a non-blank `--reason`, and that some work would use it) is checked before
-any guard, capture or stop consumption; a grant offered with a current
-handoff is refused (use `sprint extend` for a sibling's work), and a stale
-handoff is reopened against the envelope including the offered hours. Each
-grant has one identity: a replay of the same request after an interruption
-(same hours and reason, nothing dispatched since) credits it once; give a
-different reason to grant again deliberately. The recorded grant is credited
-to the sprint by the next dispatch (a helper credits the sprint without
-writing enrollment state) and completed by the writer before development,
-review, or finalization, so a sibling and combined verification see it. A
-hard-limit change saved with the resume governs dispatch from that moment,
-also after an interruption, until it is completed in the sprint binding.
+nothing is captured, granted or launched. Every part of a grant (a finite
+amount of at least one second and at most 10000 hours, a non-blank
+`--reason`, the requested enrollment and both of its ownership claims, an
+owner context rather than a developer's helper environment, no reported
+pending restoration, and that the net credit actually lets the work proceed)
+is decided once, read-only, before any guard, rebinding, capture or stop
+consumption. A grant has one durable identity: the enrollment, the hours and
+the reason; the same request is the same grant whatever happened meanwhile
+(a retry credits it once, and its net credit is zero), and an additional grant
+states its own reason. When every check has passed, the grant is credited to
+the shared sprint first (idempotently by that identity), so every child and
+combined verification see it at once, and then the guidance selection, the
+hard limit (a durable intent completed right after) and the resume are saved
+in one state transaction; the child itself launches nothing before that
+transaction, so its old approach is never launched with the new time. A
+grant offered with a current handoff is refused (use `sprint extend` for a
+sibling's work), and a stale handoff is reopened after the credit and the
+limit are durable, before its notices are published. A hard-limit change
+saved with the resume governs dispatch from that moment, also after an
+interruption, until it is completed in the sprint binding.
 Legacy enrollments keep their rules (guidance never accompanies a budget
 change).
 Foreground sessions receive approach changes directly from the owner, as
@@ -1865,7 +1879,8 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | Round cap (`review-round cap reached`, or no progress on the last round) | BLOCKED with a visible status comment | Owner budget decision: `resume --reason … --max-rounds N`. This continues the run immediately; guidance cannot be added in the same command. To change the approach as well, `stop` the continued run, wait, then `resume --guidance` |
 | Developer invocation budget exhausted | BLOCKED (`developer invocation budget exhausted`) | Separate owner decision. No `resume` option raises it (`--max-rounds` does not), and guidance is refused. Use the existing re-enrollment procedure |
 | Work envelope exhausted (policy 2) | BLOCKED (`work envelope exhausted`); nothing new is dispatched; candidate, findings, evidence and usage preserved | Owner decision: `resume --reason … --extend-hours H` (with `--guidance FILE` too when the approach should change: both are validated and applied together), or `sprint extend` then `resume`. Finalizing an approved child needs no grant |
-| Owner-selected hard review-round cap (policy 2) | BLOCKED (`owner-selected hard review-round cap reached`) | `resume --reason … --max-rounds N` (a new owner-chosen hard limit, recorded in `policy.hard_limit_history`); with `--guidance` it is validated and applied together |
+| Enrollment hard review-round limit (policy 2) | BLOCKED (`owner-selected hard review-round limit of this enrollment reached (N/M)`) | `resume --reason … --max-rounds N` with N above the spent count (a new owner-chosen enrollment limit, recorded in `policy.hard_limit_history`); with `--guidance` it is validated and applied together |
+| Sprint hard review-round limit (policy 2) | BLOCKED (`owner-selected hard review-round limit of sprint <id> reached (N/M rounds across the sprint…)`) | `sprint set-hard-limit --sprint <id> --rounds N --reason …` with N above the spent count, then `resume --reason …` (`--max-rounds` changes only the enrollment limit). When the stop says some counted rounds are other requests' live reservations, waiting for one to be released and retrying needs no limit change |
 | Owner guidance snapshot missing or altered, or selection invalid | BLOCKED before any launch; `--guidance` refuses | Restore the identical captured bytes to the snapshot path (`status` shows path and digest; integrity must read `intact`), then ordinary `resume`. A damaged selection record needs supervised state repair or re-enrollment |
 | Developer `blocked` / `needs_owner_decision` | Dispositions published; BLOCKED / PAUSED | Decide, `resume --reason` |
 | Operational error (git/gh/process/decoding/filesystem) | Persisted PAUSED and posted when identity is established. A filesystem error is posted by type and errno only; the local `status` reason names the path | Fix, `resume` |
