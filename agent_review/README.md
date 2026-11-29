@@ -1233,8 +1233,12 @@ under its lock before the request exists, and the reservation consumes
 capacity from that moment until its own enrollment settles it (accepted, or
 released when the request is superseded, withdrawn or cancelled, or was never
 saved after an interruption; the owning enrollment settles its own
-reservations before any count check (also when an owner amendment retires a
-request), and a child whose state records it cancelled holds no capacity for
+reservations before any count check, and a decision taken before a
+settlement (an owner amendment retiring a request) projects the enrollment's
+own rows from its in-memory state, writing nothing to the sprint until the
+child's change is committed and settling from that committed outcome (a
+failed settlement is repeated by the next one); a child whose state records
+it cancelled holds no capacity for
 its unaccepted requests even if its settlement was interrupted, while its
 accepted reviews stay charged); no
 sibling ever infers from another child's unsaved state that a reservation is
@@ -1249,12 +1253,15 @@ change is saved first as a durable intent in the enrollment, then written to
 the sprint's binding, then completed; the pending value governs from the
 moment it is saved, and an interrupted change is completed by the next
 `resume`, `review` or developer dispatch (one grant, both copies equal). Zero or negative values are
-refused. The stop reason names the scope with its counts and the one
+refused, and a recovered intent is refused on load unless it only raises the
+review-round limit above the reviews already spent. The stop reason names the scope with its counts and the one
 extension that applies to it (`sprint set-hard-limit --sprint <id> --rounds
 N --reason ...` for the sprint limit, `resume --max-rounds N` for the
 enrollment's); when some counted rounds are other requests' live reservations
 the stop also says that waiting for one to be released and retrying needs no
-limit change; a published request counts its own reserved round once. The legacy
+limit change, and rows of children whose state cannot be read are reported
+as uncertain, never as releasable; a published request counts its own
+reserved round once. Each stop formats the one decision it observed. The legacy
 stop for "the same blocking findings on an unchanged candidate" does not apply
 to policy 2: an identical failing resubmission is refused before dispatch
 instead (below), and the same source with new evidence is a legitimate review.
@@ -1278,14 +1285,26 @@ only when its work verifiably stopped: every recorded process is gone and the
 started process was recorded or its launch token (the developer's session
 id, the reviewer's snapshot path) matches no running process. Anything else
 stays open (its time charged, never twice) and is marked `uncertain` once its
-launcher is gone. A started process is bound to the operation before
-anything else is recorded, and an operation that unwinds while its process
-still runs, or whose launch cannot be shown absent, stays open (charged). The
+launcher is gone. A started process is captured in-process at once and
+attached to the ledger off the supervision path; an operation that unwinds
+while its process still runs, or whose launch cannot be shown absent, stays
+open (charged) with the outcome, cost and usage its launcher reported, which
+the later reconciliation keeps. A gate's declaration (argv, timeout) is
+validated before any operation is recorded, and a failure before process
+creation closes its operation. Gate output is captured by readers that never
+wait on the progress display or the ledger, so a blocked terminal or a busy
+ledger never delays a gate's deadline or its evidence. The
 owner closes an uncertain operation after inspection with `sprint
 reconcile-operation --sprint <id> --id N --reason ...`, which is refused
 while a recorded process runs or its launch token matches a running process.
-An idle pause is also refused while a child's runtime lock (a protected
-restoration) exists. An operation recorded on another host stays open. The
+An idle pause is also refused while a live child's runtime lock (a protected
+restoration) exists or its developer reported a restoration as pending; a
+policy-2 child with a pending restoration cannot be cancelled until the
+restoration is completed and recorded: `resume --restoration-complete --reason
+...` records it (refused while a runtime lock file exists; it dispatches
+nothing and works at exhaustion, where development itself stays refused). An
+exhausted `resume` still sends already-queued notices, such as a stop notice
+an outage delayed, and changes nothing else. An operation recorded on another host stays open. The
 reviewer's, the headless developer's and a gate's dispatch is authorized
 again after their preparation, immediately before the process is created:
 the reviewer's first rechecks a stacked child's dependency (which can wait on
@@ -1477,7 +1496,8 @@ so an empty commit does not count; same contract and owner instructions; the
 same delivered evidence, meaning the gate receipts the reviewer receives
 (each gate's latest intact receipts for the candidate, passing or failing,
 with their outcome, and with only run metadata normalized: a timestamp that
-prefixes text on the same log line, a line that only stamps the run (`at`,
+recognisably prefixes a log line (bracketed, or followed by a log level such
+as `INFO`), a line that only stamps the run (`at`,
 `started`, `finished at`, `time:` and similar labels before a timestamp), and
 the unittest runner's elapsed time; a timestamp alone on its line, or after
 any other label, stays part of the observation; so a timestamp-only rerun compares equal while a changed
@@ -1526,10 +1546,10 @@ state, each chunk's child state
 (`planned`, `enrolling`, `in_progress`, `stopped`, `dependency_changed`,
 `dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`
 (administrative recovery of any child is recommended before a grant),
-`ready_for_owner_review`; a dependency is compared at its latest recorded
-branch head, the handoff archive commit once it handed off or its latest
-confirmed archive push of the candidate under review (after a reopening, the
-newer reported candidate), the dependency identities from the sprint's binding,
+`ready_for_owner_review`; a dependency is compared at its latest confirmed
+branch head (recorded at each admitted pushed report, approval and archive
+push, and kept when an approval or report is retired; another recorded head
+replaces it only when it descends from it), the dependency identities from the sprint's binding,
 and missing local evidence or an unreadable dependency state keeps the child
 from counting as ready; the next action recommends `resume` to publish a
 validated verdict and an owner decision once the sprint's hard limit is
@@ -1549,21 +1569,35 @@ every child is ready and the combined resulting state is verified.
 **Combined verification.** `sprint verify-combined --sprint <id>` (once every
 chunk has an approved review) checks the resulting sprint state. Its
 requirements are derived first, locally: every child must still match its
-sprint binding, each required gate must match the definition the sprint bound
+sprint binding, its required gates must be exactly the set the sprint binds
+for it (the project binding's required gates plus the chunk's own gates in the
+plan revision it was enrolled under; a child's saved list cannot drop one),
+each required gate must match the definition the sprint bound
 (its cost class is the bound one; a child cannot substitute a command, an
 argument outside the bound argument policy or a cheaper cost class), and each
 gate's qualifying argument vectors come from the child's own receipt rules
 (`gate_status`: latest run per argument list, damage and pending runs failing
 it, carried receipts revalidated); lost or unqualified evidence refuses the
 run with nothing launched, and there is no implicit fallback to the base
-command. The attempt is then numbered, recorded with its disposable worktree,
+command. Extra arguments run literally, exactly as the child qualified them;
+an argument naming the child's own worktree (or the `{repo_root}` text) has no
+faithful meaning in another tree, so certification is refused rather than
+rewritten. One run credited to several children uses the shortest of their
+declared deadlines. The attempt is then numbered, recorded with its disposable worktree,
 admitted and charged before any fetch or remote check (a paused sprint is
-reopened). It establishes that every approval is current: the verifying
-clone's origin must be an approved remote of the enrolled repository, each
+reopened); that operation stays open, charged, through the gates, the final
+freshness checks and settlement, so the sprint cannot be paused as idle while
+the command runs. It establishes that every approval is current: the verifying
+clone's origin must be an approved remote of the enrolled repository (checked
+before any fetch), each
 child branch still at its reviewed head or a controller archive successor of
 it, its dependencies reconciled, and a finalized child's PR still an open
-draft whose head is its handoff; a refusal is recorded as the current
-(failing) result, so an earlier completion is withdrawn and kept as history.
+draft whose head is its handoff, enrolled repository, branch and base (a
+retargeted PR is not current) and no requested reviewers; a refusal is recorded
+as the current (failing) result, naming each affected child, so an earlier
+completion is withdrawn and kept as history. Status lists such a child as
+`approval_not_current` (not ready) with a reconciliation action until its
+approval changes.
 When one approved
 head contains all the others (a stacked chain) that head is used, otherwise
 the approved heads are merged, in plan order, onto the first chunk's target in
@@ -1578,7 +1612,11 @@ in `<sprint>/combined/live.log` with the same timing fields as an ordinary
 gate (silence, abnormal duration against the observed median, envelope state
 and time to the deadline), the children's runtime locks honoured at the
 deadline and through an interruption (while a descendant still restores, the
-operation stays open and charged and the worktree is kept), and a commit and
+operation stays open and charged, operation reconciliation waits for the
+recorded lock, and the worktree is kept; a gate whose launcher exits while a
+descendant still restores is outstanding, never a pass, and nothing after it
+runs; a later attempt removes retained worktrees once no lock exists), and a
+commit and
 cleanliness check after each run (a gate that changes the tree fails, and
 nothing after it qualifies). Preparation (worktree and merge) is a charged operation too. The
 result records the heads, the requirements it covers (each child's contract
@@ -1588,13 +1626,17 @@ when the envelope stops the run. The worktree is removed only once no started
 process is alive; no child enrollment changes. `sprint_complete` becomes true
 only when every child is ready for owner review (with dependency evidence
 established), nothing is unresolved and the recorded combined result still
-certifies the current state: the same approved heads, contracts, required
-gates and exact invocation records (definition, arguments, cost class,
-covered children), and for each invocation a result recording that
-invocation, exit code 0, an unchanged tree and an intact log. Only the
-latest-started attempt publishes the current result; an earlier attempt that
-finishes later is kept as history only, and every attempt records its
-worktree and outcome. `sprint status` shows a stale
+certifies the current state: it is the result of the latest attempt (a newer
+attempt that is running, or that ended without publishing, for example a
+killed controller, withdraws completion), with the same approved heads,
+contracts, required gates and exact invocation records (definition,
+arguments, cost class, covered children and deadlines), a combined commit that
+contains every approved head, and for each invocation a result recording that
+invocation as executed on that commit, exit code 0, an unchanged tree and an
+intact log. An earlier attempt that finishes later is kept as history only,
+and the command's output names its own attempt (`this_attempt`, and
+`this_invocation` saying whether it is the current result; a superseded pass
+exits non-zero) separately from the current status. `sprint status` shows a stale
 or damaged result with the reason, recommends `verify-combined` only when the
 envelope would admit it, and states that it reports the last verified result
 (child branch currency is certified by `verify-combined`, not by the local
@@ -1609,7 +1651,8 @@ target's current commit. It records the result under
 `state.prerequisites.handoff` with each operation's outcome and prints it
 (`prerequisites`, `prerequisite_problems`). The capability is `verified` only
 when both operations returned a meaningful answer; a missing commit identity,
-a 403, an empty or malformed protection answer, or a null rules answer is
+a 403, an empty or malformed protection answer, a null rules answer, or a
+rule without a readable type is
 `unavailable` (with `permanent` when every failure is permanent), never "no
 required checks"; GitHub's explicit answer that nothing is required is a
 verified absence. Development and review may proceed, but finalization will
@@ -1650,8 +1693,10 @@ inventory), whether at the first check, after the handoff receipt is posted,
 after the PR description is edited, or when `resume` rechecks a completed
 handoff (the same material/administrative classification everywhere: a
 requested human reviewer, a pending required hosted check or a runtime lock
-is administrative), leaves the approval in place: any premature receipt and index are
-corrected, finalization shows `blocked`, and after access is restored an
+is administrative), leaves the approval in place: the hold is saved first,
+together with its public corrections (a premature receipt's retirement and the
+PR index), which are then delivered; if GitHub fails meanwhile the hold stays
+recorded and the next `resume` replays the corrections before anything else; finalization shows `blocked`, and after access is restored an
 ordinary `resume` finalizes the unchanged candidate without another code
 review. A changed source, dependency, contract or owner instruction still
 invalidates the affected readiness.
@@ -1668,9 +1713,12 @@ from recorded events only: findings of each checkpoint's first review by the
 category they were raised under (from the review's authenticated result,
 checked against its recorded digest; a restatement, including of a finding
 carried in from a replaced enrollment, is not a new discovery), rejected
-repairs, owner interruptions by their reason (every stop, including one
-persisted by the transaction that caused it, with its cause kept and only
-identifiers and counts removed), time from enrollment to the
+repairs, owner interruptions by their reason (each stop counted once, at the
+transition that recorded it: one persisted by its own transaction is not
+copied again, and a stop at enrollment completion is recorded too; the cause
+is kept with only identifiers and counts removed; when an earlier review result
+cannot be authenticated, its findings keep the discovery round the ledger
+recorded), time from enrollment to the
 first accepted ready review (kept when that approval is later reopened),
 findings carried in from a replaced enrollment (not discovered here), and
 defects first raised after the first review. It is not a success score.
@@ -1687,7 +1735,8 @@ those arguments on the ancestor (a newer failure, damage or unanswered run
 wins) and passed intact, the candidate has no run of its own for those
 arguments (its own execution always stands, and a later own run replaces a
 carried receipt), and every changed path (exact Git paths, read without any
-trimming) matches the scope; the only other exemption is the controller's own
+trimming, including submodule revisions whatever the local
+`diff.ignoreSubmodules` setting) matches the scope; the only other exemption is the controller's own
 authenticated records added as regular files with the recorded content (a
 mode change or modification of an existing record is not exempt). Damage of
 the gate on the ancestor whose scope is unknowable (an earlier receipt format)

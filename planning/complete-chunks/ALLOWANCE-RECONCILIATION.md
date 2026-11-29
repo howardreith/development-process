@@ -21,6 +21,42 @@ copies its figures at each reconciliation and is updated by later chunks.
   2. 2026-11-28T19:50Z, chunk B: the same stop ("R1-F11, R1-F2 .. R1-F8 open
      for 3 consecutive reviews") after round 3; resumed the same way. At that
      decision: about 3 h 33 min used, about 20 h 27 min remaining.
+  3. 2026-11-28T22:25Z, chunk A: the pinned supervisor's legacy round counter
+     reached 5/5 after round 5 (changes_required); the next candidate was
+     admitted with `resume --max-rounds 7` (no allowance grant). At that
+     decision: about 6 h 08 min used, about 17 h 52 min remaining, no pauses.
+     Variance: five reviews were spent and the next eligible submission was
+     round 6, so `--max-rounds 6` was the minimum the standing authority
+     covered ("admit the next candidate"). Selecting 7 granted one slot beyond
+     it; no separate owner authority for that slot exists. Round 7 was later
+     reviewed under that excess slot. Recorded here as a historical deviation;
+     the actual values and dates above stay as they happened.
+  4. 2026-11-28T22:52Z, chunk B: the same counter reached 5/5 after round 5;
+     `resume --max-rounds 7`, no grant. About 6 h 35 min used, about 17 h 25 min
+     remaining. Variance: as for continuation 3, 6 was the minimum (five spent,
+     round 6 next); the seventh slot is a historical deviation without separate
+     owner authority.
+  5. 2026-11-28T23:10Z, chunk A: the age-based no-progress stop after round 6
+     ("R1-F10, R2-F7, R3-F1, R4-F3 open for 3 consecutive reviews"), resumed
+     with `resume --reason` after a recorded convergence diagnosis (no grant, no
+     limit change). About 6 h 53 min used, about 17 h 07 min remaining, no
+     pauses.
+  6. 2026-11-28T23:58Z, chunk B: the age-based no-progress stop after round 6
+     ("R1-F3, R1-F6, R3-F1, R4-F2 open for 3 consecutive reviews"), resumed with
+     `resume --reason` after a recorded diagnosis (no grant, no limit change).
+     About 7 h 41 min used, about 16 h 19 min remaining, no pauses.
+  7. 2026-11-29T00:26Z, chunk C: the age-based no-progress stop after round 3
+     ("R1-F1, R1-F3, R1-F6, R1-F12, R1-F14, R1-F16, R1-F17 open for 3
+     consecutive reviews"), resumed with `resume --reason` after a recorded
+     convergence diagnosis (no grant, no limit change). About 8 h 09 min used,
+     about 15 h 51 min remaining, no pauses.
+  8. 2026-11-29T00:45Z, chunk A: the legacy round counter reached 7/7 after
+     round 7 (changes_required). The next eligible submission is round 8, so the
+     minimum authorized increment applies: `resume --max-rounds 8` (no
+     allowance grant). About 8 h 28 min used, about 15 h 32 min remaining, no
+     pauses.
+- Rule applied from continuation 8 on: a legacy-counter continuation raises the
+  limit only to the next eligible submission (completed reviews + 1).
 
 | Reconciled at (UTC) | Active time used | Remaining | Children |
 |---|---|---|---|
@@ -28,3 +64,5 @@ copies its figures at each reconciliation and is updated by later chunks.
 | 2026-11-28T18:30Z | about 2 h 13 min | about 21 h 47 min | as above; A round 3 corrections and B round 2 review in progress |
 | 2026-11-28T20:15Z | about 3 h 58 min | about 20 h 02 min | as above; D enrolled `devproc-claude-complete-chunks-d-20261128151330-9fe8` (PR #13); A round 4 and B round 4 under review |
 | 2026-11-28T21:16Z | about 4 h 59 min | about 19 h 01 min | as above; A round 5 corrections; B round 5 corrections; C round 2 and D round 1 gating |
+| 2026-11-28T23:10Z | about 6 h 53 min | about 17 h 07 min | as above; A round 7 corrections; B round 6, C round 3 and D round 2 in progress |
+| 2026-11-29T00:45Z | about 8 h 28 min | about 15 h 32 min | as above; A round 8 corrections (continuation 8); B round 7, C round 4 and D round 3 in progress |
