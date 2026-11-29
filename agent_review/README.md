@@ -1315,8 +1315,11 @@ and report again; no owner action is needed. Opening a new
 child, a new session, a restart, `resume`, cancellation or re-enrollment never
 replenishes the envelope; only an owner grant (`sprint extend --hours H
 --reason ...`, or `resume --extend-hours`) does. Every policy-2 enrollment of
-a branch is recorded in a host-wide branch history beside the enrollment
-registry (independent of the agent home, kept through cancellation); a
+a branch is recorded in a host-wide branch history (its own folder under the
+host directory, never in the enrollment-claim namespace, so `list` and claim
+readers never see it; independent of the agent home). The history is written
+before the enrollment becomes usable (a failure leaves no enrollment and the
+history as it was) and again before cancellation releases the last claims; a
 default (configured `work_envelope_hours`) enrollment of a branch with
 history is refused and names the sprint to continue, and a recorded sprint
 whose record cannot be read refuses it too.
@@ -1811,15 +1814,20 @@ no reported pending restoration; a foreground enrollment must have stopped
 itself adopts between its commands. The project's `policy_diagnostics` apply
 as for a new policy-2 enrollment. The adoption's sprint is written privately
 and published whole (one rename), under an id distinct for every enrollment.
-An interrupted adoption is retried with the same command: a published sprint
-attributed to that exact adoption is reused, never deleted, so anything
-recorded there meanwhile survives (a retry with a different
-`--allowance-hours` is refused; grant more with `sprint extend`); any other
-directory is left alone. The enrolled branch must be checked out from an
+Before the sprint exists, the adoption's identity, its sprint location and its
+terms (allowance and `--hard-max-rounds`) are saved in the legacy state
+(`adoption_pending`). An interrupted adoption is retried with the same
+command and exactly those terms (from any agent home, it completes the
+recorded sprint; changed terms are refused before anything changes; a
+recorded sprint that was never published is created only in its recorded
+home). A published sprint is never deleted, so anything recorded there
+meanwhile (a grant, an operation) survives; a binding already present must
+carry the same hard limits. The enrolled branch must be checked out from an
 approved origin, and the runtime boundary (no lock, no reported pending
 restoration) is checked again immediately before the policy change is
-committed; a refusal there keeps the enrollment legacy and removes a sprint
-the attempt itself created. `adopt-policy` is an
+committed; a refusal there keeps the enrollment legacy, keeps the published
+sprint for an exact retry and puts the host branch history back to its prior
+bytes or absence. `adopt-policy` is an
 owner command: the headless permission base denies it and the controller
 refuses it from a developer's helper environment.
 
@@ -1846,17 +1854,26 @@ and the limit together before anything changes; if any part is invalid,
 nothing is captured, granted or launched. Every part of a grant (a finite
 amount of at least one second and at most 10000 hours, a non-blank
 `--reason`, the requested enrollment and both of its ownership claims, an
-owner context rather than a developer's helper environment, no reported
-pending restoration, and that the net credit actually lets the work proceed)
-is decided once, read-only, before any guard, rebinding, capture or stop
-consumption. A grant has one durable identity: the enrollment, the hours and
+owner context rather than a developer's helper environment, the selected
+sprint actually binding the enrollment, and, when work would resume, no
+reported pending restoration or runtime lock, no running reviewer, an
+effective review-round limit that is not spent, and a net credit that lets the
+work proceed) is decided once, read-only, before any guard, rebinding,
+capture or stop consumption; the command's guard stays read-only (a due
+permission rebinding is saved with the commit) and the commit reuses that
+decision instead of deciding again. A grant has one durable identity: the enrollment, the hours and
 the reason; the same request is the same grant whatever happened meanwhile
 (a retry credits it once, and its net credit is zero), and an additional grant
-states its own reason. When every check has passed, the grant is credited to
-the shared sprint first (idempotently by that identity), so every child and
-combined verification see it at once, and then the guidance selection, the
-hard limit (a durable intent completed right after) and the resume are saved
-in one state transaction; the child itself launches nothing before that
+states its own reason. When every check has passed, the complete
+admitted decision (grant, `--max-rounds`, guidance digest) is saved in the
+child's state (`policy.pending_adjustment`); then the grant is credited to the
+shared sprint (idempotently by that identity), so every child and combined
+verification see it at once; then the guidance selection, the hard limit (a
+durable intent completed right after), the resume and the clearing of the
+adjustment are saved in one state transaction. If the process is lost after
+the credit, a `resume` without options completes exactly the recorded
+adjustment (a resume with different options is refused until it is
+complete); the child itself launches nothing before that
 transaction, so its old approach is never launched with the new time. A
 grant offered with a current handoff is refused (use `sprint extend` for a
 sibling's work), and a stale handoff is reopened after the credit and the

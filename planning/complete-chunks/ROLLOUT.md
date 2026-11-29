@@ -97,7 +97,10 @@ refused with nothing changed at an unsafe boundary.
    including an installation of the earlier fingerprint-keyed layout). It is
    refused, changing nothing, unless the destination is an installation the
    installer owns and the previous version has its intact `MANIFEST.json`,
-   whose files, fingerprint and package digest verify against the record. Installing
+   whose files, fingerprint and package digest verify against the record; for
+   a predecessor in the earlier fingerprint-keyed layout (whose manifest has no
+   package digest), `install` records the digest of its full file set (configs,
+   plans and README included) at upgrade, and rollback requires it. Installing
    the previous reviewed source again (for example `e97f3c8`, the
    machine-portability release) has the same effect. Both versions stay on
    disk.

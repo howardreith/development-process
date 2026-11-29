@@ -17358,7 +17358,7 @@ class ChunkDRoundTwoTests(OwnerFlowFixture, SprintFixture, unittest.TestCase):
         unrelated.mkdir()  # an unrelated directory sharing the prefix stays untouched
         code, out = self.adopt(env, hours=5.0, reason="retry with another amount")
         self.assertNotEqual(ar.EXIT_OK, code)  # the staged sprint is reused, never replaced
-        self.assertIn("retry with that --allowance-hours", out)
+        self.assertIn("retry with exactly those terms", out)
         code, out = self.adopt(env, hours=4.0, reason="retry after the interruption")
         self.assertEqual(ar.EXIT_OK, code, out)
         s = self.state(env)
@@ -17384,8 +17384,11 @@ class ChunkDRoundTwoTests(OwnerFlowFixture, SprintFixture, unittest.TestCase):
 
     def test_r1_f7_adoption_is_an_owner_command_in_every_profile(self):
         env = self.stopped_legacy()
-        cfg = dict(env.controller().cfg, permissions={"allow": ["Bash(python *)", "PowerShell(python *)"]})
+        base = env.controller().cfg
+        cfg = dict(base, developer=dict(base["developer"], permissions={  # the section the composer actually reads
+            "allow": ["Bash(python *)", "PowerShell(python *)"]}))
         settings = ar.compose_developer_settings(cfg, env.wf, "e1", str(env.work))
+        self.assertIn("Bash(python *)", settings["permissions"]["allow"])  # the overlapping allowance is in effect
         deny = settings["permissions"]["deny"]
         self.assertTrue(any("adopt-policy" in d and d.startswith("Bash(") for d in deny))
         self.assertTrue(any("adopt-policy" in d and d.startswith("PowerShell(") for d in deny))
@@ -17584,9 +17587,8 @@ class ChunkDRoundThreeTests(OwnerFlowFixture, SprintFixture, unittest.TestCase):
             with self.assertRaises(ar.Stop):
                 a.review_round()
         self.exhaust(env)
-        self.assertEqual("ready_for_owner_review", self.resume(env.controller(), "publish with time",
-                                                               extend_hours=2)[1]["result"]
-                         if False else env.controller().resume("publish with time", extend_hours=2))
+        code, out = self.resume(env.controller(), "publish with time", extend_hours=2)  # the guarded command route
+        self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, out["result"]), out)
         self.assertEqual(3600 + 2 * 3600, self.sprint_data(env)["allowance"]["active_seconds"])  # before A finalizes
         folder, work = self.stacked_child(env)  # B can start against the shared balance at once
         self.assertEqual("ACTIVE", ar.read_json(folder / "state.json")["status"])
@@ -17657,7 +17659,9 @@ class ChunkDRoundThreeTests(OwnerFlowFixture, SprintFixture, unittest.TestCase):
         self.assertNotEqual(ar.EXIT_OK, code)
         self.assertIn("runtime transaction lock", out)
         self.assertEqual(ar.STATE_SCHEMA, self.state(env)["schema_version"])  # still legacy
-        self.assertEqual([], [x for x in self.sprints() if not x.startswith(".")])  # no usable new sprint
+        # the published sprint is kept (a sprint writer may already have used it) and pinned by the adoption intent
+        self.assertEqual(1, len([x for x in self.sprints() if not x.startswith(".")]))
+        self.assertIn("adoption_pending", self.state(env))
 
     def test_r2_f6_a_pending_restoration_blocks_a_combined_adjustment(self):
         env = self.sprint_env(mode="headless", allowance=1.0)
@@ -17719,6 +17723,260 @@ class ChunkDRoundThreeTests(OwnerFlowFixture, SprintFixture, unittest.TestCase):
         current = ar.read_json(dest / "current.json")
         self.assertNotIn("package", current)  # the launcher resolves versions/<fingerprint>
         self.assertTrue((dest / "versions" / current["fingerprint"] / "agent_review.py").is_file())
+
+
+class ChunkDRoundFourTests(OwnerFlowFixture, SprintFixture, unittest.TestCase):
+    """Chunk D review round 3 corrections: the complete owner adjustment is durable before its hours are spendable and
+    an ordinary resume completes it; every grant condition is admitted once, read-only; branch history has its own
+    storage and exists before an enrollment is usable; adoption is pinned to its sprint and terms and never deletes a
+    published sprint; rollback verifies the full previous package. Claude, Codex and GitHub are the labeled
+    simulations above."""
+
+    adopt = ChunkDRoundTwoTests.adopt
+    sprints = staticmethod(ChunkDRoundTwoTests.sprints)
+    stopped_legacy = ChunkDRoundTwoTests.stopped_legacy
+
+    @staticmethod
+    def lost_after_credit():
+        real = ar.Controller.credit_grant
+
+        def credit_then_exit(self_, hours, reason):
+            gid = real(self_, hours, reason)
+            raise SystemExit("simulated: the process is lost right after the sprint credit")
+        return mock.patch.object(ar.Controller, "credit_grant", credit_then_exit)
+
+    def test_r2_f2_an_interrupted_guidance_adjustment_is_completed_by_an_ordinary_resume(self):
+        env = self.sprint_env(mode="headless", allowance=1.0)
+        env.developer.script = [self.paused("final")]
+        self.run_command(env.controller())
+        guidance = self.doc(env, "approach.md", "Owner guidance: repair the root cause in feature.txt only.\n")
+        with self.lost_after_credit(), self.assertRaises(SystemExit):
+            self.resume(env.controller(), "new approach with time", guidance=guidance, extend_hours=2, max_rounds=3)
+        self.assertIn("pending_adjustment", self.state(env)["policy"])  # the whole decision was durable first
+        seen = {}
+
+        def capture(e):
+            seen["prompt"] = e.developer.calls[-1]["prompt"]
+            return self.paused("final")(e)
+        env.developer.script = [capture]
+        self.resume(env.controller(), "continue")  # an ordinary resume, without the original options
+        policy = self.state(env)["policy"]
+        data = self.sprint_data(env)
+        self.assertEqual(1, sum(1 for g in data["allowance"]["grants"] if g.get("id")))  # one credit
+        self.assertEqual(3, policy["hard_limits"]["review_rounds"])  # the requested limit
+        self.assertNotIn("pending_adjustment", policy)
+        self.assertIn("repair the root cause in feature.txt only", seen["prompt"])  # the first prompt has the guidance
+
+    def test_r2_f2_an_interrupted_reopening_adjustment_is_completed_by_an_ordinary_resume(self):
+        env = self.sprint_env(allowance=1.0)
+        a = env.controller()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.submit_at(a, env.work)
+        self.assertEqual("AWAITING_OWNER_REVIEW", a.finalize())
+        self.commit_at(env.work, "late.txt", "late\n", "a late material change", env.branch)
+        self.exhaust(env)
+        with self.lost_after_credit(), self.assertRaises(SystemExit):
+            self.resume(env.controller(), "reopen with time", extend_hours=2, max_rounds=3)
+        code, out = self.resume(env.controller(), "complete the adjustment")
+        policy = self.state(env)["policy"]
+        self.assertEqual(3, policy["hard_limits"]["review_rounds"])
+        self.assertNotIn("pending_adjustment", policy)
+        self.assertEqual(1, sum(1 for g in self.sprint_data(env)["allowance"]["grants"] if g.get("id")))
+        self.assertIsNone(self.state(env).get("handoff"))  # reopened
+
+    def test_r1_f8_the_guard_stays_read_only_and_bad_grants_change_nothing(self):
+        env = self.sprint_env(mode="headless", allowance=1.0, hard_max_rounds=1)
+        env.developer.script = [self.paused("final")]
+        self.run_command(env.controller())
+        state = self.state(env)
+        state["workflow"]["root"] = str(env.root / "elsewhere")  # a permission rebinding is due
+        ar.atomic_write_json(env.dir / "state.json", state)
+        before, sprint_before = self.state_bytes(env), env.sprint.path.read_bytes()
+        stop = env.dir / "STOP"
+        stop.write_text("owner stop\n", encoding="utf-8")
+        for hours in (1e308, float("nan")):  # a finite overlarge amount and NaN: controlled refusals
+            with self.subTest(hours=hours), self.assertRaises(ar.UsageError):
+                self.resume(env.controller(), "more", extend_hours=hours)
+        with env.sprint.update("test") as data:  # the sprint-wide hard limit is already spent
+            data["review_rounds"].append({"enrollment": "x", "round": 1, "request_id": "spent", "status": "accepted"})
+        sprint_before = env.sprint.path.read_bytes()
+        with self.assertRaises(ar.UsageError) as refused:
+            self.resume(env.controller(), "more", extend_hours=2)
+        self.assertIn("time alone would not let the work continue", str(refused.exception))
+        self.assertEqual(before, self.state_bytes(env))  # no rebinding was saved by the guard
+        self.assertEqual(sprint_before, env.sprint.path.read_bytes())
+        self.assertTrue(stop.exists())
+        self.assertEqual(1, len(env.developer.calls))
+
+    def test_r3_f4_an_hours_only_grant_respects_restoration_and_a_live_reviewer(self):
+        env = self.sprint_env(mode="headless", allowance=1.0)
+        env.developer.script = [self.paused("final")]
+        self.run_command(env.controller())
+        state = self.state(env)
+        state["last_report"] = dict(state.get("last_report") or {}, runtime_restoration="pending")
+        ar.atomic_write_json(env.dir / "state.json", state)
+        before, sprint_before = self.state_bytes(env), env.sprint.path.read_bytes()
+        with self.assertRaises(ar.UsageError) as refused:
+            self.resume(env.controller(), "more time", extend_hours=2)
+        self.assertIn("runtime restoration", str(refused.exception))
+        self.assertEqual((before, sprint_before), (self.state_bytes(env), env.sprint.path.read_bytes()))
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        state["last_report"]["runtime_restoration"] = "not_applicable"
+        state["rounds"].append({"round": 1, "request_id": "live", "status": "reviewing", "checkpoint_id": "final",
+                                "attempts": [{"n": 1, "pid": proc.pid, "started": ar.now_iso()}]})
+        state.update(active_round=1, phase="review")
+        ar.atomic_write_json(env.dir / "state.json", state)
+        before = self.state_bytes(env)
+        with self.assertRaises(ar.UsageError) as refused:
+            self.resume(env.controller(), "more time", extend_hours=2)
+        self.assertIn("running reviewer", str(refused.exception))
+        self.assertEqual((before, sprint_before), (self.state_bytes(env), env.sprint.path.read_bytes()))
+        self.assertEqual(1, len(env.developer.calls))
+
+    def test_r3_f5_an_administrative_resume_never_credits_an_unbound_sprint(self):
+        env = self.sprint_env(allowance=1.0)
+        a = env.controller()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.submit_at(a, env.work)  # approved: the finalize phase
+        cfg = ar.load_project(str(env.wf / "projects" / "test.json"), env.wf)
+        other = ar.Sprint.create("other-sprint", cfg, fixture_sprint_plan(), env.mission, 1.0)
+        state = self.state(env)
+        state["policy"]["sprint"].update(id="other-sprint", dir=str(other.dir))  # misdirected; claims intact
+        ar.atomic_write_json(env.dir / "state.json", state)
+        ledgers = (env.sprint.path.read_bytes(), other.path.read_bytes())
+        with self.assertRaises(ar.UsageError) as refused:
+            self.resume(env.controller(), "finalize with time", extend_hours=1)
+        self.assertIn("does not bind", str(refused.exception))
+        self.assertEqual(ledgers, (env.sprint.path.read_bytes(), other.path.read_bytes()))
+
+    def test_r1_f1_history_exists_before_an_enrollment_is_usable(self):
+        env = Env("foreground", defer_enroll=True, cfg_overrides={"work_envelope_hours": 24})
+        self.addCleanup(env.cleanup)
+        history = ar.branch_history_path("owner/repo", env.branch)
+        with mock.patch.object(ar, "record_branch_sprint", side_effect=OSError(28, "simulated: no space")):
+            with self.assertRaises(OSError):
+                ar.enroll(env.args(allowance_hours=1.0), github=env.gh, root=env.wf, developer=env.developer)
+        self.assertFalse(history.exists())
+        self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())  # not usable: no claim either
+        env.dir, state = ar.enroll(env.args(allowance_hours=1.0), github=env.gh, root=env.wf, developer=env.developer)
+        self.assertTrue(history.exists())
+        history.unlink()  # lost later: cancellation recreates it before releasing the last claims
+        ctl = env.controller()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(ctl, "cancel", lambda: ctl.cancel("replace"), mutate=False)
+        self.assertTrue(history.exists())
+        second = env.root / "second-home"
+        second.mkdir()
+        with mock.patch.dict(os.environ, {"AGENT_REVIEW_HOME": str(second)}), self.assertRaises(ar.UsageError) as no:
+            ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)  # the 24 h default
+        self.assertIn(state["policy"]["sprint"]["id"], str(no.exception))
+
+    def test_r3_f2_history_never_collides_with_claims_or_the_listing(self):
+        env = Env("foreground", defer_enroll=True, github_cls=MultiPRGitHub)
+        self.addCleanup(env.cleanup)
+        ids = {}
+        for n, branch in ((8, "codex/topic"), (9, "codex/topic.sprints")):
+            work = env.root / f"w{n}"
+            git(env.work, "worktree", "add", "--quiet", "-b", branch, str(work), "HEAD")
+            git(work, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}")
+            env.gh.prs[n] = (branch, "master")
+            folder, state = ar.enroll(env.args(worktree=str(work), allowance_hours=1.0, pr=n), github=env.gh,
+                                      root=env.wf, developer=env.developer)
+            ids[branch] = (folder, state["enrollment_id"])
+        rows = ar.list_enrollments()
+        self.assertEqual(sorted(i for _f, i in ids.values()), sorted(r["enrollment"] for r in rows))
+        folder, _ = ids["codex/topic.sprints"]
+        ctl = ar.Controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                            sleep=lambda s: None, workflow_root=env.wf)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(ctl, "cancel", lambda: ctl.cancel("one of two"), mutate=False)
+        self.assertEqual(ids["codex/topic"][1], ar.read_json(ar.registry_path("owner/repo", "codex/topic"))["enrollment_id"])
+        for branch in ids:
+            self.assertTrue(ar.branch_history_path("owner/repo", branch).exists())
+
+    def test_r1_f4_an_aborted_adoption_keeps_activity_and_restores_history(self):
+        lock = Path(tempfile.gettempdir()) / f"agent-review-lock-{uuid.uuid4().hex[:8]}"
+        self.addCleanup(lambda: lock.unlink(missing_ok=True))
+        env = Env("headless", cfg_overrides={"runtime_lock_paths": [str(lock)]})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        ctl.state.update(status="PAUSED", status_reason="stop")
+        ctl.save()
+        history = ar.branch_history_path("owner/repo", env.branch)
+        real_bind = ar.bind_sprint_enrollment
+
+        def grant_then_lock(ctx, *a, **k):  # the sprint is visible: an owner grant lands, then a runtime lock appears
+            real_bind(ctx, *a, **k)
+            ctx["sprint"].extend(1.0, "owner grant meanwhile", grant_id="meanwhile")
+            lock.write_text("busy\n", encoding="utf-8")
+        with mock.patch.object(ar, "bind_sprint_enrollment", side_effect=grant_then_lock):
+            code, out = self.adopt(env)
+        self.assertNotEqual(ar.EXIT_OK, code)
+        self.assertEqual(ar.STATE_SCHEMA, self.state(env)["schema_version"])  # still legacy
+        sprint = ar.Sprint(Path(self.state(env)["adoption_pending"]["sprint_dir"]))
+        self.assertTrue(any(g.get("id") == "meanwhile" for g in sprint.load()["allowance"]["grants"]))
+        self.assertFalse(history.exists())  # back to its prior absence
+
+    def test_r3_f3_adoption_retries_keep_one_sprint_and_its_terms(self):
+        env = self.stopped_legacy()
+        real_bind = ar.bind_sprint_enrollment
+
+        def bind_then_exit(*a, **k):
+            real_bind(*a, **k)
+            raise SystemExit("simulated: lost after binding")
+        ctl = env.controller()
+        with mock.patch.object(ar, "bind_sprint_enrollment", side_effect=bind_then_exit), self.assertRaises(SystemExit):
+            ctl.adopt_policy(4.0, "first attempt", hard_max_rounds=5, expected_id=ctl.state["enrollment_id"])
+        sprint_dir = Path(self.state(env)["adoption_pending"]["sprint_dir"])
+        ar.Sprint(sprint_dir).extend(1.0, "usage meanwhile", grant_id="meanwhile")
+        second = env.root / "second-home"
+        second.mkdir()
+        with mock.patch.dict(os.environ, {"AGENT_REVIEW_HOME": str(second)}):  # a retry from another agent home
+            for limit in (None, 6):  # with the limit omitted or changed: refused before any change
+                with self.subTest(limit=limit), self.assertRaises(ar.UsageError):
+                    env.controller().adopt_policy(4.0, "changed terms", hard_max_rounds=limit,
+                                                  expected_id=ctl.state["enrollment_id"])
+            env.controller().adopt_policy(4.0, "exact retry", hard_max_rounds=5,
+                                          expected_id=ctl.state["enrollment_id"])  # completes the original sprint
+            self.assertEqual([], [x for x in self.sprints() if not x.startswith(".")])  # nothing new in that home
+        s = self.state(env)
+        self.assertEqual(str(sprint_dir), s["policy"]["sprint"]["dir"])
+        self.assertEqual(5, s["policy"]["hard_limits"]["review_rounds"])
+        data = ar.Sprint(sprint_dir).load()
+        rec = data["chunks"]["main"]["enrollments"][0]
+        self.assertEqual(5, rec["hard_limits"]["review_rounds"])
+        self.assertTrue(any(g.get("id") == "meanwhile" for g in data["allowance"]["grants"]))
+        self.assertIsNone(ar.binding_problem(data, s))  # a usable enrollment
+        self.assertEqual(1, len([x for x in self.sprints() if not x.startswith(".")]))
+
+    def test_r3_f6_a_fingerprint_keyed_predecessor_is_verified_by_its_full_package(self):
+        env = Env("headless")
+        self.addCleanup(env.cleanup)
+        src1, src2 = ChunkDRoundThreeTests.packages(self, env)
+        dest = env.root / "install"
+        ar.install(dest, src1)
+        first = ar.read_json(dest / "current.json")
+        old = dest / "versions" / first["fingerprint"]
+        (dest / "versions" / first["package"]).rename(old)
+        manifest = ar.read_json(old / "MANIFEST.json")
+        manifest.pop("package", None)  # the historical manifest format
+        ar.atomic_write_json(old / "MANIFEST.json", manifest)
+        ar.atomic_write_json(dest / "current.json", {"fingerprint": first["fingerprint"]})
+        ar.install(dest, src2)
+        self.assertIn("tree_digest", ar.read_json(dest / "current.json")["previous"])
+        snapshot = (dest / "current.json").read_bytes()
+        marker = old / "plans" / "rollout-marker.json"  # a different, internally consistent config-only package
+        marker.write_text(json.dumps({"marker": "impostor"}), encoding="utf-8")
+        manifest["files"]["plans/rollout-marker.json"] = ar.sha256_file(marker)
+        ar.atomic_write_json(old / "MANIFEST.json", manifest)
+        with self.assertRaises(ar.UsageError):
+            ar.rollback_install(dest)
+        self.assertEqual(snapshot, (dest / "current.json").read_bytes())
+        marker.write_text(json.dumps({"marker": "first"}), encoding="utf-8")
+        manifest["files"]["plans/rollout-marker.json"] = ar.sha256_file(marker)
+        ar.atomic_write_json(old / "MANIFEST.json", manifest)
+        self.assertEqual(first["fingerprint"], ar.rollback_install(dest))  # the exact predecessor rolls back
 
 
 if __name__ == "__main__":

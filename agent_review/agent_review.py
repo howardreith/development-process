@@ -1937,6 +1937,14 @@ def policy_record_problem(state):
     if not isinstance(limits, dict) or set(limits) != {"review_rounds", "developer_invocations"} or any(
             v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1) for v in limits.values()):
         return "hard_limits must hold review_rounds and developer_invocations (positive whole numbers or null)"
+    adj = p.get("pending_adjustment")
+    if adj is not None and (not isinstance(adj, dict) or not isinstance(adj.get("grant_id"), str)
+                            or not isinstance(adj.get("extend_hours"), (int, float)) or isinstance(adj.get("extend_hours"), bool)
+                            or not isinstance(adj.get("reason"), str)
+                            or not (adj.get("max_rounds") is None or (isinstance(adj["max_rounds"], int)
+                                                                      and not isinstance(adj["max_rounds"], bool)))
+                            or not (adj.get("guidance_sha256") is None or isinstance(adj["guidance_sha256"], str))):
+        return "pending_adjustment must hold grant_id, extend_hours, reason, max_rounds and guidance_sha256"
     pending = p.get("pending_hard_limits")
     if pending is not None:  # the only transition an owner can request: a new positive review-round limit
         lim = pending.get("limits") if isinstance(pending, dict) else None
@@ -2256,6 +2264,19 @@ class Controller:
         """The durable identity of an owner grant request: the same enrollment, amount and reason are the same grant
         (a retry after any interruption, whatever happened meanwhile); an additional grant states its own reason."""
         return sha256_text("\0".join([self.state["enrollment_id"], repr(float(hours)), str(reason)]))[:32]
+
+    def record_adjustment_intent(self, hours, reason, max_rounds=None, guidance=None):
+        """Policy 2: before an owner grant's hours become spendable, the complete admitted decision (grant, limit,
+        guidance) is saved in the child's state; a resume without options completes exactly that decision before any
+        work is handed back, so a crash after the sprint credit can never leave the old approach or limit in force."""
+        if hours is None or self.policy is None:
+            return
+        self.policy["pending_adjustment"] = {
+            "grant_id": self.grant_id(hours, reason), "extend_hours": float(hours), "reason": reason,
+            "max_rounds": int(max_rounds) if max_rounds is not None else None,
+            "guidance_sha256": (guidance or {}).get("sha256"), "guidance_source": (guidance or {}).get("source"),
+            "at": now_iso()}
+        self.save()
 
     def credit_grant(self, hours, reason):
         """Credit an admitted owner grant to the shared sprint, idempotently by its identity. Done before the child's
@@ -6156,6 +6177,8 @@ class Controller:
         except Exception as exc:  # the cancellation itself stands; publication is best effort
             self.state.setdefault("notes", []).append(f"{now_iso()} cancellation status not published: {exc}")
             self.save()
+        if self.policy is not None:  # the host-wide history exists before the last ownership claims are released
+            record_branch_sprint(self.cfg["repository"], self.state["branch"], self.sprint, self.state["enrollment_id"])
         for claim in (registry_path(self.cfg["repository"], self.state["branch"]),
                       Path(self.git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"):
             if claim.exists() and read_json(claim).get("enrollment_id") == self.state["enrollment_id"]:
@@ -6355,7 +6378,16 @@ class Controller:
             raise RefusedUnchanged(f"adopt-policy refused: {problem}. Nothing was changed")
         s = self.state
         token = f"{s['enrollment_id']}:{s['created_at']}"  # this enrollment's adoption, for recovery
-        staged = sprints_root() / adopted_sprint_id(s["enrollment_id"])
+        terms = {"allowance_seconds": round(float(allowance_hours) * 3600), "hard_max_rounds": hard_max_rounds}
+        intent = s.get("adoption_pending")
+        if intent:  # an interrupted adoption: the same sprint (wherever its home was) and the same terms, or nothing
+            if intent.get("terms") != terms:
+                raise RefusedUnchanged(f"adopt-policy refused: an interrupted adoption of this enrollment recorded "
+                                       f"terms {intent.get('terms')}; retry with exactly those terms. Nothing was "
+                                       "changed")
+            staged = Path(intent["sprint_dir"])
+        else:
+            staged = sprints_root() / adopted_sprint_id(s["enrollment_id"])
         created = False
         if staged.exists():  # an interrupted earlier attempt: its sprint (published whole) is reused, never deleted
             try:
@@ -6372,11 +6404,19 @@ class Controller:
                                        f"{earlier['allowance']['grants'][0]['seconds'] / 3600:g} h; retry with that "
                                        "--allowance-hours (and grant more with `sprint extend`). Nothing was changed")
             sprint = Sprint(staged)  # whatever was recorded there since (grants, operations) is preserved
-        else:
+        elif intent and staged.parent.resolve() != sprints_root().resolve():
+            raise RefusedUnchanged(f"adopt-policy refused: the interrupted adoption recorded its sprint at {staged}, "
+                                   "under another agent home; retry from that home. Nothing was changed")
+        else:  # first attempt, or the recorded sprint was never published (its staging was private): created there
+            if not intent:
+                s["adoption_pending"] = {"sprint_dir": str(staged), "terms": terms, "token": token, "at": now_iso()}
+                self.save()  # the adoption's identity, sprint location and terms are durable before the sprint exists
             sprint = implicit_sprint(adopted_sprint_id(s["enrollment_id"]), self.cfg, s["plan"],
                                      Path(s["mission"]["snapshot"]), allowance_hours, origin={"adoption": token},
                                      sprint_id=adopted_sprint_id(s["enrollment_id"]))
             created = True
+        history_path = branch_history_path(self.cfg["repository"], s["branch"])
+        history_before = snapshot_file(history_path)
         try:
             renewals = []
             if s.get("last_report_for") and s.get("phase") in ("develop", "review"):
@@ -6402,15 +6442,20 @@ class Controller:
                           if r.get("enrollment_id") == s["enrollment_id"]), None)
             if not bound:
                 reserve_sprint_enrollment(ctx, s["enrollment_id"], self.dir, s["branch"])
+            proposed = {"review_rounds": hard_max_rounds, "developer_invocations": None}
             if not bound or bound.get("reserved"):
                 bind_sprint_enrollment(ctx, s["enrollment_id"], self.dir, s["branch"], s["target"], s["pr"]["number"],
-                                       Path(s["mission"]["snapshot"]), {"review_rounds": hard_max_rounds,
-                                                                        "developer_invocations": None})
+                                       Path(s["mission"]["snapshot"]), proposed)
+            elif (bound.get("hard_limits") or {}) != proposed:
+                raise RefusedUnchanged(f"adopt-policy refused: sprint {sprint.sprint_id} already binds this enrollment "
+                                       f"with hard limits {bound.get('hard_limits')}; retry with those terms. The "
+                                       "enrollment stays legacy")
             record_branch_sprint(self.cfg["repository"], s["branch"], sprint, s["enrollment_id"])
             problem = self.adoption_boundary_problem()  # rechecked last, immediately before the commit
             if problem:
                 raise RefusedUnchanged(f"adopt-policy refused at commit: {problem}. The enrollment stays legacy")
             with self.txn():
+                s.pop("adoption_pending", None)  # completed in the commit that makes the enrollment policy 2
                 if s.get("last_report_for") and s.get("phase") in ("develop", "review"):
                     s.update(last_report_for=None, develop_context="needs_report")
                     if s["phase"] == "review":
@@ -6427,13 +6472,11 @@ class Controller:
                 self.transition(s["phase"], f"owner adopted policy 2: {reason} (allowance {allowance_hours} h; "
                                             "legacy history preserved)", save=False)
         except BaseException:
-            if created:  # created by this attempt under the enrollment lock: nothing else can have used it
-                shutil.rmtree(sprint.dir, ignore_errors=True)
-                with contextlib.suppress(OSError, ValueError):
-                    path = branch_history_path(self.cfg["repository"], s["branch"])
-                    data = _json_file(path) or {}
-                    data["sprints"] = [e for e in data.get("sprints", []) if e.get("sprint_id") != sprint.sprint_id]
-                    atomic_write_json(path, data)
+            # a published sprint is never deleted (a sprint writer may already have used it: a grant, an operation);
+            # it stays, recorded by the durable adoption intent, for an exact retry. The host history is put back to
+            # its prior bytes or absence.
+            with contextlib.suppress(OSError):
+                restore_file(history_path, history_before)
             raise
         return {"adopted": True, "sprint": sprint.sprint_id, "renewals": renewals, "legacy_history": history}
 
@@ -6486,7 +6529,25 @@ class Controller:
         captured snapshot and its selection persist in the same transaction as the resume itself."""
         if guidance is not None and amendment is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
-        self.admit_extension(extend_hours, amendment, reason)
+        pending = (self.policy or {}).get("pending_adjustment")
+        if pending:  # an owner adjustment interrupted after its durable intent: completed as admitted, before any work
+            given = (extend_hours, max_rounds, (guidance or {}).get("sha256"), amendment)
+            if given != (None, None, None, None) and \
+                    given != (pending["extend_hours"], pending["max_rounds"], pending["guidance_sha256"], None):
+                raise RefusedUnchanged("an earlier owner adjustment (grant "
+                                       f"{pending['grant_id'][:8]}) is recorded but incomplete; run `resume` without "
+                                       "options to complete it first. Nothing was changed")
+            reason, extend_hours, max_rounds = pending["reason"], pending["extend_hours"], pending["max_rounds"]
+            if pending["guidance_sha256"]:
+                data = self.read_guidance_snapshot(pending["guidance_sha256"])
+                if data is None:
+                    raise UsageError("the guidance of the incomplete owner adjustment is missing from its snapshot; "
+                                     "inspect it. Nothing was changed")
+                guidance = {"source": pending.get("guidance_source"), "data": data, "text": data.decode("utf-8"),
+                            "sha256": pending["guidance_sha256"]}
+        if getattr(self, "_extension_admitted", None) != (
+                (float(extend_hours) if extend_hours is not None else None), reason, max_rounds) or extend_hours is None:
+            self.admit_extension(extend_hours, amendment, reason, max_rounds)
         if amendment is not None:
             return self._resume_with_amendment(reason, max_rounds, resend_undelivered, amendment)
         if guidance is not None:
@@ -6510,9 +6571,12 @@ class Controller:
                 return "AWAITING_OWNER_REVIEW (the handoff is still current)"
             if administrative:  # the review stands: the handoff is withheld and finalization retried after recovery
                 self.hold_handoff([moved], self.state["handoff"]["A"])
+            self.record_adjustment_intent(extend_hours, reason, max_rounds)  # the whole decision, durable first
             self.credit_grant(extend_hours, reason)  # durable at sprint scope before the reopening and its notices
             self.reopen(moved, int(max_rounds) if max_rounds is not None else self.round_cap(), extend_to=max_rounds,
                         extra_hours=0)
+            if self.policy is not None and self.policy.pop("pending_adjustment", None):
+                self.save()  # the limit and the reopening are durable: the adjustment is complete
             if self.policy is not None and self.state["status"] == "BLOCKED":  # reopened onto an exhausted envelope or
                 self.settle_publications()                                       # hard limit: the stop is the outcome
                 raise Stop("BLOCKED", self.state["status_reason"], persisted=True)
@@ -6565,18 +6629,22 @@ class Controller:
                              + ("Queued corrections were sent and the capped amendment's budget blocker was restored "
                                 "after its interrupted recovery." if restored else
                                 "Queued corrections, if any, were sent; the enrollment's status was not changed."))
-        self.credit_grant(extend_hours, reason)  # every check passed: the sprint credit first (idempotent by identity)
+        self.record_adjustment_intent(extend_hours, reason, max_rounds)  # the whole decision, durable first
+        self.credit_grant(extend_hours, reason)  # every check passed: the sprint credit (idempotent by identity)
         self.stop_path.unlink(missing_ok=True)
         with self.txn():
+            if extend_hours is not None:
+                self.rebind_settings_if_needed()  # deferred by the guard: saved with this commit
             self._resume_updates(reason, max_rounds, extend_hours=extend_hours)
         self.reconcile_limit_intent()  # the limit intent saved with the resume reaches the sprint's binding now
         return self._continue_after_resume()
 
-    def admit_extension(self, extend_hours, amendment=None, reason=None):
+    def admit_extension(self, extend_hours, amendment=None, reason=None, max_rounds=None):
         """`resume --extend-hours H`: every part of an owner grant to a policy-2 sprint's work envelope (the amount, a
         finite whole number of ledger seconds, its reason, and whether it applies at all), admitted read-only before
         any guard, capture, rebinding or stop consumption (refused with nothing changed otherwise)."""
         self._grant_net_hours = 0.0
+        self._extension_admitted = None
         if extend_hours is None:
             return
         if not self.policy:
@@ -6584,13 +6652,13 @@ class Controller:
                                    "--max-rounds). Nothing was changed")
         if amendment is not None:
             raise RefusedUnchanged("--extend-hours cannot accompany --amend-mission; nothing was changed")
-        try:
+        try:  # the bound first: an overlarge finite amount never reaches the conversion to ledger seconds
             hours = _positive_number(extend_hours, "--extend-hours")
-            if not math.isfinite(hours) or round(hours * 3600) < 1 or hours > MAX_GRANT_HOURS:
+            if not math.isfinite(hours) or hours > MAX_GRANT_HOURS or round(hours * 3600) < 1:
                 raise UsageError(f"--extend-hours must be a finite amount of at least one second and at most "
                                  f"{MAX_GRANT_HOURS} hours")
-        except UsageError as exc:
-            raise RefusedUnchanged(f"{exc}; nothing was changed")
+        except (UsageError, OverflowError, ValueError) as exc:
+            raise RefusedUnchanged(f"--extend-hours refused: {exc}; nothing was changed")
         if reason is not None and _blank(reason):
             raise RefusedUnchanged("an allowance grant needs a --reason; nothing was changed")
         if os.environ.get("AGENT_REVIEW_HELPER_TOKEN"):  # an owner command: never from a developer's helper context
@@ -6605,15 +6673,40 @@ class Controller:
                                        "changed")
         try:  # the net credit this request would actually add: none when the same grant was already credited
             gid = self.grant_id(hours, reason)
-            credited = any(g.get("id") == gid for g in self.sprint.load()["allowance"]["grants"])
+            ledger = self.sprint.load()
+            credited = any(g.get("id") == gid for g in ledger["allowance"]["grants"])
+            unbound = binding_problem(ledger, self.state)  # every credit needs the selected sprint to bind this child
         except (UsageError, OSError) as exc:
             raise RefusedUnchanged(f"--extend-hours refused: the sprint record could not be read ({exc}). Nothing was "
                                    "changed")
+        if unbound:
+            raise RefusedUnchanged(f"--extend-hours refused: {unbound}; nothing was credited or changed")
         self._grant_net_hours = 0.0 if credited else hours
         active = self.active()
-        if handoff or (self.state["phase"] in ("develop", "review") and not (active and active["status"] == "validated")):
+        substantive = handoff or (self.state["phase"] in ("develop", "review")
+                                  and not (active and active["status"] == "validated"))
+        if substantive:  # work would resume: restoration, a live reviewer and the effective round limit decide first
+            if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+                raise RefusedUnchanged("--extend-hours refused: the developer reports a runtime restoration as pending; "
+                                       "record its completion (`resume --restoration-complete`) first. Nothing was "
+                                       "changed")
+            if self.runtime_active():
+                raise RefusedUnchanged("--extend-hours refused: a runtime transaction lock exists; let it restore first. "
+                                       "Nothing was changed")
+            live = [x for x in (active or {}).get("attempts", []) if x.get("pid") and not x.get("ended")
+                    and pid_alive(x["pid"])]
+            if live:
+                raise RefusedUnchanged(f"--extend-hours refused: review round {active['round']} still has a running "
+                                       f"reviewer (pid {live[-1]['pid']}). Nothing was changed")
+            limit = self.hard_limit_problem(int(max_rounds) if max_rounds is not None else None)
+            if limit:
+                raise RefusedUnchanged(f"--extend-hours refused: the {self.hard_limit_text(limit)}; time alone would not "
+                                       "let the work continue. Nothing was changed")
+        self._extension_admitted = (hours, reason, max_rounds)  # the decision the commit reuses (no second check)
+        if substantive:
             kind = "review" if self.state["phase"] == "review" and not handoff else self.handback_kind()
-            problem = self.envelope_refusal(kind, extra_hours=self._grant_net_hours)
+            problem = envelope_problem(dict(ledger, allowance=dict(ledger["allowance"], active_seconds=ledger[
+                "allowance"]["active_seconds"] + round(self._grant_net_hours * 3600))), kind)
             if problem:
                 raise RefusedUnchanged(f"resume refused even with the grant (net credit {self._grant_net_hours} h"
                                        + ("; this grant was already credited" if credited else "")
@@ -6629,7 +6722,8 @@ class Controller:
             self.admit_guidance(guidance, max_rounds, resend_undelivered, extend_hours=extend_hours)
         try:
             self.stage_guidance(guidance)
-            self.credit_grant(extend_hours, reason)  # admitted with the guidance; the sprint credit first (idempotent)
+            self.record_adjustment_intent(extend_hours, reason, max_rounds, guidance)  # the whole decision first
+            self.credit_grant(extend_hours, reason)  # admitted with the guidance; then the sprint credit (idempotent)
             self.stop_path.unlink(missing_ok=True)
             with self.txn():  # policy 2: the approach and any budget change are validated together and saved together
                 self.rebind_settings_if_needed()
@@ -6853,6 +6947,8 @@ class Controller:
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
                 entry["rounds_open"] = 0  # the owner reviewed the disagreement; counting restarts from here
+        if self.policy is not None:
+            self.policy.pop("pending_adjustment", None)  # completed in this same save
         self.state.update(status="ACTIVE", status_reason=f"resumed: {reason}")
         self.transition(self.state["phase"], f"owner resume: {reason}{note}")
 
@@ -10241,6 +10337,8 @@ def enroll(args, github=None, root=HERE, developer=None):
         folder = state_root / enrollment_id
         folder.mkdir()
         created_sprint = reserved = None
+        history = branch_history_path(cfg["repository"], branch)
+        history_before = snapshot_file(history)  # restored exactly if this enrollment fails
         try:
             if policy_ctx and policy_ctx.get("implicit") and not policy_ctx.get("sprint"):
                 created_sprint = implicit_sprint(enrollment_id, cfg, plan, mission, policy_ctx["allowance_hours"])
@@ -10260,9 +10358,9 @@ def enroll(args, github=None, root=HERE, developer=None):
             elif reserved:
                 with contextlib.suppress(UsageError, OSError):
                     release_sprint_reservation(reserved, enrollment_id)
+            with contextlib.suppress(OSError):
+                restore_file(history, history_before)  # a failed enrollment leaves no history entry
             raise
-        if policy_ctx:  # host-wide branch history, under the writer lock: survives cancellation and agent homes
-            record_branch_sprint(cfg["repository"], branch, policy_ctx["sprint"], enrollment_id)
         return result
 
 
@@ -10284,16 +10382,30 @@ def adopted_sprint_id(enrollment_id):
 def branch_history_path(repository, branch):
     """The host-wide record of the sprints a branch was ever enrolled in (beside the registry, independent of any
     agent home; never removed by cancellation)."""
-    return host_dir() / "registry" / f"{branch_key(repository, branch)}.sprints.json"
+    # its own folder: never in the claim namespace (a claim reader or `list` never sees it)
+    return host_dir() / "branch-history" / f"{sha256_text(repository + chr(0) + branch)[:40]}.json"
 
 
 def record_branch_sprint(repository, branch, sprint, enrollment_id):
     path = branch_history_path(repository, branch)
-    data = _json_file(path) or {"sprints": []}
+    data = _json_file(path) or {"repository": repository, "branch": branch, "sprints": []}
     if not any(e.get("sprint_id") == sprint.sprint_id for e in data.get("sprints", [])):
         data.setdefault("sprints", []).append({"sprint_id": sprint.sprint_id, "dir": str(sprint.dir),
                                                "enrollment_id": enrollment_id, "at": now_iso()})
+        path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(path, data)
+
+
+def snapshot_file(path):
+    """A file's exact bytes, or None when it is absent (restore_file puts back either)."""
+    return Path(path).read_bytes() if Path(path).is_file() else None
+
+
+def restore_file(path, data):
+    if data is None:
+        Path(path).unlink(missing_ok=True)
+    else:
+        atomic_write_bytes(path, data)
 
 
 def known_branch_sprints(repository, branch):
@@ -10581,6 +10693,8 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     if policy_ctx:  # the reservation becomes the binding once the claims exist
         bind_sprint_enrollment(policy_ctx, enrollment_id, folder, branch, target, number, mission,
                                state["policy"]["hard_limits"])
+        # host-wide branch history before the enrollment can be used: it survives cancellation and agent homes
+        record_branch_sprint(cfg["repository"], branch, policy_ctx["sprint"], enrollment_id)
         # development is handed to the child only inside the envelope (time, or a reached monetary ceiling; a model
         # call is admitted separately when it is dispatched), checked when enrollment completes
         exhausted = envelope_problem(policy_ctx["sprint"].load(), "local-gate")
@@ -10939,10 +11053,24 @@ def install(dest: Path, source: Path = HERE):
             record["previous"] = {"fingerprint": prior.get("fingerprint"), "package": prior.get("package"),
                                   "key": prior_key, "path": str(dest / "versions" / prior_key),
                                   "installed_at": prior.get("installed_at")}
+            if (dest / "versions" / prior_key).is_dir():  # every file of the package being replaced, at upgrade
+                record["previous"]["tree_digest"] = version_tree_digest(dest / "versions" / prior_key)
         elif prior.get("previous"):
             record["previous"] = prior["previous"]
         atomic_write_json(dest / "current.json", record)
     return digest
+
+
+def version_tree_digest(folder):
+    """Digest of every file of an installed version (configs, plans, README and code alike), its manifest excluded:
+    the identity of the full package, whatever its directory key or manifest format."""
+    folder = Path(folder)
+    rows = []
+    for path in sorted(folder.rglob("*")):
+        rel = path.relative_to(folder).as_posix()
+        if path.is_file() and rel != "MANIFEST.json" and "__pycache__" not in path.parts:
+            rows.append([rel, sha256_file(path)])
+    return sha256_text(canonical_json(rows))
 
 
 def rollback_install(dest: Path):
@@ -10968,6 +11096,8 @@ def rollback_install(dest: Path):
         package = package_digest(hashes)
         if (previous.get("package") and package != previous["package"]) or \
                 (previous.get("fingerprint") and digest != previous["fingerprint"]) or \
+                (previous.get("tree_digest") and version_tree_digest(target) != previous["tree_digest"]) or \
+                (not previous.get("package") and not previous.get("tree_digest")) or \
                 manifest.get("fingerprint") != digest or (manifest.get("package") and manifest["package"] != package):
             raise UsageError(f"the previous version {key[:10]} does not verify against its manifest and record; "
                              "nothing was changed")
@@ -11533,7 +11663,7 @@ COMMAND_STATUSES = {"run": {"ACTIVE"}, "review": {"ACTIVE"}, "finalize": {"ACTIV
 
 
 def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=None, extra=None, extra_on_stop=None,
-            on_locked=None, admit=None):
+            on_locked=None, admit=None, defer_rebind=False):
     """Run fn under the single-writer lock with reloaded state and the pre-mutation guard. Status eligibility and
     the host/worktree claims are re-checked after locking, so a stale process cannot act on old authority. A
     precheck refusal (UsageError), like those checks, leaves the state file untouched. extra(result), when given,
@@ -11556,8 +11686,8 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
         try:
             if not precheck:
                 controller.snapshot_fp, _, controller.files = load_workflow(controller.wf)  # read under the interlock
-            if mutate and not precheck:
-                controller.verify_inputs()
+            if mutate and not precheck:  # defer_rebind: the guard stays read-only; the command's commit rebinds
+                controller.verify_inputs(rebind=not defer_rebind)
             if honor_stop:
                 controller.check_stop_request()
             result = fn()
@@ -11654,7 +11784,8 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
         return guarded(controller, "resume", _resume, precheck=precheck, extra=_extra, extra_on_stop=_extra_on_stop,
                        on_locked=lambda: before.update(accepted=controller.accepted_rounds()),  # before any guard
                        admit=lambda: (controller.admit_round_limit(max_rounds), admit_grant_target(),
-                                      controller.admit_extension(extend_hours, amendment, reason)))
+                                      controller.admit_extension(extend_hours, amendment, reason, max_rounds)),
+                       defer_rebind=extend_hours is not None)  # a grant's rebinding is saved with its commit
     finally:
         controller.release_guidance_admission()  # never left held, whatever happened before capture
 
