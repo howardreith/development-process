@@ -1391,8 +1391,10 @@ requires the developer report schema `agent-review.developer.v2`
 structural problem listed at once **before any reviewer is launched**: missing
 or duplicate coverage, unknown criteria, references that do not resolve for
 the candidate, required behavior presented as complete while marked unmet,
-failing or missing required gates, a stale contract or candidate, missing
-repair records or a missing diagnosis. Contract, coverage and repair
+failing or missing required gates, a stale contract or candidate, a
+candidate that is not the pushed branch head (settled before anything is
+recorded; an unavailable origin is an operational stop), missing repair
+records or a missing diagnosis. Contract, coverage and repair
 structure are checked even when the candidate or checkpoint named in the
 report is stale, so those problems are reported in the same refusal. The
 same conditions are checked again immediately before every reviewer launch

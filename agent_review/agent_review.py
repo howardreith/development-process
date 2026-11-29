@@ -3541,9 +3541,13 @@ class Controller:
                                                                entry.get("category") == "defect"):
                 problems.append(f"{item['finding_id']} blocks readiness or is an actionable correctness finding and "
                                 "cannot be deferred as optional")
+                if self.policy is None:  # legacy: the first problem, before any later lookup (as before)
+                    return problems[0]
             if item["disposition"] == "fixed":
                 if not item["commits"]:
                     problems.append(f"{item['finding_id']} is marked fixed without a commit")
+                    if self.policy is None:
+                        return problems[0]
                 for i, commit in enumerate(item["commits"]):
                     if self.policy is not None:  # resolved once; that full id is checked and stored
                         if not isinstance(commit, str) or not commit or commit.startswith("-") or \
@@ -3558,10 +3562,15 @@ class Controller:
                         continue
                     if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.git.is_ancestor(commit, head):
                         problems.append(f"{item['finding_id']} cites {commit}, which is not in the candidate history")
+                        return problems[0]  # legacy: the first unresolved commit, before any later one is looked up
         if problems and self.policy is None:
             return problems[0]
         fingerprint = None
         if self.policy is not None:  # policy 2: readiness is observable before any formal review is dispatched
+            remote = self.git.remote_head(self.state["branch"])  # an unavailable origin stays an operational failure
+            if remote != head:  # reported with the other report errors, before anything is recorded
+                problems.append(f"the candidate {short(head)} is not the pushed branch head ({short(remote)}); push it "
+                                "through the guarded wrapper, then submit the report again")
             problems += self.admission_problems(report, head, candidate_ok=report["candidate_commit"] == head)
             if report["candidate_commit"] == head:
                 fingerprint = self.submission_fingerprint(report, head)
@@ -3819,25 +3828,34 @@ class Controller:
             for path in paths:
                 try:  # a selected file may vanish or change between listing and reading: it is simply not delivered
                     data = read_json(path)
-                    log = path.with_suffix(".log") if self.policy is not None else                         path.with_name(str(data.get("log")))  # policy 2: the receipt's own log (one stem)
-                    raw = log.read_bytes()  # identity and observation come from these same bytes
-                    if data.get("log") == log.name and sha256_bytes(raw) == data.get("log_sha256"):
-                        data = dict(data, _observation=normalized_text_digest(raw.decode("utf-8", errors="replace")))
+                    # policy 2: the receipt's own log (one stem); legacy reads the name recorded in the receipt
+                    log = path.with_suffix(".log") if self.policy is not None else path.with_name(str(data.get("log")))
+                    if data.get("log") == log.name and sha256_bytes(log.read_bytes()) == data.get("log_sha256"):
                         out.append((gate, path, data, log))
                 except (OSError, ValueError, AttributeError):
                     continue
         return out
 
     def manifest_entry(self, gate, path, data, log, head):
-        """One delivered observation: its receipt identity, outcome and normalized log."""
+        """One delivered observation, or None when its log is unavailable: identity (digest), qualification and the
+        normalized observation all come from one read of the log's bytes; nothing persisted in the receipt (such as an
+        observation field) is trusted for them."""
+        try:
+            raw = log.read_bytes()
+        except OSError:
+            return None
+        if sha256_bytes(raw) != data.get("log_sha256"):
+            return None
         return {"gate": gate, "receipt": path.name, "log_sha256": data.get("log_sha256"),
-                "argv_id": argv_id(data.get("argv") or []), "passed": not self.receipt_problems(path, data, head),
+                "argv_id": argv_id(data.get("argv") or []),
+                "passed": not self.receipt_problems(path, data, head, raw=raw),
                 "exit_code": data.get("exit_code"), "recorded_at": data.get("recorded_at"),
-                "observation": data.get("_observation") or normalized_log_digest(log)}
+                "observation": normalized_text_digest(raw.decode("utf-8", errors="replace"))}
 
     def evidence_manifest(self, head):
-        return [self.manifest_entry(gate, path, data, log, head)
-                for gate, path, data, log in self.delivered_evidence(head)]
+        entries = (self.manifest_entry(gate, path, data, log, head)
+                   for gate, path, data, log in self.delivered_evidence(head))
+        return [e for e in entries if e is not None]  # an unavailable pair is omitted, never raised
 
     def deliver_evidence(self, head, folder):
         """Copy the shared selection into the reviewer's `folder` and return the manifest built from the copies: a
@@ -3857,16 +3875,18 @@ class Controller:
             marker = f"-{head[:12]}-"
             m = RECEIPT_NAME_RE.match(path.stem[path.stem.index(marker) + len(marker):]) if marker in path.stem \
                 else None
-            if not isinstance(copied, dict) or copied.get("schema") != "agent-review.gate-receipt.v1" or \
-                    copied.get("candidate") != head or copied.get("gate") != gate or \
-                    copied.get("log") != path.with_suffix(".log").name or log.name != path.with_suffix(".log").name or \
-                    not isinstance(copied.get("argv"), list) or not m or \
-                    m.group(2) != argv_id(copied["argv"]) or copied.get("recorded_at") != m.group(3) or \
-                    not log_copy.is_file() or sha256_file(log_copy) != copied.get("log_sha256"):
+            entry = None
+            if isinstance(copied, dict) and copied.get("schema") == "agent-review.gate-receipt.v1" and \
+                    copied.get("candidate") == head and copied.get("gate") == gate and \
+                    copied.get("log") == path.with_suffix(".log").name and log.name == path.with_suffix(".log").name and \
+                    isinstance(copied.get("argv"), list) and m and \
+                    m.group(2) == argv_id(copied["argv"]) and copied.get("recorded_at") == m.group(3):
+                entry = self.manifest_entry(gate, receipt_copy, copied, log_copy, head)  # one read of the copied log
+            if entry is None:
                 receipt_copy.unlink(missing_ok=True)
                 log_copy.unlink(missing_ok=True)
                 continue
-            manifest.append(self.manifest_entry(gate, receipt_copy, copied, log_copy, head))
+            manifest.append(entry)
         return manifest
 
     def assessed_receipts(self):
@@ -5324,7 +5344,7 @@ class Controller:
                 out.append((path, data, identity))
         return out
 
-    def receipt_problems(self, path, data, commit):
+    def receipt_problems(self, path, data, commit, raw=None):
         gate = (self.cfg.get("gates") or {}).get(data.get("gate"))
         # policy 2: the writer gives a receipt and its log one stem, and only that log counts; legacy unchanged
         log = path.with_suffix(".log") if self.policy is not None else path.with_name(str(data.get("log")))
@@ -5341,8 +5361,9 @@ class Controller:
             problems.append("bound to another commit")
         if data.get("exit_code") != 0 or data.get("worktree_unchanged") is not True or data.get("passed") is not True:
             problems.append("did not pass")
-        try:  # one guarded read: a log that vanishes between the check and the read is missing, not an error
-            intact = data.get("log") == log.name and log.is_file() and sha256_file(log) == data.get("log_sha256")
+        try:  # one guarded read (or the caller's bytes): a log that vanishes is missing, not an error
+            intact = data.get("log") == log.name and \
+                (sha256_bytes(raw) if raw is not None else sha256_file(log)) == data.get("log_sha256")
         except OSError:
             intact = False
         if not intact:
