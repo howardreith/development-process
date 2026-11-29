@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import queue
 import datetime as dt
 import hashlib
 import json
@@ -709,10 +710,8 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
     deadline = time.monotonic() + timeout_s
     proc = subprocess.Popen([str(a) for a in argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
-    if on_start:
-        with contextlib.suppress(Exception):  # bookkeeping only: never stops the evidence from draining
-            on_start(proc.pid)
     chunks, eof, failures = {"out": [], "err": []}, {"out": False, "err": False}, []
+    shown_lines = queue.SimpleQueue()  # the readers never wait on the display (its lock or its output device)
 
     def pump(stream, key):
         redact = StreamRedactor()
@@ -722,7 +721,7 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
                 try:
                     shown = redact(row.rstrip("\r\n"))
                     if shown is not None:
-                        on_line(shown)
+                        shown_lines.put(shown)
                 except Exception:  # noqa: BLE001 - progress only: the line is simply not shown
                     pass
             eof[key] = True  # positive evidence that this stream was read to its end
@@ -731,10 +730,22 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
         finally:
             with contextlib.suppress(Exception):
                 stream.close()
+
+    def display():
+        while True:
+            line = shown_lines.get()
+            if line is None:
+                return
+            with contextlib.suppress(Exception):  # noqa: BLE001 - progress only
+                on_line(line)
     readers = [threading.Thread(target=pump, args=(proc.stdout, "out"), daemon=True),
                threading.Thread(target=pump, args=(proc.stderr, "err"), daemon=True)]
     for reader in readers:
         reader.start()
+    threading.Thread(target=display, daemon=True).start()
+    if on_start:  # bookkeeping after supervision is running; it must not block (callers hand slow work to a thread)
+        with contextlib.suppress(Exception):
+            on_start(proc.pid)
     remaining = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
     try:
         proc.wait(timeout=remaining())
@@ -745,6 +756,7 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
         finished = False
     out, err = "".join(chunks["out"]), "".join(chunks["err"])
     if finished:
+        shown_lines.put(None)
         if all(eof.values()):
             return proc.returncode, out, err, None
         return proc.returncode, out, err, "capture failed: " + ("; ".join(failures) or "a stream ended without EOF")
@@ -756,6 +768,7 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
             proc.wait(timeout=30)
     for reader in readers:
         reader.join(timeout=5)
+    shown_lines.put(None)
     return None, "".join(chunks["out"]), "".join(chunks["err"]), "timeout"
 
 
@@ -1781,12 +1794,15 @@ def policy_record_problem(state):
             v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1) for v in limits.values()):
         return "hard_limits must hold review_rounds and developer_invocations (positive whole numbers or null)"
     pending = p.get("pending_hard_limits")
-    if pending is not None:
+    if pending is not None:  # the only transition an owner can request: a new positive review-round limit
         lim = pending.get("limits") if isinstance(pending, dict) else None
-        if not isinstance(lim, dict) or set(lim) != {"review_rounds", "developer_invocations"} or any(
-                v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1) for v in lim.values()) \
-                or not isinstance(pending.get("reason"), str) or not isinstance(pending.get("at"), str):
-            return "pending_hard_limits must hold limits (review_rounds, developer_invocations), reason and at"
+        rounds = lim.get("review_rounds") if isinstance(lim, dict) else None
+        if not isinstance(lim, dict) or set(lim) != {"review_rounds", "developer_invocations"} or \
+                isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1 or \
+                lim.get("developer_invocations") != limits.get("developer_invocations") or \
+                not isinstance(pending.get("reason"), str) or not isinstance(pending.get("at"), str):
+            return ("pending_hard_limits must change only review_rounds, to a positive whole number, and record reason "
+                    "and at")
     if "contract" not in p:
         return "contract is missing (a standalone enrollment records null)"
     contract = p.get("contract")
@@ -1946,25 +1962,45 @@ class Controller:
         return int(cap) if cap is not None else None
 
     def hard_limit_problem(self, proposed=None):
-        """Policy 2: (label, spent, limit) of the first exhausted owner-chosen hard review limit, else None. The
-        enrollment limit counts this enrollment's completed reviews across its checkpoints (or `proposed` in its place);
-        the sprint limit counts every child's, replaced children included."""
+        """Policy 2: (label, spent, limit, releasable) of the first exhausted owner-chosen hard review limit, else None,
+        evaluated once and carried with the decision. The enrollment limit counts this enrollment's completed reviews
+        (or `proposed` in its place); the sprint limit counts every child's, replaced children included. This
+        enrollment's own rows are projected from its in-memory state (the active request may finish; a request it just
+        retired counts as released, as the next settlement will record), so no sprint write is needed to decide.
+        `releasable` counts other children's live reservations that their own durable state has not accepted."""
         if self.policy is None:
             return None
         limit = proposed if proposed is not None else self.round_cap()
         if limit is not None and self.enrollment_rounds() >= limit:
-            return ("owner-selected hard review-round limit of this enrollment", self.enrollment_rounds(), limit)
+            return ("owner-selected hard review-round limit of this enrollment", self.enrollment_rounds(), limit, 0)
         data = self.sprint.load()
         sprint_limit = (data.get("hard_limits") or {}).get("review_rounds")
-        if sprint_limit is not None:  # the active request's own reservation lets it finish (not a further round)
-            active = self.active()
-            own = active["request_id"] if active and active.get("status") in ("requested", "reviewing", "validated") \
-                else None
-            spent = sprint_rounds_spent(data, exclude_request=own)
-            self._held_elsewhere = self.held_elsewhere(data, own)
+        if sprint_limit is not None:
+            mine = {r.get("request_id"): r.get("status") for r in self.state.get("rounds", [])}
+            own = {r.get("request_id") for r in data.get("review_rounds", [])
+                   if r.get("enrollment") == self.state["enrollment_id"] and r.get("status") == "reserved"
+                   and mine.get(r.get("request_id")) != "accepted"}  # live (may finish) or retired (released)
+            spent = sprint_rounds_spent(data, exclude=own)
             if spent >= sprint_limit:
-                return (f"owner-selected hard review-round limit of sprint {data['sprint_id']}", spent, sprint_limit)
+                return (f"owner-selected hard review-round limit of sprint {data['sprint_id']}", spent, sprint_limit,
+                        self.releasable_elsewhere(data))
         return None
+
+    def releasable_elsewhere(self, data):
+        """Counted rows that other children's live requests hold and their own durable state has not accepted: they are
+        released unspent if those requests end without a review. A row the child durably accepted is consumed."""
+        n = 0
+        for _cid, entry in (data.get("chunks") or {}).items():
+            for rec in entry.get("enrollments", []):
+                if rec["enrollment_id"] == self.state["enrollment_id"]:
+                    continue
+                child = read_child_state(rec)
+                if child.get("status") == "CANCELLED":
+                    continue
+                status = {x.get("request_id"): x.get("status") for x in child.get("rounds", [])}
+                n += sum(1 for r in data.get("review_rounds", []) if r.get("enrollment") == rec["enrollment_id"]
+                         and r.get("status") == "reserved" and status.get(r.get("request_id")) != "accepted")
+        return n
 
     def acceptance_limit_problem(self):
         """hard_limit_problem while a verdict is being accepted (in memory, unsaved): an unreadable sprint record
@@ -1977,20 +2013,20 @@ class Controller:
                                  "validated result is preserved and `resume` accepts it")
 
     def hard_limit_text(self, problem):
-        """The exhausted scope, its counts and the one extension that applies to it."""
-        label, spent, limit = problem
+        """The decision already taken, formatted: the exhausted scope, its counts and the action that applies."""
+        if not problem:
+            return "the owner-selected hard review-round limit no longer blocks this request (capacity was released)"
+        label, spent, limit = problem[:3]
+        held = problem[3] if len(problem) > 3 else 0
         if "sprint" in label:
-            held = max(0, getattr(self, "_held_elsewhere", 0))
-            waiting = (f"; {held} of them {'is a reservation' if held == 1 else 'are reservations'} of requests still in "
-                       "progress, released unspent if those requests end without a review (waiting may free a round)")                 if held else ""
+            extension = (f"an owner extension of the sprint limit (`sprint set-hard-limit --sprint "
+                         f"{self.policy['sprint']['id']} --rounds N --reason ...` with N above {spent})")
             if held:
-                return (f"{label} reached ({spent}/{limit} rounds across the sprint{waiting}); continuing needs either "
-                        "one of those reservations released (retry this review then, with no limit change) or an owner "
-                        f"extension of the sprint limit (`sprint set-hard-limit --sprint {self.policy['sprint']['id']} "
-                        f"--rounds N --reason ...` with N above {spent})")
-            return (f"{label} reached ({spent}/{limit} rounds across the sprint); continuing needs an owner extension of "
-                    f"the sprint limit (`sprint set-hard-limit --sprint {self.policy['sprint']['id']} --rounds N "
-                    f"--reason ...` with N above {spent})")
+                return (f"{label} reached ({spent}/{limit} rounds across the sprint; {held} of them "
+                        f"{'is a reservation' if held == 1 else 'are reservations'} of other requests still in "
+                        "progress, released unspent if those requests end without a review); continuing needs either "
+                        f"one of those reservations released (retry this review then, with no limit change) or {extension}")
+            return f"{label} reached ({spent}/{limit} rounds across the sprint); continuing needs {extension}"
         return (f"{label} reached ({spent}/{limit}); continuing needs an owner extension of this enrollment's limit "
                 f"(`resume --max-rounds N` with N above {spent})")
 
@@ -2030,9 +2066,13 @@ class Controller:
                 self.charge_active_work(why)
         except UsageError as exc:
             problem = str(exc)
-        if problem:
-            self.state.update(status="BLOCKED", status_reason=problem)
-            self.save()
+        if problem:  # the stop, its transition and its public notice persist together, then the notice is sent
+            with self.txn():
+                self.state.update(status="BLOCKED", status_reason=problem)
+                self.transition(self.state["phase"], f"BLOCKED: {problem}", save=False)
+                self.queue_status("BLOCKED", problem)
+            with contextlib.suppress(Stop, UsageError, CommandError, OSError):
+                self.settle_publications()  # queued durably: an outage only delays it
             raise Stop("BLOCKED", problem, persisted=True)
 
     def handback_kind(self):
@@ -2056,20 +2096,13 @@ class Controller:
             self.settle_own_reservations(data)
             limit = (data.get("hard_limits") or {}).get("review_rounds")
             spent = sprint_rounds_spent(data)
-            if limit is not None and spent >= limit:
-                self._held_elsewhere = self.held_elsewhere(data)  # from this deciding snapshot
+            if limit is not None and spent >= limit:  # formatted from this deciding snapshot
                 raise Stop("BLOCKED", self.hard_limit_text((f"owner-selected hard review-round limit of sprint "
-                                                            f"{data['sprint_id']}", spent, limit)))
+                                                            f"{data['sprint_id']}", spent, limit,
+                                                            self.releasable_elsewhere(data))))
             data.setdefault("review_rounds", []).append({"enrollment": self.state["enrollment_id"],
                                                          "round": rnd["round"], "request_id": rnd["request_id"],
                                                          "status": "reserved", "at": now_iso()})
-
-    def held_elsewhere(self, data, own=None):
-        """Counted rounds that are other requests' live reservations (releasable if those requests end unreviewed)."""
-        mine = {r.get("request_id") for r in self.state.get("rounds", [])}
-        return sprint_rounds_spent(data, exclude_request=own) - sum(
-            1 for r in data.get("review_rounds", []) if r.get("status") == "accepted"
-            or (r.get("status") == "reserved" and r.get("request_id") in mine))
 
     def settle_own_reservations(self, data, release_all=False):
         """Inside a sprint update, by the owning enrollment while it holds its writer lock (so none of its requests is
@@ -2088,13 +2121,6 @@ class Controller:
             elif release_all or status not in ("requested", "reviewing", "validated"):
                 r.update(status="released", released_at=now_iso(),
                          released_because=f"round {status}" if status else "the request was never saved")
-
-    def settle_own_reservations_now(self):
-        """Inside a transaction: settle against the in-memory state (the retiring change is saved with the rest); a
-        sprint write that happens before an interrupted save is harmless, since the next settlement repeats it."""
-        with contextlib.suppress(UsageError, OSError):
-            with self.sprint.update("review") as data:
-                self.settle_own_reservations(data)
 
     def settle_sprint_rounds(self, release_all=False):
         """Release the capacity of this enrollment's terminal requests now (best effort: on failure the reservation
@@ -2184,7 +2210,12 @@ class Controller:
                     survivors = op.get("launch") == "started" and op.get("token") and not launch_absent(op)
                     if started or survivors or (op.get("launch") == "launching" and not launch_absent(op)):
                         # still running, or a launch whose process cannot be shown absent: left open (charged)
-                        op.update(unwound_while_running=outcome, launcher_done=True)  # the launcher is finished
+                        op.update(unwound_while_running=outcome, launcher_done=True,  # the launcher is finished
+                                  reported_outcome=result.get("outcome", outcome))
+                        if result.get("cost_usd") is not None:
+                            op["cost_usd"] = result["cost_usd"]
+                        if result.get("usage"):
+                            op["usage"] = result["usage"]
                         if not started:
                             op["uncertain"] = True
                     else:
@@ -4828,8 +4859,8 @@ class Controller:
         self.save()  # one write: acceptance, ledger, counters, next phase and any stop
         if self.policy is not None:
             self.record_sprint_round_accepted(rnd)
-            if not stop and self.state["phase"] == "develop":  # work handed back: active time is reopened
-                self.charge_active_work(f"round {rnd['round']} handed development back")
+            if not stop and self.state["phase"] == "develop":  # after settlement: admitted, then active time reopened;
+                self.hand_back_or_stop(f"round {rnd['round']} handed development back")  # the verdict stays accepted
         if stop:
             raise stop
         return decision
@@ -5281,6 +5312,12 @@ class Controller:
             raise UsageError(f"extra arguments {extra} are not permitted for gate {gate_id}")
         if not self.git.clean():
             raise UsageError("gates run on a committed candidate: commit (and push) first")
+        timeout = gate.get("timeout_minutes", 30)
+        if not isinstance(gate.get("argv"), list) or not gate["argv"] or \
+                not all(isinstance(a, str) and a for a in gate["argv"]) or isinstance(timeout, bool) or \
+                not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise UsageError(f"gate {gate_id} is not runnable as declared (argv must be a non-empty list of strings and "
+                             "timeout_minutes a positive number); nothing was started")
         head = self.git.head()
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + extra
         free = gate.get("monetary_cost") == "none"  # a reviewed declaration: it launches nothing paid
@@ -5301,12 +5338,15 @@ class Controller:
                     if problem:
                         op["prelaunch_refused"] = True
                         raise Stop("BLOCKED", problem)
+                def capture(pid):
+                    op["pid"] = pid  # in-process, at once
                 try:
                     receipt = self._run_gate(gate_id, gate, head, argv, on_start=op["attach"],
-                                             authorize=authorize if self.policy is not None else None)
-                except OSError:
-                    if not op.get("pid"):  # setup or process creation failed: no process exists
-                        op["prelaunch_refused"] = True
+                                             authorize=authorize if self.policy is not None else None,
+                                             capture=capture, creating=lambda: op.update(creating=True))
+                except BaseException as exc:
+                    if not op.get("creating") or (isinstance(exc, OSError) and not op.get("pid")):
+                        op["prelaunch_refused"] = True  # setup failed before, or process creation itself failed
                     raise
                 op["outcome"] = "completed" if receipt["passed"] else \
                     f"completed, not passing (exit {receipt['exit_code']})"
@@ -5314,7 +5354,7 @@ class Controller:
         except Stop as stop:
             raise UsageError(f"gate {gate_id} was not run: {stop.reason}") from stop
 
-    def _run_gate(self, gate_id, gate, head, argv, on_start=None, authorize=None):
+    def _run_gate(self, gate_id, gate, head, argv, on_start=None, authorize=None, capture=None, creating=None):
         started, t0 = now_iso(), time.monotonic()
         start_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         pending = self.dir / "evidence" / (f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}"
@@ -5324,18 +5364,24 @@ class Controller:
                                         "pid": os.getpid()}) + "\n")  # visible to every readiness check until done
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
 
-        def announce(pid):  # the start message follows the authorized start, off the supervision path
-            if on_start:
-                on_start(pid)
-            threading.Thread(target=live.line, daemon=True,
-                             args=(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the "
-                                   "record): " + " ".join(argv),)).start()
+        def announce(pid):  # the pid is captured at once; the ledger attach and the message run on their own thread
+            if capture:
+                capture(pid)
+
+            def bookkeeping():
+                if on_start:
+                    on_start(pid)
+                live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
+                          + " ".join(argv))
+            threading.Thread(target=bookkeeping, daemon=True).start()
         if authorize:
             try:
                 authorize()
             except Stop:
                 pending.unlink(missing_ok=True)  # never started: no run marker remains
                 raise
+        if creating:
+            creating()  # from here a process may exist: an interruption is no longer a confirmed prelaunch failure
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
         code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
@@ -5369,8 +5415,9 @@ class Controller:
         if self.policy is not None:
             self.reconcile_limit_intent()
             self.settle_sprint_rounds()  # terminal requests release capacity before the count check
-        if self.policy is not None and self.hard_limit_problem():
-            raise Stop("BLOCKED", self.hard_limit_text(self.hard_limit_problem()))
+        limit = self.hard_limit_problem() if self.policy is not None else None
+        if limit:  # one evaluation, formatted once
+            raise Stop("BLOCKED", self.hard_limit_text(limit))
         if self.budget_exhausted():
             raise Stop("BLOCKED", f"{self.cap_label()} for {self.checkpoint['id']} is exhausted; no further development "
                                   "is dispatched without an owner-authorized extension")
@@ -5600,6 +5647,9 @@ class Controller:
         self.assert_no_active_developer()  # never release ownership under a live developer
         if self.runtime_active():
             raise Stop("PAUSED", "cannot cancel while a runtime transaction lock exists; let it restore first")
+        if self.policy is not None and (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+            raise Stop("PAUSED", "cannot cancel while the developer reports a runtime restoration as pending: resume the "
+                                 "enrollment so the restoration is completed and reported, then cancel")
         self.seed_records_ledger()
         self.state.update(status="CANCELLED", status_reason=f"cancelled: {reason}")
         self.transition("cancelled", f"owner cancelled: {reason}")  # distinct from a completed handoff
@@ -5862,17 +5912,11 @@ class Controller:
                 self.record_confirmed_deliveries(admission.get("confirmed") or [])
                 rec = self.select_amendment(document, reason)
                 invalidated = self.apply_amendment(rec)
-                # last, after the retirement observations (which may read the PR) and immediately before the commit:
-                # runtime lock files can be shared with other projects' enrollments
-                if self.runtime_active():
-                    raise RefusedUnchanged("--amend-mission refused: a runtime transaction lock appeared ("
-                                           + ", ".join(self.cfg.get("runtime_lock_paths", [])) + "); let it restore "
-                                           "first. Nothing was selected or changed")
                 self._resume_updates(reason, None, f"; owner amendment {rec['revision']} applied (amendments sha256 "
                                      f"{short(rec['sha256'])}" + (f"; invalidated {', '.join(invalidated)}"
                                                                     if invalidated else "") + ")")
-                if self.policy is not None:  # the request this amendment retired releases its reserved round now
-                    self.settle_own_reservations_now()
+                # the budget decision projects the request this amendment retires (hard_limit_problem); nothing is
+                # written to the sprint before this transaction commits
                 envelope = self.envelope_refusal(self.handback_kind()) if self.state["mode"] == "foreground" else None
                 if self.state["mode"] == "foreground" and envelope and not self.budget_exhausted():
                     # policy 2: the amendment is recorded, but the exhausted envelope authorizes no development; the
@@ -5894,7 +5938,14 @@ class Controller:
                                                       "restore_needed": False, "notice_key": notice}
                 else:
                     self.state.pop("capped_amendment", None)  # a later amendment not at the cap supersedes it
+                # last, after every observation that may wait (PR reads, sprint reads) and immediately before the
+                # durable decision: runtime lock files can be shared with other projects' enrollments
+                if self.runtime_active():
+                    raise RefusedUnchanged("--amend-mission refused: a runtime transaction lock appeared ("
+                                           + ", ".join(self.cfg.get("runtime_lock_paths", [])) + "); let it restore "
+                                           "first. Nothing was selected or changed")
             self.stop_path.unlink(missing_ok=True)  # consumed only once the application is committed
+            self.settle_sprint_rounds()  # from the committed outcome: the retired request's round is released
         finally:
             self.release_guidance_admission()
         return self._continue_after_resume()
@@ -5979,8 +6030,9 @@ class Controller:
                                    f"spent for {cp}; the authorized limit stays {authorized}. Nothing was changed")
 
     def budget_block_reason(self):
-        if self.policy is not None and self.hard_limit_problem():
-            return self.hard_limit_text(self.hard_limit_problem()) + "; the owner amendment is applied"
+        limit = self.hard_limit_problem() if self.policy is not None else None
+        if limit:
+            return self.hard_limit_text(limit) + "; the owner amendment is applied"
         return (f"{self.cap_label()} for {self.checkpoint['id']} is exhausted "
                 f"({self.state['rounds_completed'].get(self.checkpoint['id'], 0)}/"
                 f"{self.round_cap()}); the owner amendment is applied but no further "
@@ -5989,17 +6041,21 @@ class Controller:
     def _continue_after_resume(self):
         active = self.active()
         administrative = self.state["phase"] == "finalize" or bool(active and active["status"] == "validated")
-        if self.state.get("status") == "ACTIVE" and not administrative:
-            # policy 2: work handed back is charged, never left paused. Publishing a validated result or finalizing an
-            # approved child is administrative: it needs no envelope (finish_round checks it before handing back work)
-            self.charge_active_work(f"resume of {self.state['enrollment_id']}")
+        # policy 2: work handed back is admitted and charged at the moment of handback, after any blocking work.
+        # Publishing a validated result or finalizing an approved child is administrative: it needs no envelope
+        # (finish_round admits a handback itself)
+        handback = self.state.get("status") == "ACTIVE" and not administrative
         if self.state["mode"] == "headless":
+            if handback:
+                self.hand_back_or_stop(f"resume of {self.state['enrollment_id']}")
             return self.run_loop()
         # foreground has no loop: queued public work (for example an amendment's handoff-superseded corrections) is
         # sent now, so the PR never keeps showing a superseded handoff as current until the session's next command
         self.settle_publications()  # a failure here is recorded by the command path (note_displaced_capped_blocker)
         if self.state["status"] == "BLOCKED":  # persisted together with the change that caused it (amendment at cap)
             raise Stop("BLOCKED", self.state["status_reason"], persisted=True)
+        if handback and self.state["phase"] == "develop":
+            self.hand_back_or_stop(f"resume of {self.state['enrollment_id']}")
         if self.state["phase"] in ("develop", "review") and self.budget_exhausted():
             # the same rule headless applies before dispatching development: an amendment applied after the last
             # allowed round stays recorded (and its corrections published) but authorizes no further work
@@ -6227,7 +6283,12 @@ class Controller:
         known.update(expected)  # host ledger of controller-written records for this PR (re-enrollment, F19)
         atomic_write_json(ledger, known)
         self.state["archived_keys"] = sorted(set(self.state.get("archived_keys", [])) | {f["key"] for f in pending["files"]})
-        self.state.setdefault("archive_commits", []).append({"commit": commit, "source": pending["parent"],
+        chain = self.state.get("archive_commits") or []
+        prior = chain[-1] if chain and chain[-1].get("commit") == pending["parent"] else None
+        self.state.setdefault("archive_commits", []).append({
+            "commit": commit, "source": pending["parent"],
+            # the reviewed candidate the archive chain started from (a second archive's parent is the first archive)
+            "reviewed": (prior.get("reviewed") or prior.get("source")) if prior else pending["parent"],
                                                              "reason": pending["reason"]})
         self.state["archive_pending"] = None
         self.save()
@@ -6786,7 +6847,9 @@ class Controller:
         try:
             data = self.sprint.load()
             out["work_envelope"] = envelope_summary(data)
-            out["envelope_problem"] = envelope_problem(data, "developer")
+            out["envelope_problem"] = envelope_problem(data, self.handback_kind())  # development, by mode
+            out["model_call_problem"] = envelope_problem(data, "developer")  # a headless invocation or other model call
+            out["review_problem"] = envelope_problem(data, "review")
             out["hard_limits"].update(sprint_review_rounds=(data.get("hard_limits") or {}).get("review_rounds"),
                                       sprint_rounds_spent=sprint_rounds_spent(data))
             limit = self.hard_limit_problem()
@@ -7493,14 +7556,18 @@ def reconcile_operations(data):
         if op.get("ended_at"):
             continue
         if operation_stopped(op):
-            op.update(ended_at=now_iso(), outcome="interrupted (its processes are gone; reconciled)")
+            ended = now_iso()
+            reported = op.get("reported_outcome")
+            op.update(ended_at=ended, duration_s=round((parse_iso(ended) - parse_iso(op["started_at"])).total_seconds()),
+                      outcome="interrupted (its processes are gone; reconciled)"
+                      + (f"; its launcher reported: {reported}" if reported else ""))
             closed.append(op["id"])
         elif op.get("host") == socket.gethostname() and not pid_alive((op.get("pids") or [None])[0]):
             op["uncertain"] = True
     return closed
 
 
-def sprint_rounds_spent(data, exclude_request=None):
+def sprint_rounds_spent(data, exclude_request=None, exclude=()):
     """Review rounds that count against the sprint-wide hard limit, from the sprint's own durable round records (every
     child's, replaced children included). A reservation consumes capacity from the moment the sprint records it until
     its own enrollment settles it (accepted: still counted; released: not), so no sibling ever infers from another
@@ -7518,6 +7585,7 @@ def sprint_rounds_spent(data, exclude_request=None):
     # evidence in its own state, unlike a request that is merely not saved yet); its accepted reviews stay charged
     return sum(1 for r in data.get("review_rounds", [])
                if r.get("status") != "released" and r.get("request_id") != exclude_request
+               and r.get("request_id") not in exclude
                and not (r.get("status") == "reserved" and r.get("request_id") in unused))
 
 
@@ -7653,8 +7721,8 @@ class Sprint:
     def restorations_pending(self, data):
         """Children whose project runtime lock (a protected restoration after a stopped invocation) still exists."""
         out = []
-        for rec in [r for e in (data.get("chunks") or {}).values() for r in e.get("enrollments", [])]:
-            child = read_child_state(rec)  # cancelled children too: a reported restoration outlives cancellation
+        for _cid, rec in live_records(data):  # a child with a reported restoration cannot be cancelled
+            child = read_child_state(rec)
             paths = ((child.get("project") or {}).get("runtime_lock_paths")) or []
             if any(Path(expand(x)).exists() for x in paths) or \
                     (child.get("last_report") or {}).get("runtime_restoration") == "pending":
@@ -7816,7 +7884,9 @@ def recorded_dependency_problems(data, state, rec):
         archive = (dep_state.get("archive_commits") or [{}])[-1]
         # an archive advances the branch only for the cycle whose candidate it archived; after a reopening, a newer
         # reported candidate is the current head
-        archived = archive.get("commit") if archive.get("source") and archive.get("source") == current else None
+        reviewed = archive.get("reviewed") or archive.get("source")
+        # established across a reopening (no newer report yet); superseded by a newer material report
+        archived = archive.get("commit") if reviewed and (current is None or reviewed == current) else None
         head = (dep_state.get("handoff") or {}).get("A") or archived or current or dep["head"]
         if not git.ok("cat-file", "-e", f"{head}^{{commit}}") or not git.ok("cat-file", "-e", f"{candidate}^{{commit}}"):
             unknown.append(f"dependency {dep['chunk']} at {short(head)}: not available locally")
@@ -7914,6 +7984,9 @@ def sprint_progress(folder):
                 except (CommandError, OSError, subprocess.SubprocessError) as exc:
                     unknown = [f"dependency evidence unavailable ({type(exc).__name__})"]
             row.update(enrollment=live["enrollment_id"], branch=live["branch"], target=live.get("target"),
+                       mode=child.get("mode"),
+                       active_request=next((x.get("request_id") for x in child.get("rounds") or []
+                                            if x.get("status") in ("requested", "reviewing")), None),
                        contract_sha256=live.get("contract_sha256"), status=child.get("status"), phase=child.get("phase"),
                        dependency_unknown=unknown,
                        status_reason=child.get("status_reason"), pr=(child.get("pr") or {}).get("url"),
@@ -7924,6 +7997,8 @@ def sprint_progress(folder):
                        reviewed_candidate=(child.get("ready_review") or {}).get("H"), dependency_problems=stale)
             if live.get("reserved"):
                 row["state"] = "enrolling"
+            elif child.get("status") == "unknown":  # bound, but its state cannot be read: nothing can continue it
+                row["state"] = "state_unavailable"
             elif stale:
                 row["state"] = "dependency_changed"
             elif unknown:  # readiness is not established while dependency evidence is missing locally
@@ -7956,7 +8031,6 @@ def sprint_progress(folder):
     remaining += [f"carried finding {key} is not yet assigned to a required criterion" for key in uncarried]
     remaining.append("combined verification of the resulting sprint state (not recorded)")
     order = [c for c in chunks if c["state"] != "ready_for_owner_review"]
-    problem = envelope_problem(data, "developer")
     if uncarried:
         nxt = ("record a plan revision that carries " + ", ".join(uncarried) + " (`sprint replan`) before enrolling "
                "the replacement")
@@ -7966,18 +8040,27 @@ def sprint_progress(folder):
     elif not order:
         nxt = "combined verification of the resulting sprint state, then the owner's review"
     else:
-        admin = [x for x in order if x["state"] in ("verdict_pending_publication", "approved_pending_finalization")]
-        c = admin[0] if admin else order[0]  # administrative recovery of any child comes before a grant
         limit = data["hard_limits"].get("review_rounds")
-        holder = live_chunk_enrollment(data, c["chunk"])
-        own = next((x.get("request_id") for x in read_child_state(holder).get("rounds", [])
-                    if x.get("status") in ("requested", "reviewing", "validated")), None) if holder else None
-        spent_all = limit is not None and sprint_rounds_spent(data, exclude_request=own) >= limit
+        spent_all = limit is not None and sprint_rounds_spent(data) >= limit
+        # recovery that needs no grant comes first, from any child: a validated verdict, an approved review, and (at a
+        # spent sprint limit) a request that already holds its reserved round
+        admin = [x for x in order if x["state"] in ("verdict_pending_publication", "approved_pending_finalization")]
+        holders = [x for x in order if x.get("active_request") and x["state"] in ("in_progress", "stopped")]
+        c = admin[0] if admin else (holders[0] if spent_all and holders else order[0])
+        kind = "developer" if c.get("mode") == "headless" else "local-gate"  # a foreground child is not a model call
+        problem = envelope_problem(data, kind)
         if c["state"] == "approved_pending_finalization":
-            nxt = f"finalize chunk {c['chunk']} ({c['enrollment']})"
+            nxt = (f"finalize chunk {c['chunk']} ({c['enrollment']})" if c.get("status") == "ACTIVE" else
+                   f"resume chunk {c['chunk']} ({c['enrollment']}, {c.get('status')}) to finalize its approved review")
         elif c["state"] == "verdict_pending_publication":
             nxt = (f"resume chunk {c['chunk']} ({c['enrollment']}) to publish its validated verdict (administrative: "
                    "no model call or allowance needed)")
+        elif c["state"] == "state_unavailable":
+            nxt = (f"inspect chunk {c['chunk']}'s enrollment {c['enrollment']}: its state cannot be read, so it cannot "
+                   "be continued until that state is restored")
+        elif c.get("active_request") and spent_all:
+            nxt = (f"resume chunk {c['chunk']} ({c['enrollment']}) to finish review request {c['active_request']}: it "
+                   "already holds its reserved round")
         elif spent_all and c["state"] in ("in_progress", "stopped"):
             nxt = (f"owner decision: the sprint's hard limit of {limit} review rounds is spent; extend it (`sprint "
                    f"set-hard-limit --sprint {data['sprint_id']} --rounds N --reason ...`) before chunk {c['chunk']} "
@@ -8823,6 +8906,11 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         # development is handed to the child only inside the envelope (time, or a reached monetary ceiling; a model
         # call is admitted separately when it is dispatched), checked when enrollment completes
         exhausted = envelope_problem(policy_ctx["sprint"].load(), "local-gate")
+        if not exhausted:  # handed over: active time is reopened (a pause recorded since the reservation included)
+            try:
+                policy_ctx["sprint"].resume_work(f"enrollment {enrollment_id} completed")
+            except UsageError as exc:
+                exhausted = str(exc)
         if exhausted:
             state.update(status="BLOCKED", status_reason=exhausted)
     state["status"] = state["status"] if state["status"] == "BLOCKED" else "ACTIVE"
