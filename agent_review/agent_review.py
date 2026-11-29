@@ -2129,9 +2129,21 @@ class Controller:
             return None
         if base != dependency["archive"]:
             return "the sprint predecessor's draft branch moved since enrollment"
+        claim = registry_path(self.cfg["repository"], self.state["target"])
+        try:
+            predecessor = prior_claim_state(claim)
+        except UsageError:
+            return "the sprint predecessor's enrollment is unavailable"
+        handoff = predecessor.get("handoff") or {}
+        if (predecessor["enrollment_id"] != dependency["enrollment"]
+                or predecessor["status"] != "AWAITING_OWNER_REVIEW"
+                or handoff.get("H") != dependency["source"] or handoff.get("A") != base):
+            return "the sprint predecessor no longer has its pinned owner-review handoff"
         pr = self.gh.pr(dependency["pr"])
+        status_section = handoff.get("status_section")
         if (pr["state"] != "OPEN" or not pr["isDraft"] or pr["headRefName"] != self.state["target"]
-                or pr["headRefOid"] != base or pr.get("isCrossRepository") is not False):
+                or pr["headRefOid"] != base or pr.get("isCrossRepository") is not False
+                or not status_section or status_section not in (pr.get("body") or "").replace("\r\n", "\n")):
             return "the pinned predecessor draft no longer contains the reviewed archive"
         return None
 
@@ -6469,7 +6481,8 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
             raise UsageError("fetch the predecessor's current draft branch to verify its archive")
         if git("merge-base", git.head(), archive) != base:
             raise UsageError("start the dependent worktree at the predecessor's reviewed source, without its archive")
-        dependency = {"id": child["after"], "source": base, "archive": archive, "pr": prior["pr"]["number"]}
+        dependency = {"id": child["after"], "source": base, "archive": archive,
+                      "pr": prior["pr"]["number"], "enrollment": predecessor_controller.state["enrollment_id"]}
     if not git.is_ancestor(base, git.head()):
         raise UsageError("the child branch does not contain the recorded source base")
     if sprint_remaining(sprint) <= 0:

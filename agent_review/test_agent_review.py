@@ -11368,12 +11368,17 @@ class ForegroundSprintTests(unittest.TestCase):
         env.push()
         state = self.enroll("b", pr=8)
         self.assertEqual(first_branch, state["target"])
-        self.assertEqual({"id": "a", "source": head, "archive": archive, "pr": 7}, state["sprint"]["dependency"])
+        self.assertEqual({"id": "a", "source": head, "archive": archive, "pr": 7,
+                          "enrollment": first.state["enrollment_id"]}, state["sprint"]["dependency"])
         second = env.controller()
         candidate = second.capture_candidate()
         self.assertEqual((archive, head), (candidate["B"], candidate["M"]))
         second.verify_transcript_delta(head, candidate["H"])
         self.assertFalse(second.git.is_ancestor(archive, candidate["H"]))
+        self.assertFalse(second.freshness(candidate))
+        saved_body, first_gh.body = first_gh.body, "The handoff was removed."
+        self.assertTrue(second.freshness(candidate))
+        first_gh.body = saved_body
         first_gh.pr_overrides["state"] = "CLOSED"
         self.assertTrue(second.freshness(candidate))
 
