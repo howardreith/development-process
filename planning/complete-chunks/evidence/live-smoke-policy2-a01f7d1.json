@@ -1,0 +1,394 @@
+{
+  "outcome": "AWAITING_OWNER_REVIEW",
+  "duration_s": 102,
+  "reports": [
+    {
+      "schema_version": "agent-review.developer.v2",
+      "submission": "formal",
+      "status": "checkpoint_ready",
+      "checkpoint_id": "final",
+      "candidate_commit": "1e3ee9bcf39d5d587637378c355dd9e59b5ae858",
+      "contract_sha256": "f69db0588b436825ef7676736d66b80fc44ea693a3c3c9f905cab8ab6b93ff78",
+      "summary": "Added calc.py with add(a, b), which returns a + b. Added test_calc.py with unittest cases for integers (2 + 3 = 5) and negative numbers (-4 + 1 = -3, -2 + -5 = -7). Committed as 1e3ee9b and pushed through the guarded wrapper. The controller's unit gate passed on that exact commit, and the worktree is clean. My commit changes only those two new files (19 lines). The branch diff against master also shows feature.txt from the earlier commit d4007ae ('feature v1'). That commit was already on the branch before this mission, and I left it as it was.",
+      "validation": [
+        {
+          "command": "python -m unittest test_calc -v",
+          "required": false,
+          "result": "pass",
+          "duration": "<1s (Ran 2 tests in 0.000s)",
+          "scope_and_limits": "Local pre-commit run in the worktree; 2 tests (test_integers, test_negative_number) OK. Supplementary to the controller gate."
+        },
+        {
+          "command": "python <home>/AppData/Local/Temp/agent-review-test-1dc246888b/wf/agent_review.py verify --enrollment t-codex-feature-20261128224621-0a29 --gate unit",
+          "required": true,
+          "result": "pass",
+          "duration": "0.1s",
+          "scope_and_limits": "Controller-run unit gate on candidate 1e3ee9bcf39d5d587637378c355dd9e59b5ae858; exit_code 0, worktree_unchanged true; log gate-unit-1e3ee9bcf39d-d30756ca883-a3c0dc24899-20261129T034652344780Z.log"
+        }
+      ],
+      "coverage": [
+        {
+          "criterion_id": "C1",
+          "disposition": "met",
+          "implementation_refs": [
+            "path:calc.py",
+            "path:test_calc.py",
+            "commit:1e3ee9bcf39d5d587637378c355dd9e59b5ae858"
+          ],
+          "evidence_refs": [
+            "gate:unit",
+            "path:test_calc.py#L7-L12"
+          ],
+          "authorization": null,
+          "note": "add(a, b) returns a + b. Tests cover integers (2+3) and negative numbers (-4+1, -2+-5). The controller unit gate passed on the candidate."
+        },
+        {
+          "criterion_id": "C2",
+          "disposition": "met",
+          "implementation_refs": [
+            "commit:1e3ee9bcf39d5d587637378c355dd9e59b5ae858"
+          ],
+          "evidence_refs": [
+            "commit:1e3ee9bcf39d5d587637378c355dd9e59b5ae858",
+            "path:calc.py#L1-L3"
+          ],
+          "authorization": null,
+          "note": "The change is minimal: two new files with 19 lines added and no other files touched. It was pushed through the guarded push wrapper (pushed 1e3ee9bcf39d5d587637378c355dd9e59b5ae858 to codex/feature)."
+        }
+      ],
+      "dispositions": [],
+      "convergence": null,
+      "evidence_refs": [
+        "gate:unit",
+        "commit:1e3ee9bcf39d5d587637378c355dd9e59b5ae858",
+        "path:calc.py",
+        "path:test_calc.py"
+      ],
+      "runtime_restoration": "not_applicable",
+      "blocker": null,
+      "owner_decision_needed": null
+    }
+  ],
+  "notes": null,
+  "rounds": [
+    {
+      "round": 1,
+      "status": "accepted",
+      "decision": "ready_for_owner_review",
+      "H": "1e3ee9bcf39d5d587637378c355dd9e59b5ae858",
+      "contract": {
+        "workflow": "826341e785190d8100ece998b38162354af282d2de7c0eb459c1fd87c1d1c716",
+        "project": "dcf23f331ad70def2bdc1a47aa058117ce4e84d9e60f44491aef87bf88a33a17",
+        "chunk_contract": "f69db0588b436825ef7676736d66b80fc44ea693a3c3c9f905cab8ab6b93ff78"
+      },
+      "attempts": [
+        {
+          "n": 1,
+          "started": "2026-11-29T03:47:09Z",
+          "pid": 23288,
+          "ended": "2026-11-29T03:48:00Z",
+          "ok": true,
+          "fatal": false,
+          "reasons": [],
+          "thread_id": "01a22569-f343-7db3-acd3-980d6b56ccaa",
+          "envelope_sha256": "3793fc9453f6f396fda1ea4909c6f537993d8a720a238ddee4342e050c1817e7"
+        }
+      ]
+    }
+  ],
+  "findings": {},
+  "simulated_github_headings": [
+    "### Claude Opus \u2014 review request \u2014 round 1 \u2014 candidate `1e3ee9bcf3`",
+    "### Codex GPT-6.2 Astra \u2014 review \u2014 round 1 \u2014 candidate `1e3ee9bcf3`",
+    "### Workflow \u2014 awaiting owner review \u2014 source `1e3ee9bcf3`, archive `054bf7f8a6`"
+  ],
+  "sprint_operations": [
+    {
+      "cost_usd": 0.3795391999999999,
+      "detail": "invocation 1",
+      "duration_s": 47,
+      "ended_at": "2026-11-29T03:47:08Z",
+      "enrollment": "t-codex-feature-20261128224621-0a29",
+      "host": "DESKTOP-SRJJ623",
+      "id": 1,
+      "kind": "developer",
+      "launch": "started",
+      "outcome": "completed",
+      "pids": [
+        12164,
+        22608
+      ],
+      "started_at": "2026-11-29T03:46:21Z",
+      "token": "f99ae2a0-789c-44af-ac10-57befc63c4d0",
+      "usage": {
+        "claude-opus-5-5": {
+          "cacheCreationInputTokens": 31328,
+          "cacheReadInputTokens": 297036,
+          "canonicalModel": "claude-opus-5-5",
+          "contextWindow": 1000000,
+          "costBasis": "list",
+          "costUSD": 0.3795391999999999,
+          "inputTokens": 22,
+          "maxOutputTokens": 128000,
+          "outputTokens": 3471,
+          "provider": "firstParty",
+          "thinkingTokens": 112,
+          "webSearchRequests": 0
+        }
+      }
+    },
+    {
+      "detail": "unit on 1e3ee9bcf3",
+      "duration_s": 0,
+      "ended_at": "2026-11-29T03:46:52Z",
+      "enrollment": "t-codex-feature-20261128224621-0a29",
+      "host": "DESKTOP-SRJJ623",
+      "id": 2,
+      "kind": "gate",
+      "launch": "started",
+      "outcome": "completed",
+      "pids": [
+        15060,
+        24172
+      ],
+      "started_at": "2026-11-29T03:46:52Z",
+      "token": null
+    },
+    {
+      "detail": "round 1 attempt 1 for 1e3ee9bcf3",
+      "duration_s": 51,
+      "ended_at": "2026-11-29T03:48:00Z",
+      "enrollment": "t-codex-feature-20261128224621-0a29",
+      "host": "DESKTOP-SRJJ623",
+      "id": 3,
+      "kind": "review",
+      "launch": "started",
+      "outcome": "completed",
+      "pids": [
+        12164,
+        23288
+      ],
+      "started_at": "2026-11-29T03:47:09Z",
+      "token": "<home>\\AppData\\Local\\Temp\\agent-review-test-1dc246888b\\state\\t-codex-feature-20261128224621-0a29\\rounds\\r01\\snapshot-1",
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 64768,
+        "input_tokens": 88537,
+        "output_tokens": 1767,
+        "reasoning_output_tokens": 262,
+        "total_tokens": 90304
+      }
+    }
+  ],
+  "candidate": "1e3ee9bcf39d5d587637378c355dd9e59b5ae858",
+  "child_contract_sha256": "f69db0588b436825ef7676736d66b80fc44ea693a3c3c9f905cab8ab6b93ff78",
+  "developer_provenance": {
+    "init_model": "claude-opus-5-5",
+    "main_models": [
+      "claude-opus-5-5"
+    ],
+    "observed_effort": [
+      "high"
+    ],
+    "api_key_source": "none",
+    "cost_usd": 0.3795391999999999,
+    "model_usage": {
+      "claude-opus-5-5": {
+        "inputTokens": 22,
+        "outputTokens": 3471,
+        "cacheReadInputTokens": 297036,
+        "cacheCreationInputTokens": 31328,
+        "webSearchRequests": 0,
+        "costUSD": 0.3795391999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 112,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "exit_code": 0,
+    "duration_s": 46.6,
+    "deadline_exceeded": false,
+    "terminated": false,
+    "subtype": "success",
+    "session_id": "f99ae2a0-789c-44af-ac10-57befc63c4d0"
+  },
+  "gate_receipts": [
+    "gate-unit-1e3ee9bcf39d-d30756ca883-a3c0dc24899-20261129T034652344780Z.json"
+  ],
+  "sprint_progress": {
+    "sprint": "live-smoke-sprint",
+    "title": "Live smoke sprint",
+    "plan_revision": 1,
+    "mission": {
+      "sha256": "a3b6b62a837bf1557561851b2b6e9ff1e449545ac1e16cd2ff5702e87b8871f9",
+      "snapshot": "<home>\\AppData\\Local\\Temp\\agent-review-test-1dc246888b\\home\\sprints\\live-smoke-sprint\\mission\\mission.md"
+    },
+    "sprint_complete": false,
+    "combined_verification": null,
+    "children_ready_for_owner_review": [
+      "calc"
+    ],
+    "chunks": [
+      {
+        "chunk": "calc",
+        "title": "Calculator helper",
+        "depends_on": [],
+        "criteria": [
+          "C1",
+          "C2"
+        ],
+        "replaced_enrollments": [],
+        "enrollment": "t-codex-feature-20261128224621-0a29",
+        "branch": "codex/feature",
+        "target": "master",
+        "mode": "headless",
+        "active_request": null,
+        "contract_sha256": "f69db0588b436825ef7676736d66b80fc44ea693a3c3c9f905cab8ab6b93ff78",
+        "status": "AWAITING_OWNER_REVIEW",
+        "phase": "done",
+        "dependency_unknown": [],
+        "status_reason": "source 1e3ee9bcf39d5d587637378c355dd9e59b5ae858, archive 054bf7f8a68ef33ae6e12055e133a0b688968e67",
+        "pr": "https://github.com/owner/repo/pull/7",
+        "rounds_completed": {
+          "final": 1
+        },
+        "open_findings": [],
+        "review_approved": true,
+        "reviewed_candidate": "1e3ee9bcf39d5d587637378c355dd9e59b5ae858",
+        "dependency_problems": [],
+        "state": "ready_for_owner_review"
+      }
+    ],
+    "requirements": [
+      {
+        "id": "R1",
+        "required": true,
+        "state": "in_reviewed_chunks",
+        "portions": [
+          {
+            "chunk": "calc",
+            "criterion": "C1",
+            "portion": null
+          },
+          {
+            "chunk": "calc",
+            "criterion": "C2",
+            "portion": null
+          }
+        ]
+      }
+    ],
+    "carried_findings": {},
+    "uncarried_findings": [],
+    "remaining_obligations": [
+      "combined verification of the resulting sprint state (not recorded)"
+    ],
+    "work_envelope": {
+      "allowance_s": 3600,
+      "used_s": 102,
+      "remaining_s": 3498,
+      "exhausted": false,
+      "paused": true,
+      "open_operations": [],
+      "operations_recorded": 3,
+      "observed_median_s": {
+        "developer": 47,
+        "gate": 0,
+        "review": 51
+      },
+      "monetary_ceiling_usd": null,
+      "cost": {
+        "usd_recorded": 0.3795391999999999,
+        "operations_with_cost": 1,
+        "operations_without_cost": 2,
+        "operations_with_token_usage": 2,
+        "operations_without_token_usage": 1,
+        "token_figures_recorded": {
+          "cacheCreationInputTokens": 31328,
+          "cacheReadInputTokens": 297036,
+          "inputTokens": 22,
+          "outputTokens": 3471,
+          "cached_input_tokens": 64768,
+          "input_tokens": 88537,
+          "output_tokens": 1767,
+          "reasoning_output_tokens": 262,
+          "total_tokens": 90304
+        },
+        "note": "cost and token data are unavailable for operations that did not report them (foreground session work, gates; reviewer attempts report tokens only when the rollout records them); unavailable is never counted as zero"
+      }
+    },
+    "hard_limits": {
+      "review_rounds": null,
+      "spent": 1
+    },
+    "next_action": "combined verification of the resulting sprint state (`sprint verify-combined --sprint live-smoke-sprint`)"
+  },
+  "controller": {
+    "commit": "a01f7d1018e0636c5bb8f160a09bfd16fd592e63",
+    "uncommitted_changes": false,
+    "workflow_fingerprint": "826341e785190d8100ece998b38162354af282d2de7c0eb459c1fd87c1d1c716"
+  },
+  "fixture_candidate": "1e3ee9bcf39d5d587637378c355dd9e59b5ae858",
+  "final_verdict": "ready_for_owner_review",
+  "accepted_coverage": [
+    {
+      "criterion_id": "C1",
+      "disposition": "met",
+      "implementation_refs": [
+        "path:calc.py",
+        "path:test_calc.py",
+        "commit:1e3ee9bcf39d5d587637378c355dd9e59b5ae858"
+      ],
+      "evidence_refs": [
+        "gate:unit",
+        "path:test_calc.py#L7-L12"
+      ],
+      "authorization": null,
+      "note": "add(a, b) returns a + b. Tests cover integers (2+3) and negative numbers (-4+1, -2+-5). The controller unit gate passed on the candidate."
+    },
+    {
+      "criterion_id": "C2",
+      "disposition": "met",
+      "implementation_refs": [
+        "commit:1e3ee9bcf39d5d587637378c355dd9e59b5ae858"
+      ],
+      "evidence_refs": [
+        "commit:1e3ee9bcf39d5d587637378c355dd9e59b5ae858",
+        "path:calc.py#L1-L3"
+      ],
+      "authorization": null,
+      "note": "The change is minimal: two new files with 19 lines added and no other files touched. It was pushed through the guarded push wrapper (pushed 1e3ee9bcf39d5d587637378c355dd9e59b5ae858 to codex/feature)."
+    }
+  ],
+  "reviewer_provenance": {
+    "approval_policy": "never",
+    "cli_version": "0.166.0",
+    "network": "restricted",
+    "observed_effort": "max",
+    "observed_model": "gpt-6.2-astra",
+    "plan_type": "pro",
+    "rollout_found": true,
+    "sandbox": "read-only",
+    "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+    "subagent_suspected": false,
+    "turn_efforts": [
+      "max"
+    ],
+    "turn_models": [
+      "gpt-6.2-astra"
+    ],
+    "usage": {
+      "cache_write_input_tokens": 0,
+      "cached_input_tokens": 64768,
+      "input_tokens": 88537,
+      "output_tokens": 1767,
+      "reasoning_output_tokens": 262,
+      "total_tokens": 90304
+    }
+  },
+  "recorded_by": "agent-review live smoke (real Claude Opus 5.5 developer, real Codex gpt-6.2-astra reviewer, simulated GitHub, disposable agent home); sanitized copy: user-home paths replaced by <home>"
+}
