@@ -7778,17 +7778,9 @@ class ForegroundFixture(OwnerFlowFixture):
                 config / "projects" / "C--fixture" / f"{FOREGROUND_SESSION}.jsonl")
 
 
-class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
-    """Real enrollment, reports, guards and archive against a simulated interactive Codex rollout."""
-
-    def setUp(self):
-        self.env = self.fg_env()
-        ctl = self.env.controller()
-        ctl.verify_inputs()
-        ctl.cancel("fixture: enroll the Codex session")
-        self.env.developer = None
-        self.env.reviewer = FakeReviewer(effort="max")
-        home = self.env.root / "codex"
+class CodexRolloutFixture:
+    def codex_rollout(self, env):
+        home = env.root / "codex"
         self.rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
         self.rollout.parent.mkdir(parents=True)
         settings = mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID)
@@ -7805,6 +7797,18 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         self.record("event_msg", type="task_started", turn_id=turn_id)
         self.record("turn_context", turn_id=turn_id, model=model, effort=effort, approval_policy=approval,
                     sandbox_policy={"type": sandbox}, **fields)
+
+class CodexForegroundTests(CodexRolloutFixture, ForegroundFixture, unittest.TestCase):
+    """Real enrollment, reports, guards and archive against a simulated interactive Codex rollout."""
+
+    def setUp(self):
+        self.env = self.fg_env()
+        ctl = self.env.controller()
+        ctl.verify_inputs()
+        ctl.cancel("fixture: enroll the Codex session")
+        self.env.developer = None
+        self.env.reviewer = FakeReviewer(effort="max")
+        self.codex_rollout(self.env)
 
     def enroll(self, **options):
         args = self.env.args(developer="codex", **options)
@@ -8047,6 +8051,178 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         submission = report(self.env, "final")
         submission["evidence_refs"] = [task["amendments"]["report_citation"]]
         self.assertIsNone(ctl.accept_report(submission))
+
+
+class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.TestCase):
+    """Run the owner command over a real enrollment and locks with simulated model and GitHub boundaries."""
+
+    def setUp(self):
+        self.env = self.fg_env()
+        self.codex_rollout(self.env)
+        self.turn("gpt-6.2-sol")
+
+    def transfer(self, from_session=FOREGROUND_SESSION, reason="owner approved Codex takeover", ctl=None):
+        ctl = ctl or self.env.controller()
+        args = ar.build_parser().parse_args(["transfer-foreground", "--enrollment", ctl.state["enrollment_id"],
+                                            "--from-session", from_session, "--reason", reason])
+        with mock.patch.object(ar, "Controller", return_value=ctl), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = ar.dispatch(args, self.env.wf)
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def display_task(self, task, timestamp):
+        self.record("response_item", timestamp=timestamp, type="function_call", name="exec_command",
+                    call_id=timestamp, arguments=json.dumps({"cmd": "python agent_review.py status --instructions"}))
+        self.record("response_item", timestamp=timestamp, type="function_call_output", call_id=timestamp,
+                    output="Chunk ID: fixture\nWall time: 0.1s\nProcess exited with code 0\nOutput:\n" + json.dumps(task))
+
+    def test_transfers_existing_round_and_requires_amendment_delivery_to_incoming_thread(self):
+        env = self.env
+        ctl = env.controller()
+        _, update = self.resume(ctl, "owner amendment", amendment=self.doc(env, "amend.md", self.A1))
+        task = update["effective_task"]
+        citation = task["amendments"]["report_citation"]
+        env.developer.show(json.dumps(update))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                               {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.review_cmd(env, cite=citation)[1]["result"])
+        before = self.state(env)
+        # A successful pre-transfer display in the incoming thread is too early for its new binding.
+        self.display_task(task, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
+        posted = list(env.gh.comments_list)
+        code, result = self.transfer()
+        self.assertEqual(ar.EXIT_OK, code, result)
+        audit = result["foreground_transfer"]
+        self.assertEqual((FOREGROUND_SESSION, "Claude", TID, "Codex"),
+                         (audit["from_session"], audit["from_provider"], audit["to_session"], audit["to_provider"]))
+        after = self.state(env)
+        for key in ("enrollment_id", "repo_root", "branch", "pr", "mission", "workflow", "status", "phase",
+                    "limits", "rounds", "rounds_completed", "findings", "pending_findings", "reports",
+                    "publications", "archived", "last_report", "last_report_provenance", "amendments"):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual(posted, env.gh.comments_list)
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertIsNone(after["last_report_for"])
+        self.assertEqual([audit], after["foreground_transfers"])
+
+        env.developer = None  # the live controller uses the actual Codex rollout reader after the handoff
+        transferred = env.controller()
+        self.assertEqual(audit, transferred.status()["last_foreground_transfer"])
+        self.assertIn("foreground session", transferred.provenance_line(after["last_report_provenance"]))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=""):
+            self.assertTrue(any("not the enrolled foreground Codex" in problem
+                                for problem in transferred.helper_authority_problems()))
+            with self.assertRaisesRegex(ar.UsageError, "enrolled Codex session"):
+                transferred.verify_foreground_developer()
+        self.assertEqual([], transferred.helper_authority_problems())
+        self.assertIsNone(transferred.foreground_delivery(task["amendments"])[0])
+        head = env.commit("feature.txt", "fixed\n", "repair from the incoming session")
+        env.push()
+        with self.assertRaisesRegex(ar.UsageError, "not been verifiably displayed"):
+            self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
+        fresh_task = transferred.effective_task()
+        self.display_task(fresh_task, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
+        self.assertIsNotNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
+        code, result, _ = self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
+        self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, result["result"]))
+        current = self.state(env)
+        self.assertEqual({"final": 2}, current["rounds_completed"])
+        self.assertEqual(before["rounds"][0], current["rounds"][0])
+        self.assertEqual(TID, current["rounds"][1]["developer_provenance"]["session_id"])
+        self.assertIn("Continuation for Codex", env.reviewer.calls[-1]["prompt"])
+
+    def test_transfer_preserves_an_exhausted_cap_and_pending_stop(self):
+        env = self.env
+        self.resume(env.controller(), "owner chose one review", max_rounds=1)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual(ar.EXIT_BLOCKED, self.review_cmd(env)[0])
+        stop = env.dir / "STOP"
+        ar.write_text(stop, "owner stop still requested")
+        before = self.state(env)
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_OK, "BLOCKED"), (code, result["status"]))
+        after = self.state(env)
+        for key in ("status", "status_reason", "limits", "rounds", "rounds_completed", "findings"):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual("owner stop still requested", stop.read_text(encoding="utf-8"))
+        self.assertTrue(env.controller().budget_exhausted())
+        self.assertTrue(any("helpers act only during development" in p
+                            for p in env.controller().helper_authority_problems()))
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_refusals_preserve_state_claims_and_publications(self):
+        env = self.env
+        state = self.state_bytes(env)
+        claim = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        claims = (claim.read_bytes(), marker.read_bytes())
+
+        def refused(pattern, **kw):
+            code, result = self.transfer(**kw)
+            self.assertEqual(ar.EXIT_USAGE, code, result)
+            self.assertRegex(result["refused"], pattern)
+            self.assertEqual(state, self.state_bytes(env))
+            self.assertEqual(claims, (claim.read_bytes(), marker.read_bytes()))
+            self.assertEqual([], env.gh.comments_list)
+
+        refused("current foreground binding", from_session="stale-session")
+        refused("owner transfer reason", reason=" ")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=""):
+            refused("incoming Codex thread")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):
+            refused("incoming Codex provenance failed")
+        rollout = self.rollout.read_bytes()
+        self.turn("gpt-6.1-sol", turn_id="wrong-model")
+        refused("incoming Codex provenance failed.*models")
+        self.rollout.write_bytes(rollout)
+        self.turn("gpt-6.2-sol", turn_id="unsafe", sandbox="danger-full-access")
+        refused("incoming Codex provenance failed.*sandbox")
+        self.rollout.write_bytes(rollout)
+        with env.controller().helper_lock("verify"):
+            refused("lock")
+        with env.controller().lock("review"):
+            refused("lock")
+        runtime = env.root / "runtime.lock"
+        runtime.touch()
+        refused("runtime transaction is active")
+        self.assertTrue(runtime.is_file())
+        runtime.unlink()
+        (env.work / "uncommitted.txt").touch()
+        refused("clean enrolled worktree")
+        (env.work / "uncommitted.txt").unlink()
+        with mock.patch.object(env.gh, "viewer", return_value="another-actor"):
+            refused("not the expected owner")
+        write_json = ar.atomic_write_json
+
+        def fail_state_write(path, value):
+            if Path(path) == env.dir / "state.json":
+                raise OSError("simulated commit-stage write failure")
+            return write_json(path, value)
+
+        with mock.patch.object(ar, "atomic_write_json", side_effect=fail_state_write):
+            refused("simulated commit-stage write failure")
+        self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_running_review_or_other_states_cannot_be_transferred(self):
+        env = self.env
+        original = self.state(env)
+        for updates, pattern in (
+                ({"mode": "headless"}, "foreground enrollment"),
+                ({"phase": "review"}, "development boundary"),
+                ({"phase": "finalize"}, "development boundary"),
+                ({"archive_pending": {"fixture": True}}, "settle the existing review"),
+                ({"public_ops": [{"kind": "test"}]}, "settle the existing review"),
+                ({"publications": {"post": {"state": "pending", "parts": []}}}, "settle the existing review")):
+            with self.subTest(updates=updates):
+                # Seed the otherwise real enrollment at a boundary the command must leave alone.
+                ar.atomic_write_json(env.dir / "state.json", {**original, **updates})
+                state = self.state_bytes(env)
+                code, result = self.transfer()
+                self.assertEqual(ar.EXIT_USAGE, code, result)
+                self.assertRegex(result["refused"], pattern)
+                self.assertEqual(state, self.state_bytes(env))
+        self.assertEqual([], env.gh.comments_list)
+        self.assertEqual([], env.reviewer.calls)
 
 
 class ForegroundDevelopmentTests(ForegroundFixture, Base):
