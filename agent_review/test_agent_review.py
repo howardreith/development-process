@@ -14878,5 +14878,129 @@ class ReportAdmissionRoundSevenTests(SprintFixture, OwnerFlowFixture, unittest.T
         self.assertIsNone(ctl.accept_report(data))  # that receipt is the due diagnosis's recovery evidence
 
 
+class ReportAdmissionRoundEightTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """Chunk B review round 7 corrections through the real admission, gate-status, delivery and command paths. Claude,
+    Codex and GitHub are the labeled simulations above."""
+
+    mode = "foreground"
+
+    def test_r6_f2_the_shared_gate_check_binds_a_receipt_to_its_own_log(self):
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": ["quick"]})
+        ctl = env.controller()
+        ctl.run_gate("quick")
+        ctl.run_gate("quick")
+        old, new = sorted((ctl.dir / "evidence").glob("gate-quick-*.json"))
+        data = ar.read_json(new)  # the newer receipt claims the older run's log and digest
+        data.update(log=old.with_suffix(".log").name, log_sha256=ar.sha256_file(old.with_suffix(".log")))
+        ar.atomic_write_json(new, data)
+        head = git(env.work, "rev-parse", "HEAD")
+        self.assertFalse(ctl.gate_status(head)["quick"][0])
+        self.assertIn("requires passing controller-run gates", ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)) or "")
+        self.assertTrue(old.exists() and old.with_suffix(".log").exists())  # nothing else was touched
+
+    def test_r3_f1_a_log_lost_after_selection_never_interrupts(self):
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A), "opt": dict(QUICK_GATE_A)},
+                                             "required_gates": ["quick"]})
+        ctl = env.controller()
+        ctl.run_gate("quick")
+        ctl.run_gate("opt")
+        head = git(env.work, "rev-parse", "HEAD")
+        real = ctl.delivered_evidence
+
+        def lost_after_selection(commit):
+            out = real(commit)
+            for gate, path, _data, log in out:
+                if gate == "opt":
+                    log.unlink()  # removed after selection, before the manifest is built
+            return out
+        ctl.delivered_evidence = lost_after_selection
+        manifest = ctl.evidence_manifest(head)  # built from the bytes read at selection: no exception
+        self.assertEqual({"quick", "opt"}, {x["gate"] for x in manifest})
+        self.assertFalse(ctl.gate_status(head)["opt"][0])  # and the shared check sees the loss, without raising
+
+    def test_r7_f1_an_unpushed_first_candidate_is_a_developer_correction(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        env.commit("local.txt", "local\n", "committed, not pushed")
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
+        ctl.transition("review", "t")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = ar.guarded(ctl, "review", ctl.review_round)
+        self.assertNotEqual(ar.EXIT_PAUSED, code)
+        saved = ar.read_json(env.dir / "state.json")
+        self.assertEqual(("ACTIVE", "develop"), (saved["status"], saved["phase"]))
+        self.assertIn("not the pushed branch head", "; ".join(saved["dispatch_refusal"]))
+        self.assertEqual([], env.reviewer.calls)
+
+    def test_r7_f2_legacy_admission_returns_its_first_problem_before_repair_lookups(self):
+        env = Env("foreground")
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertIsNone(ctl.accept_report(report(env, "phase-1")))
+        ctl.transition("review", "t")
+        ctl.review_round()
+        stale = report(env, "phase-1", [fixed("R1-F1", "HEAD\x00")])
+        stale["candidate_commit"] = "0" * 40
+        error = ctl.accept_report(stale)  # the stale-candidate refusal, not a ValueError from Git
+        self.assertIsInstance(error, str)
+        self.assertNotIn("R1-F1 cites", error)
+
+    def test_r6_f1_an_assessed_receipt_that_still_passes_is_not_new_output(self):
+        env = self.sprint_env(cfg_overrides={"gates": {"quick": dict(QUICK_GATE_A)}, "required_gates": [],
+                                             "policy_diagnostics": {"repair_trigger": 1, "convergence_rounds": 9}})
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.submit_at(ctl, env.work)
+        sha = env.commit("fix.txt", "fix\n", "attempt 1")
+        env.push()
+        ctl.run_gate("quick")  # assessed with the rejected repair; it keeps passing for this H
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.submit_at(ctl, env.work, [fixed("R1-F1", sha)])
+        assessed = set((ctl.dir / "evidence").glob("gate-quick-*"))
+        ctl.run_gate("quick")  # the fresh receipt on the same H
+        data = report_at(env.work, "final", [{**fixed("R1-F1", sha), "diagnosis": diagnosis("fresh", "gate:quick")}],
+                         folder=ctl.dir)
+        data["coverage"][1]["evidence_refs"] = ["path:fix.txt"]  # materially different: not a duplicate
+        self.assertIsNone(ctl.accept_report(data))
+        real = ctl.deliver_evidence
+
+        def reverts_during_copy(head, folder):
+            for path in (ctl.dir / "evidence").glob("gate-quick-*"):
+                if path not in assessed:
+                    path.unlink()  # only the assessed, still-passing receipt remains for H
+            return real(head, folder)
+        ctl.deliver_evidence = reverts_during_copy
+        ctl.transition("review", "t")
+        calls = len(env.reviewer.calls)
+        self.assertEqual("needs_report", ctl.review_round())
+        self.assertEqual(calls, len(env.reviewer.calls))
+        refusal = "; ".join(ctl.state["dispatch_refusal"])
+        self.assertIn("no new output of this recovery reached the reviewer", refusal)
+        self.assertNotIn("did not all reach", refusal)  # the gate itself is delivered and passing
+
+    def test_r6_f4_an_unavailable_origin_at_the_last_check_closes_the_attempt(self):
+        env = self.sprint_env()
+        ctl = env.controller()
+        self.assertIsNone(ctl.accept_report(report_at(env.work, "final", folder=ctl.dir)))
+        ctl.transition("review", "t")
+        moved_away = env.root / "origin-unavailable"
+        real_inputs = ctl.write_review_inputs
+
+        def origin_disappears(*args):
+            out = real_inputs(*args)
+            env.origin.rename(moved_away)  # the real head lookup fails from here on
+            return out
+        ctl.write_review_inputs = origin_disappears
+        self.addCleanup(lambda: moved_away.exists() and moved_away.rename(env.origin))
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.review_round()
+        self.assertIn("could not be observed", stop.exception.reason)
+        attempt = ar.read_json(env.dir / "state.json")["rounds"][-1]["attempts"][-1]
+        self.assertEqual((False, False), (attempt["ok"], attempt["launched"]))
+        self.assertEqual([], env.reviewer.calls)
+
+
 if __name__ == "__main__":
     unittest.main()
