@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agent-review controller: Claude Opus develops, Codex GPT-6.2 Astra reviews.
+"""agent-review controller: Claude or interactive Codex develops, Codex GPT-6.2 Astra reviews.
 
 The controller is the deterministic party. It owns enrollment, candidate
 identity (H/B/M), model launch settings and provenance checks, reviewer-output
@@ -44,6 +44,30 @@ POLICY = {
     "developer": {"model": "opus", "effort": "high", "allowed_model_pattern": "^claude-opus-"},
     "reviewer": {"model": "gpt-6.2-astra", "effort": "max"},
 }
+CODEX_DEVELOPER_MODEL = "gpt-6.2-sol"
+CODEX_DEVELOPER_EFFORT = "high"
+
+
+def codex_developer_selection(args):
+    provider = getattr(args, "developer", "claude")
+    model = getattr(args, "developer_model", None)
+    if provider == "claude":
+        if model is not None:
+            raise UsageError("--developer-model requires --developer codex")
+        return None
+    if provider != "codex" or getattr(args, "mode", None) == "headless":
+        raise UsageError("Codex development requires foreground mode")
+    model = CODEX_DEVELOPER_MODEL if model is None else model
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", model):
+        raise UsageError("--developer-model must be an exact Codex model ID")
+    home = pin_dir(os.environ.get("CODEX_HOME") or "~/.codex", "CODEX_HOME", "developer Codex home")
+    return {"provider": "codex", "model": model, "effort": CODEX_DEVELOPER_EFFORT, "home": str(home)}
+
+
+def foreground_caller(codex):
+    return os.environ.get("CODEX_THREAD_ID" if codex else "CLAUDE_CODE_SESSION_ID")
+
+
 STATUS_START, STATUS_END = "<!-- agent-review:status:start -->", "<!-- agent-review:status:end -->"
 STATUS_KEY_RE = re.compile(r"status-\d+-[a-z_]+")
 VERDICT_KEY_RE = re.compile(r"^(r\d+-review|final-status-[0-9a-f]{10})$")
@@ -670,11 +694,13 @@ FOREGROUND_KNOWN_PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto", "
 
 def foreground_session_problems(prov, dev_cfg):
     """Why a foreground session's CLI-recorded provenance does not match the owner policy ([] when it does)."""
-    problems = []
+    problems = list(prov.get("problems", []))
     if not prov.get("found"):
-        problems.append(f"the transcript of Claude session {prov.get('session_id')} was not found")
+        problems.append(f"the transcript of the developer session {prov.get('session_id')} was not found")
     models = prov.get("models") or []
-    if not models or any(not re.match(dev_cfg["allowed_model_pattern"], m) for m in models):
+    codex = dev_cfg.get("provider") == "codex"
+    pattern = re.escape(dev_cfg["model"]) + r"\Z" if codex else dev_cfg["allowed_model_pattern"]
+    if not models or any(not re.match(pattern, m) for m in models):
         problems.append(f"foreground session models {models} are not all {dev_cfg['model']}")
     if prov.get("efforts") != [dev_cfg["effort"]]:
         problems.append(f"foreground session effort {prov.get('efforts')} != {dev_cfg['effort']}")
@@ -687,6 +713,12 @@ def foreground_session_problems(prov, dev_cfg):
     modes = prov.get("permission_modes") or []
     if not modes:
         problems.append("the foreground session's permission mode is not recorded in its transcript")
+    elif codex:
+        if any(m not in {"workspace-write", "read-only"} for m in modes):
+            problems.append("the Codex developer must use workspace-write or read-only sandboxing on every turn")
+        approvals = prov.get("approvals") or []
+        if not approvals or any(a not in {"on-request", "untrusted", "never", "on-failure"} for a in approvals):
+            problems.append("the Codex developer's approval policy is missing or unrecognized")
     elif any(m in FOREGROUND_REFUSED_PERMISSION_MODES for m in modes):
         problems.append(f"the foreground session ran with permission mode(s) {modes}, which skip permission checks; "
                         "use a session with normal permission prompts (or auto mode)")
@@ -1085,8 +1117,7 @@ class CodexReviewer:
                 "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)"}
         if not thread_id or not UUID_LIKE_RE.match(thread_id):
             return info
-        matches = [m for m in (self.home / "sessions").rglob(f"rollout-*-{thread_id}.jsonl")]
-        verified = [m for m in matches if (_rollout_header(m) or {}).get("id") == thread_id]
+        verified = verified_rollouts(self.home, thread_id)
         if len(verified) != 1:
             info["provenance_problem"] = f"{len(verified)} rollouts verifiably belong to thread {thread_id}"
             return info
@@ -1186,6 +1217,143 @@ def _rollout_header(path):
     if isinstance(first, dict) and first.get("type") == "session_meta" and isinstance(first.get("payload"), dict):
         return first["payload"]
     return None
+
+
+def verified_rollouts(home, thread_id):
+    if not UUID_LIKE_RE.fullmatch(thread_id or ""):
+        return []
+    return [p for p in (home / "sessions").rglob(f"rollout-*-{thread_id}.jsonl")
+            if (_rollout_header(p) or {}).get("id") == thread_id]
+
+
+class CodexForeground:
+    """Read the pinned interactive developer's CLI rollout. Never launch or resume that thread."""
+
+    def __init__(self, selection):
+        self.home = Path(selection["home"])
+
+    def records(self, thread_id):
+        matches = verified_rollouts(self.home, thread_id)
+        if len(matches) != 1:
+            raise UsageError(f"expected one verified Codex rollout for the developer thread; found {len(matches)}")
+        with matches[0].open("rb") as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):  # the live writer has not finished this record
+                    break
+                if not line.strip():
+                    continue
+                record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
+                if (not isinstance(record, dict) or not isinstance(record.get("type"), str)
+                        or not isinstance(record.get("payload"), dict)):
+                    raise ValueError("malformed Codex rollout record")
+                yield record
+
+    def session_provenance(self, thread_id):
+        models, efforts, modes, approvals = set(), set(), set(), set()
+        started, contexts = set(), set()
+        problems, headers = [], 0
+
+        def observe(values, record, key):
+            value = record.get(key)
+            values.add(value if isinstance(value, str) and value else "<missing>")
+
+        try:
+            for record in self.records(thread_id):
+                kind, data = record["type"], record["payload"]
+                if kind == "session_meta":
+                    headers += 1
+                    if data.get("id") != thread_id or data.get("source") not in ("cli", "vscode"):
+                        problems.append("the developer rollout must belong to the enrolled interactive Codex thread")
+                elif kind == "event_msg" and data.get("type") == "task_started":
+                    observe(started, data, "turn_id")
+                elif kind == "turn_context":
+                    observe(contexts, data, "turn_id")
+                    observe(models, data, "model")
+                    observe(efforts, data, "effort")
+                    sandbox = data.get("sandbox_policy")
+                    observe(modes, sandbox if isinstance(sandbox, dict) else {}, "type")
+                    observe(approvals, data, "approval_policy")
+                elif kind == "event_msg" and data.get("type") == "thread_settings_applied":
+                    settings = data.get("thread_settings")
+                    if not isinstance(settings, dict):
+                        raise ValueError("invalid Codex thread settings")
+                    observe(models, settings, "model")
+                    observe(efforts, settings, "reasoning_effort")
+                    observe(approvals, settings, "approval_policy")
+                    profile = settings.get("permission_profile")
+                    filesystem = profile.get("file_system") if isinstance(profile, dict) else None
+                    if (not isinstance(filesystem, dict) or filesystem.get("type") != "restricted"
+                            or profile.get("type") != "managed"):
+                        problems.append("Codex recorded an unrecognized or unrestricted permission profile")
+        except (OSError, ValueError, UsageError) as exc:
+            problems.append(f"could not verify the Codex rollout ({type(exc).__name__})")
+        if headers != 1 or not contexts:
+            problems.append("Codex developer provenance requires one session header and recorded turn settings")
+        if "<missing>" in contexts | started or started - contexts:
+            problems.append("a Codex developer turn is missing its recorded context or identity")
+        return {"found": headers == 1, "session_id": thread_id, "models": sorted(models), "efforts": sorted(efforts),
+                "permission_modes": sorted(modes), "approvals": sorted(approvals), "problems": sorted(set(problems)),
+                "source": "Codex interactive session rollout (CLI-recorded thread settings)"}
+
+    def session_delivered_parts(self, thread_id, needle_sets, since_iso):
+        """Count complete text in successful shell results delivered to this thread, including the code-mode bridge."""
+        found, calls = [None] * len(needle_sets), {}
+        since = parse_iso(since_iso)
+        for record in self.records(thread_id):
+            stamp = parse_iso(record.get("timestamp"))
+            if record["type"] != "response_item" or not stamp or (since and stamp < since):
+                continue
+            data = record["payload"]
+            call_id, kind = data.get("call_id"), data.get("type")
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            if kind == "function_call" and data.get("name") in ("exec_command", "shell_command"):
+                calls[call_id] = "shell"
+            elif kind == "custom_tool_call" and data.get("name") == "exec":
+                # Only the direct, unmodified shell result can attest the inner command's exit code.
+                match = re.fullmatch(r"\s*text\(await tools\.exec_command\((\{.*\})\)\);?\s*",
+                                     data.get("input") or "", re.DOTALL)
+                if match:
+                    try:
+                        args = json.loads(match[1], object_pairs_hook=_no_duplicate_keys)
+                    except ValueError:
+                        continue
+                    if isinstance(args, dict) and isinstance(args.get("cmd"), str):
+                        calls[call_id] = "bridge"
+            elif kind in ("function_call_output", "custom_tool_call_output"):
+                call, output = calls.pop(call_id, None), data.get("output")
+                if isinstance(output, list):
+                    output = "\n".join(p["text"] for p in output if isinstance(p, dict)
+                                       and isinstance(p.get("text"), str))
+                if not isinstance(output, str):
+                    continue
+                output = output.replace("\r\n", "\n")
+                if call == "bridge" and kind == "custom_tool_call_output":
+                    header, marker, body = output.partition("\nOutput:\n")
+                    if not marker or not header.startswith("Script completed\n"):
+                        continue
+                    try:
+                        result = json.loads(body)
+                    except ValueError:
+                        continue
+                    if (not isinstance(result, dict) or type(result.get("exit_code")) is not int
+                            or result["exit_code"] != 0):
+                        continue
+                    body = result.get("output")
+                elif call == "shell" and kind == "function_call_output":
+                    match = re.match(r"\A(?:Exit code: 0\nWall time: [^\n]+|(?:Chunk ID: [^\n]+\n)?"
+                                     r"Wall time: [^\n]+\nProcess exited with code 0(?:\nOriginal token count: \d+)?)"
+                                     r"\n(?:Final output|Output):\n", output)
+                    if not match:
+                        continue
+                    body = output[match.end():]
+                else:
+                    continue
+                if isinstance(body, str):
+                    for i, needles in enumerate(needle_sets):
+                        if found[i] is None and all(n in body for n in needles):
+                            found[i] = record["timestamp"]
+        return found
 
 
 def parse_codex_events(events_path):
@@ -1714,10 +1882,28 @@ class Controller:
     @property
     def developer(self):
         if self._developer is None:
+            if self.state.get("codex_developer"):
+                self._developer = CodexForeground(self.state["codex_developer"])
+                return self._developer
             self._developer = ClaudeDeveloper(self.cfg["developer"], self.settings_path,
                                               self.wf / REPORT_SCHEMA_FILE, schema_text=self.files[REPORT_SCHEMA_FILE])
             self._developer.helper_token = self.state["developer"].get("helper_token")
         return self._developer
+
+    @property
+    def developer_policy(self):
+        return self.state.get("codex_developer") or self.cfg["developer"]
+
+    @property
+    def developer_name(self):
+        return "Codex" if self.state.get("codex_developer") else "Claude"
+
+    @property
+    def developer_label(self):
+        return f"Codex {self.developer_policy['model']}" if self.state.get("codex_developer") else "Claude Opus"
+
+    def foreground_caller(self):
+        return foreground_caller(self.state.get("codex_developer"))
 
     @property
     def live_path(self):
@@ -2446,12 +2632,12 @@ class Controller:
         # cannot even be admitted), a running push/verify helper holds the helper lock (checked by admission), and an
         # unended reviewer attempt is refused below.
         foreground_idle = s["mode"] == "foreground" and (s["status"], s["phase"]) in FOREGROUND_AMENDMENT_STATES
-        if foreground_idle and os.environ.get("CLAUDE_CODE_SESSION_ID") != s.get("foreground_session"):
+        if foreground_idle and self.foreground_caller() != s.get("foreground_session"):
             # ordinary editing holds no controller lock, so only the enrolled session itself knows it is between
             # commands; another terminal must not change the task under it
-            raise UsageError(f"{option} refused: while a foreground enrollment is ACTIVE only its enrolled Claude session "
+            raise UsageError(f"{option} refused: while a foreground enrollment is ACTIVE only its enrolled {self.developer_name} session "
                              f"({s.get('foreground_session')}) may apply an amendment, between its own commands; this "
-                             f"process reports session {os.environ.get('CLAUDE_CODE_SESSION_ID')}. Give the instruction "
+                             f"process reports session {self.foreground_caller()}. Give the instruction "
                              "to that session, or apply it once the enrollment is stopped. Nothing was captured or "
                              "changed")
         if (s["status"], s["phase"]) not in AMENDMENT_STATES and not stopped_handoff and not foreground_idle:
@@ -2967,12 +3153,12 @@ class Controller:
     def verify_foreground_developer(self):
         """Bind a foreground report to the enrolled interactive Claude session's recorded metadata."""
         expected = self.state.get("foreground_session")
-        current = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        current = self.foreground_caller()
         if not expected or current != expected:
-            raise UsageError(f"foreground reports must come from the enrolled Claude session {expected}; "
+            raise UsageError(f"foreground reports must come from the enrolled {self.developer_name} session {expected}; "
                              f"this process reports session {current}")
         prov = self.developer.session_provenance(expected)
-        problems = foreground_session_problems(prov, self.cfg["developer"])
+        problems = foreground_session_problems(prov, self.developer_policy)
         if problems:
             raise Stop("BLOCKED", "; ".join(problems) + f" (transcript found: {prov.get('found')})")
         return prov
@@ -3068,14 +3254,14 @@ class Controller:
         if not report["dispositions"]:
             return
         n = self.last_round_no()
-        lines = [f"### Claude Opus — finding dispositions — round {n}\n",
+        lines = [f"### {self.developer_label} — finding dispositions — round {n}\n",
                  f"Candidate after corrections: `{report['candidate_commit']}`\n"]
         for d in report["dispositions"]:
             commits = ", ".join(f"`{short(c)}`" for c in d["commits"]) or "—"
             lines.append(f"- **{d['finding_id']}** — `{d['disposition']}` — commits: {commits}\n  {d['evidence']}")
         lines.append(self.validation_md(report))
-        lines.append(f"\n_Model-generated developer response (Claude {self.cfg['developer']['model']} / "
-                     f"{self.cfg['developer']['effort']}), posted by the agent-review controller through the owner's "
+        lines.append(f"\n_Model-generated developer response ({self.developer_name} {self.developer_policy['model']} / "
+                     f"{self.developer_policy['effort']}), posted by the agent-review controller through the owner's "
                      f"GitHub account; not a human review._\n")
         # Keyed by content: replaying the same accepted report is idempotent; a different disposition set
         # for the same round gets its own visible comment.
@@ -3191,7 +3377,7 @@ class Controller:
         result that failed authentication, reached through finish_round) is started only by the enrolled session whose
         recorded provenance matches the owner policy. Publishing an intact preserved result (the owner's recovery
         route) returns before this check. Refused with nothing launched."""
-        caller = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        caller = self.foreground_caller()
         if caller != self.state.get("foreground_session"):
             raise UsageError(f"review refused: only the enrolled foreground session ({self.state.get('foreground_session')}) "
                              f"may start a review request or reviewer attempt; this process reports session {caller}. "
@@ -3199,7 +3385,7 @@ class Controller:
                              "`resume`.)")
         try:
             problems = foreground_session_problems(self.developer.session_provenance(self.state["foreground_session"]),
-                                                   self.cfg["developer"])
+                                                   self.developer_policy)
         except (OSError, ValueError, UsageError) as exc:
             # the full diagnostic (it can name private paths) stays in local state; the stop reason, which is
             # published, names only the failure type
@@ -3426,6 +3612,9 @@ class Controller:
         reasons, fatal = [], False
         requested = self.reviewer.requested
         result, parsed, raw = None, False, b""
+        if self.state.get("codex_developer") and info.get("thread_id") == self.state["foreground_session"]:
+            reasons.append("the reviewer thread is the enrolled Codex developer thread")
+            fatal = True
         if info.get("timed_out"):
             reasons.append("reviewer timed out")
         if info.get("exit_code") != 0:
@@ -3718,7 +3907,7 @@ class Controller:
     def request_body(self, rnd, guidance_text=None, amendments_text=None):
         report = rnd.get("report") or {}
         rev = self.cfg["reviewer"]
-        lines = [f"### Claude Opus — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
+        lines = [f"### {self.developer_label} — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
                  "| Field | Value |", "|---|---|",
                  f"| Request ID | `{rnd['request_id']}` |",
                  f"| Checkpoint | `{rnd['checkpoint_id']}` ({rnd['checkpoint_type']}) |",
@@ -3743,7 +3932,7 @@ class Controller:
         lines += self.amendments_public_section(rnd, amendments_text)
         lines += self.guidance_public_section(rnd, guidance_text)
         lines += ["", "_Posted by the agent-review controller through the owner's GitHub account on behalf of the "
-                      "Claude Opus developer. Automated request; not a human review._"]
+                      f"{self.developer_label} developer. Automated request; not a human review._"]
         return "\n".join(lines) + "\n"
 
     def review_body(self, rnd, envelope, stale=None):
@@ -3848,6 +4037,7 @@ class Controller:
 
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
+        fields.update(developer_label=self.developer_label, developer_name=self.developer_name)
         fields.update({"request_id": rnd["request_id"], "round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
                        "M": rnd["M"], "review_scope": self.review_scope(rnd),
                        "snapshot": str(snapshot), "diff_path": str(inputs["diff"]),
@@ -4169,8 +4359,8 @@ class Controller:
         PR. Read-only: usable while the owning controller holds the writer lock."""
         s, problems = self.state, []
         if s["mode"] == "foreground":
-            if os.environ.get("CLAUDE_CODE_SESSION_ID") != s.get("foreground_session"):
-                problems.append("the caller is not the enrolled foreground Claude session")
+            if self.foreground_caller() != s.get("foreground_session"):
+                problems.append(f"the caller is not the enrolled foreground {self.developer_name} session")
         elif os.environ.get("AGENT_REVIEW_HELPER_TOKEN") != s["developer"].get("helper_token"):
             problems.append("the caller is not this enrollment's headless developer process")
         if s["status"] != "ACTIVE" or s["phase"] != "develop":
@@ -5069,7 +5259,7 @@ class Controller:
                     f"`{self.transcript_folder()}/` (path-, mode-, inventory- and hash-checked)."),
                  f"- Merge base M: `{ready['M']}`; reviewed target tip B: `{ready['B']}`"
                  + (f"; target observed at acceptance: `{ready['B_at_acceptance']}`" if ready.get("B_at_acceptance") else ""),
-                 f"- Developer: Claude `{self.cfg['developer']['model']}` / `{self.cfg['developer']['effort']}`; "
+                 f"- Developer: {self.developer_name} `{self.developer_policy['model']}` / `{self.developer_policy['effort']}`; "
                  f"observed {self.provenance_line(self.state.get('last_report_provenance'))}",
                  "- Review rounds: " + ", ".join(f"{k}: {v}" for k, v in self.state["rounds_completed"].items()),
                  "", f"**Delivered behavior (reviewer summary):** {summary['delivered_behavior']}", "",
@@ -5311,8 +5501,10 @@ class Controller:
                     "problems": [f"transcript unreadable: {type(exc).__name__}: {exc}"]}
         return {"session_id": self.state["foreground_session"], "models": prov.get("models"),
                 "efforts": prov.get("efforts"), "permission_modes": prov.get("permission_modes"),
-                "problems": foreground_session_problems(prov, self.cfg["developer"]),
-                "permissions": "the owner's interactive Claude Code settings and approvals; the enrollment's headless "
+                "provider": self.developer_name, "requested_model": self.developer_policy["model"],
+                "requested_effort": self.developer_policy["effort"],
+                "problems": foreground_session_problems(prov, self.developer_policy),
+                "permissions": f"the owner's interactive {self.developer_name} settings and approvals; the enrollment's headless "
                                "permission profile is not applied to a foreground session",
                 "source": prov.get("source")}
 
@@ -5352,7 +5544,8 @@ class Controller:
             "rounds_completed": s["rounds_completed"], "round_limit": self.limits["max_review_rounds_per_checkpoint"],
             "last_round": {k: s["rounds"][-1].get(k) for k in ("round", "status", "decision", "H")} if s["rounds"] else None,
             "open_findings": sorted(f for f, e in s.get("findings", {}).items() if e["status"] == "open"),
-            "developer_session": s["developer"]["session_id"], "developer_invocations": s["developer"]["invocations"],
+            "developer_session": s.get("foreground_session") or s["developer"]["session_id"],
+            "developer_invocations": s["developer"]["invocations"],
             "developer_running": pid_alive(s["developer"].get("active_pid")),
             "lock_holder": holder, "stop_requested": self.stop_path.exists(),
             # the same settled/unsettled rule guidance admission uses: superseded and withdrawn records are terminal
@@ -5836,20 +6029,22 @@ def prior_claim_state(claim: Path):
     return old
 
 
-def resolve_enroll_mode(mode):
+def resolve_enroll_mode(mode, codex=None):
     """An omitted --mode selects foreground in an interactive Claude session (the session that runs `enroll` develops);
     elsewhere it is refused, so an omission can never silently select a separate headless developer."""
     if mode:
         return mode
-    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+    if foreground_caller(codex):
         return "foreground"
-    raise UsageError("--mode was omitted outside an interactive Claude session: run `enroll` from the Claude session "
+    provider = "Codex" if codex else "Claude"
+    raise UsageError(f"--mode was omitted outside an interactive {provider} session: run `enroll` from the {provider} session "
                      "that will develop (foreground), or pass --mode headless explicitly for unattended development. "
                      "Nothing was created")
 
 
 def enroll(args, github=None, root=HERE, developer=None):
-    args.mode = resolve_enroll_mode(getattr(args, "mode", None))  # first: a refusal touches nothing
+    codex = codex_developer_selection(args)
+    args.mode = resolve_enroll_mode(getattr(args, "mode", None), codex)
     cfg, machine = load_project_effective(args.project, root)
     unstable = machine_value_problems(cfg)
     if unstable:  # refused before anything is created: a pinned value must keep its meaning
@@ -5869,14 +6064,15 @@ def enroll(args, github=None, root=HERE, developer=None):
         raise UsageError("GitHub actor does not match the project's expected actor")
     foreground_session = None
     if args.mode == "foreground":
-        foreground_session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        foreground_session = foreground_caller(codex)
         if not foreground_session:
-            raise UsageError("foreground enrollment must be run from the Claude session that will develop "
-                             "(CLAUDE_CODE_SESSION_ID is not set)")
+            variable = "CODEX_THREAD_ID" if codex else "CLAUDE_CODE_SESSION_ID"
+            raise UsageError(f"run foreground enrollment from the developer session ({variable} is not set)")
         # the interactive session is the developer: its recorded model, effort and permission mode must match the
         # owner policy before anything is created (the headless permission profile does not apply to it)
-        developer = developer or ClaudeDeveloper(cfg["developer"], None, root / REPORT_SCHEMA_FILE)
-        problems = foreground_session_problems(developer.session_provenance(foreground_session), cfg["developer"])
+        developer = developer or (CodexForeground(codex) if codex else
+                                  ClaudeDeveloper(cfg["developer"], None, root / REPORT_SCHEMA_FILE))
+        problems = foreground_session_problems(developer.session_provenance(foreground_session), codex or cfg["developer"])
         if problems:
             raise UsageError("foreground enrollment refused; nothing was created: " + "; ".join(problems))
     mission = Path(args.mission).resolve()
@@ -5905,14 +6101,14 @@ def enroll(args, github=None, root=HERE, developer=None):
         folder.mkdir()
         try:
             return _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root,
-                                foreground_session, machine)
+                                foreground_session, machine, codex)
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)  # a refused enrollment leaves no partial state
             raise
 
 
 def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root, foreground_session,
-                 machine=None):
+                 machine=None, codex=None):
     snapshot = folder / "mission" / mission.name
     snapshot.parent.mkdir()
     shutil.copy2(mission, snapshot)
@@ -5931,9 +6127,11 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         if git.remote_head(branch) != git.head() or not git.clean():
             raise UsageError("push a clean branch head through the guarded wrapper before creating the PR")
         body = folder / "outbox" / "pr-create.md"
+        policy = codex or cfg["developer"]
+        provider = "Codex" if codex else "Claude"
         write_text(body, sanitize(
             f"Draft PR for mission `{plan['mission_id']}` under the agent-review workflow "
-            f"(Claude {cfg['developer']['model']} / {cfg['developer']['effort']} developer, Codex "
+            f"({provider} {policy['model']} / {policy['effort']} developer, Codex "
             f"{cfg['reviewer']['model']} / {cfg['reviewer']['effort']} independent reviewer).\n\n"
             "Review requests, model-generated reviews, developer dispositions and status are posted as PR comments "
             "by the controller through the owner's account; none is a human review. Records are archived under "
@@ -5958,6 +6156,7 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         "schema_version": STATE_SCHEMA, "protocol": PROTOCOL, "enrollment_id": enrollment_id,
         "project_id": cfg["project_id"], "project": cfg, "machine_profile": machine, "plan": plan, "mode": args.mode,
         "foreground_session": foreground_session,
+        "codex_developer": codex,
         "repo_root": top, "branch": branch, "target": target,
         "pr": {"number": number, "url": pr["url"]},
         "mission": {"path": str(mission), "sha256": digest, "snapshot": str(snapshot)},
@@ -6103,19 +6302,18 @@ def permission_isolation_probe(cfg, root, work):
             "source": "Claude Code stream-json tool_use/tool_result records and result permission_denials (CLI-recorded)"}
 
 
-def preflight(cfg, root=HERE, machine=None):
+def preflight(cfg, root=HERE, machine=None, codex=None):
     """Real bounded calls to both configured models; records requested vs observed metadata. The temporary work
     directory is removed whether the calls succeed or fail."""
     import tempfile
     work = Path(tempfile.mkdtemp(prefix="agent-review-preflight-"))
     try:
-        return _preflight(cfg, root, machine, work)
+        return _preflight(cfg, root, machine, work, codex)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _preflight(cfg, root, machine, work):
-    out = {"at": now_iso(), "project": cfg["project_id"], "machine": machine_facts(cfg, machine)}
+def preflight_claude(cfg, root, work):
     atomic_write_json(work / "developer-settings.json", compose_developer_settings(cfg, root, "preflight"))
     dev = ClaudeDeveloper(cfg["developer"], work / "developer-settings.json", root / REPORT_SCHEMA_FILE)
     sid = str(uuid.uuid4())
@@ -6123,8 +6321,7 @@ def _preflight(cfg, root, machine, work):
                       'checkpoint_id "preflight", candidate_commit null, summary "preflight", empty arrays, '
                       'runtime_restoration "not_applicable", blocker null, owner_decision_needed null. Run no tools.',
                       sid, False, work, work / "claude.jsonl", work / "claude.err", 600)
-    allowed = re.compile(cfg["developer"]["allowed_model_pattern"])
-    out["developer"] = {"cli": dev.version(), "requested": dev.requested, "session_id": sid,
+    result = {"cli": dev.version(), "requested": dev.requested, "session_id": sid,
                         "observed_model_init": dev_out["init_model"], "observed_models_api": dev_out["main_models"],
                         "observed_models_transcript": dev_out.get("transcript_models", []),
                         "observed_effort_transcript": dev_out["observed_effort"],
@@ -6136,7 +6333,23 @@ def _preflight(cfg, root, machine, work):
                         and dev_out["session_id"] == sid and isinstance(dev_out["structured_output"], dict)
                         and not validate_schema(dev_out["structured_output"], read_json(root / REPORT_SCHEMA_FILE))
                         and dev_out["structured_output"].get("status") == "paused"}
-    out["developer"]["permission_isolation"] = permission_isolation_probe(cfg, root, work)
+    result["permission_isolation"] = permission_isolation_probe(cfg, root, work)
+    return result
+
+
+def _preflight(cfg, root, machine, work, codex=None):
+    out = {"at": now_iso(), "project": cfg["project_id"], "machine": machine_facts(cfg, machine)}
+    if codex:
+        thread_id = foreground_caller(codex)
+        prov = CodexForeground(codex).session_provenance(thread_id)
+        problems = foreground_session_problems(prov, codex)
+        out["developer"] = {"provider": "codex", "requested_model": codex["model"], "requested_effort": codex["effort"],
+                            "session": prov, "problems": problems, "ok": not problems}
+        if problems:
+            out["reviewer"] = {"ok": False, "skipped": "foreground developer verification failed"}
+            return out
+    else:
+        out["developer"] = preflight_claude(cfg, root, work)
     rev = CodexReviewer(cfg["reviewer"])
     schema = work / "schema.json"
     atomic_write_json(schema, {"type": "object", "additionalProperties": False, "required": ["ok"],
@@ -6145,6 +6358,8 @@ def _preflight(cfg, root, machine, work):
                    work / "codex.err", 600, skip_git=True)
     prov = rev.provenance(info["thread_id"])
     problems, _ = invocation_problems(info, prov, rev.requested)
+    if codex and info.get("thread_id") == foreground_caller(codex):
+        problems.append("reviewer and developer used the same thread")
     out["reviewer"] = {"cli": rev.version(), "auth": rev.auth_route(), "requested": rev.requested, "run": info,
                        "observed": prov, "problems": problems,
                        "ok": info["exit_code"] == 0 and not problems and _json_file(work / "codex.json") == {"ok": True}}
@@ -6156,6 +6371,8 @@ def _preflight(cfg, root, machine, work):
         "Cost: Claude reports list-price cost even on subscription auth; Codex reports tokens and plan type only. "
         "No precise combined cost is claimed.",
     ]
+    if codex:
+        out["limitations"] = [out["limitations"][1]]
     return out
 
 
@@ -6941,12 +7158,19 @@ def main(argv=None, root=HERE):
     return dispatch(parser.parse_args(argv), root)
 
 
+def developer_arguments(parser):
+    parser.add_argument("--developer", choices=("claude", "codex"), default="claude",
+                        help="developer provider (default: claude). Codex uses the calling interactive thread")
+    parser.add_argument("--developer-model", help=f"exact foreground Codex model ID (default: {CODEX_DEVELOPER_MODEL})")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("install", help="copy this workflow version to a pinned location with a manifest")
     p.add_argument("--dest", required=True)
-    p = sub.add_parser("preflight", help="real bounded calls to the configured developer and reviewer models")
+    p = sub.add_parser("preflight", help="verify developer and independent reviewer on this machine")
+    developer_arguments(p)
     p.add_argument("--project", required=True)
     p.add_argument("--out")
     p = sub.add_parser("probe-permissions", help="observe headless permission isolation (real Claude launches)")
@@ -6972,13 +7196,14 @@ def build_parser():
     p.add_argument("--repo", required=True)
     sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
     p = sub.add_parser("enroll", help="enroll a branch, draft PR, mission and plan")
+    developer_arguments(p)
     p.add_argument("--project", required=True)
     p.add_argument("--worktree", required=True)
     p.add_argument("--plan", required=True)
     p.add_argument("--mission", required=True)
     p.add_argument("--mode", choices=["headless", "foreground"], default=None,
-                   help="foreground (default inside an interactive Claude session: that session develops) or headless "
-                        "(unattended; must be chosen explicitly). Omitted outside a Claude session: refused")
+                   help="foreground uses the selected provider's interactive session (default inside that session). "
+                        "Headless launches Claude and must be chosen explicitly")
     p.add_argument("--pr", type=int)
     p.add_argument("--title")
     p.add_argument("--target")
@@ -7076,7 +7301,7 @@ def dispatch(args, root=HERE):
                 unstable = machine_value_problems(cfg)
                 if unstable:  # the values enrollment refuses are never launched with
                     raise UsageError("invalid machine values: " + "; ".join(unstable))
-                result = preflight(cfg, machine=machine)
+                result = preflight(cfg, machine=machine, codex=codex_developer_selection(args))
             except (UsageError, CommandError, OSError, subprocess.SubprocessError) as exc:  # unresolvable, unstartable or timed-out CLI
                 result = {"at": now_iso(), "project": cfg["project_id"], "machine": machine_facts(cfg, machine),
                           "ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -7086,7 +7311,7 @@ def dispatch(args, root=HERE):
             print(text)
             if result.get("error"):
                 return EXIT_BLOCKED
-            isolation = result["developer"]["permission_isolation"]["ok"] is not False  # None: nothing to probe
+            isolation = result["developer"].get("permission_isolation", {}).get("ok") is not False  # None: nothing to probe
             return EXIT_OK if result["developer"]["ok"] and isolation and result["reviewer"]["ok"] else EXIT_BLOCKED
         if args.command == "init-project":
             path, cfg = init_project(args)

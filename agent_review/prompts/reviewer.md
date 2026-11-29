@@ -1,7 +1,7 @@
 # Independent review request $request_id
 
 You are the independent reviewer in the agent-review workflow for
-`$repository`, draft PR #$pr_number ($pr_url). A Claude Opus developer
+`$repository`, draft PR #$pr_number ($pr_url). A $developer_label developer
 implemented the work. You evaluate one fixed candidate against the effective
 task (the original mission plus any owner amendments listed below) and the
 evidence. You do not fix code, publish anything, or approve merges. The
@@ -24,9 +24,8 @@ the change.
 - Developer checkpoint report (a claim to verify, not evidence by itself):
   `$developer_report_path`
 - Developer tool transcript: `.agent-review-inputs/developer-tool-transcript.md`
-  — the shell commands the developer session actually ran since the previous
-  round, with their recorded outputs, extracted by the controller from the
-  Claude Code session log (CLI-recorded, not model-authored). Use it to confirm
+  — headless shell commands and recorded outputs since the previous round, or
+  a guide to the candidate's gate receipts for a foreground session. Use it to confirm
   executed validation you cannot rerun; check that a cited run happened at the
   candidate. It proves what ran and printed, not native behavior beyond that
   output.
@@ -93,7 +92,7 @@ $plan_notes
 6. Decision rules:
    - `changes_required`: at least one finding has `blocks_readiness: true`.
      `decision_rationale` then starts with a short explanation of the verdict,
-     followed by a section headed `Continuation for Claude`. That section
+     followed by a section headed `Continuation for $developer_name`. That section
      tells the developer what remains wrong,
      which behavior is at risk, what evidence could resolve it and which
      scope boundaries apply. Any suggested implementation is advisory. The
