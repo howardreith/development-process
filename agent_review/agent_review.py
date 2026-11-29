@@ -3830,10 +3830,27 @@ class Controller:
             "plan_notes": plan.get("notes", ""),
         }
 
+    def review_scope(self, rnd):
+        """Describe the comparison to inspect. Every review still receives the whole feature diff."""
+        previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"), None)
+        if (rnd["pending_findings"] and previous and previous.get("decision") == "changes_required"
+                and previous.get("contract") is not None
+                and all(previous.get(k) == rnd.get(k) for k in ("checkpoint_id", "M", "B", "contract"))
+                and self.binding_of(previous) == self.binding_of(rnd)
+                and self.binding_of(previous, "amendments") == self.binding_of(rnd, "amendments")
+                and self.git.is_ancestor(previous["H"], rnd["H"])):
+            return (f"Correction of round {previous['round']}. Inspect the repair with "
+                    f"`git diff {previous['H']} {rnd['H']}`. Assess the pending findings, the new evidence and "
+                    "the behavior affected by the repair. An empty diff can accompany new evidence. "
+                    "Use the full feature diff when a specific risk requires wider inspection.")
+        return ("Review the full feature diff against this checkpoint's effective contract, including "
+                "important failure paths and any pending findings.")
+
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
         fields.update({"request_id": rnd["request_id"], "round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
-                       "M": rnd["M"], "snapshot": str(snapshot), "diff_path": str(inputs["diff"]),
+                       "M": rnd["M"], "review_scope": self.review_scope(rnd),
+                       "snapshot": str(snapshot), "diff_path": str(inputs["diff"]),
                        "changed_files_path": str(inputs["names"]), "prior_findings_path": str(inputs["prior"]),
                        "developer_report_path": str(inputs["report"]), "diff_lines": inputs["diff_lines"],
                        "mission_path": str(inputs["mission"]),

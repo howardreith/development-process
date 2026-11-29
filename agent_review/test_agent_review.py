@@ -6569,6 +6569,12 @@ class ReviewerContinuationTests(OwnerFlowFixture, Base):
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
         state = self.state(env)
         r1 = state["rounds"][0]
+        first, correction, final = env.reviewer.calls
+        comparison = f"git diff {r1['H']} {fix['sha']}"
+        self.assertIn(comparison, correction["prompt"])
+        self.assertNotIn(comparison, first["prompt"])
+        self.assertNotIn(comparison, final["prompt"])
+        self.assertEqual("feature.txt", git(env.work, "diff", "--name-only", r1["H"], fix["sha"]))
         nxt = env.developer.calls[1]
         self.assertTrue(nxt["resume"])  # an ordinary continuation of the same session
         self.assertIn(f"----- BEGIN REVIEWER CONTINUATION (round 1, response sha256 {r1['response_sha256']}) -----\n"
@@ -7000,6 +7006,9 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
         self.assertIn(self.WITHDRAW, correction["prompt"])
         self.assertEqual(1, reviews_at_rejection["n"])  # only round 1 had been reviewed when the report was rejected
         r2 = self.state(env)["rounds"][1]  # round 2 reviewed the amended candidate with its passing receipt
+        prior = self.state(env)["rounds"][0]
+        comparison = f"git diff {prior['H']} {r2['H']}"
+        self.assertNotIn(comparison, env.reviewer.calls[1]["prompt"])  # owner's amendment changed the contract
         self.assertEqual([], env.controller().missing_gates(r2["H"]))
         receipt = ar.read_json(sorted((env.dir / "evidence").glob(f"gate-check-{r2['H'][:12]}-*.json"))[-1])
         self.assertEqual(("check", r2["H"], True), (receipt["gate"], receipt["candidate"], receipt["passed"]))
