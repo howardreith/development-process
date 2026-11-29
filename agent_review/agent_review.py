@@ -1476,7 +1476,7 @@ class CodexReviewer:
                 obj = json.loads(line, object_pairs_hook=_no_duplicate_keys)  # duplicate members cannot hide values
             except ValueError:
                 obj = None
-            if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):
+            if not isinstance(obj, dict) or not codex_record_type(obj.get("type")):
                 problem("the rollout contains malformed records")
                 continue
             kind, payload = obj["type"], obj.get("payload")
@@ -1485,7 +1485,7 @@ class CodexReviewer:
                 continue
             payload = payload if isinstance(payload, dict) else {}
             ptype = payload.get("type")
-            if kind in ("event_msg", "response_item") and (not isinstance(ptype, str) or not ptype.strip()):
+            if kind in ("event_msg", "response_item") and not codex_record_type(ptype):
                 problem(f"a {kind} record has no type discriminator")
                 continue
             if codex_turn_evidence(kind, payload, thread_id):
@@ -1564,6 +1564,11 @@ def verified_rollouts(home, thread_id):
 CODEX_TURN_EVENTS = {"task_started", "task_complete", "turn_aborted", "item_started", "item_completed"}
 
 
+def codex_record_type(value):
+    """Codex JSONL tags are lower-case identifiers. Malformed tags could hide policy evidence."""
+    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]*", value) is not None
+
+
 def codex_turn_evidence(kind, data, thread_id):
     """A record attributable to a developer/reviewer turn must have a corresponding settings context."""
     if kind == "turn_context" or data.get("thread_id", thread_id) != thread_id:
@@ -1636,12 +1641,12 @@ class CodexForeground:
                 if not line.strip():
                     continue
                 record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
-                if (not isinstance(record, dict) or not isinstance(record.get("type"), str)
+                if (not isinstance(record, dict) or not codex_record_type(record.get("type"))
                         or not isinstance(record.get("payload"), dict)):
                     raise ValueError("malformed Codex rollout record")
                 if record["type"] in ("event_msg", "response_item"):
                     discriminator = record["payload"].get("type")
-                    if not isinstance(discriminator, str) or not discriminator.strip():
+                    if not codex_record_type(discriminator):
                         raise ValueError("missing or malformed Codex event discriminator")
                 yield record
 
@@ -1713,8 +1718,9 @@ class CodexForeground:
             if not isinstance(call_id, str) or not call_id:
                 continue
             if kind == "function_call" and data.get("name") in ("exec_command", "shell_command", "write_stdin"):
-                calls[call_id] = "shell"
+                calls[call_id] = ("shell", None)
             elif kind == "custom_tool_call" and data.get("name") == "exec" and isinstance(data.get("input"), str):
+                calls[call_id] = ("other_exec", None)
                 # Only the direct, unmodified shell result can attest the inner command's exit code.
                 match = re.fullmatch(r"(?:[ \t]*//[ \t]*@exec:[^\r\n]*\r?\n)?"
                                      r"\s*text\(await tools\.(exec_command|write_stdin)\((\{.*\})\)\);?\s*",
@@ -1726,30 +1732,37 @@ class CodexForeground:
                         continue
                     if isinstance(args, dict) and (isinstance(args.get("cmd"), str) if match[1] == "exec_command"
                                                    else type(args.get("session_id")) is int):
-                        calls[call_id] = "bridge"
+                        calls[call_id] = ("bridge", None)
             elif kind == "function_call" and data.get("name") == "wait":
                 try:
                     args = json.loads(data.get("arguments") or "{}", object_pairs_hook=_no_duplicate_keys)
                 except (TypeError, ValueError):
                     continue
                 if isinstance(args, dict) and str(args.get("cell_id")) in cells:
-                    cells.remove(str(args["cell_id"]))
-                    calls[call_id] = "wait"
+                    calls[call_id] = ("wait", str(args["cell_id"]))
             elif kind in ("function_call_output", "custom_tool_call_output"):
-                call, output = calls.pop(call_id, None), data.get("output")
+                call, cell = calls.pop(call_id, (None, None))
+                output = data.get("output")
                 if isinstance(output, list):
                     output = "\n".join(p["text"] for p in output if isinstance(p, dict)
                                        and isinstance(p.get("text"), str))
                 if not isinstance(output, str):
                     continue
                 output = output.replace("\r\n", "\n")
-                if ((call == "bridge" and kind == "custom_tool_call_output")
-                        or (call == "wait" and kind == "function_call_output")):
+                if ((call in ("bridge", "other_exec") and kind == "custom_tool_call_output")
+                        or (call == "wait" and cell in cells and kind == "function_call_output")):
                     pending = re.match(r"\AScript running with cell ID ([0-9]+)\n", output)
                     if pending:
-                        cells.add(pending[1])
+                        if call == "bridge":
+                            cells.add(pending[1])
+                        elif call == "other_exec":
+                            cells.discard(pending[1])
+                        continue
+                    if call == "other_exec":
                         continue
                     header, marker, body = output.partition("\nOutput:\n")
+                    if cell and (header.startswith("Script completed\n") or header.startswith("Script terminated\n")):
+                        cells.discard(cell)  # an invalid wait never consumes the still-running shell cell
                     if not marker or not header.startswith("Script completed\n"):
                         continue
                     try:
