@@ -3651,6 +3651,8 @@ class Controller:
         unknown = set(disposed) - set(ledger)
         if unknown:
             problems.append("dispositions reference unknown findings: " + ", ".join(sorted(unknown)))
+        if problems and self.policy is None:  # legacy: the first problem, before any repair lookup (as before)
+            return problems[0]
         for item in report["dispositions"]:
             entry = ledger.get(item["finding_id"])
             if entry is None:
@@ -3938,7 +3940,9 @@ class Controller:
                 try:  # a selected file may vanish or change between listing and reading: it is simply not delivered
                     data = read_json(path)
                     log = path.with_suffix(".log")  # the receipt's own log (the writer gives both one stem)
-                    if data.get("log") == log.name and sha256_file(log) == data.get("log_sha256"):
+                    raw = log.read_bytes()  # identity and observation come from these same bytes
+                    if data.get("log") == log.name and sha256_bytes(raw) == data.get("log_sha256"):
+                        data = dict(data, _observation=normalized_text_digest(raw.decode("utf-8", errors="replace")))
                         out.append((gate, path, data, log))
                 except (OSError, ValueError, AttributeError):
                     continue
@@ -3949,7 +3953,8 @@ class Controller:
         return {"gate": gate, "receipt": path.name, "log_sha256": data.get("log_sha256"),
                 "argv_id": argv_id(data.get("argv") or []), "passed": not self.receipt_problems(path, data, head),
                 "exit_code": data.get("exit_code"), "recorded_at": data.get("recorded_at"),
-                "reused": self.carried(path, data), "observation": normalized_log_digest(log)}
+                "reused": self.carried(path, data),
+                "observation": data.get("_observation") or normalized_log_digest(log)}
 
     def evidence_manifest(self, head):
         return [self.manifest_entry(gate, path, data, log, head)
@@ -4296,6 +4301,13 @@ class Controller:
                 # review proceeds for the new one
         if moved:  # confirmed supersession of an outstanding request (local or pushed head): withdrawn, back to work
             return self.return_to_development(rnd, [moved])
+        if self.policy is not None and not (rnd and rnd["status"] in ("requested", "reviewing")):
+            local = self.git.head()
+            remote = self.git.remote_head(self.state["branch"])  # an unavailable origin stays an operational failure
+            if remote != local:
+                return self.return_to_development(None, [
+                    f"the candidate {short(local)} is not the pushed branch head ({short(remote)}); push it through the "
+                    "guarded wrapper, then submit the report again"])
         candidate = self.capture_candidate()
         self.verify_transcripts(candidate["H"])
         self.verify_transcript_delta(candidate["M"], candidate["H"])
@@ -5438,7 +5450,7 @@ class Controller:
 
     def receipt_problems(self, path, data, commit):
         gate = (self.cfg.get("gates") or {}).get(data.get("gate"))
-        log = path.with_name(str(data.get("log")))
+        log = path.with_suffix(".log")  # the writer gives a receipt and its log one stem
         problems = ["receipt is damaged or unreadable"] if data.get("damaged") else []
         if not gate:
             problems.append("gate is not declared by the project")
@@ -5452,8 +5464,12 @@ class Controller:
             problems.append("bound to another commit")
         if data.get("exit_code") != 0 or data.get("worktree_unchanged") is not True or data.get("passed") is not True:
             problems.append("did not pass")
-        if not log.is_file() or sha256_file(log) != data.get("log_sha256"):
-            problems.append("log missing or altered")
+        try:  # one guarded read: a log that vanishes between the check and the read is missing, not an error
+            intact = data.get("log") == log.name and sha256_file(log) == data.get("log_sha256")
+        except OSError:
+            intact = False
+        if not intact:
+            problems.append("log missing, altered or not this receipt's own log")
         if not problems and ("reused_from" in data or self.carried(path, data)):
             # still the same evidence, still a clerical-only change; a carried receipt without its attribution fails
             problems += self.reuse_attribution_problems(path, data, gate or {}, commit)
@@ -7662,7 +7678,10 @@ def normalized_log_digest(log):
     """Digest of a gate log with only run metadata replaced (a line's leading timestamp, a line that only stamps the
     run, the unittest runner's elapsed time); measured values and timestamp-valued results (a latency, a count, an
     expiry time) remain part of the observation."""
-    text = Path(log).read_text(encoding="utf-8", errors="replace")
+    return normalized_text_digest(Path(log).read_text(encoding="utf-8", errors="replace"))
+
+
+def normalized_text_digest(text):
     text = INCIDENTAL_LOG_PATTERNS[0].sub(lambda m: (m.group(1) or m.group(3) or "") + "<time>" + (m.group(2) or ""),
                                           text)
     text = INCIDENTAL_LOG_PATTERNS[1].sub(r"\1<time>\2", text)
