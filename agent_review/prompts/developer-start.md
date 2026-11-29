@@ -35,11 +35,14 @@ $later_checkpoints
 
 $plan_notes
 
+## Self-review before submission
+
+$developer_self_review
+
 ## Working rules
 
-- Submit when you have inspected the change and verified the complete scope
-  of this checkpoint. You own the design and repair choices. Keep later
-  checkpoint obligations visible in the report.
+- You own the design and repair choices. Keep later checkpoint obligations
+  visible in the report.
 - Implement the checkpoint, run the appropriate focused validation under the
   current validation policy, and record actual commands, durations, results and
   limits. Native/runtime claims need native evidence; a build is not proof.

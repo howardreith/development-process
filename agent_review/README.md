@@ -389,14 +389,19 @@ iterations need no owner relay.
    CLI-recorded transcript (next paragraph) and refuses, creating nothing, if
    it does not match the owner policy. `status` shows the same check as
    `foreground_session`.
-2. Develop in the worktree: commit, push through the project's push route
+2. Complete the checkpoint and perform a bounded self-review: inspect the full
+   proposed diff on its first submission; on corrections, inspect the repair,
+   affected behavior and new evidence. Fix concrete issues and recheck the
+   affected behavior. Commit, push through the project's push route
    (its own repository wrapper where the project config sets `push_command`,
    for example the Kingmaker Gunslinger and Buff Planner wrappers; otherwise
    the guarded helper `push --enrollment <id>`), then run
    `verify --enrollment <id> --gate <id>` for every required gate. The review
    result's `next` names the route that applies.
 3. Write the developer report (schema `agent-review.developer.v1`, with a
-   disposition for every pending finding) to a file and run
+   disposition for every pending finding). Briefly record the self-review's
+   scope, corrections and validation limits in its existing `summary`. Save
+   the report to a file and run
    `review --enrollment <id> --report <file>`. Run it as a background task and
    follow the live log (below) while Codex reviews.
 4. The command prints the accepted review on stdout under `review`: `round`,
@@ -411,6 +416,15 @@ iterations need no owner relay.
 5. Repeat until `ready_for_owner_review`, then `finalize`. The configured
    review-round limit, no-progress rule, dispositions, gates, GitHub history
    and the owner merge boundary are unchanged.
+
+The shared `developer_self_review` instruction is delivered by `enroll`,
+foreground `status`, `status --instructions`, `resume` and `review` output,
+and by both headless developer prompts. It applies before independent review
+submission; a draft PR may already exist. A completed PR-sized chunk can have
+its own agreed scope without completing the whole sprint. Self-review is work
+for the developing session, with no additional reviewer call or approval step.
+The brief `summary` note makes the work visible; the controller does not verify
+that the reasoning occurred or introduce a new report field or acceptance gate.
 
 **Session verification (models, effort, permissions).** A foreground session
 runs under the owner's own Claude Code settings and interactive approvals. The
