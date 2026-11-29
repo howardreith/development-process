@@ -7902,10 +7902,13 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         self.turn("gpt-6.2-sol")
         ctl = self.enroll()
         original = self.rollout.read_bytes()
-        for payload in ({}, {"type": []}):
-            with self.subTest(payload=payload):
+        for outer, payload in (("event_msg", {}), ("event_msg", {"type": []}),
+                               ("", {"type": "model_reroute", "to_model": "other"}),
+                               (" event_msg", {"type": "model_reroute", "to_model": "other"}),
+                               ("event_msg", {"type": "model_reroute ", "to_model": "other"})):
+            with self.subTest(outer=outer, payload=payload):
                 self.rollout.write_bytes(original)
-                self.record("event_msg", **payload)
+                self.record(outer, **payload)
                 self.assertTrue(ctl.foreground_session_status()["problems"])
                 with self.assertRaisesRegex(ar.Stop, "could not verify"):
                     ctl.verify_foreground_developer()
@@ -7925,6 +7928,11 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         self.turn("gpt-6.2-astra", "max", "read-only", turn_id="b", approval="never")
         self.assertEqual([], reasons())
         original = self.rollout.read_bytes()
+        for outer, inner in (("", "model_reroute"), ("event_msg ", "model_reroute"), ("event_msg", "model_reroute ")):
+            with self.subTest(outer=outer, inner=inner):
+                self.record(outer, type=inner, to_model="other")
+                self.assertTrue(reasons())
+                self.rollout.write_bytes(original)
         self.record("event_msg", type="thread_settings_applied", thread_settings={
             "model": "gpt-6.2-astra", "reasoning_effort": "max", "approval_policy": "never",
             "permission_profile": {"network": "restricted"}, "sandbox_policy": {"type": "workspace-write"}})
@@ -8030,6 +8038,10 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
 
         wait("unrelated", "99", success)
         wait("pending", "31", "Script running with cell ID 31\nWall time 1 second\nOutput:\n")
+        self.record("response_item", type="function_call", name="wait", call_id="bad-args",
+                    arguments=json.dumps({"cell_id": "31", "max_tokens": -1}))
+        self.record("response_item", type="function_call_output", call_id="bad-args",
+                    output="Error parsing function call: max_tokens must be nonnegative")
         self.assertIsNone(ctl.foreground_delivery(task["amendments"])[0])
         wait("complete", "31", success)
         submission = report(self.env, "final")
