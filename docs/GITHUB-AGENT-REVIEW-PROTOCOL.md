@@ -421,8 +421,8 @@ activation, `--max-rounds`). See `agent_review/README.md`.
 
 Reviewer continuation: for `changes_required`, the reviewer's existing
 `decision_rationale` starts with a short verdict followed by a section headed
-`Continuation for Claude` (what remains wrong, the coordinated correction
-approach, scope boundaries, evidence needed next). The controller places that
+`Continuation for Claude` (what remains wrong, the affected behavior,
+scope boundaries, evidence needed next). The controller places that
 text, taken unchanged from the accepted and digest-checked envelope, in the
 next developer prompt (continuation or fresh session), labeled with the
 reviewer, round, reviewed commit and review comment, beside the pointer to the
@@ -483,9 +483,15 @@ Review-loop discipline (prompt and operating policy): in round 1 the reviewer
 examines the complete supported change and its important failure paths and
 consolidates every supported material finding into one review. In a
 correction round it first resolves the prior findings, then inspects the
-changed code and its directly affected consumers. New concrete regressions
-remain reportable; unrelated unchanged systems and designs the mission
-excludes do not widen the mission. The developer corrects root causes in one
+repair and its directly affected consumers using the prior reviewed commit,
+the current candidate and the new evidence. The controller provides this
+comparison when the checkpoint, target tip, merge base, review contract and
+owner instructions still match and the previous reviewed commit is an
+ancestor of the candidate. Otherwise the reviewer assesses the full feature
+diff. A blocking finding identifies the requirement, trigger, consequence,
+supporting evidence and observation needed to resolve it. A newly discovered
+material defect remains reportable. The reviewer explains any need to widen
+a focused review. The developer corrects root causes in one
 coherent batch. For a repeated finding it explains the failing production
 path, reproduces that exact boundary and checks affected neighbors. The same
 defect keeps the same ID. Optional polish stays optional.

@@ -50,6 +50,10 @@ For every pending finding, decide on the evidence:
 - `unresolved_blocker`: you cannot resolve it; explain precisely.
 Do not silently drop a finding or mark your own rebuttal accepted.
 
+Choose the repair design. Use focused tests while iterating, then run the
+required gates on the completed candidate. For a missing observation, obtain
+the evidence on that candidate or report the precise verification blocker.
+
 Correct root causes in one coherent batch. For a repeated finding, explain the
 failing production path, reproduce that exact boundary and check affected
 neighbors. A test that supplies the answer, bypasses the real orchestration, or

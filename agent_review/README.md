@@ -555,8 +555,13 @@ separate:
 4. **Codex writes the continuation (controller-validated).** For
    `changes_required` its `decision_rationale` starts with a short verdict and
    then a section headed `Continuation for Claude`: what remains wrong, the
-   coordinated correction approach, the scope boundaries and the evidence the
-   next review needs. The structured findings stay the authoritative record.
+   consequence, the scope boundaries and the evidence the next review needs.
+   The developer chooses the repair. For a correction on the same review
+   basis, the prompt gives a Git comparison from the previously reviewed
+   commit to the new candidate. The reviewer assesses the pending findings,
+   the changed behavior and any new evidence. A changed comparison base or
+   contract calls for a full review. A newly discovered material defect can
+   block either review. The structured findings stay the authoritative record.
    No new field, schema or model call exists for this.
 5. **Claude continues automatically (controller).** The next developer prompt,
    whether it continues the saved session or starts a fresh one, contains that

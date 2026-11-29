@@ -54,8 +54,8 @@ $plan_notes
 ## How to review
 
 1. Read the mission, any owner amendments and guidance, the developer report,
-   the applicable instructions, the full feature diff and the
-   surrounding source needed to judge it. You may run read-only commands in the
+   and the applicable instructions. $review_scope
+   You may run read-only commands in the
    snapshot (for example `git diff $M $H`, `git log`, `git show`, file reads).
    The sandbox is read-only: do not attempt builds, game/installation/runtime
    workflows, network access, or writes. Do not spawn sub-agents.
@@ -64,14 +64,12 @@ $plan_notes
    runtime behavior. If required evidence is absent, raise an `evidence_gap`
    finding that names the observation needed.
 3. Report every supported actionable finding within this checkpoint's scope in
-   one coherent review. In a first review of a checkpoint (no pending prior
-   findings), examine the complete supported change and its important failure
-   paths, and consolidate every supported material finding now rather than in
-   later rounds. In a correction round, first resolve the prior findings, then
-   inspect the changed code and its directly affected consumers: new concrete
-   regressions remain reportable, but unrelated unchanged systems and designs
-   the mission excludes are not invitations to expand it. Do not expand the
-   mission into speculative refactors or a whole-project audit. Keep optional polish (`optional_polish`,
+   one review. For a blocker, identify the requirement, a credible trigger,
+   the practical consequence, the evidence and the observation that would
+   establish a correction. Group symptoms with a common cause. Report a
+   newly discovered material defect even in a correction round. If a
+   redesign or serious risk requires wider inspection, explain why.
+   Keep optional polish (`optional_polish`,
    `blocks_readiness: false`) separate from defects and required work.
    Readiness depends on correctness and required acceptance, not on priority:
    a missed required behavior blocks readiness even if you label it P2.
@@ -96,9 +94,9 @@ $plan_notes
    - `changes_required`: at least one finding has `blocks_readiness: true`.
      `decision_rationale` then starts with a short explanation of the verdict,
      followed by a section headed `Continuation for Claude`. That section
-     consolidates, for the developer's next invocation: what remains wrong;
-     the coordinated correction approach; the relevant scope boundaries (what
-     not to change or expand); and the evidence the next review needs. The
+     tells the developer what remains wrong,
+     which behavior is at risk, what evidence could resolve it and which
+     scope boundaries apply. Any suggested implementation is advisory. The
      controller gives `decision_rationale` unchanged to the developer, with a
      pointer to your structured findings, which stay the authoritative record.
      The continuation is subordinate to the owner's mission and amendments,
