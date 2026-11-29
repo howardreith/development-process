@@ -374,6 +374,82 @@ something else. Cancelled
 enrollments release their claim and are not listed. Use `status --enrollment
 <id>` for the full detail of one enrollment.
 
+### Foreground sprints with complete child contracts
+
+A foreground sprint is an explicit owner selection for several independently
+reviewable PRs on one host. The ordinary enrollment path remains available.
+Use one contract file to declare the parent context and assign each child its
+own branch, contract and acceptance IDs. Write each child contract for a
+complete outcome and include its verification, limits and work assigned to
+other children. All paths are relative to the contract file.
+
+```json
+{
+  "parent": "parent-mission.md",
+  "children": [
+    {"id": "register", "branch": "codex/example-register",
+     "contract": "register.md", "acceptance_ids": ["A1", "A2"]},
+    {"id": "prerequisites", "branch": "codex/example-prerequisites",
+     "contract": "prerequisites.md", "acceptance_ids": ["B1", "B2"], "after": "register"}
+  ]
+}
+```
+
+Leave out `after` for an independent child. A dependent child names an earlier
+child and targets that child's verified draft branch. Its source starts at the
+predecessor's reviewed commit H. Fetch the predecessor's branch to verify A,
+its archive commit. B's reviewed comparison is from H, with A on the target
+side only. A change to that draft or pinned archive makes the comparison stale.
+An independent child starts from the launch master recorded by `sprint-create`.
+
+Run project and role preflight from the reviewed installed package. Once the
+owner authorizes the sprint, capture the contract and allowance once, before
+launching substantive work. The example carries forward 180 seconds of
+already recorded work:
+
+```powershell
+python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --hours 12 --prior-active-seconds 180
+python $ar sprint-status --id <sprint-id>
+# From the developing Claude session, after preparing/pushing the chosen child branch:
+python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --mode foreground --sprint <sprint-id> --chunk <child-id>
+```
+
+The controller captures the documents, project configuration digest, workflow
+fingerprint and launch base. Each review receives the child's contract as its
+governing acceptance scope and the parent document as context. The sprint ID
+cannot be recreated. The shared allowance charges continuous elapsed time
+from capture, plus prior active seconds, through tool waits, retries, idle time
+and controller restarts.
+Check `sprint-status` before starting a work chunk or using a project's
+external push wrapper. Keep enough time for verification and handoff.
+Exhaustion refuses new substantive controller work. In-flight operations
+settle safely, and a valid review and archive can finish administrative
+handoff. Per-operation timeouts, required gates and the other identity and
+restoration guards still apply. Round totals are reported as activity.
+
+The foreground developer's existing JSON report adds `self_review` (a short
+summary of the diff and evidence checked) and `criterion_evidence` (an object
+mapping each assigned acceptance ID to a source-bound evidence reference).
+Both are required for `checkpoint_ready` in this mode. Run every required
+gate and address evidence gaps before submitting. When `status` lists a
+finding under `repair_diagnoses_required`, report one `repair_diagnoses`
+entry for it. Each entry has `finding_id`, `underlying_blocker`,
+`why_repairs_failed`, `required_property`, `changed_approach` and
+`new_evidence`, all strings. The controller detects rejected repair
+submissions and exact reuse of rejected evidence. The reviewer judges
+whether the new evidence materially addresses the failure.
+
+Inspect each child's `status --remote` for the reviewed source, source-bound
+gate receipts and archive/handoff separately. Freeze finalized children while
+working on the others. An independent child can continue within the shared
+allowance if the previous child's substantive review is valid and its
+administrative operation is pending. Before declaring the sprint complete,
+check the combined source from the exact reviewed commits in a disposable
+worktree, record the source and combined identities and preserve any
+limitations. A stacked child's reviewed H gives the combined source when it
+already contains the other reviewed changes. Leave the draft PRs for owner
+approval.
+
 ### Foreground development (the default for interactive work)
 
 In foreground mode the owner's main interactive Claude session (Opus, high

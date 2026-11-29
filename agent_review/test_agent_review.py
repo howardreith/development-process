@@ -270,7 +270,7 @@ def fixed(fid, sha):
 
 class Env:
     def __init__(self, mode="foreground", max_rounds=None, cfg_overrides=None, plan=None, mission_text=None,
-                 extra_files=None, extra_wf_files=None):
+                 extra_files=None, extra_wf_files=None, auto_enroll=True):
         # Plain mkdir (inherited ACLs), not tempfile.mkdtemp: on Windows mkdtemp applies an owner-only
         # ACL that the Codex sandbox identity cannot read, which would make the live smoke unrepresentative.
         root = Path(tempfile.gettempdir()) / f"agent-review-test-{uuid.uuid4().hex[:10]}"
@@ -315,8 +315,9 @@ class Env:
         self.mission = root / "mission.md"
         self.mission.write_text(mission_text or "# Fixture mission\n", encoding="utf-8")
         self.gh, self.reviewer, self.developer = FakeGitHub(self), FakeReviewer(), FakeDeveloper(self)
-        self.dir, _ = ar.enroll(self.args(mode=mode, max_rounds=max_rounds), github=self.gh, root=self.wf,
-                                developer=self.developer)
+        if auto_enroll:
+            self.dir, _ = ar.enroll(self.args(mode=mode, max_rounds=max_rounds), github=self.gh, root=self.wf,
+                                    developer=self.developer)
 
     def args(self, **overrides):
         base = dict(project=str(self.wf / "projects" / "test.json"), worktree=str(self.work),
@@ -11203,6 +11204,203 @@ class ForegroundRoundElevenLiveLaunchTests(ForegroundFixture, unittest.TestCase)
         state = self.state(env)
         self.assertEqual({"final": 1}, state["rounds_completed"])
         self.assertEqual((0, 1), (len(env.developer.calls), len(env.reviewer.calls)))
+
+
+class ForegroundSprintTests(unittest.TestCase):
+    def setUp(self):
+        self.env = Env(auto_enroll=False, cfg_overrides={
+            "required_gates": ["unit"],
+            "gates": {"unit": {"argv": [sys.executable, "-c", "print('disposable gate')"]}},
+        })
+        self.addCleanup(self.env.cleanup)
+        env = self.env
+        self.second_branch = "codex/second"
+        self.second_work = env.root / "second"
+        git(env.work, "worktree", "add", "-b", self.second_branch, str(self.second_work), "master")
+        (self.second_work / "second.txt").write_text("independent child\n", encoding="utf-8")
+        git(self.second_work, "add", "second.txt")
+        git(self.second_work, "commit", "-m", "second child")
+        git(self.second_work, "push", "origin", self.second_branch)
+        self.contracts = env.root / "contracts.json"
+        (env.root / "first.md").write_text("# First outcome\nDo the first thing.\n", encoding="utf-8")
+        (env.root / "second.md").write_text("# Second outcome\nDo the second thing.\n", encoding="utf-8")
+        ar.atomic_write_json(self.contracts, {
+            "parent": env.mission.name,
+            "children": [
+                {"id": "a", "branch": env.branch, "contract": "first.md", "acceptance_ids": ["A1", "A2"]},
+                {"id": "b", "branch": self.second_branch, "contract": "second.md", "acceptance_ids": ["B1"]},
+            ],
+        })
+
+    def create(self, hours=12, prior=180):
+        env = self.env
+        args = argparse.Namespace(id="tabletop-sprint", project=env.args().project, repo=str(env.work),
+                                  contracts=str(self.contracts), hours=hours, prior_active_seconds=prior)
+        return ar.create_foreground_sprint(args, env.wf)
+
+    def enroll(self, chunk="a", **kwargs):
+        env = self.env
+        args = env.args(plan="single", mission=None, sprint="tabletop-sprint", chunk=chunk, **kwargs)
+        env.dir, state = ar.enroll(args, github=env.gh, root=env.wf, developer=env.developer)
+        return state
+
+    def child_report(self, dispositions=()):
+        return {**report(self.env, "final", dispositions), "self_review": "Checked the complete child diff and receipts.",
+                "criterion_evidence": {"A1": "feature.txt at the candidate", "A2": "unit gate receipt"}}
+
+    def submit(self, ctl, data):
+        error = ctl.admit_report(data, "simulated foreground submission")
+        self.assertIsNone(error)
+        return ctl.review_round()
+
+    def test_child_contract_and_shared_clock_bind_independent_worktrees(self):
+        first = self.create()
+        self.assertEqual(self.env.base_root, first["base"])
+        self.assertEqual(180, first["prior_active_seconds"])
+        with self.assertRaisesRegex(ar.UsageError, "already exists"):
+            self.create()
+        with self.assertRaisesRegex(ar.UsageError, "does not belong"):
+            self.enroll("b")
+        a = self.enroll()
+        self.assertEqual(["A1", "A2"], a["sprint"]["acceptance_ids"])
+        self.env.work, self.env.branch = self.second_work, self.second_branch
+        b = self.enroll("b", pr=8)
+        self.assertEqual(["B1"], b["sprint"]["acceptance_ids"])
+        status = ar.foreground_sprint_status("tabletop-sprint")
+        self.assertEqual(first["started_at"], status["started_at"])
+        self.assertLessEqual(status["remaining_seconds"], first["remaining_seconds"])
+        self.assertEqual(a["sprint"]["sha256"], b["sprint"]["sha256"])
+        self.assertEqual([a["enrollment_id"], b["enrollment_id"]], [c["enrollment"] for c in status["children"]])
+
+    def test_reviewer_gets_child_and_parent_and_handoff_stays_separate(self):
+        env = self.env
+        self.create()
+        self.enroll()
+        ctl = env.controller()
+        data = self.child_report()
+        self.assertIn("criterion_evidence", ctl.admit_report({**data, "criterion_evidence": {"A1": "x"}}, "test"))
+        self.assertIn("self-review", ctl.admit_report({**data, "self_review": ""}, "test"))
+        self.assertIn("controller-run gates", ctl.admit_report(data, "test"))
+        self.assertFalse(env.reviewer.calls)
+        self.assertTrue(ctl.run_gate("unit")["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, data))
+        mission = env.reviewer.calls[0]["mission"].decode()
+        self.assertIn("# First outcome", mission)
+        self.assertIn("# Fixture mission", mission)
+        self.assertNotIn("# Second outcome", mission)
+        env.gh.fail_next = ctl.limits["publication_attempts"]
+        with self.assertRaises(ar.Stop):
+            ctl.finalize()
+        readiness = env.controller().status()["readiness"]
+        self.assertEqual(data["candidate_commit"], readiness["substantive_review"]["candidate"])
+        self.assertEqual([], readiness["verification"]["missing_gates"])
+        self.assertIsNone(readiness["administrative_handoff"])
+
+    def test_two_rejected_repairs_require_diagnosis_without_a_round_stop(self):
+        env = self.env
+        cfg_path = env.wf / "projects" / "test.json"
+        cfg = ar.read_json(cfg_path)
+        cfg["limits"].update(max_review_rounds_per_checkpoint=1, no_progress_rounds=1)
+        ar.atomic_write_json(cfg_path, cfg)
+        self.create()
+        self.enroll()
+        ctl = env.controller()
+        ctl.run_gate("unit")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual("changes_required", self.submit(ctl, self.child_report()))
+        self.assertEqual([], ctl.status()["sprint"]["repair_diagnoses_required"])
+        for number in (1, 2):
+            head = env.commit("feature.txt", f"attempt {number}\n", f"correction {number}")
+            env.push()
+            ctl.run_gate("unit")
+            env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                    "assessments": [("R1-F1", "fix_rejected")]}]
+            data = self.child_report([{**fixed("R1-F1", head), "evidence": f"fixture {number}"}])
+            self.assertEqual("changes_required", self.submit(ctl, data))
+        ctl = env.controller()  # each foreground command reloads durable state
+        data = self.child_report([{**fixed("R1-F1", head), "evidence": "fixture 2"}])
+        self.assertEqual(["R1-F1"], ctl.status()["sprint"]["repair_diagnoses_required"])
+        self.assertIn("R1-F1", ctl.admit_report(data, "missing diagnosis"))
+        diagnosis = {key: "specific investigation" for key in ar.DIAGNOSIS_FIELDS}
+        data["repair_diagnoses"] = [{"finding_id": "R1-F1", **diagnosis, "new_evidence": "fixture 2"}]
+        self.assertIn("cannot be resubmitted", ctl.admit_report(data, "same evidence"))
+        self.assertEqual(3, len(env.reviewer.calls))
+        data["repair_diagnoses"][0]["new_evidence"] = "fixture exercises the failed boundary and positive neighbor"
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, data))
+
+    def test_stacked_child_compares_from_reviewed_source_without_predecessor_archive(self):
+        env = self.env
+        contracts = ar.read_json(self.contracts)
+        contracts["children"][1]["after"] = "a"
+        ar.atomic_write_json(self.contracts, contracts)
+        self.create()
+        self.enroll()
+        first = env.controller()
+        first.run_gate("unit")
+        data = self.child_report()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(first, data))
+        first.finalize()
+        head, archive = (first.state["handoff"][key] for key in ("H", "A"))
+        self.assertNotEqual(head, archive)
+        first_branch, first_gh = env.branch, env.gh
+        first_gh.env = argparse.Namespace(origin=env.origin, branch=first_branch)
+
+        class StackedGitHub(FakeGitHub):
+            def pr(self, number):
+                if number == 7:
+                    return first_gh.pr(number)
+                return {**super().pr(number), "baseRefName": first_branch}
+
+            def comments(self, number):
+                return first_gh.comments(number) if number == 7 else super().comments(number)
+
+            def comment(self, comment_id):
+                return super().comment(comment_id) or first_gh.comment(comment_id)
+
+        env.work, env.branch = self.second_work, self.second_branch
+        env.gh = StackedGitHub(env)
+        with self.assertRaisesRegex(ar.UsageError, "start the dependent worktree"):
+            self.enroll("b", pr=8)
+        git(env.work, "merge", "--no-edit", head)  # fixture only: the distinct B change was made first
+        env.push()
+        state = self.enroll("b", pr=8)
+        self.assertEqual(first_branch, state["target"])
+        self.assertEqual({"id": "a", "source": head, "archive": archive, "pr": 7}, state["sprint"]["dependency"])
+        second = env.controller()
+        candidate = second.capture_candidate()
+        self.assertEqual((archive, head), (candidate["B"], candidate["M"]))
+        second.verify_transcript_delta(head, candidate["H"])
+        self.assertFalse(second.git.is_ancestor(archive, candidate["H"]))
+        first_gh.pr_overrides["state"] = "CLOSED"
+        self.assertTrue(second.freshness(candidate))
+
+    def test_expiration_refuses_a_new_child_without_writing_an_enrollment(self):
+        status = self.create(hours=1, prior=3599)
+        time.sleep(status["remaining_seconds"] + 0.1)
+        self.assertEqual(0, ar.foreground_sprint_status("tabletop-sprint")["remaining_seconds"])
+        with self.assertRaisesRegex(ar.UsageError, "exhausted"):
+            self.enroll()
+        self.assertFalse(ar.registry_path("owner/repo", self.env.branch).exists())
+
+    def test_expiration_refuses_new_evidence_but_lets_ready_archive_finish(self):
+        self.create(hours=1, prior=3585)
+        self.enroll()
+        ctl = self.env.controller()
+        ctl.run_gate("unit")
+        self.env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, self.child_report()))
+        seconds = ar.foreground_sprint_status("tabletop-sprint")["remaining_seconds"]
+        time.sleep(seconds + 0.1)
+        with self.assertRaisesRegex(ar.UsageError, "exhausted"):
+            ctl.run_gate("unit")
+        with self.assertRaisesRegex(ar.Stop, "exhausted"):
+            ctl.require_sprint_time()
+        ctl.finalize()
+        self.assertTrue(ctl.status(remote=True)["handoff_current"])
+        self.assertEqual(1, len(self.env.reviewer.calls))
 
 
 if __name__ == "__main__":

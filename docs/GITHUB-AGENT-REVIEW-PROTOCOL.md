@@ -398,7 +398,18 @@ only when the owner explicitly asks for unattended work. In foreground:
   session; elsewhere enrollment is refused, and unattended runs pass
   `--mode headless` explicitly.
 
-Suggested initial limits: five completed review rounds per checkpoint, bounded
+An owner can opt into a foreground sprint with complete child contracts and
+one host-wide elapsed allowance. Each enrollment binds the same frozen
+parent and allowance and its own immutable acceptance scope. Keep already
+approved source, gate receipts and administrative handoff states distinct.
+For a child with two rejected repairs to an open blocker, require a diagnosis
+and materially new evidence before another independent review. An unchanged
+submission receives an admission error rather than another paid review.
+Dependent children compare from the predecessor's reviewed source and
+verify the predecessor's pinned draft archive independently. The operating
+guide specifies the supported commands and combined-tree handoff.
+
+For ordinary enrollments, suggested initial limits are five completed review rounds per checkpoint, bounded
 per-process deadlines, and a separately recorded overall mission budget chosen
 to fit the work. Persist cumulative limits across resumes; a restarted goal's
 reset counters cannot reset the controller's budget. Use bounded exponential
