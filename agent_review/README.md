@@ -1236,12 +1236,15 @@ change is saved first as a durable intent in the enrollment, then written to
 the sprint's binding, then completed; the pending value governs from the
 moment it is saved, and an interrupted change is completed by the next
 `resume`, `review` or developer dispatch (one grant, both copies equal). Zero or negative values are
-refused. The stop reason names the scope with its counts and the one
+refused, and a recovered intent is refused on load unless it only raises the
+review-round limit above the reviews already spent. The stop reason names the scope with its counts and the one
 extension that applies to it (`sprint set-hard-limit --sprint <id> --rounds
 N --reason ...` for the sprint limit, `resume --max-rounds N` for the
 enrollment's); when some counted rounds are other requests' live reservations
 the stop also says that waiting for one to be released and retrying needs no
-limit change; a published request counts its own reserved round once. The legacy
+limit change, and rows of children whose state cannot be read are reported
+as uncertain, never as releasable; a published request counts its own
+reserved round once. Each stop formats the one decision it observed. The legacy
 stop for "the same blocking findings on an unchanged candidate" does not apply
 to policy 2: an identical failing resubmission is refused before dispatch
 instead (below), and the same source with new evidence is a legitimate review.
@@ -1280,7 +1283,11 @@ while a recorded process runs or its launch token matches a running process.
 An idle pause is also refused while a live child's runtime lock (a protected
 restoration) exists or its developer reported a restoration as pending; a
 policy-2 child with a pending restoration cannot be cancelled until the
-restoration is completed and reported. An operation recorded on another host stays open. The
+restoration is completed and recorded: `resume --restoration-complete --reason
+...` records it (refused while a runtime lock file exists; it dispatches
+nothing and works at exhaustion, where development itself stays refused). An
+exhausted `resume` still sends already-queued notices, such as a stop notice
+an outage delayed, and changes nothing else. An operation recorded on another host stays open. The
 reviewer's, the headless developer's and a gate's dispatch is authorized
 again after their preparation, immediately before the process is created:
 the reviewer's first rechecks a stacked child's dependency (which can wait on
@@ -1517,10 +1524,10 @@ state, each chunk's child state
 (`planned`, `enrolling`, `in_progress`, `stopped`, `dependency_changed`,
 `dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`
 (administrative recovery of any child is recommended before a grant),
-`ready_for_owner_review`; a dependency is compared at its latest recorded
-branch head, the handoff archive commit once it handed off or its latest
-confirmed archive push of the candidate under review (after a reopening, the
-newer reported candidate), the dependency identities from the sprint's binding,
+`ready_for_owner_review`; a dependency is compared at its latest confirmed
+branch head (recorded at each admitted pushed report, approval and archive
+push, and kept when an approval or report is retired; another recorded head
+replaces it only when it descends from it), the dependency identities from the sprint's binding,
 and missing local evidence or an unreadable dependency state keeps the child
 from counting as ready; the next action recommends `resume` to publish a
 validated verdict and an owner decision once the sprint's hard limit is
