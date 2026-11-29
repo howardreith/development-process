@@ -393,9 +393,11 @@ only when the owner explicitly asks for unattended work. In foreground:
   ready results and handoffs ineligible.
 - An owner may transfer an existing foreground enrollment to the calling interactive Codex thread
   with `transfer-foreground`. The supplied current session must still own the binding after the
-  controller takes both locks. Both ownership claims must name the locked state directory. Check the
-  workflow, mission and open draft PR, then verify the incoming thread under the enrollment's existing
-  provenance policy. Require a clean worktree in the development phase, settled review, archive and
+  controller takes both locks. Both ownership claims and all their recorded directories must agree
+  with the locked state directory. Check the workflow, mission and open draft PR, then verify the
+  incoming thread under the enrollment's existing provenance policy. An omitted incoming model keeps
+  an existing pinned Codex model or selects `gpt-6.2-sol` on a transfer from Claude. Require a
+  clean worktree in the development phase, settled review, archive and
   publication work, and completed runtime restoration according to both the locks and the last report.
   Retain the status, stop request, review counters, findings, immutable records and evidence in the
   same enrollment. Clear the prior report's eligibility for future review and atomically record both

@@ -57,8 +57,11 @@ def codex_developer_selection(args):
         return None
     if provider != "codex" or getattr(args, "mode", None) == "headless":
         raise UsageError("Codex development requires foreground mode")
-    model = CODEX_DEVELOPER_MODEL if model is None else model
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
+    return codex_foreground_policy(CODEX_DEVELOPER_MODEL if model is None else model)
+
+
+def codex_foreground_policy(model):
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
         raise UsageError("--developer-model must be an exact Codex model ID")
     home = pin_dir(os.environ.get("CODEX_HOME") or "~/.codex", "CODEX_HOME", "developer Codex home")
     return {"provider": "codex", "model": model, "effort": CODEX_DEVELOPER_EFFORT, "home": str(home)}
@@ -1822,17 +1825,25 @@ class Lock:
                 who = {}
             raise UsageError(f"locked by pid {who.get('pid')} on {who.get('host')} ({who.get('command')}, since "
                              f"{who.get('started')}); one controller writer per branch at a time")
+        try:
+            atomic_write_json(self.holder, {"pid": os.getpid(), "host": socket.gethostname(), "started": now_iso(),
+                                            "command": self.command})
+        except BaseException:
+            handle.close()
+            raise
         self.handle = handle
-        atomic_write_json(self.holder, {"pid": os.getpid(), "host": socket.gethostname(), "started": now_iso(),
-                                        "command": self.command})
         return self
 
     def __exit__(self, *exc):
         if self.handle:
-            self.holder.unlink(missing_ok=True)
-            _os_unlock(self.handle)
-            self.handle.close()
-            self.handle = None
+            handle, self.handle = self.handle, None
+            try:
+                self.holder.unlink(missing_ok=True)
+            finally:
+                try:
+                    _os_unlock(handle)
+                finally:
+                    handle.close()
 
     def held_elsewhere(self) -> bool:
         try:
@@ -1846,26 +1857,21 @@ class MultiLock:
     """Acquire several locks in order (host branch lock + the worktree's own git-dir lock)."""
 
     def __init__(self, locks):
-        self.locks, self.held = locks, []
+        self.locks = locks
 
     @property
     def holder(self):
         return self.locks[0].holder
 
     def __enter__(self):
-        try:
+        with contextlib.ExitStack() as acquired:
             for lock in self.locks:
-                lock.__enter__()
-                self.held.append(lock)
-        except BaseException:
-            self.__exit__()
-            raise
+                acquired.enter_context(lock)
+            self.acquired = acquired.pop_all()
         return self
 
     def __exit__(self, *exc):
-        for lock in reversed(self.held):
-            lock.__exit__()
-        self.held = []
+        self.acquired.close()
 
 
 def writer_lock(repository, branch, worktree, command):
@@ -2562,9 +2568,15 @@ class Controller:
         for claim in (registry_path(self.cfg["repository"], s["branch"]),
                       Path(self.git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"):
             data = read_json(claim) if claim.is_file() else {}  # malformed JSON: ValueError, refused by the caller
-            if not isinstance(data, dict) or data.get("enrollment_id") != expected_id or \
-                    not same_path(data.get("dir") or "", self.dir):
-                return f"the ownership claim {claim} does not name enrollment {expected_id} at {self.dir}"
+            refusal = f"the ownership claim {claim} does not name enrollment {expected_id} at {self.dir}"
+            if not isinstance(data, dict) or data.get("enrollment_id") != expected_id:
+                return refusal
+            directories = [data.get("dir")]
+            if "state_dir" in data:  # older claims carry only dir
+                directories.append(data["state_dir"])
+            if any(not isinstance(folder, str) or not Path(folder).is_absolute() or not same_path(folder, self.dir)
+                   for folder in directories):
+                return refusal
         return None
 
     def admit_guidance(self, guidance, max_rounds=None, resend_undelivered=False, expected_id=None, kind="guidance"):
@@ -4568,7 +4580,7 @@ class Controller:
                       or any(part.get("posting_since") and not part.get("comment_id")
                              for part in publication.get("parts", [])))
 
-    def transfer_foreground(self, enrollment_id, from_session, reason, codex):
+    def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None):
         """Owner-authorized handoff to the calling Codex thread, between foreground development commands."""
         command = "transfer-foreground"
         committed = False
@@ -4586,7 +4598,7 @@ class Controller:
                     raise UsageError("--from-session does not match the current foreground binding")
                 if not reason.strip():
                     raise UsageError("an owner transfer reason is required")
-                target = foreground_caller(codex)
+                target = foreground_caller(True)
                 if not target:
                     raise UsageError("run the transfer from the incoming Codex thread (CODEX_THREAD_ID is missing)")
                 if target == from_session:
@@ -4601,6 +4613,10 @@ class Controller:
                 if (state.get("last_report") or {}).get("runtime_restoration") == "pending":
                     raise UsageError("the last developer report declares a runtime restoration still pending")
 
+                previous_codex = state.get("codex_developer")
+                if developer_model is None:
+                    developer_model = previous_codex["model"] if previous_codex else CODEX_DEVELOPER_MODEL
+                codex = codex_foreground_policy(developer_model)
                 incoming = CodexForeground(codex)
                 problems = foreground_session_problems(incoming.session_provenance(target), codex)
                 if problems:
@@ -4613,7 +4629,7 @@ class Controller:
                           "from_model": self.developer_policy["model"], "from_effort": self.developer_policy["effort"],
                           "to_session": target, "to_provider": "Codex", "model": codex["model"],
                           "effort": codex["effort"], "reason": reason.strip()}
-                audit = {**record, "from_codex_home": (state.get("codex_developer") or {}).get("home"),
+                audit = {**record, "from_codex_home": previous_codex["home"] if previous_codex else None,
                          "to_codex_home": codex["home"]}
                 with self.txn():
                     state.setdefault("foreground_transfers", []).append(audit)
@@ -4622,7 +4638,7 @@ class Controller:
                 committed = True
                 self._developer = incoming
                 return record
-        except (Stop, UsageError, CommandError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        except Exception as exc:
             if committed:
                 raise ForegroundTransferCommitted(record, exc) from exc
             raise
@@ -7331,20 +7347,23 @@ def transfer_foreground_command(args, root):
     """Distinguish refusals before replacement from a committed transfer whose cleanup failed."""
     try:
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
-        record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason,
-                                                codex_developer_selection(args))
+        record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason, args.developer_model)
     except ForegroundTransferCommitted as exc:
         print(json.dumps({"result": "committed_cleanup_failed", "enrollment": args.enrollment,
                           "foreground_transfer": exc.record, "cleanup_error": str(exc)}, indent=2))
         return EXIT_PAUSED
+    except (KeyError, TypeError, AttributeError) as exc:
+        problem = f"incomplete or invalid enrollment state ({type(exc).__name__}: {exc})"
     except (Stop, UsageError, CommandError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(json.dumps({"result": "refused", "enrollment": args.enrollment,
-                          "refused": f"transfer-foreground refused: {getattr(exc, 'reason', exc)}; enrollment unchanged"},
-                         indent=2), file=sys.stderr)
-        return EXIT_USAGE
-    print(json.dumps({"result": "transferred", "enrollment": args.enrollment, "foreground_transfer": record,
-                      "status": controller.state["status"], "phase": controller.state["phase"]}, indent=2))
-    return EXIT_OK
+        problem = getattr(exc, "reason", exc)
+    else:
+        print(json.dumps({"result": "transferred", "enrollment": args.enrollment, "foreground_transfer": record,
+                          "status": controller.state["status"], "phase": controller.state["phase"]}, indent=2))
+        return EXIT_OK
+    print(json.dumps({"result": "refused", "enrollment": args.enrollment,
+                      "refused": f"transfer-foreground refused: {problem}; enrollment unchanged"}, indent=2),
+          file=sys.stderr)
+    return EXIT_USAGE
 
 
 def review_command(controller, report_path):
@@ -7434,10 +7453,10 @@ def build_parser():
     p.add_argument("--max-rounds", type=int)
     p.add_argument("--state-root")
     p = sub.add_parser("transfer-foreground", help="owner operation: bind an existing foreground enrollment to this verified Codex thread")
-    p.set_defaults(developer="codex")
     p.add_argument("--enrollment", required=True)
     p.add_argument("--from-session", required=True, help="exact current developer_session from status")
-    p.add_argument("--developer-model", help=f"exact incoming Codex model ID (default: {CODEX_DEVELOPER_MODEL})")
+    p.add_argument("--developer-model", help=f"exact incoming model ID (default: current Codex model, or "
+                   f"{CODEX_DEVELOPER_MODEL} when transferring from Claude)")
     p.add_argument("--reason", required=True, help="record the owner's transfer decision")
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),

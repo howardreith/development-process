@@ -8061,10 +8061,13 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         self.codex_rollout(self.env)
         self.turn("gpt-6.2-sol")
 
-    def transfer(self, from_session=FOREGROUND_SESSION, reason="owner approved Codex takeover"):
+    def transfer(self, from_session=FOREGROUND_SESSION, reason="owner approved Codex takeover", model=None):
         env = self.env
-        args = ar.build_parser().parse_args(["transfer-foreground", "--enrollment", self.state(env)["enrollment_id"],
-                                            "--from-session", from_session, "--reason", reason])
+        argv = ["transfer-foreground", "--enrollment", self.state(env)["enrollment_id"],
+                "--from-session", from_session, "--reason", reason]
+        if model is not None:
+            argv += ["--developer-model", model]
+        args = ar.build_parser().parse_args(argv)
         controller = ar.Controller
 
         def simulated_boundaries(folder, *, workflow_root):
@@ -8202,15 +8205,15 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         (env.work / "uncommitted.txt").unlink()
         with mock.patch.object(env.gh, "viewer", return_value="another-actor"):
             refused("not the expected owner")
-        write_json = ar.atomic_write_json
-
-        def fail_state_write(path, value):
-            if Path(path) == env.dir / "state.json":
-                raise OSError("simulated commit-stage write failure")
-            return write_json(path, value)
-
-        with mock.patch.object(ar, "atomic_write_json", side_effect=fail_state_write):
-            refused("simulated commit-stage write failure")
+        # A directory at the production writer's temp-file path makes its real open fail.
+        temp = env.dir / f"state.json.{os.getpid()}.tmp"
+        temp.mkdir()
+        try:
+            refused(r"state\.json\..*\.tmp")
+        finally:
+            temp.rmdir()
+        self.assertEqual(FOREGROUND_SESSION, self.state(env)["foreground_session"])
+        self.assertNotIn("foreground_transfers", self.state(env))
         self.assertEqual(0, len(env.reviewer.calls))
 
     def test_transfer_refuses_a_pending_restoration_report_without_a_runtime_lock(self):
@@ -8236,14 +8239,33 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         shutil.copytree(env.dir, duplicate)
         registry = ar.registry_path("owner/repo", env.branch)
         marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
-        ar.atomic_write_json(registry, {**ar.read_json(registry), "dir": str(duplicate)})
-        self.assertEqual(duplicate, ar.find_enrollment(self.state(env)["enrollment_id"]))
+        identity = self.state(env)["enrollment_id"]
         files = (env.dir / "state.json", duplicate / "state.json", registry, marker)
-        before = [path.read_bytes() for path in files]
-        code, result = self.transfer()
-        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
-        self.assertIn("ownership claim", result["refused"])
-        self.assertEqual(before, [path.read_bytes() for path in files])
+        registry_data, marker_data = ar.read_json(registry), ar.read_json(marker)
+        original = {"dir": str(env.dir), "state_dir": str(env.dir)}
+        copied = {"dir": str(duplicate), "state_dir": str(duplicate)}
+        for target, host_paths, marker_paths in (
+                (duplicate, copied, original),
+                (duplicate, {**copied, "state_dir": str(env.dir)}, copied),
+                (duplicate, copied, {**copied, "state_dir": str(env.dir)}),
+                (env.dir, original, {"state_dir": str(env.dir)}),
+                (env.dir, original, {**original, "dir": "."}),
+                (env.dir, original, {**original, "state_dir": "."})):
+            with self.subTest(host=host_paths, marker=marker_paths), contextlib.chdir(target):
+                ar.atomic_write_json(registry, {**registry_data, **host_paths})
+                claim_without_directories = {key: value for key, value in marker_data.items()
+                                             if key not in ("dir", "state_dir")}
+                ar.atomic_write_json(marker, {**claim_without_directories, **marker_paths})
+                self.assertEqual(target, ar.find_enrollment(identity))
+                before = [path.read_bytes() for path in files]
+                code, result = self.transfer()
+                self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+                self.assertIn("ownership claim", result["refused"])
+                self.assertEqual(before, [path.read_bytes() for path in files])
+        for claim, data in ((registry, registry_data), (marker, marker_data)):
+            data.pop("state_dir", None)
+            ar.atomic_write_json(claim, data)
+        self.assertEqual(ar.EXIT_OK, self.transfer()[0])  # older absolute dir-only claims
         self.assertEqual([], env.gh.comments_list)
 
     def test_transfer_keeps_codex_homes_and_requires_each_part_under_the_new_binding(self):
@@ -8289,7 +8311,42 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
                 self.display_task(part, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
                 self.assertEqual(k == len(old_parts), current.foreground_delivery(rec)[0] is not None)
 
-    def test_transfer_cli_distinguishes_initialization_and_post_commit_failures(self):
+    def test_thread_only_transfer_preserves_pinned_codex_model_until_owner_replaces_it(self):
+        env = self.env
+        pinned_model, replacement_model = "gpt-6.1-sol", "gpt-6.2-sol"
+        third = str(uuid.uuid4())  # simulated distinct Codex rollout
+        rollout_dir = self.rollout.parent
+
+        def populate_rollout(thread, model):
+            self.rollout = rollout_dir / f"rollout-simulated-{thread}.jsonl"
+            self.rollout.unlink(missing_ok=True)
+            self.record("session_meta", id=thread, source="cli", cli_version="0.172.0-fixture")
+            self.turn(model)
+
+        populate_rollout(TID, pinned_model)
+        self.assertEqual(ar.EXIT_OK, self.transfer(model=pinned_model)[0])
+        populate_rollout(TID2, replacement_model)
+        before = self.state_bytes(env)
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):
+            code, result = self.transfer(from_session=TID)
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("incoming Codex provenance failed", result["refused"])
+        self.assertEqual(before, self.state_bytes(env))
+
+        populate_rollout(third, pinned_model)
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=third):
+            code, result = self.transfer(from_session=TID)
+        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual((pinned_model, pinned_model),
+                         (result["foreground_transfer"]["from_model"], result["foreground_transfer"]["model"]))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):
+            code, result = self.transfer(from_session=third, model=replacement_model)
+        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual((pinned_model, replacement_model),
+                         (result["foreground_transfer"]["from_model"], result["foreground_transfer"]["model"]))
+        self.assertEqual(replacement_model, self.state(env)["codex_developer"]["model"])
+
+    def test_transfer_refuses_damaged_manifest_and_incomplete_state(self):
         env = self.env
         before = self.state_bytes(env)
         manifest = env.wf / "MANIFEST.json"
@@ -8300,17 +8357,40 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         self.assertEqual(before, self.state_bytes(env))
         manifest.unlink()
 
-        real_exit = ar.Lock.__exit__
+        state = self.state(env)
+        del state["project"]
+        ar.atomic_write_json(env.dir / "state.json", state)
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        files = (env.dir / "state.json", registry, marker)
+        before = [path.read_bytes() for path in files]
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("incomplete or invalid enrollment state", result["refused"])
+        self.assertIn("project", result["refused"])
+        self.assertEqual(before, [path.read_bytes() for path in files])
+        self.assertEqual([], env.gh.comments_list)
 
-        def fail_after_releasing_helper(lock, *exc):
-            real_exit(lock, *exc)
-            if lock.path == env.dir / "helper.lock":
-                raise OSError("simulated lock cleanup failure")
+    def test_transfer_reports_real_lock_cleanup_failure_after_replacement(self):
+        env = self.env
+        git_dir = Path(git(env.work, "rev-parse", "--absolute-git-dir"))
+        holder = git_dir / "agent-review.lock.holder.json"
+        real_pr = env.gh.pr
 
-        with mock.patch.object(ar.Lock, "__exit__", new=fail_after_releasing_helper):
+        def replace_holder_during_pr_read(number):
+            result = real_pr(number)
+            # The real locks are already held. Make production Path.unlink fail when it removes the holder.
+            holder.unlink()
+            holder.mkdir()
+            return result
+
+        with mock.patch.object(env.gh, "pr", side_effect=replace_holder_during_pr_read):
             code, result = self.transfer()
         self.assertEqual((ar.EXIT_PAUSED, "committed_cleanup_failed"), (code, result["result"]))
-        self.assertIn("simulated lock cleanup failure", result["cleanup_error"])
+        self.assertIn(holder.name, result["cleanup_error"])
+        holder.rmdir()
+        with env.controller().lock("review"):
+            self.assertTrue(holder.is_file())  # cleanup still released both writer locks
         saved = self.state(env)
         self.assertEqual(TID, saved["foreground_session"])
         self.assertEqual([result["foreground_transfer"]["id"]],

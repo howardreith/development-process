@@ -445,10 +445,11 @@ python $ar transfer-foreground --enrollment <id> --from-session <current-session
 python $ar status --enrollment <id>
 ```
 
-The default incoming model is `gpt-6.2-sol`. To use a different owner-selected model, start a thread with that model
-and pass its exact ID with `--developer-model`. The controller verifies the calling thread's recorded model, effort,
-sandbox and approvals. Under the writer and helper locks, it checks that both ownership claims name the same
-enrollment and state directory, then rechecks the draft PR.
+A transfer from Claude defaults to `gpt-6.2-sol`. A transfer from Codex keeps the model pinned to that enrollment.
+To change the model, start a thread with the owner-selected model and pass its exact ID with `--developer-model`.
+The controller verifies the calling thread's recorded model, effort, sandbox and approvals. Under the writer and
+helper locks, it checks that both ownership claims name the same enrollment and that every recorded claim
+directory is absolute and matches the locked state directory. It also rechecks the draft PR.
 
 Transfer requires an idle foreground enrollment in the development phase, a clean enrolled worktree, and settled
 review, archive and publication work. Active runtime locks and a last report declaring pending restoration both
