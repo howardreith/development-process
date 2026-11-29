@@ -34,6 +34,10 @@ $exit_conditions
 Later checkpoints:
 $later_checkpoints
 
+## Self-review before submission
+
+$developer_self_review
+
 ## Findings
 
 For every pending finding, decide on the evidence:

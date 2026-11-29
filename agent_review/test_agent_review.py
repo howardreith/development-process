@@ -6570,6 +6570,8 @@ class ReviewerContinuationTests(OwnerFlowFixture, Base):
         state = self.state(env)
         r1 = state["rounds"][0]
         first, correction, final = env.reviewer.calls
+        for call in env.developer.calls:  # initial, correction and next checkpoint all receive the same instruction
+            self.assertIn(ar.DEVELOPER_SELF_REVIEW, call["prompt"])
         comparison = f"git diff {r1['H']} {fix['sha']}"
         self.assertIn(comparison, correction["prompt"])
         self.assertNotIn(comparison, first["prompt"])
@@ -7785,6 +7787,13 @@ class ForegroundDevelopmentTests(ForegroundFixture, Base):
 
     def test_the_session_develops_reviews_and_continues_from_the_returned_review_to_the_handoff(self):
         env = self.fg_env()
+        self.assertEqual(ar.DEVELOPER_SELF_REVIEW, env.controller().status()["developer_self_review"])
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(ar.EXIT_OK, ar.main(["status", "--enrollment", self.state(env)["enrollment_id"],
+                                                  "--instructions"], root=env.wf))
+        task = json.loads(shown.getvalue())["effective_task"]
+        self.assertIsNone(task["amendments"])
+        self.assertEqual(ar.DEVELOPER_SELF_REVIEW, task["developer_self_review"])
         head = env.commit("feature.txt", "v2\n", "feature v2")
         env.push()
         env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],  # simulated Codex
@@ -7792,6 +7801,7 @@ class ForegroundDevelopmentTests(ForegroundFixture, Base):
                                {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
         code, out, err = self.review_cmd(env)
         self.assertEqual((ar.EXIT_OK, "changes_required"), (code, out["result"]))
+        self.assertEqual(ar.DEVELOPER_SELF_REVIEW, out["developer_self_review"])
         state = self.state(env)
         r1, review = state["rounds"][0], out["review"]
         self.assertEqual((1, "changes_required", head), (review["round"], review["decision"], review["candidate"]))
@@ -7890,6 +7900,8 @@ class ForegroundDevelopmentTests(ForegroundFixture, Base):
         self.assertEqual(ar.EXIT_OK, code)
         self.assertEqual("ACTIVE (foreground: continue with `review --report`)", out["result"])
         task = out["effective_task"]
+        self.assertEqual(ar.DEVELOPER_SELF_REVIEW, out["developer_self_review"])
+        self.assertEqual(ar.DEVELOPER_SELF_REVIEW, task["developer_self_review"])
         data, rec = (env.dir / "amendments" / f"{task['amendments']['sha256']}.md").read_bytes(), \
             self.state(env)["amendments"]["revisions"][-1]
         self.assertEqual((1, rec["sha256"]), (task["amendments"]["revision"], task["amendments"]["sha256"]))
@@ -8645,6 +8657,7 @@ class ForegroundRoundTwoTests(ForegroundFixture, Base):
                              workflow_root=env.wf)  # the real Claude boundary, as the owner's shell builds it
         code, out = self.resume(bare, "GitHub is back")  # owner recovery of an intact result
         self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(ar.DEVELOPER_SELF_REVIEW, out["developer_self_review"])
         self.assertEqual((1, self.CONTINUATION), (out["review"]["round"], out["review"]["continuation"]))
         self.assertTrue(out["foreground_session"]["problems"])  # reported, not raised
         self.assertEqual({"final": 1}, self.state(env)["rounds_completed"])

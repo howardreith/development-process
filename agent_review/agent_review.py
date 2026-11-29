@@ -62,6 +62,19 @@ DECISIONS_BY_TYPE = {
     "intermediate": {"changes_required", "checkpoint_passed", "blocked"},
     "final": {"changes_required", "ready_for_owner_review", "blocked"},
 }
+DEVELOPER_SELF_REVIEW = """Before submitting a checkpoint_ready report, perform one deliberate self-review of the
+completed checkpoint. A finished PR-sized chunk may have its own agreed scope; it need not deliver the entire sprint.
+- On the first submission, inspect the full proposed diff and relevant surrounding code against the checkpoint's
+  requirements. Check affected callers, important failure paths, and whether the validation evidence supports the
+  claimed behavior.
+- On a correction, inspect the repair, affected behavior, pending findings and new evidence. Expand the inspection
+  when a specific risk or changed requirement calls for it.
+- Fix concrete issues you find, then recheck the affected behavior. Keep optional polish and speculative edge cases
+  from turning this into an unbounded audit. Use the existing required gates on the final committed candidate.
+- In the report's existing summary, briefly record what you inspected, what you corrected (or that no issues were
+  found), and any remaining validation limits. Do not claim checks you did not perform.
+Do this in the developing session; this step needs no additional reviewer call or owner approval. Submit only when
+you believe the checkpoint is finished. If it is blocked or needs an owner decision, use the existing report status."""
 CLAUDE_SESSION_ENV = (
     "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED",
@@ -2063,12 +2076,13 @@ class Controller:
 
     def effective_task(self):
         """The effective task as delivered to a foreground developer: the enrolled mission (path and hash; its text is
-        the agreed baseline) and the selected cumulative owner amendments in full, under their revision and digest.
+        the agreed baseline), developer self-review instructions and the selected cumulative owner amendments in full.
         The digest identifies the captured bytes; output transport may adjust line endings."""
         rec, text = self.require_guidance(self.current_binding("amendments"), "amendments")
         mission = self.state["mission"]
         out = {"mission": mission.get("path"), "mission_sha256": mission.get("sha256"),
-               "mission_snapshot": mission.get("snapshot"), "amendments": None}
+               "mission_snapshot": mission.get("snapshot"), "developer_self_review": DEVELOPER_SELF_REVIEW,
+               "amendments": None}
         if not rec:
             return out
         parts = amendment_parts(text)
@@ -3827,6 +3841,7 @@ class Controller:
             "exit_conditions": "\n".join(f"- {c}" for c in cp["exit_conditions"]),
             "later_checkpoints": "\n".join(f"- {c}" for c in later) or "- none (this is the final checkpoint)",
             "instructions": "\n".join(f"- {p}" for p in self.cfg.get("instructions", [])),
+            "developer_self_review": DEVELOPER_SELF_REVIEW,
             "plan_notes": plan.get("notes", ""),
         }
 
@@ -5370,6 +5385,7 @@ class Controller:
         out["live_log"] = str(self.live_path)  # readable progress (tail it); never evidence
         if s["mode"] == "foreground":
             out["foreground_session"] = self.foreground_session_status()
+            out["developer_self_review"] = DEVELOPER_SELF_REVIEW
             try:
                 rec = self.guidance_record("amendments")
             except Stop:
@@ -7127,7 +7143,7 @@ def dispatch(args, root=HERE):
         if args.command == "enroll":
             folder, state = enroll(args)
             print(json.dumps({"enrollment": state["enrollment_id"], "dir": str(folder), "pr": state["pr"]["url"],
-                              "mode": state["mode"]}, indent=2))
+                              "mode": state["mode"], "developer_self_review": DEVELOPER_SELF_REVIEW}, indent=2))
             return EXIT_OK
         if args.command == "resume" and args.guidance is not None and args.amend_mission is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")

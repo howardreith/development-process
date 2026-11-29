@@ -118,8 +118,9 @@ reset away unrelated changes.
 
 ## 5. Normal round and result contract
 
-1. Developer completes a coherent checkpoint, performs appropriate validation,
-   commits, and pushes through the repository's required path.
+1. Developer completes a coherent checkpoint, self-reviews the proposed change
+   against its agreed scope, fixes concrete issues, performs appropriate
+   validation, commits, and pushes through the repository's required path.
 2. Controller captures immutable inputs and posts a candidate-bound review
    request.
 3. Controller runs the independent reviewer and captures the final complete
@@ -129,10 +130,20 @@ reset away unrelated changes.
 5. Controller publishes the review faithfully and records the accepted
    response.
 6. Developer responds to each actionable finding, makes supported corrections
-   in new commits, and supplies focused evidence.
+   in new commits, self-reviews the repair and affected behavior, and supplies
+   focused evidence.
 7. Controller starts a review of the revised candidate. A substantial rebuttal
    may instead be returned to the reviewer for resolution without unnecessary
    code changes.
+
+Self-review happens before submitting a `checkpoint_ready` report, after the
+developer believes the checkpoint is complete. Its scope may be a finished
+PR-sized chunk rather than the whole sprint. Inspect the full proposed diff
+on the first submission; widen a correction's focused inspection when a
+specific risk or changed requirement warrants it. Briefly record the inspected
+scope, corrections and validation limits in the report's existing `summary`.
+This is a developer instruction, not a new reviewer invocation, approval step,
+report schema or controller-enforced acceptance gate.
 
 A valid `checkpoint_passed` advances an intermediate checkpoint to the next
 implementation phase automatically. Only a final review can produce
