@@ -51,12 +51,24 @@ copies its figures at each reconciliation and is updated by later chunks.
      convergence diagnosis (no grant, no limit change). About 8 h 09 min used,
      about 15 h 51 min remaining, no pauses.
   8. 2026-11-29T00:45Z, chunk A: the legacy round counter reached 7/7 after
-     round 7 (changes_required). The next eligible submission is round 8, so the
-     minimum authorized increment applies: `resume --max-rounds 8` (no
-     allowance grant). About 8 h 28 min used, about 15 h 32 min remaining, no
-     pauses.
-- Rule applied from continuation 8 on: a legacy-counter continuation raises the
-  limit only to the next eligible submission (completed reviews + 1).
+     round 7 (changes_required). The next eligible submission was round 8; the
+     command actually issued was `resume --max-rounds 9` (no allowance grant), a
+     second historical deviation of one slot, corrected at 01:55Z (below).
+     About 8 h 28 min used, about 15 h 32 min remaining, no pauses.
+  9. 2026-11-29T01:14Z, chunk B: the legacy round counter reached 7/7 after
+     round 7. Seven reviews spent, eight needed; `resume --max-rounds 9` was
+     issued (no grant), a historical deviation of one slot. B's round 8 was then
+     reviewed, so 9 became exactly the next eligible submission and needed no
+     change. About 8 h 57 min used, about 15 h 03 min remaining, no pauses.
+  - Correction, 2026-11-29T01:55Z, chunk A: the limit set by continuation 8 was
+    lowered with `resume --max-rounds 8` (seven reviews spent; the next
+    submission is round 8), so no authority beyond the next candidate remained.
+  10. 2026-11-29T02:40Z, chunk A: the legacy round counter reached 8/8 after
+      round 8 (changes_required). Eight reviews spent, the next eligible
+      submission is round 9: `resume --max-rounds 9` (no grant). About
+      10 h 23 min used, about 13 h 37 min remaining, no pauses.
+- Rule applied from the 01:55Z correction on: a legacy-counter continuation
+  raises the limit only to the next eligible submission (completed reviews + 1).
 
 | Reconciled at (UTC) | Active time used | Remaining | Children |
 |---|---|---|---|
@@ -66,3 +78,4 @@ copies its figures at each reconciliation and is updated by later chunks.
 | 2026-11-28T21:16Z | about 4 h 59 min | about 19 h 01 min | as above; A round 5 corrections; B round 5 corrections; C round 2 and D round 1 gating |
 | 2026-11-28T23:10Z | about 6 h 53 min | about 17 h 07 min | as above; A round 7 corrections; B round 6, C round 3 and D round 2 in progress |
 | 2026-11-29T00:45Z | about 8 h 28 min | about 15 h 32 min | as above; A round 8 corrections (continuation 8); B round 7, C round 4 and D round 3 in progress |
+| 2026-11-29T02:40Z | about 10 h 23 min | about 13 h 37 min | as above; A round 9 corrections (continuation 10); B round 8, C round 4 and D round 3 in review |

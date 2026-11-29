@@ -12667,8 +12667,9 @@ class SprintRoundSixTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         self.assertIn("B", ar.sprint_progress(env.sprint.dir)["children_ready_for_owner_review"])
         newer = self.commit_at(env.work, "feature.txt", "A's material successor\n", "A reopened work", env.branch)
         state = ar.read_json(env.dir / "state.json")  # simulated: A reopened and reported a newer candidate
-        state.update(handoff=None, ready_review=None, last_report_for=newer, status="ACTIVE", phase="develop")
-        ar.atomic_write_json(env.dir / "state.json", state)
+        state.update(handoff=None, ready_review=None, last_report_for=newer, status="ACTIVE", phase="develop",
+                     confirmed_head={"commit": newer, "source": "captured pushed candidate", "at": ar.now_iso()})
+        ar.atomic_write_json(env.dir / "state.json", state)  # the push of the newer candidate was observed
         progress = ar.sprint_progress(env.sprint.dir)
         self.assertEqual("dependency_changed", progress["chunks"][1]["state"])
         self.assertNotIn("B", progress["children_ready_for_owner_review"])
@@ -13483,10 +13484,10 @@ class SprintRoundEightTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         ops = len(self.sprint_data(env)["accounting"]["operations"])
         with self.assertRaises(ar.UsageError):
             ar.Sprint(env.sprint.dir).pause("owner away")  # still blocked by the pending report
-        with self.assertRaises(ar.UsageError) as refused:  # development stays refused at exhaustion
-            self.resume(env.controller(), "restoration finished", restoration_complete=True)
-        self.assertIn("completed restoration was recorded", str(refused.exception))
-        self.assertEqual("restored", self.state(env)["last_report"]["runtime_restoration"])
+        code, out = self.resume(env.controller(), "restoration finished", restoration_complete=True)
+        self.assertIn("completed restoration was recorded", json.dumps(out))  # administrative: succeeds at exhaustion
+        self.assertEqual("pending", self.state(env)["last_report"]["runtime_restoration"])  # the report is unchanged
+        self.assertFalse(ar.restoration_pending(self.state(env)))
         self.assertEqual(ops, len(self.sprint_data(env)["accounting"]["operations"]))  # nothing dispatched
         self.assertEqual(1, len(env.developer.calls))
         ctl = env.controller()
@@ -13536,6 +13537,299 @@ class SprintRoundEightTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
         state["policy"]["pending_hard_limits"]["limits"]["review_rounds"] = 3  # the valid control
         ar.atomic_write_json(env.dir / "state.json", state)
         self.assertEqual(3, env.controller().round_cap())
+
+
+class SprintRoundNineTests(SprintFixture, OwnerFlowFixture, unittest.TestCase):
+    """Chunk A review round 8 corrections through the real resume, review, push, cancel and sprint status paths, with
+    the persisted sprint record and interruptions at the named state transitions. Claude, Codex and GitHub are the
+    labeled simulations above."""
+
+    mode = "foreground"
+    approved_a = SprintRoundFourTests.approved_a
+    exhaust_sprint = staticmethod(SprintRoundFourTests.exhaust_sprint)
+    ready_child_b = SprintRoundFourTests.ready_child_b
+
+    def paused(self, env):
+        return ar.envelope_summary(self.sprint_data(env))["paused"]
+
+    def blocked_review(self, env):
+        a = env.controller()
+        self.assertIsNone(a.accept_report(report_at(env.work, "final", folder=a.dir)))
+        a.transition("review", "t")
+        a.state.update(status="BLOCKED", status_reason="owner stop")
+        a.save()
+        return a
+
+    def test_r1_f10_an_interrupted_stale_report_resume_never_leaves_authority_on_a_paused_clock(self):
+        env = self.sprint_env()
+        self.blocked_review(env)
+        env.commit("later.txt", "later\n", "the pushed head changes")
+        env.push()
+        self.assertTrue(env.sprint.pause("owner away"))
+        with mock.patch.object(ar.Controller, "needs_report",
+                               side_effect=SystemExit("simulated: exit right after the develop transition")):
+            with self.assertRaises(SystemExit):
+                env.controller().resume("back")
+        saved = self.state(env)
+        self.assertEqual(("ACTIVE", "develop"), (saved["status"], saved["phase"]))
+        self.assertFalse(self.paused(env))  # the authority on disk has an open span
+
+    def test_r1_f10_an_interrupted_ordinary_resume_reopens_time_before_its_active_save(self):
+        env = self.sprint_env()
+        a = env.controller()
+        a.state.update(status="BLOCKED", status_reason="owner stop")
+        a.save()
+        self.assertTrue(env.sprint.pause("owner away"))
+        with mock.patch.object(ar.Controller, "_continue_after_resume",
+                               side_effect=SystemExit("simulated: exit right after the ACTIVE save")):
+            with self.assertRaises(SystemExit):
+                env.controller().resume("back")
+        self.assertEqual("ACTIVE", self.state(env)["status"])
+        self.assertFalse(self.paused(env))
+
+    def test_r2_f7_one_observation_decides_and_words_each_refusal(self):
+        env = self.sprint_env(hard_max_rounds=1)
+        folder, work = self.stacked_child(env)
+        b = self.child_controller(env, folder)
+        with env.sprint.update("test") as data:  # B holds the last round with a live request
+            data["review_rounds"].append({"enrollment": b.state["enrollment_id"], "round": 1, "request_id": "b-live",
+                                          "status": "reserved"})
+        b.state["rounds"].append({"round": 1, "request_id": "b-live", "status": "reviewing"})
+        b.save()
+        a = env.controller()
+        a.state.update(status="BLOCKED", status_reason="owner stop")
+        a.save()
+        real, calls = ar.Controller.hard_limit_problem, []
+
+        def observed(self_, *args, **kw):
+            calls.append(1)
+            out = real(self_, *args, **kw)
+            with env.sprint.update("test") as data:  # the sibling releases its slot right after each observation
+                for r in data["review_rounds"]:
+                    if r["request_id"] == "b-live":
+                        r["status"] = "released"
+            return out
+        with mock.patch.object(ar.Controller, "hard_limit_problem", observed), self.assertRaises(ar.UsageError) as stop:
+            env.controller().resume("plain resume")
+        text = str(stop.exception)
+        self.assertEqual(1, len(calls))  # decided, worded and instructed from one observation
+        self.assertIn("limit of sprint fixture-sprint reached (1/1", text)
+        self.assertIn("1 of them is a reservation", text)
+        self.assertNotIn("--max-rounds None", text)
+
+    def test_r6_f2_a_child_on_the_first_archive_is_stale_after_the_second_controller_archive(self):
+        env = self.sprint_env()
+        a = self.approved_a(env)  # archive 1, pushed by the controller
+        first = self.state(env)["archive_commits"][-1]["commit"]
+        b, _ = self.ready_child_b(env)  # branched from A's pushed branch: contains archive 1
+        self.assertTrue(git(env.work, "merge-base", "--is-ancestor", first, git(env.root / "work-b", "rev-parse",
+                                                                                   "HEAD")) == "")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        b.review_round()
+        b.finalize()
+        self.assertIn("B", ar.sprint_progress(env.sprint.dir)["children_ready_for_owner_review"])
+        self.commit_at(env.work, "late.txt", "late\n", "A's late change", env.branch)
+        a = env.controller()
+        a.resume("the handoff was superseded")  # reopened by the controller
+        self.assertIsNone(a.accept_report(report_at(env.work, "final", folder=a.dir)))
+        a.transition("review", "t")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        a.review_round()
+        a.finalize()  # archive 2, pushed and recorded by the controller
+        chain = self.state(env)["archive_commits"]
+        self.assertGreaterEqual(len(chain), 2)
+        self.assertNotEqual(first, chain[-1]["commit"])
+        progress = ar.sprint_progress(env.sprint.dir)
+        self.assertNotIn("B", progress["children_ready_for_owner_review"])
+        self.assertEqual("dependency_changed", progress["chunks"][1]["state"])
+
+    def test_r8_f1_a_surviving_developer_process_keeps_ownership(self):
+        env = self.sprint_env(mode="headless")
+        survivors = []
+
+        def returns_with_a_survivor(e):
+            sid = ar.read_json(e.dir / "state.json")["developer"]["session_id"]
+            survivors.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", sid]))
+            return report(e, "final", status="paused")
+        returns_with_a_survivor.exit_code = 1
+        returns_with_a_survivor.start_pid = dead_pid()
+        env.developer.script = [returns_with_a_survivor, lambda e: report(e, "final", status="paused")]
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in survivors])
+        code, out = self.run_command(env.controller())
+        self.assertEqual(1, len(env.developer.calls))  # no second invocation while the survivor lives
+        claim = ar.read_json(ar.registry_path("owner/repo", env.branch))
+        self.assertEqual(self.state(env)["enrollment_id"], claim["enrollment_id"])  # ownership retained
+        ctl = env.controller()
+        with self.assertRaises(ar.Stop):
+            ctl.cancel("not while it runs")
+        for p in survivors:
+            p.kill()
+            p.wait()
+        env.developer.script = [lambda e: report(e, "final", status="paused")]
+        self.resume(env.controller(), "the survivor is gone")
+        self.assertEqual(2, len(env.developer.calls))  # reconciled; the continuation runs
+
+    def test_r8_f2_only_an_observed_push_changes_dependency_currency(self):
+        env = self.sprint_env(cfg_overrides={"push_command": None})  # the built-in guarded push helper
+        a = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.submit_at(a, env.work)  # A in development; its pushed candidate is confirmed by capture
+        b, _ = self.ready_child_b(env)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        b.review_round()
+        b.finalize()
+        self.assertIn("B", ar.sprint_progress(env.sprint.dir)["children_ready_for_owner_review"])
+        sha = env.commit("fix.txt", "fix\n", "A's correction, not pushed")
+        a = env.controller()
+        self.assertIsNone(a.accept_report(report_at(env.work, "final", [fixed("R1-F1", sha)], folder=a.dir)))
+        a.transition("review", "t")
+        with self.assertRaises(ar.Stop):
+            a.review_round()  # capture refuses the unpushed candidate
+        self.assertIn("B", ar.sprint_progress(env.sprint.dir)["children_ready_for_owner_review"])  # unchanged
+        state = self.state(env)
+        state.update(status="ACTIVE", phase="develop")
+        ar.atomic_write_json(env.dir / "state.json", state)
+        with mock.patch.object(ar, "GitHub", lambda *x, **k: env.gh), \
+                mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": state["foreground_session"]}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = ar.main(["push", "--enrollment", state["enrollment_id"]], root=env.wf)
+        self.assertEqual(ar.EXIT_OK, code, err.getvalue())
+        progress = ar.sprint_progress(env.sprint.dir)  # before any further report is admitted
+        self.assertNotIn("B", progress["children_ready_for_owner_review"])
+        self.assertEqual("dependency_changed", progress["chunks"][1]["state"])
+
+    def test_r8_f3_r8_f4_restoration_acknowledgement_is_administrative_and_attributable(self):
+        lock = Path(tempfile.gettempdir()) / f"agent-review-restore-{uuid.uuid4().hex[:8]}.lock"
+        self.addCleanup(lambda: lock.unlink(missing_ok=True))
+        env = self.sprint_env(mode="headless", cfg_overrides={"runtime_lock_paths": [str(lock)]})
+        env.developer.script = [lambda e: report(e, "final", status="paused", restoration="pending")]
+        self.run_command(env.controller())
+        submitted = json.loads(json.dumps(self.state(env)["last_report"]))
+        lock.write_text("restoring\n", encoding="utf-8")
+        ops = len(self.sprint_data(env)["accounting"]["operations"])
+        with self.assertRaises(ar.UsageError):  # refused while the lock exists, nothing changed
+            self.resume(env.controller(), "restoration finished", restoration_complete=True)
+        self.assertTrue(ar.restoration_pending(self.state(env)))
+        lock.unlink()
+        code, out = self.resume(env.controller(), "restoration finished", restoration_complete=True)
+        self.assertEqual(ar.EXIT_OK, code)
+        self.assertEqual(submitted, self.state(env)["last_report"])  # the developer's report is intact
+        schema = json.loads((HERE / "developer-report.v1.schema.json").read_text(encoding="utf-8"))
+        self.assertEqual([], ar.validate_schema(self.state(env)["last_report"], schema))
+        self.assertFalse(ar.restoration_pending(self.state(env)))
+        self.assertEqual((1, ops), (len(env.developer.calls), len(self.sprint_data(env)["accounting"]["operations"])))
+        state = self.state(env)  # a later pending report needs its own acknowledgement
+        state["last_report"] = dict(state["last_report"], summary="a later stopped invocation")
+        ar.atomic_write_json(env.dir / "state.json", state)
+        self.assertTrue(ar.restoration_pending(self.state(env)))
+        env2 = self.sprint_env(mode="headless")  # at exhaustion too: still administrative
+        env2.developer.script = [lambda e: report(e, "final", status="paused", restoration="pending")]
+        self.run_command(env2.controller())
+        self.exhaust_sprint(env2.sprint)
+        code, out = self.resume(env2.controller(), "finished", restoration_complete=True)
+        self.assertEqual(ar.EXIT_OK, code)
+        self.assertEqual(1, len(env2.developer.calls))
+        legacy = Env("headless")
+        self.addCleanup(legacy.cleanup)
+        ctl = legacy.controller()
+        ctl.state["last_report"] = report(legacy, "phase-1", status="paused", restoration="pending")
+        ctl.save()
+        with self.assertRaises(ar.UsageError):  # legacy keeps its previous authority
+            self.resume(legacy.controller(), "finished", restoration_complete=True)
+
+    def test_r8_f5_a_pending_limit_settles_before_a_preserved_verdict_is_accepted(self):
+        env = self.sprint_env()
+        a = env.controller()
+        self.assertIsNone(a.accept_report(report_at(env.work, "final", folder=a.dir)))
+        a.transition("review", "t")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        with mock.patch.object(ar.Controller, "finish_round", side_effect=ar.Stop("PAUSED", "simulated interruption")):
+            with self.assertRaises(ar.Stop):
+                a.review_round()
+        real_sync = ar.Controller.sync_binding_limits
+
+        def sync_then_exit(self_, limits):
+            real_sync(self_, limits)
+            raise SystemExit("simulated: exit between the sprint and enrollment writes")
+        with mock.patch.object(ar.Controller, "sync_binding_limits", sync_then_exit), self.assertRaises(SystemExit):
+            a.set_hard_limit(1, "owner caps the enrollment")  # valid: one above the reviews spent
+        ctl = env.controller()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ar.guarded(ctl, "review", ctl.review_round)
+        reloaded = env.controller()  # loads: the intent settled before the acceptance
+        self.assertEqual(1, reloaded.enrollment_rounds())
+        self.assertNotIn("pending_hard_limits", reloaded.state["policy"])
+        self.assertEqual([1], [h["review_rounds"] for h in reloaded.state["policy"]["hard_limit_history"]])
+        rec = self.sprint_data(env)["chunks"]["A"]["enrollments"][0]
+        self.assertEqual(1, rec["hard_limits"]["review_rounds"])
+        self.assertTrue(reloaded.status())
+        reloaded.finalize()
+        self.assertEqual("AWAITING_OWNER_REVIEW", self.state(env)["status"])
+
+    def test_r8_f6_repeated_delivery_failures_keep_the_exhaustion_stop(self):
+        env = self.sprint_env()
+        a = env.controller()
+        self.exhaust_sprint(env.sprint)
+        env.gh.fail_next = 999
+        with self.assertRaises(ar.Stop):
+            a.hand_back_or_stop("a handback at exhaustion")
+        reason = self.state(env)["status_reason"]
+        self.assertIn("work envelope exhausted", reason)
+        ops = len(self.sprint_data(env)["accounting"]["operations"])
+        ctl = env.controller()
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ar.UsageError):
+            ar.resume_command(ctl, "service still down")
+        saved = self.state(env)
+        self.assertEqual(("BLOCKED", reason), (saved["status"], saved["status_reason"]))  # not displaced by PAUSED
+        env.gh.fail_next = 0
+        ctl = env.controller()
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ar.UsageError):
+            ar.resume_command(ctl, "service back")  # the notice is sent; work stays refused
+        saved = self.state(env)
+        self.assertEqual(("BLOCKED", reason), (saved["status"], saved["status_reason"]))
+        notices = [c["body"] for c in env.gh.comments_list if "-blocked" in c["body"]]
+        self.assertEqual(1, len(notices))
+        self.assertFalse(any("-paused" in c["body"] for c in env.gh.comments_list))
+        self.assertEqual(ops, len(self.sprint_data(env)["accounting"]["operations"]))
+
+    def test_r8_f7_returned_metering_survives_a_ledger_outage(self):
+        env = self.sprint_env()
+        a = env.controller()
+        self.assertIsNone(a.accept_report(report_at(env.work, "final", folder=a.dir)))
+        a.transition("review", "t")
+        away = env.sprint.path.with_name("sprint.json.away")
+        env.reviewer.during_run = lambda: env.sprint.path.rename(away)  # the ledger disappears during the model call
+        env.reviewer.script = [{"decision": "ready_for_owner_review",
+                                "usage": {"input_tokens": 30, "output_tokens": 7}}]
+        with self.assertRaises(ar.Stop):
+            a.review_round()
+        self.assertTrue(self.state(env).get("pending_operation_facts"))
+        away.rename(env.sprint.path)  # the ledger returns
+        env.reviewer.during_run = None
+        env.controller().resume("ledger back")
+        for _ in range(2):
+            with env.sprint.update("test") as data:
+                ar.reconcile_operations(data)
+        review_ops = [o for o in self.sprint_data(env)["accounting"]["operations"] if o["kind"] == "review"]
+        self.assertEqual({"input_tokens": 30, "output_tokens": 7}, review_ops[0]["usage"])
+        cost = ar.envelope_summary(self.sprint_data(env))["cost"]
+        self.assertEqual({"input_tokens": 30, "output_tokens": 7}, cost["token_figures_recorded"])  # one copy
+        self.assertEqual(cost, env.controller().status()["policy"]["work_envelope"]["cost"])
+
+    def test_r8_f8_an_unreadable_live_child_is_never_idle(self):
+        env = self.sprint_env()
+        a = env.controller()
+        a.state.update(status="BLOCKED", status_reason="headless sibling stopped")
+        a.save()
+        folder, _ = self.stacked_child(env)  # a foreground sibling at work
+        text = (folder / "state.json").read_text(encoding="utf-8")
+        (folder / "state.json").write_text("{temporarily unavailable", encoding="utf-8")
+        self.assertFalse(ar.Sprint(env.sprint.dir).pause("headless run returned", automatic=True))
+        self.assertFalse(self.paused(env))
+        child = json.loads(text)
+        child.update(status="BLOCKED", status_reason="stopped")
+        (folder / "state.json").write_text(json.dumps(child), encoding="utf-8")
+        self.assertTrue(ar.Sprint(env.sprint.dir).pause("headless run returned", automatic=True))  # the idle case
 
 
 if __name__ == "__main__":

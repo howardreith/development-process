@@ -1255,8 +1255,13 @@ excludes time: `sprint pause --sprint <id> --reason ...` is refused while any
 mission operation is running (a stalled build is not idle), and `sprint
 resume-work` ends it. Any dispatch while paused reopens active time first, and
 a headless `run` that returns records an idle pause itself when nothing else
-is running, unless a foreground child of the sprint is active. Enrolling a
-child and any `resume` that hands work back reopen active time. Every
+is running, unless a foreground child of the sprint is active or a live
+child's state cannot be read (idleness cannot be established). Enrolling a
+child and any transition that hands development back (a resume, a stale or
+refused report, a withdrawn request, a reopened handoff, an accepted
+correction) reopen active time before the state granting that authority is
+saved, so an interruption can only over-charge; when the envelope refuses,
+the same save records the stop instead. Every
 headless developer invocation, reviewer attempt and gate run is recorded in
 the sprint ledger under the sprint's lock before it is dispatched, bound to
 the process it starts (the Claude, Codex or gate process, not only the
@@ -1277,12 +1282,19 @@ ledger never delays a gate's deadline or its evidence. The
 owner closes an uncertain operation after inspection with `sprint
 reconcile-operation --sprint <id> --id N --reason ...`, which is refused
 while a recorded process runs or its launch token matches a running process.
-An idle pause is also refused while a live child's runtime lock (a protected
+A developer operation left open because a process of its session may survive
+keeps the enrollment's developer ownership: no further invocation is
+dispatched and the enrollment cannot be cancelled until reconciliation shows
+that process gone. An idle pause is also refused while a live child's runtime lock (a protected
 restoration) exists or its developer reported a restoration as pending; a
 policy-2 child with a pending restoration cannot be cancelled until the
 restoration is completed and recorded: `resume --restoration-complete --reason
-...` records it (refused while a runtime lock file exists; it dispatches
-nothing and works at exhaustion, where development itself stays refused). An
+...` records it. It is a policy-2 administrative acknowledgement on its own
+(refused with other resume options, while a runtime lock file exists, and on
+legacy enrollments): it records the owner's observation bound to the exact
+developer report it closes, leaves that report unchanged, dispatches
+nothing, returns success also at exhaustion, and a later pending report
+needs its own acknowledgement. An
 exhausted `resume` still sends already-queued notices, such as a stop notice
 an outage delayed, and changes nothing else. An operation recorded on another host stays open. The
 reviewer's, the headless developer's and a gate's dispatch is authorized
@@ -1321,7 +1333,9 @@ and a gate runs only when the reviewed project config declares
 `"monetary_cost": "none"` for it (a gate such as `live-smoke` or
 `permissions` launches paid models); those run until recorded costs reach the
 ceiling. Reported developer token figures (`model_usage`, per model) and
-reviewer usage (flat counters) are kept with their operations and their token
+reviewer usage (flat counters) are kept with their operations (also across a
+temporary sprint-ledger outage: the returned figures are kept with the
+enrollment and applied once when the ledger is writable again) and their token
 counters summed under `cost.token_figures_recorded` (cost stays separate).
 
 **Owner boundary.** `sprint create`, `extend`, `set-hard-limit`, `replan`,
@@ -1345,9 +1359,11 @@ state, each chunk's child state
 `dependency_unknown`, `verdict_pending_publication`, `approved_pending_finalization`
 (administrative recovery of any child is recommended before a grant),
 `ready_for_owner_review`; a dependency is compared at its latest confirmed
-branch head (recorded at each admitted pushed report, approval and archive
-push, and kept when an approval or report is retired; another recorded head
-replaces it only when it descends from it), the dependency identities from the sprint's binding,
+branch head (recorded only where the controller observed the enrolled remote
+branch: a captured candidate, an approval, an archive push, or a verified
+guarded `push` (written beside the state as `confirmed-push.json`); a report
+of an unpushed commit never changes it; kept when an approval or report is
+retired; another recorded head replaces it only when it descends from it), the dependency identities from the sprint's binding,
 and missing local evidence or an unreadable dependency state keeps the child
 from counting as ready; the next action recommends `resume` to publish a
 validated verdict and an owner decision once the sprint's hard limit is
