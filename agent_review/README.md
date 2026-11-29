@@ -410,13 +410,15 @@ launching substantive work. The example carries forward 180 seconds of
 already recorded work:
 
 ```powershell
-python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --hours 12 --prior-active-seconds 180
+python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --hours 12 --prior-active-seconds 180 --developer codex --developer-model gpt-6.2-sol
 python $ar sprint-status --id <sprint-id>
-# From the developing Claude session, after preparing/pushing the chosen child branch:
-python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --mode foreground --sprint <sprint-id> --chunk <child-id>
+# From the selected foreground session, after preparing/pushing the chosen child branch:
+python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --mode foreground --sprint <sprint-id> --chunk <child-id> --developer codex --developer-model gpt-6.2-sol
 ```
 
-The controller captures the documents, project configuration digest, workflow
+Use the same owner-selected provider and model for preflight, sprint capture
+and enrollment. Omitting the developer arguments selects Claude Opus/high.
+The controller captures the documents, developer role, project configuration digest, workflow
 fingerprint and launch base. Each review receives the child's contract as its
 governing acceptance scope and the parent document as context. The sprint ID
 cannot be recreated. The shared allowance charges continuous elapsed time

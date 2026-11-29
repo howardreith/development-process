@@ -11504,10 +11504,10 @@ class ForegroundSprintTests(unittest.TestCase):
             ],
         })
 
-    def create(self, hours=12, prior=180):
+    def create(self, hours=12, prior=180, **options):
         env = self.env
         args = argparse.Namespace(id="tabletop-sprint", project=env.args().project, repo=str(env.work),
-                                  contracts=str(self.contracts), hours=hours, prior_active_seconds=prior)
+                                  contracts=str(self.contracts), hours=hours, prior_active_seconds=prior, **options)
         return ar.create_foreground_sprint(args, env.wf)
 
     def enroll(self, chunk="a", **kwargs):
@@ -11678,6 +11678,34 @@ class ForegroundSprintTests(unittest.TestCase):
         ctl.finalize()
         self.assertTrue(ctl.status(remote=True)["handoff_current"])
         self.assertEqual(1, len(self.env.reviewer.calls))
+
+    def test_codex_sprint_pins_the_foreground_provider_and_uses_independent_review(self):
+        env = self.env
+        home = env.root / "codex"
+        rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
+        records = [
+            {"type": "session_meta", "payload": {"id": TID, "source": "cli", "cli_version": "fixture"}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": TID2}},
+            {"type": "turn_context", "payload": {"turn_id": TID2, "model": "gpt-6.2-sol", "effort": "high",
+                                                "approval_policy": "on-request",
+                                                "sandbox_policy": {"type": "workspace-write"}}},
+        ]
+        ar.write_text(rollout, "".join(json.dumps(record) + "\n" for record in records))
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID):
+            status = self.create(developer="codex", developer_model="gpt-6.2-sol")
+            self.assertEqual({"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}, status["developer"])
+            with self.assertRaisesRegex(ar.UsageError, "must match the captured sprint"):
+                self.enroll()  # simulated Claude provenance alone does not authorize a role change
+            env.developer = None  # exercise the production Codex rollout parser
+            self.enroll(developer="codex", developer_model="gpt-6.2-sol")
+            ctl = env.controller()
+            self.assertEqual([], ctl.foreground_session_status()["problems"])
+            ctl.run_gate("unit")
+            env.reviewer = FakeReviewer(effort="max")
+            env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+            self.assertEqual("ready_for_owner_review", self.submit(env.controller(), self.child_report()))
+            self.assertIn("Continuation for Codex", env.reviewer.calls[0]["prompt"])
+            self.assertEqual("max", env.reviewer.requested["effort"])
 
 
 if __name__ == "__main__":

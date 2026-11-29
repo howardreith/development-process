@@ -2415,6 +2415,7 @@ class Controller:
                 or child["acceptance_ids"] != binding["acceptance_ids"]
                 or child["contract_sha256"] != binding["contract_sha256"]
                 or sprint["parent_sha256"] != binding["parent_sha256"]
+                or sprint["developer"] != foreground_sprint_role(self.cfg, self.state.get("codex_developer"))
                 or project_digest(self.cfg) != sprint["project_sha256"]):
             raise UsageError("the enrollment does not match its pinned foreground sprint child")
         mission = sprint_child_mission({**sprint, "base": binding["base"]}, child)
@@ -6660,6 +6661,11 @@ def sprint_remaining(sprint):
     return max(0, sprint["allowance_seconds"] - sprint_elapsed(sprint))
 
 
+def foreground_sprint_role(cfg, codex):
+    developer = codex or cfg["developer"]
+    return {"provider": "codex" if codex else "claude", "model": developer["model"], "effort": developer["effort"]}
+
+
 def sprint_child_mission(sprint, child):
     return (
         f"# Governing child contract — {sprint['id']} / {child['id']}\n\n"
@@ -6679,6 +6685,7 @@ def create_foreground_sprint(args, root=HERE):
     if args.hours <= 0 or not 0 <= args.prior_active_seconds < args.hours * 3600:
         raise UsageError("the allowance must be positive and prior active seconds must fit inside it")
     cfg = load_project(args.project, root)
+    developer = foreground_sprint_role(cfg, codex_developer_selection(args))
     git = Git(args.repo)
     if cfg.get("enrollment_allowed") is False or git.remote_url() not in cfg["allowed_remote_urls"]:
         raise UsageError("the repository is not eligible under the selected sprint project")
@@ -6719,6 +6726,7 @@ def create_foreground_sprint(args, root=HERE):
         raise UsageError(f"invalid sprint contracts {source}: {exc}") from exc
 
     sprint = {"schema_version": SPRINT_PLAN_SCHEMA, "id": args.id, "repository": cfg["repository"],
+              "developer": developer,
               "project_sha256": project_digest(cfg), "workflow": workflow_fingerprint(root),
               "target": target, "base": base, "parent": parent["text"], "parent_sha256": parent["sha256"],
               "children": children, "started_at": started, "allowance_seconds": args.hours * 3600,
@@ -6752,13 +6760,13 @@ def foreground_sprint_status(sprint_id):
             except UsageError as exc:
                 row["problem"] = str(exc)
         children.append(row)
-    return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at",
+    return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at", "developer",
                                    "allowance_seconds", "prior_active_seconds")} | {
         "sprint_sha256": digest, "elapsed_seconds": sprint_elapsed(sprint),
         "remaining_seconds": sprint_remaining(sprint), "children": children}
 
 
-def bind_foreground_sprint(args, cfg, git, root, gh):
+def bind_foreground_sprint(args, cfg, git, root, gh, codex):
     sprint_id, chunk = getattr(args, "sprint", None), getattr(args, "chunk", None)
     if not sprint_id and not chunk:
         return None, None
@@ -6768,6 +6776,8 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
     sprint, digest = load_foreground_sprint(sprint_id)
     if project_digest(cfg) != sprint["project_sha256"] or workflow_fingerprint(root) != sprint["workflow"]:
         raise UsageError("the sprint was captured for a different project configuration or workflow")
+    if foreground_sprint_role(cfg, codex) != sprint["developer"]:
+        raise UsageError("the developer provider, model and effort must match the captured sprint")
     if sprint_remaining(sprint) <= 0:
         raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
     child = sprint["children"].get(chunk)
@@ -6882,7 +6892,7 @@ def enroll(args, github=None, root=HERE, developer=None):
         if problems:
             raise UsageError("foreground enrollment refused; nothing was created: " + "; ".join(problems))
     with writer_lock(cfg["repository"], branch, top, "enroll"):
-        sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh)
+        sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh, codex)
         mission = Path(args.mission).resolve() if args.mission else None
         if sprint is None and (mission is None or not mission.is_file()):
             raise UsageError(f"mission not found: {mission}; pass --mission or enroll a declared sprint child")
@@ -8010,6 +8020,7 @@ def build_parser():
     p.add_argument("--project", required=True)
     p.add_argument("--repo", required=True)
     p = sub.add_parser("sprint-create", help="capture an opt-in foreground sprint's child contracts and shared allowance")
+    developer_arguments(p)
     p.add_argument("--id", required=True)
     p.add_argument("--project", required=True)
     p.add_argument("--repo", required=True)
