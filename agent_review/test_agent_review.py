@@ -8375,6 +8375,11 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
             self.enroll()
         self.turn("gpt-6.2-sol", turn_id="other")
         ctl.require_foreground_launcher()
+        self.record("token_usage_record", thread_id=TID, turn_id="response-only", response_id="response-b")
+        with self.assertRaisesRegex(ar.Stop, "missing its recorded context"):
+            ctl.verify_foreground_developer()
+        self.turn("gpt-6.2-sol", turn_id="response-only")
+        ctl.verify_foreground_developer()
         self.record("event_msg", type="model_reroute", from_model="gpt-6.2-sol", to_model="gpt-6-sol")
         with self.assertRaisesRegex(ar.Stop, "models"):
             ctl.accept_report(report(self.env, "final"))
@@ -8392,6 +8397,27 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         with self.assertRaisesRegex(ar.Stop, "permission profile"):
             ctl.require_foreground_launcher()
 
+    def test_read_only_turn_cannot_claim_filesystem_write_permission(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        self.turn("gpt-6.2-sol", turn_id="conflict", sandbox="read-only", permission_profile={"type": "managed",
+                  "file_system": {"type": "restricted", "entries": [{"access": "write",
+                  "path": {"type": "special", "value": {"kind": "project_roots"}}}]}})
+        with self.assertRaisesRegex(ar.Stop, "permission profile"):
+            ctl.verify_foreground_developer()
+
+    def test_missing_or_malformed_event_discriminator_is_reported_in_status_and_review(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        original = self.rollout.read_bytes()
+        for payload in ({}, {"type": []}):
+            with self.subTest(payload=payload):
+                self.rollout.write_bytes(original)
+                self.record("event_msg", **payload)
+                self.assertTrue(ctl.foreground_session_status()["problems"])
+                with self.assertRaisesRegex(ar.Stop, "could not verify"):
+                    ctl.verify_foreground_developer()
+
     def test_real_reviewer_rollout_reader_rejects_reroute_and_contradictory_turn_settings(self):
         reviewer = ar.CodexReviewer({"executable": sys.executable, "codex_home": str(self.rollout.parent.parent),
                                      "model": "gpt-6.2-astra", "effort": "max"})
@@ -8402,6 +8428,16 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         def reasons():
             return ar.invocation_problems({"completed": True}, reviewer.provenance(TID), reviewer.requested)[0]
         self.assertEqual([], reasons())
+        self.record("token_usage_record", thread_id=TID, turn_id="b", response_id="response-b")
+        self.assertIn("context", " ".join(reasons()))
+        self.turn("gpt-6.2-astra", "max", "read-only", turn_id="b", approval="never")
+        self.assertEqual([], reasons())
+        original = self.rollout.read_bytes()
+        self.record("event_msg", type="thread_settings_applied", thread_settings={
+            "model": "gpt-6.2-astra", "reasoning_effort": "max", "approval_policy": "never",
+            "permission_profile": {"network": "restricted"}, "sandbox_policy": {"type": "workspace-write"}})
+        self.assertIn("permissions", " ".join(reasons()))
+        self.rollout.write_bytes(original)
         self.turn("gpt-6.2-astra", "max", "read-only", turn_id="unsafe",
                   permission_profile={"type": "managed", "file_system": {"type": "unrestricted"}})
         self.assertIn("sandbox/approval", " ".join(reasons()))
@@ -8478,6 +8514,32 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
                     arguments=json.dumps({"session_id": 42, "chars": ""}))
         self.record("response_item", type="function_call_output", call_id="poll",
                     output="Chunk ID: 123\nWall time: 1 second\nProcess exited with code 0\nFinal output:\n" + json.dumps(task))
+        submission = report(self.env, "final")
+        submission["evidence_refs"] = [task["amendments"]["report_citation"]]
+        self.assertIsNone(ctl.accept_report(submission))
+
+    def test_only_a_wait_for_the_original_shell_cell_proves_amendment_delivery(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        self.record("response_item", type="custom_tool_call", name="exec", call_id="poll",
+                    input='// @exec: {"yield_time_ms":1000}\ntext(await tools.write_stdin({"session_id":42,"chars":""}))')
+        self.record("response_item", type="custom_tool_call_output", call_id="poll",
+                    output="Script running with cell ID 31\nWall time 1 second\nOutput:\n")
+        self.resume(ctl, "owner instruction", amendment=self.doc(self.env, "update.md", self.A1))
+        ctl.reload()
+        task = ctl.effective_task()
+        success = [{"type": "input_text", "text": "Script completed\nWall time 1 second\nOutput:\n"},
+                   {"type": "input_text", "text": json.dumps({"exit_code": 0, "output": json.dumps(task)})}]
+
+        def wait(call, cell, result):
+            self.record("response_item", type="function_call", name="wait", call_id=call,
+                        arguments=json.dumps({"cell_id": cell, "yield_time_ms": 1000}))
+            self.record("response_item", type="function_call_output", call_id=call, output=result)
+
+        wait("unrelated", "99", success)
+        wait("pending", "31", "Script running with cell ID 31\nWall time 1 second\nOutput:\n")
+        self.assertIsNone(ctl.foreground_delivery(task["amendments"])[0])
+        wait("complete", "31", success)
         submission = report(self.env, "final")
         submission["evidence_refs"] = [task["amendments"]["report_citation"]]
         self.assertIsNone(ctl.accept_report(submission))

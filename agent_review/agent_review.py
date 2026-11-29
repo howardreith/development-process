@@ -1485,9 +1485,11 @@ class CodexReviewer:
                 continue
             payload = payload if isinstance(payload, dict) else {}
             ptype = payload.get("type")
-            if kind in ("event_msg", "response_item") and not isinstance(ptype, str):
+            if kind in ("event_msg", "response_item") and (not isinstance(ptype, str) or not ptype.strip()):
                 problem(f"a {kind} record has no type discriminator")
                 continue
+            if codex_turn_evidence(kind, payload, thread_id):
+                turn_activity.add(scalar(payload.get("turn_id"), "turn id") or "<missing>")
             if kind == "session_meta":
                 if payload.get("id") != thread_id:
                     problem("the rollout's session metadata names more than one thread")
@@ -1505,8 +1507,6 @@ class CodexReviewer:
                     problem("the reviewer's turn records permissions outside its read-only restricted sandbox")
             elif kind == "event_msg" and ptype == "model_reroute":
                 info["turn_models"].append(scalar(payload.get("to_model"), "rerouted model") or "<missing>")
-            elif kind == "event_msg" and ptype in CODEX_TURN_EVENTS:
-                turn_activity.add(scalar(payload.get("turn_id"), "turn id") or "<missing>")
             elif ptype == "thread_settings_applied":
                 settings = obj_at(payload, "thread_settings")
                 if not restricted_codex_profile(settings, reviewer=True):
@@ -1564,6 +1564,14 @@ def verified_rollouts(home, thread_id):
 CODEX_TURN_EVENTS = {"task_started", "task_complete", "turn_aborted", "item_started", "item_completed"}
 
 
+def codex_turn_evidence(kind, data, thread_id):
+    """A record attributable to a developer/reviewer turn must have a corresponding settings context."""
+    if kind == "turn_context" or data.get("thread_id", thread_id) != thread_id:
+        return False
+    return ("turn_id" in data or kind == "token_usage_record"
+            or (kind == "event_msg" and data.get("type") in CODEX_TURN_EVENTS))
+
+
 def codex_approval(value):
     if isinstance(value, str) and value in {"on-request", "untrusted", "never", "on-failure"}:
         return value
@@ -1586,6 +1594,10 @@ def restricted_codex_profile(settings, reviewer=False):
     sandbox = settings.get("sandbox_policy", {})
     if not isinstance(sandbox, dict):
         return False
+    mode = sandbox.get("type")
+    if "sandbox_policy" in settings and mode not in (("read-only",) if reviewer else ("read-only", "workspace-write")):
+        return False
+    read_only = reviewer or mode == "read-only"
     if reviewer and (profile.get("network", "restricted") != "restricted" or sandbox.get("network_access")):
         return False
     for source, field, discriminator in ((profile, "file_system", "type"),
@@ -1601,7 +1613,7 @@ def restricted_codex_profile(settings, reviewer=False):
         for entry in entries:
             if entry.get("access") not in ("read", "write", "none", "deny"):
                 return False
-            if entry["access"] == "write" and (reviewer or
+            if entry["access"] == "write" and (read_only or
                     entry.get("path") == {"type": "special", "value": {"kind": "root"}}):
                 return False
     return True
@@ -1627,6 +1639,10 @@ class CodexForeground:
                 if (not isinstance(record, dict) or not isinstance(record.get("type"), str)
                         or not isinstance(record.get("payload"), dict)):
                     raise ValueError("malformed Codex rollout record")
+                if record["type"] in ("event_msg", "response_item"):
+                    discriminator = record["payload"].get("type")
+                    if not isinstance(discriminator, str) or not discriminator.strip():
+                        raise ValueError("missing or malformed Codex event discriminator")
                 yield record
 
     def session_provenance(self, thread_id):
@@ -1641,13 +1657,13 @@ class CodexForeground:
         try:
             for record in self.records(thread_id):
                 kind, data = record["type"], record["payload"]
+                if codex_turn_evidence(kind, data, thread_id):
+                    observe(activity, data, "turn_id")
                 if kind == "session_meta":
                     headers += 1
                     cli_version = data.get("cli_version")
                     if data.get("id") != thread_id or data.get("source") not in ("cli", "vscode"):
                         problems.append("the developer rollout must belong to the enrolled interactive Codex thread")
-                elif kind == "event_msg" and data.get("type") in CODEX_TURN_EVENTS:
-                    observe(activity, data, "turn_id")
                 elif kind == "event_msg" and data.get("type") == "model_reroute":
                     observe(models, data, "to_model")
                 elif kind == "turn_context":
@@ -1666,6 +1682,8 @@ class CodexForeground:
                     observe(models, settings, "model")
                     observe(efforts, settings, "reasoning_effort")
                     approvals.add(codex_approval(settings.get("approval_policy")))
+                    if isinstance(settings.get("sandbox_policy"), dict):
+                        observe(modes, settings["sandbox_policy"], "type")
                     profile = settings.get("permission_profile")
                     filesystem = profile.get("file_system") if isinstance(profile, dict) else None
                     if (not isinstance(filesystem, dict) or profile.get("type") != "managed"
@@ -1684,7 +1702,7 @@ class CodexForeground:
 
     def session_delivered_parts(self, thread_id, needle_sets, since_iso):
         """Count complete text in successful shell results delivered to this thread, including the code-mode bridge."""
-        found, calls = [None] * len(needle_sets), {}
+        found, calls, cells = [None] * len(needle_sets), {}, set()
         since = parse_iso(since_iso)
         for record in self.records(thread_id):
             stamp = parse_iso(record.get("timestamp"))
@@ -1696,9 +1714,10 @@ class CodexForeground:
                 continue
             if kind == "function_call" and data.get("name") in ("exec_command", "shell_command", "write_stdin"):
                 calls[call_id] = "shell"
-            elif kind == "custom_tool_call" and data.get("name") == "exec":
+            elif kind == "custom_tool_call" and data.get("name") == "exec" and isinstance(data.get("input"), str):
                 # Only the direct, unmodified shell result can attest the inner command's exit code.
-                match = re.fullmatch(r"\s*text\(await tools\.(exec_command|write_stdin)\((\{.*\})\)\);?\s*",
+                match = re.fullmatch(r"(?:[ \t]*//[ \t]*@exec:[^\r\n]*\r?\n)?"
+                                     r"\s*text\(await tools\.(exec_command|write_stdin)\((\{.*\})\)\);?\s*",
                                      data.get("input") or "", re.DOTALL)
                 if match:
                     try:
@@ -1708,17 +1727,28 @@ class CodexForeground:
                     if isinstance(args, dict) and (isinstance(args.get("cmd"), str) if match[1] == "exec_command"
                                                    else type(args.get("session_id")) is int):
                         calls[call_id] = "bridge"
+            elif kind == "function_call" and data.get("name") == "wait":
+                try:
+                    args = json.loads(data.get("arguments") or "{}", object_pairs_hook=_no_duplicate_keys)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(args, dict) and str(args.get("cell_id")) in cells:
+                    cells.remove(str(args["cell_id"]))
+                    calls[call_id] = "wait"
             elif kind in ("function_call_output", "custom_tool_call_output"):
                 call, output = calls.pop(call_id, None), data.get("output")
-                if since and stamp < since:  # the amendment command itself starts before it captures the text
-                    continue
                 if isinstance(output, list):
                     output = "\n".join(p["text"] for p in output if isinstance(p, dict)
                                        and isinstance(p.get("text"), str))
                 if not isinstance(output, str):
                     continue
                 output = output.replace("\r\n", "\n")
-                if call == "bridge" and kind == "custom_tool_call_output":
+                if ((call == "bridge" and kind == "custom_tool_call_output")
+                        or (call == "wait" and kind == "function_call_output")):
+                    pending = re.match(r"\AScript running with cell ID ([0-9]+)\n", output)
+                    if pending:
+                        cells.add(pending[1])
+                        continue
                     header, marker, body = output.partition("\nOutput:\n")
                     if not marker or not header.startswith("Script completed\n"):
                         continue
@@ -1739,7 +1769,7 @@ class CodexForeground:
                     body = output[match.end():]
                 else:
                     continue
-                if isinstance(body, str):
+                if isinstance(body, str) and (not since or stamp >= since):
                     for i, needles in enumerate(needle_sets):
                         if found[i] is None and all(n in body for n in needles):
                             found[i] = record["timestamp"]
