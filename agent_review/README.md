@@ -447,18 +447,25 @@ python $ar status --enrollment <id>
 
 The default incoming model is `gpt-6.2-sol`. To use a different owner-selected model, start a thread with that model
 and pass its exact ID with `--developer-model`. The controller verifies the calling thread's recorded model, effort,
-sandbox and approvals, and rechecks the existing claims and draft PR under the writer and helper locks.
+sandbox and approvals. Under the writer and helper locks, it checks that both ownership claims name the same
+enrollment and state directory, then rechecks the draft PR.
 
 Transfer requires an idle foreground enrollment in the development phase, a clean enrolled worktree, and settled
-review, archive and publication work. Any active runtime transaction must restore first. Transfer records the two
-session bindings and the owner's reason locally. The enrollment, PR, mission, findings, previous reports, gate
-evidence and counters retain their identities. A pending stop and its reason still apply. Use a separate owner
+review, archive and publication work. Active runtime locks and a last report declaring pending restoration both
+prevent transfer. The private record keeps both session bindings, their Codex rollout homes where applicable, and
+the owner's reason. The enrollment, PR, mission, findings, previous reports, gate evidence and counters retain
+their identities. A pending stop and its reason still apply. Use a separate owner
 `resume` only when authorized to lift a stop.
 
 The new session uses the existing guarded push, verify and review commands. If amendments are selected, display
 the complete effective task in that session after transfer using `status --instructions` and its numbered parts
-where required. The next submission needs the incoming session's verified provenance and the current amendment
-citation. Previous reviews keep their original developer provenance.
+where required. The full display and every numbered part carry the current transfer ID. The next submission needs
+the incoming session's verified provenance and the current amendment citation. Previous reviews keep their original
+developer provenance.
+
+The command returns a JSON `result` of `transferred` on success (exit 0) or `refused` when the enrollment was
+unchanged (exit 4). If lock cleanup fails after the state was replaced, the result is `committed_cleanup_failed`
+(exit 3). Check `status` to confirm the incoming binding before taking further action.
 
 **Session verification (models, effort, permissions).** A foreground session
 runs under the owner's own Claude Code settings and interactive approvals. The

@@ -124,6 +124,14 @@ class RefusedUnchanged(UsageError):
     no note for it, so the state file stays byte-identical."""
 
 
+class ForegroundTransferCommitted(Exception):
+    """Transfer state was replaced before lock cleanup failed."""
+
+    def __init__(self, record, problem):
+        super().__init__(str(problem))
+        self.record = record
+
+
 class NotDelivered(Exception):
     """GitHub definitely did not store the request (rejected with 4xx, or no connection was made)."""
 
@@ -2408,15 +2416,19 @@ class Controller:
 
     def delivery_marker(self, rec, part=None, parts=None):
         what = f"part {part}/{parts} " if part else ""
-        return (f"agent-review effective task {what}delivered: enrollment {self.state['enrollment_id']}, owner "
-                f"amendments revision {rec['revision']}, sha256 {rec['sha256']}")
+        marker = (f"agent-review effective task {what}delivered: enrollment {self.state['enrollment_id']}, owner "
+                  f"amendments revision {rec['revision']}, sha256 {rec['sha256']}")
+        transfers = self.state.get("foreground_transfers")
+        if transfers:
+            marker += f", foreground transfer {transfers[-1]['id']}"
+        return marker
 
     def foreground_delivery(self, rec):
         """(timestamp or None, problem or None): whether the selected amendments reached the enrolled foreground session
         as content. Evidence is CLI-recorded in its transcript, at or after the capture: one successful tool result
         holding the complete captured text (JSON-encoded exactly as `effective_task` prints it) followed by the delivery
-        marker naming this enrollment, revision and digest; or, for a document too long for one tool result, a
-        successful tool result for EVERY numbered part holding that part's text and its part marker (the latest of
+        marker naming this enrollment, revision, digest and any current transfer; or, for a document too long for
+        one tool result, a successful tool result for EVERY numbered part holding its text and marker (the latest of
         those times is returned). A digest alone (for example in `status` or a refusal), a failed command, a truncated
         display or a missing part does not qualify."""
         data = self.read_guidance_snapshot(rec["sha256"], "amendments")
@@ -4564,8 +4576,9 @@ class Controller:
             with self.lock(command), self.helper_lock(command):
                 self.reload()
                 state = self.state
-                if state["enrollment_id"] != enrollment_id:
-                    raise UsageError("the state belongs to a different enrollment")
+                problem = self.guidance_target_problem(enrollment_id)
+                if problem:
+                    raise UsageError(problem)
                 if (state["mode"] != "foreground" or state["phase"] != "develop"
                         or state["status"] not in {"ACTIVE", "PAUSED", "BLOCKED"}):
                     raise UsageError("transfer requires a foreground enrollment at its development boundary")
@@ -4581,11 +4594,12 @@ class Controller:
                 if (self.active() or state.get("ready_review") or state.get("handoff") or state.get("archive_pending")
                         or state.get("public_ops") or self.pending_publications()):
                     raise UsageError("settle the existing review, archive or publication before transferring")
-                self.assert_claims()
                 self.assert_no_active_developer()
                 self.verify_inputs(rebind=False)
                 if not self.git.clean():
                     raise UsageError("transfer requires a clean enrolled worktree")
+                if (state.get("last_report") or {}).get("runtime_restoration") == "pending":
+                    raise UsageError("the last developer report declares a runtime restoration still pending")
 
                 incoming = CodexForeground(codex)
                 problems = foreground_session_problems(incoming.session_provenance(target), codex)
@@ -4594,13 +4608,15 @@ class Controller:
                 if self.runtime_active():
                     raise UsageError("a runtime transaction is active; let it restore first")
 
-                record = {"at": dt.datetime.now(dt.timezone.utc).isoformat(), "from_session": from_session,
-                          "from_provider": self.developer_name, "from_model": self.developer_policy["model"],
-                          "from_effort": self.developer_policy["effort"], "to_session": target,
-                          "to_provider": "Codex", "model": codex["model"],
+                record = {"id": uuid.uuid4().hex, "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                          "from_session": from_session, "from_provider": self.developer_name,
+                          "from_model": self.developer_policy["model"], "from_effort": self.developer_policy["effort"],
+                          "to_session": target, "to_provider": "Codex", "model": codex["model"],
                           "effort": codex["effort"], "reason": reason.strip()}
+                audit = {**record, "from_codex_home": (state.get("codex_developer") or {}).get("home"),
+                         "to_codex_home": codex["home"]}
                 with self.txn():
-                    state.setdefault("foreground_transfers", []).append(record)
+                    state.setdefault("foreground_transfers", []).append(audit)
                     state.update(foreground_session=target, codex_developer=codex, last_report_for=None)
                     self.transition("develop", "owner transferred the foreground developer to Codex", save=False)
                 committed = True
@@ -4608,8 +4624,8 @@ class Controller:
                 return record
         except (Stop, UsageError, CommandError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
             if committed:
-                raise UsageError(f"{command} committed but lock cleanup failed: {exc}; check enrollment status") from exc
-            raise RefusedUnchanged(f"{command} refused: {getattr(exc, 'reason', exc)}; enrollment unchanged") from exc
+                raise ForegroundTransferCommitted(record, exc) from exc
+            raise
 
     def cancel(self, reason):
         try:
@@ -5747,7 +5763,10 @@ class Controller:
         if s["mode"] == "foreground":
             out["foreground_session"] = self.foreground_session_status()
             if s.get("foreground_transfers"):
-                out["last_foreground_transfer"] = s["foreground_transfers"][-1]
+                out["last_foreground_transfer"] = {
+                    k: v for k, v in s["foreground_transfers"][-1].items()
+                    if k not in ("from_codex_home", "to_codex_home")
+                }
             try:
                 rec = self.guidance_record("amendments")
             except Stop:
@@ -7308,6 +7327,26 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
         controller.release_guidance_admission()  # never left held, whatever happened before capture
 
 
+def transfer_foreground_command(args, root):
+    """Distinguish refusals before replacement from a committed transfer whose cleanup failed."""
+    try:
+        controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
+        record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason,
+                                                codex_developer_selection(args))
+    except ForegroundTransferCommitted as exc:
+        print(json.dumps({"result": "committed_cleanup_failed", "enrollment": args.enrollment,
+                          "foreground_transfer": exc.record, "cleanup_error": str(exc)}, indent=2))
+        return EXIT_PAUSED
+    except (Stop, UsageError, CommandError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(json.dumps({"result": "refused", "enrollment": args.enrollment,
+                          "refused": f"transfer-foreground refused: {getattr(exc, 'reason', exc)}; enrollment unchanged"},
+                         indent=2), file=sys.stderr)
+        return EXIT_USAGE
+    print(json.dumps({"result": "transferred", "enrollment": args.enrollment, "foreground_transfer": record,
+                      "status": controller.state["status"], "phase": controller.state["phase"]}, indent=2))
+    return EXIT_OK
+
+
 def review_command(controller, report_path):
     """Foreground `review --report FILE`: admit the interactive developer's report and run one review round under the
     writer lock. The accepted result (verdict, the reviewer's continuation, the review reference, the candidate,
@@ -7559,6 +7598,8 @@ def dispatch(args, root=HERE):
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
                                   enrollment_id=args.enrollment,
                                   **({"guidance": document} if kind == "guidance" else {"amendment": document}))
+        if args.command == "transfer-foreground":
+            return transfer_foreground_command(args, root)
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
         if args.command == "status":
             if getattr(args, "instructions", False):  # read-only; prints the amendments text with its digest
@@ -7594,12 +7635,6 @@ def dispatch(args, root=HERE):
             return EXIT_OK
         if args.command == "resume":
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered)
-        if args.command == "transfer-foreground":
-            record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason,
-                                                    codex_developer_selection(args))
-            print(json.dumps({"foreground_transfer": record, "enrollment": args.enrollment,
-                              "status": controller.state["status"], "phase": controller.state["phase"]}, indent=2))
-            return EXIT_OK
         if controller.state["status"] in ("BLOCKED", "PAUSED", "AWAITING_OWNER_REVIEW") and \
                 args.command not in ("archive", "cancel"):
             raise UsageError(f"enrollment is {controller.state['status']}: {controller.state.get('status_reason')}; "

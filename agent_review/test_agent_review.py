@@ -8061,13 +8061,19 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         self.codex_rollout(self.env)
         self.turn("gpt-6.2-sol")
 
-    def transfer(self, from_session=FOREGROUND_SESSION, reason="owner approved Codex takeover", ctl=None):
-        ctl = ctl or self.env.controller()
-        args = ar.build_parser().parse_args(["transfer-foreground", "--enrollment", ctl.state["enrollment_id"],
+    def transfer(self, from_session=FOREGROUND_SESSION, reason="owner approved Codex takeover"):
+        env = self.env
+        args = ar.build_parser().parse_args(["transfer-foreground", "--enrollment", self.state(env)["enrollment_id"],
                                             "--from-session", from_session, "--reason", reason])
-        with mock.patch.object(ar, "Controller", return_value=ctl), contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            code = ar.dispatch(args, self.env.wf)
+        controller = ar.Controller
+
+        def simulated_boundaries(folder, *, workflow_root):
+            return controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                              sleep=lambda _: None, workflow_root=workflow_root)
+
+        with mock.patch.object(ar, "Controller", new=simulated_boundaries), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = ar.dispatch(args, env.wf)
         return code, json.loads(out.getvalue() or err.getvalue())
 
     def display_task(self, task, timestamp):
@@ -8087,11 +8093,12 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
                                {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
         self.assertEqual("changes_required", self.review_cmd(env, cite=citation)[1]["result"])
         before = self.state(env)
-        # A successful pre-transfer display in the incoming thread is too early for its new binding.
-        self.display_task(task, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
+        # An old-binding display in the target thread can have a timestamp beyond the forthcoming transfer.
+        future = ar.dt.datetime.now(ar.dt.timezone.utc) + ar.dt.timedelta(minutes=1)
+        self.display_task(task, future.isoformat())
         posted = list(env.gh.comments_list)
         code, result = self.transfer()
-        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual((ar.EXIT_OK, "transferred"), (code, result["result"]))
         audit = result["foreground_transfer"]
         self.assertEqual((FOREGROUND_SESSION, "Claude", TID, "Codex"),
                          (audit["from_session"], audit["from_provider"], audit["to_session"], audit["to_provider"]))
@@ -8103,7 +8110,9 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         self.assertEqual(posted, env.gh.comments_list)
         self.assertEqual(1, len(env.reviewer.calls))
         self.assertIsNone(after["last_report_for"])
-        self.assertEqual([audit], after["foreground_transfers"])
+        self.assertEqual([{**audit, "from_codex_home": None, "to_codex_home": os.environ["CODEX_HOME"]}],
+                         after["foreground_transfers"])
+        self.assertGreater(future, ar.parse_iso(audit["at"]))
 
         env.developer = None  # the live controller uses the actual Codex rollout reader after the handoff
         transferred = env.controller()
@@ -8121,6 +8130,7 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         with self.assertRaisesRegex(ar.UsageError, "not been verifiably displayed"):
             self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
         fresh_task = transferred.effective_task()
+        self.assertIn(audit["id"], fresh_task["amendments"]["delivery_marker"])
         self.display_task(fresh_task, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
         self.assertIsNotNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
         code, result, _ = self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
@@ -8202,6 +8212,110 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         with mock.patch.object(ar, "atomic_write_json", side_effect=fail_state_write):
             refused("simulated commit-stage write failure")
         self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_transfer_refuses_a_pending_restoration_report_without_a_runtime_lock(self):
+        env = self.env
+        report_path = env.root / "restoration.json"
+        ar.atomic_write_json(report_path, report(env, "final", status="paused", restoration="pending"))
+        code, result, _ = self.review_cmd(env, path=report_path)
+        self.assertEqual((ar.EXIT_PAUSED, "PAUSED"), (code, result["status"]))
+        self.assertFalse((env.root / "runtime.lock").exists())
+        before, posted = self.state_bytes(env), list(env.gh.comments_list)
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        claims = (registry.read_bytes(), marker.read_bytes())
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("last developer report declares a runtime restoration still pending", result["refused"])
+        self.assertEqual((before, posted, claims),
+                         (self.state_bytes(env), env.gh.comments_list, (registry.read_bytes(), marker.read_bytes())))
+
+    def test_transfer_refuses_disagreeing_claims_after_normal_lookup(self):
+        env = self.env
+        duplicate = env.dir.with_name("copied-enrollment")
+        shutil.copytree(env.dir, duplicate)
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        ar.atomic_write_json(registry, {**ar.read_json(registry), "dir": str(duplicate)})
+        self.assertEqual(duplicate, ar.find_enrollment(self.state(env)["enrollment_id"]))
+        files = (env.dir / "state.json", duplicate / "state.json", registry, marker)
+        before = [path.read_bytes() for path in files]
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("ownership claim", result["refused"])
+        self.assertEqual(before, [path.read_bytes() for path in files])
+        self.assertEqual([], env.gh.comments_list)
+
+    def test_transfer_keeps_codex_homes_and_requires_each_part_under_the_new_binding(self):
+        env = self.env
+        ctl = env.controller()
+        # Force numbered-part delivery during the existing Claude binding.
+        text = "".join(f"Owner amendment line {i:05d} (simulated transfer update).\n" for i in range(240))
+        self.resume(ctl, "owner amendment", amendment=self.doc(env, "amend.md", text))
+        first_home = os.environ["CODEX_HOME"]
+        self.assertEqual(ar.EXIT_OK, self.transfer()[0])
+
+        env.developer = None
+        old_binding = env.controller()
+        old_task = old_binding.effective_task()
+        old_parts = [old_binding.effective_task_part(k) for k in range(1, old_task["amendments"]["parts"] + 1)]
+        self.assertGreater(len(old_parts), 1)
+
+        second_home = env.root / "second-codex"
+        self.rollout = second_home / "sessions" / f"rollout-simulated-{TID2}.jsonl"
+        self.rollout.parent.mkdir(parents=True)
+        self.record("session_meta", id=TID2, source="cli", cli_version="0.172.0-fixture")
+        self.turn("gpt-6.2-sol")
+        future = ar.dt.datetime.now(ar.dt.timezone.utc) + ar.dt.timedelta(minutes=1)
+        for k, part in enumerate(old_parts):
+            self.display_task(part, (future + ar.dt.timedelta(seconds=k)).isoformat())
+        with mock.patch.dict(os.environ, CODEX_HOME=str(second_home), CODEX_THREAD_ID=TID2):
+            code, result = self.transfer(from_session=TID)
+        self.assertEqual((ar.EXIT_OK, "transferred"), (code, result["result"]))
+        audit = result["foreground_transfer"]
+        stored = self.state(env)["foreground_transfers"]
+        self.assertEqual((None, first_home), (stored[0]["from_codex_home"], stored[0]["to_codex_home"]))
+        self.assertEqual({**audit, "from_codex_home": first_home, "to_codex_home": str(second_home)}, stored[1])
+        current = env.controller()
+        self.assertEqual(audit, current.status()["last_foreground_transfer"])
+        self.assertGreater(future, ar.parse_iso(audit["at"]))
+        rec = current.guidance_record("amendments")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):  # ambient home still points to the outgoing thread
+            self.assertEqual(TID2, current.verify_foreground_developer()["session_id"])
+            self.assertIsNone(current.foreground_delivery(rec)[0])
+            for k in range(1, len(old_parts) + 1):
+                part = current.effective_task_part(k)
+                self.assertIn(audit["id"], part["part_marker"])
+                self.display_task(part, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
+                self.assertEqual(k == len(old_parts), current.foreground_delivery(rec)[0] is not None)
+
+    def test_transfer_cli_distinguishes_initialization_and_post_commit_failures(self):
+        env = self.env
+        before = self.state_bytes(env)
+        manifest = env.wf / "MANIFEST.json"
+        ar.atomic_write_json(manifest, {"files": {}, "fingerprint": "simulated manifest mismatch"})
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("differs from its MANIFEST", result["refused"])
+        self.assertEqual(before, self.state_bytes(env))
+        manifest.unlink()
+
+        real_exit = ar.Lock.__exit__
+
+        def fail_after_releasing_helper(lock, *exc):
+            real_exit(lock, *exc)
+            if lock.path == env.dir / "helper.lock":
+                raise OSError("simulated lock cleanup failure")
+
+        with mock.patch.object(ar.Lock, "__exit__", new=fail_after_releasing_helper):
+            code, result = self.transfer()
+        self.assertEqual((ar.EXIT_PAUSED, "committed_cleanup_failed"), (code, result["result"]))
+        self.assertIn("simulated lock cleanup failure", result["cleanup_error"])
+        saved = self.state(env)
+        self.assertEqual(TID, saved["foreground_session"])
+        self.assertEqual([result["foreground_transfer"]["id"]],
+                         [entry["id"] for entry in saved["foreground_transfers"]])
+        self.assertEqual([], env.gh.comments_list)
 
     def test_running_review_or_other_states_cannot_be_transferred(self):
         env = self.env
