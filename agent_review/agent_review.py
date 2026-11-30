@@ -222,7 +222,7 @@ def atomic_write_json(path, obj, directory_fd=None):
         path.parent.mkdir(parents=True, exist_ok=True)
     else:
         path = Path(path.name)
-        opener = lambda name, flags: os.open(name, flags, dir_fd=directory_fd)
+        opener = lambda name, flags: os.open(name, flags, 0o666, dir_fd=directory_fd)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     options = {"opener": opener} if opener else {}
     with open(tmp, "w", encoding="utf-8", newline="\n", **options) as handle:
@@ -2150,7 +2150,7 @@ class Lock:
                 handle = open(self.path, "a+", encoding="utf-8")
             else:
                 handle = open(self.path.name, "a+", encoding="utf-8",
-                              opener=lambda name, flags: os.open(name, flags, dir_fd=self.directory_fd))
+                              opener=lambda name, flags: os.open(name, flags, 0o666, dir_fd=self.directory_fd))
         except OSError as exc:  # e.g. a directory or an inaccessible file where the lock file belongs
             raise LockUnavailable(f"lock file {self.path} cannot be opened ({type(exc).__name__}: {exc})")
         try:
@@ -5123,7 +5123,10 @@ class Controller:
         try:
             opened = os.fstat(helper.handle.fileno())
             named = (self.dir / helper.path.name).stat()
-            if opened.st_ino and os.path.samestat(opened, named):
+            directory = (helper.path.parent.stat() if helper.directory_fd is None
+                         else os.fstat(helper.directory_fd))
+            if (opened.st_ino and directory.st_ino and os.path.samestat(opened, named)
+                    and os.path.samestat(directory, self.dir.stat())):
                 return
         except OSError:
             pass

@@ -8836,7 +8836,10 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
     def test_transfer_write_and_cleanup_stay_in_held_directory_after_alias_replacement(self):
         self.check_state_directory_replacement(during_save=True)
 
-    def check_state_directory_replacement(self, during_save):
+    def test_transfer_detects_replaced_directory_with_a_hard_link_to_the_held_lock(self):
+        self.check_state_directory_replacement(during_save=True, hard_link=True)
+
+    def check_state_directory_replacement(self, during_save, hard_link=False):
         env = self.env
         replacement = env.dir.with_name("restored-copy")
         original = env.dir.with_name("original-before-restore")
@@ -8848,7 +8851,13 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
                            check=True, capture_output=True)
         else:
             env.dir.symlink_to(original, target_is_directory=True)
-        (replacement / "helper.lock").touch()
+        replacement_lock = replacement / "helper.lock"
+        if hard_link:
+            original_lock = original / "helper.lock"
+            original_lock.touch()
+            replacement_lock.hardlink_to(original_lock)
+        else:
+            replacement_lock.touch()
         holder_name = "helper.lock.holder.json"
         holder_bytes = b"replacement holder evidence"
         (replacement / holder_name).write_bytes(holder_bytes)
