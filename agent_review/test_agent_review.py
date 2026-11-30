@@ -8831,6 +8831,12 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         self.assertEqual([], env.gh.comments_list)
 
     def test_transfer_refuses_replaced_state_directory_while_helper_lock_is_open(self):
+        self.check_state_directory_replacement(during_save=False)
+
+    def test_transfer_write_and_cleanup_stay_in_held_directory_after_alias_replacement(self):
+        self.check_state_directory_replacement(during_save=True)
+
+    def check_state_directory_replacement(self, during_save):
         env = self.env
         replacement = env.dir.with_name("restored-copy")
         original = env.dir.with_name("original-before-restore")
@@ -8858,13 +8864,28 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
             replacement.rename(env.dir)
             return real_viewer()
 
-        with mock.patch.object(env.gh, "viewer", side_effect=restore_after_admission):
-            code, result = self.transfer()
-        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
-        self.assertIn("no longer contains the held helper lock", result["refused"])
-        self.assertEqual(before, [(original / "state.json").read_bytes(), (env.dir / "state.json").read_bytes(),
-                                  registry.read_bytes(), marker.read_bytes()])
+        if during_save:
+            real_write = ar.atomic_write_json
+
+            def replace_at_state_write(path, data, *args, **kwargs):
+                if Path(path).name == "state.json":
+                    restore_after_admission()
+                return real_write(path, data, *args, **kwargs)
+
+            with mock.patch.object(ar, "atomic_write_json", side_effect=replace_at_state_write):
+                code, result = self.transfer()
+            self.assertEqual((ar.EXIT_PAUSED, "committed_cleanup_failed"), (code, result["result"]))
+            self.assertIn("no longer contains the held helper lock", result["cleanup_error"])
+            self.assertEqual(TID, ar.read_json(original / "state.json")["foreground_session"])
+        else:
+            with mock.patch.object(env.gh, "viewer", side_effect=restore_after_admission):
+                code, result = self.transfer()
+            self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+            self.assertIn("no longer contains the held helper lock", result["refused"])
+            self.assertEqual(before[0], (original / "state.json").read_bytes())
+        self.assertEqual(before[1:], [(env.dir / "state.json").read_bytes(), registry.read_bytes(), marker.read_bytes()])
         self.assertEqual(holder_bytes, (env.dir / holder_name).read_bytes())
+        self.assertFalse((original / holder_name).exists())
         self.assertEqual([], env.gh.comments_list)
 
     def test_transfer_keeps_codex_homes_and_requires_each_part_under_the_new_binding(self):

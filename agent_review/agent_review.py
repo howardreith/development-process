@@ -200,8 +200,12 @@ def sha256_file(path) -> str:
     return sha256_bytes(Path(path).read_bytes())
 
 
-def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+def read_json(path, directory_fd=None):
+    if directory_fd is None:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    with open(Path(path).name, encoding="utf-8",
+              opener=lambda name, flags: os.open(name, flags, dir_fd=directory_fd)) as handle:
+        return json.load(handle)
 
 
 def write_text(path, text: str):
@@ -211,16 +215,25 @@ def write_text(path, text: str):
         handle.write(text)
 
 
-def atomic_write_json(path, obj):
+def atomic_write_json(path, obj, directory_fd=None):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    opener = None
+    if directory_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        path = Path(path.name)
+        opener = lambda name, flags: os.open(name, flags, dir_fd=directory_fd)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+    options = {"opener": opener} if opener else {}
+    with open(tmp, "w", encoding="utf-8", newline="\n", **options) as handle:
         json.dump(obj, handle, indent=2, sort_keys=True)
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    if directory_fd is None:
+        os.replace(tmp, path)
+    else:
+        os.replace(tmp, path, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
 
 
 def atomic_write_bytes(path, data: bytes):
@@ -2125,15 +2138,19 @@ class Lock:
     """Process-safe exclusive lock (OS byte-range/flock). The kernel releases it when
     the holder exits, so a crashed controller never leaves a stale claim behind."""
 
-    def __init__(self, path: Path, command: str):
+    def __init__(self, path: Path, command: str, directory_fd=None):
         self.path, self.command, self.handle = Path(path), command, None
-        self.path_replaced = False
+        self.directory_fd = directory_fd
         self.holder = self.path.with_name(self.path.name + ".holder.json")
 
     def __enter__(self):
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(self.path, "a+", encoding="utf-8")
+            if self.directory_fd is None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                handle = open(self.path, "a+", encoding="utf-8")
+            else:
+                handle = open(self.path.name, "a+", encoding="utf-8",
+                              opener=lambda name, flags: os.open(name, flags, dir_fd=self.directory_fd))
         except OSError as exc:  # e.g. a directory or an inaccessible file where the lock file belongs
             raise LockUnavailable(f"lock file {self.path} cannot be opened ({type(exc).__name__}: {exc})")
         try:
@@ -2141,14 +2158,19 @@ class Lock:
         except OSError:
             handle.close()
             try:
-                who = read_json(self.holder)
+                who = (read_json(self.holder) if self.directory_fd is None
+                       else read_json(self.holder, self.directory_fd))
             except (ValueError, OSError):
                 who = {}
             raise UsageError(f"locked by pid {who.get('pid')} on {who.get('host')} ({who.get('command')}, since "
                              f"{who.get('started')}); one controller writer per branch at a time")
         try:
-            atomic_write_json(self.holder, {"pid": os.getpid(), "host": socket.gethostname(), "started": now_iso(),
-                                            "command": self.command})
+            holder = {"pid": os.getpid(), "host": socket.gethostname(), "started": now_iso(),
+                      "command": self.command}
+            if self.directory_fd is None:
+                atomic_write_json(self.holder, holder)
+            else:
+                atomic_write_json(self.holder, holder, self.directory_fd)
         except BaseException:
             handle.close()
             raise
@@ -2159,8 +2181,11 @@ class Lock:
         if self.handle:
             handle, self.handle = self.handle, None
             try:
-                if not self.path_replaced:
+                if self.directory_fd is None:
                     self.holder.unlink(missing_ok=True)
+                else:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(self.holder.name, dir_fd=self.directory_fd)
             finally:
                 try:
                     _os_unlock(handle)
@@ -2282,6 +2307,7 @@ class Controller:
                  workflow_root: Path = HERE):
         self.dir = Path(enrollment_dir)
         self.state_path = self.dir / "state.json"
+        self.state_directory_fd = None
         if not self.state_path.exists():
             raise UsageError(f"no enrollment at {self.dir}")
         self.wf = workflow_root
@@ -2295,7 +2321,8 @@ class Controller:
         self.reload()
 
     def reload(self):
-        self.state = read_json(self.state_path)
+        self.state = (read_json(self.state_path) if self.state_directory_fd is None
+                      else read_json(self.state_path, self.state_directory_fd))
         if not isinstance(self.state, dict):
             raise UsageError(f"the enrollment state {self.state_path} is not a JSON object; repair it under supervision")
         schema = self.state.get("schema_version")
@@ -2373,7 +2400,10 @@ class Controller:
         if getattr(self, "_txn_depth", 0):
             return  # inside a transaction: persisted once, at its end
         self.state["updated_at"] = now_iso()
-        atomic_write_json(self.state_path, self.state)
+        if self.state_directory_fd is None:
+            atomic_write_json(self.state_path, self.state)
+        else:
+            atomic_write_json(self.state_path, self.state, self.state_directory_fd)
 
     @contextlib.contextmanager
     def txn(self):
@@ -5072,18 +5102,31 @@ class Controller:
                       or any(part.get("posting_since") and not part.get("comment_id")
                              for part in publication.get("parts", [])))
 
-    @staticmethod
-    def require_current_helper_lock(helper):
-        """Refuse to transfer through a state path that no longer contains the locked file."""
+    @contextlib.contextmanager
+    def transfer_state_directory(self):
+        """Keep state and helper cleanup on the physical directory selected for this transfer."""
+        path = self.dir.resolve(strict=True)
+        fd = None if os.name == "nt" else os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        original = self.state_path
+        self.state_path = path / original.name
+        self.state_directory_fd = fd
+        try:
+            yield path
+        finally:
+            self.state_path = original
+            self.state_directory_fd = None
+            if fd is not None:
+                os.close(fd)
+
+    def require_current_helper_lock(self, helper):
+        """Check that normal enrollment lookup still reaches the file carrying the transfer lock."""
         try:
             opened = os.fstat(helper.handle.fileno())
-            named = helper.path.stat()
+            named = (self.dir / helper.path.name).stat()
             if opened.st_ino and os.path.samestat(opened, named):
                 return
         except OSError:
             pass
-        # The holder file at the new path, if any, belongs to the replacement.
-        helper.path_replaced = True
         raise UsageError("the enrollment directory no longer contains the held helper lock")
 
     def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None):
@@ -5091,7 +5134,8 @@ class Controller:
         command = "transfer-foreground"
         committed = False
         try:
-            with self.lock(command), self.helper_lock(command) as helper:
+            with self.lock(command), self.transfer_state_directory() as path, \
+                    Lock(path / "helper.lock", command, self.state_directory_fd) as helper:
                 self.require_current_helper_lock(helper)
                 self.reload()
                 state = self.state
@@ -5151,6 +5195,7 @@ class Controller:
                     state.update(foreground_session=target, codex_developer=codex, last_report_for=None)
                     self.transition("develop", "owner transferred the foreground developer to Codex", save=False)
                 committed = True
+                self.require_current_helper_lock(helper)
                 self._developer = incoming
                 return record
         except Exception as exc:
