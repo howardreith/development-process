@@ -8820,14 +8820,51 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         state_path = env.dir / "state.json"
         files = (state_path, registry, marker)
         state = self.state(env)
-        for rounds in ([], [{}]):
-            with self.subTest(rounds=rounds):
-                ar.atomic_write_json(state_path, {**state, "active_round": 1, "rounds": rounds})
+        for reference, rounds in ((1, []), (1, [{}]), ({"status": "pending", "round": None}, [])):
+            with self.subTest(reference=reference, rounds=rounds):
+                ar.atomic_write_json(state_path, {**state, "active_round": reference, "rounds": rounds})
                 before = [path.read_bytes() for path in files]
                 code, output = self.transfer()
                 self.assertEqual((ar.EXIT_USAGE, "refused"), (code, output["result"]))
                 self.assertIn("settle the existing review", output["refused"])
                 self.assertEqual(before, [path.read_bytes() for path in files])
+        self.assertEqual([], env.gh.comments_list)
+
+    def test_transfer_refuses_replaced_state_directory_while_helper_lock_is_open(self):
+        env = self.env
+        replacement = env.dir.with_name("restored-copy")
+        original = env.dir.with_name("original-before-restore")
+        old_alias = env.dir.with_name("original-alias")
+        shutil.copytree(env.dir, replacement)
+        env.dir.rename(original)
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(env.dir), str(original)],
+                           check=True, capture_output=True)
+        else:
+            env.dir.symlink_to(original, target_is_directory=True)
+        (replacement / "helper.lock").touch()
+        holder_name = "helper.lock.holder.json"
+        holder_bytes = b"replacement holder evidence"
+        (replacement / holder_name).write_bytes(holder_bytes)
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        before = [(env.dir / "state.json").read_bytes(), (replacement / "state.json").read_bytes(),
+                  registry.read_bytes(), marker.read_bytes()]
+        real_viewer = env.gh.viewer
+
+        def restore_after_admission():
+            # Move the alias while the original physical directory's lock stays open.
+            env.dir.rename(old_alias)
+            replacement.rename(env.dir)
+            return real_viewer()
+
+        with mock.patch.object(env.gh, "viewer", side_effect=restore_after_admission):
+            code, result = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("no longer contains the held helper lock", result["refused"])
+        self.assertEqual(before, [(original / "state.json").read_bytes(), (env.dir / "state.json").read_bytes(),
+                                  registry.read_bytes(), marker.read_bytes()])
+        self.assertEqual(holder_bytes, (env.dir / holder_name).read_bytes())
         self.assertEqual([], env.gh.comments_list)
 
     def test_transfer_keeps_codex_homes_and_requires_each_part_under_the_new_binding(self):

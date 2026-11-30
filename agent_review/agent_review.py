@@ -2127,6 +2127,7 @@ class Lock:
 
     def __init__(self, path: Path, command: str):
         self.path, self.command, self.handle = Path(path), command, None
+        self.path_replaced = False
         self.holder = self.path.with_name(self.path.name + ".holder.json")
 
     def __enter__(self):
@@ -2158,7 +2159,8 @@ class Lock:
         if self.handle:
             handle, self.handle = self.handle, None
             try:
-                self.holder.unlink(missing_ok=True)
+                if not self.path_replaced:
+                    self.holder.unlink(missing_ok=True)
             finally:
                 try:
                     _os_unlock(handle)
@@ -2300,6 +2302,7 @@ class Controller:
         if schema not in (STATE_SCHEMA, SPRINT_STATE_SCHEMA) or (
                 ("sprint" in self.state) != (schema == SPRINT_STATE_SCHEMA)):
             raise UsageError("unsupported enrollment state version")
+        self.loaded_active_round = self.state.get("active_round")
         self._migrate()
         self.cfg = self.state["project"]
         self.git = Git(self.state["repo_root"])
@@ -5069,14 +5072,30 @@ class Controller:
                       or any(part.get("posting_since") and not part.get("comment_id")
                              for part in publication.get("parts", [])))
 
+    @staticmethod
+    def require_current_helper_lock(helper):
+        """Refuse to transfer through a state path that no longer contains the locked file."""
+        try:
+            opened = os.fstat(helper.handle.fileno())
+            named = helper.path.stat()
+            if opened.st_ino and os.path.samestat(opened, named):
+                return
+        except OSError:
+            pass
+        # The holder file at the new path, if any, belongs to the replacement.
+        helper.path_replaced = True
+        raise UsageError("the enrollment directory no longer contains the held helper lock")
+
     def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None):
         """Owner-authorized handoff to the calling Codex thread, between foreground development commands."""
         command = "transfer-foreground"
         committed = False
         try:
-            with self.lock(command), self.helper_lock(command):
+            with self.lock(command), self.helper_lock(command) as helper:
+                self.require_current_helper_lock(helper)
                 self.reload()
                 state = self.state
+                self.require_current_helper_lock(helper)
                 problem = self.guidance_target_problem(enrollment_id)
                 if problem:
                     raise UsageError(problem)
@@ -5092,7 +5111,11 @@ class Controller:
                     raise UsageError("run the transfer from the incoming Codex thread (CODEX_THREAD_ID is missing)")
                 if target == from_session:
                     raise UsageError("the calling thread is already the foreground session")
-                if (state.get("active_round") is not None or state.get("ready_review") or state.get("handoff")
+                # Migration can map a nonterminal legacy copy with a null round number to None.
+                raw_round = self.loaded_active_round
+                if isinstance(raw_round, dict) and raw_round.get("status") in ("accepted", "historical", "superseded"):
+                    raw_round = None
+                if (raw_round is not None or state.get("ready_review") or state.get("handoff")
                         or state.get("archive_pending") or state.get("public_ops") or self.pending_publications()):
                     raise UsageError("settle the existing review, archive or publication before transferring")
                 self.assert_no_active_developer()
@@ -5122,6 +5145,7 @@ class Controller:
                           "effort": codex["effort"], "reason": reason.strip()}
                 audit = {**record, "from_codex_home": previous_codex["home"] if previous_codex else None,
                          "to_codex_home": codex["home"]}
+                self.require_current_helper_lock(helper)
                 with self.txn():
                     state.setdefault("foreground_transfers", []).append(audit)
                     state.update(foreground_session=target, codex_developer=codex, last_report_for=None)
