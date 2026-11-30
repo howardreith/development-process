@@ -8286,17 +8286,9 @@ class ForegroundFixture(OwnerFlowFixture):
                 config / "projects" / "C--fixture" / f"{FOREGROUND_SESSION}.jsonl")
 
 
-class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
-    """Real enrollment, reports, guards and archive against a simulated interactive Codex rollout."""
-
-    def setUp(self):
-        self.env = self.fg_env()
-        ctl = self.env.controller()
-        ctl.verify_inputs()
-        ctl.cancel("fixture: enroll the Codex session")
-        self.env.developer = None
-        self.env.reviewer = FakeReviewer(effort="max")
-        home = self.env.root / "codex"
+class CodexRolloutFixture:
+    def codex_rollout(self, env):
+        home = env.root / "codex"
         self.rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
         self.rollout.parent.mkdir(parents=True)
         settings = mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID)
@@ -8313,6 +8305,18 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         self.record("event_msg", type="task_started", turn_id=turn_id)
         self.record("turn_context", turn_id=turn_id, model=model, effort=effort, approval_policy=approval,
                     sandbox_policy={"type": sandbox}, **fields)
+
+class CodexForegroundTests(CodexRolloutFixture, ForegroundFixture, unittest.TestCase):
+    """Real enrollment, reports, guards and archive against a simulated interactive Codex rollout."""
+
+    def setUp(self):
+        self.env = self.fg_env()
+        ctl = self.env.controller()
+        ctl.verify_inputs()
+        ctl.cancel("fixture: enroll the Codex session")
+        self.env.developer = None
+        self.env.reviewer = FakeReviewer(effort="max")
+        self.codex_rollout(self.env)
 
     def enroll(self, **options):
         args = self.env.args(developer="codex", **options)
@@ -8555,6 +8559,426 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         submission = report(self.env, "final")
         submission["evidence_refs"] = [task["amendments"]["report_citation"]]
         self.assertIsNone(ctl.accept_report(submission))
+
+
+class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.TestCase):
+    """Run the owner command over a real enrollment and locks with simulated model and GitHub boundaries."""
+
+    def setUp(self):
+        self.env = self.fg_env()
+        self.codex_rollout(self.env)
+        self.turn("gpt-6.2-sol")
+
+    def transfer(self, from_session=FOREGROUND_SESSION, reason="owner approved Codex takeover", model=None):
+        env = self.env
+        argv = ["transfer-foreground", "--enrollment", self.state(env)["enrollment_id"],
+                "--from-session", from_session, "--reason", reason]
+        if model is not None:
+            argv += ["--developer-model", model]
+        args = ar.build_parser().parse_args(argv)
+        controller = ar.Controller
+
+        def simulated_boundaries(folder, *, workflow_root):
+            return controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                              sleep=lambda _: None, workflow_root=workflow_root)
+
+        with mock.patch.object(ar, "Controller", new=simulated_boundaries), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = ar.dispatch(args, env.wf)
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def display_task(self, task, timestamp):
+        self.record("response_item", timestamp=timestamp, type="function_call", name="exec_command",
+                    call_id=timestamp, arguments=json.dumps({"cmd": "python agent_review.py status --instructions"}))
+        self.record("response_item", timestamp=timestamp, type="function_call_output", call_id=timestamp,
+                    output="Chunk ID: fixture\nWall time: 0.1s\nProcess exited with code 0\nOutput:\n" + json.dumps(task))
+
+    def test_transfers_existing_round_and_requires_amendment_delivery_to_incoming_thread(self):
+        env = self.env
+        ctl = env.controller()
+        _, update = self.resume(ctl, "owner amendment", amendment=self.doc(env, "amend.md", self.A1))
+        task = update["effective_task"]
+        citation = task["amendments"]["report_citation"]
+        env.developer.show(json.dumps(update))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                               {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.review_cmd(env, cite=citation)[1]["result"])
+        before = self.state(env)
+        # An old-binding display in the target thread can have a timestamp beyond the forthcoming transfer.
+        future = ar.dt.datetime.now(ar.dt.timezone.utc) + ar.dt.timedelta(minutes=1)
+        self.display_task(task, future.isoformat())
+        posted = list(env.gh.comments_list)
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_OK, "transferred"), (code, result["result"]))
+        audit = result["foreground_transfer"]
+        self.assertEqual((FOREGROUND_SESSION, "Claude", TID, "Codex"),
+                         (audit["from_session"], audit["from_provider"], audit["to_session"], audit["to_provider"]))
+        after = self.state(env)
+        for key in ("enrollment_id", "repo_root", "branch", "pr", "mission", "workflow", "status", "phase",
+                    "limits", "rounds", "rounds_completed", "findings", "pending_findings", "reports",
+                    "publications", "archived", "last_report", "last_report_provenance", "amendments"):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual(posted, env.gh.comments_list)
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertIsNone(after["last_report_for"])
+        self.assertEqual([{**audit, "from_codex_home": None, "to_codex_home": os.environ["CODEX_HOME"]}],
+                         after["foreground_transfers"])
+        self.assertGreater(future, ar.parse_iso(audit["at"]))
+
+        env.developer = None  # the live controller uses the actual Codex rollout reader after the handoff
+        transferred = env.controller()
+        self.assertEqual(audit, transferred.status()["last_foreground_transfer"])
+        self.assertIn("foreground session", transferred.provenance_line(after["last_report_provenance"]))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=""):
+            self.assertTrue(any("not the enrolled foreground Codex" in problem
+                                for problem in transferred.helper_authority_problems()))
+            with self.assertRaisesRegex(ar.UsageError, "enrolled Codex session"):
+                transferred.verify_foreground_developer()
+        self.assertEqual([], transferred.helper_authority_problems())
+        self.assertIsNone(transferred.foreground_delivery(task["amendments"])[0])
+        head = env.commit("feature.txt", "fixed\n", "repair from the incoming session")
+        env.push()
+        with self.assertRaisesRegex(ar.UsageError, "not been verifiably displayed"):
+            self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
+        fresh_task = transferred.effective_task()
+        self.assertIn(audit["id"], fresh_task["amendments"]["delivery_marker"])
+        self.display_task(fresh_task, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
+        self.assertIsNotNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
+        code, result, _ = self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
+        self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, result["result"]))
+        current = self.state(env)
+        self.assertEqual({"final": 2}, current["rounds_completed"])
+        self.assertEqual(before["rounds"][0], current["rounds"][0])
+        self.assertEqual(TID, current["rounds"][1]["developer_provenance"]["session_id"])
+        self.assertIn("Continuation for Codex", env.reviewer.calls[-1]["prompt"])
+
+    def test_transfer_preserves_an_exhausted_cap_and_pending_stop(self):
+        env = self.env
+        self.resume(env.controller(), "owner chose one review", max_rounds=1)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual(ar.EXIT_BLOCKED, self.review_cmd(env)[0])
+        stop = env.dir / "STOP"
+        ar.write_text(stop, "owner stop still requested")
+        before = self.state(env)
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_OK, "BLOCKED"), (code, result["status"]))
+        after = self.state(env)
+        for key in ("status", "status_reason", "limits", "rounds", "rounds_completed", "findings"):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual("owner stop still requested", stop.read_text(encoding="utf-8"))
+        self.assertTrue(env.controller().budget_exhausted())
+        self.assertTrue(any("helpers act only during development" in p
+                            for p in env.controller().helper_authority_problems()))
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_refusals_preserve_state_claims_and_publications(self):
+        env = self.env
+        state = self.state_bytes(env)
+        claim = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        claims = (claim.read_bytes(), marker.read_bytes())
+
+        def refused(pattern, **kw):
+            code, result = self.transfer(**kw)
+            self.assertEqual(ar.EXIT_USAGE, code, result)
+            self.assertRegex(result["refused"], pattern)
+            self.assertEqual(state, self.state_bytes(env))
+            self.assertEqual(claims, (claim.read_bytes(), marker.read_bytes()))
+            self.assertEqual([], env.gh.comments_list)
+
+        refused("current foreground binding", from_session="stale-session")
+        refused("owner transfer reason", reason=" ")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=""):
+            refused("incoming Codex thread")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):
+            refused("incoming Codex provenance failed")
+        rollout = self.rollout.read_bytes()
+        self.turn("gpt-6.1-sol", turn_id="wrong-model")
+        refused("incoming Codex provenance failed.*models")
+        self.rollout.write_bytes(rollout)
+        self.turn("gpt-6.2-sol", turn_id="unsafe", sandbox="danger-full-access")
+        refused("incoming Codex provenance failed.*sandbox")
+        self.rollout.write_bytes(rollout)
+        with env.controller().helper_lock("verify"):
+            refused("lock")
+        with env.controller().lock("review"):
+            refused("lock")
+        runtime = env.root / "runtime.lock"
+        runtime.touch()
+        refused("runtime transaction is active")
+        self.assertTrue(runtime.is_file())
+        runtime.unlink()
+        (env.work / "uncommitted.txt").touch()
+        refused("clean enrolled worktree")
+        (env.work / "uncommitted.txt").unlink()
+        with mock.patch.object(env.gh, "viewer", return_value="another-actor"):
+            refused("not the expected owner")
+        # A directory at the production writer's temp-file path makes its real open fail.
+        temp = env.dir / f"state.json.{os.getpid()}.tmp"
+        temp.mkdir()
+        try:
+            refused(r"state\.json\..*\.tmp")
+        finally:
+            temp.rmdir()
+        self.assertEqual(FOREGROUND_SESSION, self.state(env)["foreground_session"])
+        self.assertNotIn("foreground_transfers", self.state(env))
+        self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_transfer_refuses_a_pending_restoration_report_without_a_runtime_lock(self):
+        env = self.env
+        report_path = env.root / "restoration.json"
+        ar.atomic_write_json(report_path, report(env, "final", status="paused", restoration="pending"))
+        code, result, _ = self.review_cmd(env, path=report_path)
+        self.assertEqual((ar.EXIT_PAUSED, "PAUSED"), (code, result["status"]))
+        self.assertFalse((env.root / "runtime.lock").exists())
+        before, posted = self.state_bytes(env), list(env.gh.comments_list)
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        claims = (registry.read_bytes(), marker.read_bytes())
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("last developer report declares a runtime restoration still pending", result["refused"])
+        self.assertEqual((before, posted, claims),
+                         (self.state_bytes(env), env.gh.comments_list, (registry.read_bytes(), marker.read_bytes())))
+
+    def test_transfer_refuses_disagreeing_claims_after_normal_lookup(self):
+        env = self.env
+        duplicate = env.dir.with_name("copied-enrollment")
+        shutil.copytree(env.dir, duplicate)
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        identity = self.state(env)["enrollment_id"]
+        files = (env.dir / "state.json", duplicate / "state.json", registry, marker)
+        registry_data, marker_data = ar.read_json(registry), ar.read_json(marker)
+        original = {"dir": str(env.dir), "state_dir": str(env.dir)}
+        copied = {"dir": str(duplicate), "state_dir": str(duplicate)}
+        for target, host_paths, marker_paths in (
+                (duplicate, copied, original),
+                (duplicate, {**copied, "state_dir": str(env.dir)}, copied),
+                (duplicate, copied, {**copied, "state_dir": str(env.dir)}),
+                (env.dir, original, {"state_dir": str(env.dir)}),
+                (env.dir, original, {**original, "dir": "."}),
+                (env.dir, original, {**original, "state_dir": "."})):
+            with self.subTest(host=host_paths, marker=marker_paths), contextlib.chdir(target):
+                ar.atomic_write_json(registry, {**registry_data, **host_paths})
+                claim_without_directories = {key: value for key, value in marker_data.items()
+                                             if key not in ("dir", "state_dir")}
+                ar.atomic_write_json(marker, {**claim_without_directories, **marker_paths})
+                self.assertEqual(target, ar.find_enrollment(identity))
+                before = [path.read_bytes() for path in files]
+                code, result = self.transfer()
+                self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+                self.assertIn("ownership claim", result["refused"])
+                self.assertEqual(before, [path.read_bytes() for path in files])
+        for claim, data in ((registry, registry_data), (marker, marker_data)):
+            data.pop("state_dir", None)
+            ar.atomic_write_json(claim, data)
+        self.assertEqual(ar.EXIT_OK, self.transfer()[0])  # older absolute dir-only claims
+        self.assertEqual([], env.gh.comments_list)
+
+    def test_transfer_refuses_distinct_physical_claim_directories_with_the_same_normalized_path(self):
+        env = self.env
+        host = env.root / "case-test"
+        host.mkdir()
+        if os.name == "nt":
+            enabled = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(host), "enable"],
+                                     capture_output=True, check=False)
+            if enabled.returncode != 0:
+                self.skipTest("cannot enable case sensitivity in the disposable fixture directory")
+            first, second = host / "Run", host / "run"
+            shutil.copytree(env.dir, first)
+            shutil.copytree(env.dir, second)
+            claimed = second
+        else:
+            # A symlink before '..' yields the same lexical path but selects a different real directory.
+            landing = host / "physical" / "landing"
+            landing.mkdir(parents=True)
+            (host / "jump").symlink_to(landing, target_is_directory=True)
+            first, second = host / "Run", landing.parent / "Run"
+            shutil.copytree(env.dir, first)
+            shutil.copytree(env.dir, second)
+            claimed = host / "jump" / ".." / "Run"
+        self.assertTrue(ar.same_path(first, claimed))
+        self.assertFalse(first.samefile(claimed))
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        claim = {**ar.read_json(registry), "dir": str(first), "state_dir": str(first)}
+        ar.atomic_write_json(registry, {**claim, "state_dir": str(claimed)})
+        ar.atomic_write_json(marker, claim)
+        files = (first / "state.json", second / "state.json", registry, marker)
+        before = [path.read_bytes() for path in files]
+        code, output = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, output["result"]))
+        self.assertIn("ownership claim", output["refused"])
+        self.assertEqual(before, [path.read_bytes() for path in files])
+        self.assertEqual([], env.gh.comments_list)
+
+    def test_transfer_refuses_missing_and_empty_active_round_records(self):
+        env = self.env
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        state_path = env.dir / "state.json"
+        files = (state_path, registry, marker)
+        state = self.state(env)
+        for rounds in ([], [{}]):
+            with self.subTest(rounds=rounds):
+                ar.atomic_write_json(state_path, {**state, "active_round": 1, "rounds": rounds})
+                before = [path.read_bytes() for path in files]
+                code, output = self.transfer()
+                self.assertEqual((ar.EXIT_USAGE, "refused"), (code, output["result"]))
+                self.assertIn("settle the existing review", output["refused"])
+                self.assertEqual(before, [path.read_bytes() for path in files])
+        self.assertEqual([], env.gh.comments_list)
+
+    def test_transfer_keeps_codex_homes_and_requires_each_part_under_the_new_binding(self):
+        env = self.env
+        ctl = env.controller()
+        # Force numbered-part delivery during the existing Claude binding.
+        text = "".join(f"Owner amendment line {i:05d} (simulated transfer update).\n" for i in range(240))
+        self.resume(ctl, "owner amendment", amendment=self.doc(env, "amend.md", text))
+        first_home = os.environ["CODEX_HOME"]
+        self.assertEqual(ar.EXIT_OK, self.transfer()[0])
+
+        env.developer = None
+        old_binding = env.controller()
+        old_task = old_binding.effective_task()
+        old_parts = [old_binding.effective_task_part(k) for k in range(1, old_task["amendments"]["parts"] + 1)]
+        self.assertGreater(len(old_parts), 1)
+
+        second_home = env.root / "second-codex"
+        self.rollout = second_home / "sessions" / f"rollout-simulated-{TID2}.jsonl"
+        self.rollout.parent.mkdir(parents=True)
+        self.record("session_meta", id=TID2, source="cli", cli_version="0.172.0-fixture")
+        self.turn("gpt-6.2-sol")
+        future = ar.dt.datetime.now(ar.dt.timezone.utc) + ar.dt.timedelta(minutes=1)
+        for k, part in enumerate(old_parts):
+            self.display_task(part, (future + ar.dt.timedelta(seconds=k)).isoformat())
+        with mock.patch.dict(os.environ, CODEX_HOME=str(second_home), CODEX_THREAD_ID=TID2):
+            code, result = self.transfer(from_session=TID)
+        self.assertEqual((ar.EXIT_OK, "transferred"), (code, result["result"]))
+        audit = result["foreground_transfer"]
+        stored = self.state(env)["foreground_transfers"]
+        self.assertEqual((None, first_home), (stored[0]["from_codex_home"], stored[0]["to_codex_home"]))
+        self.assertEqual({**audit, "from_codex_home": first_home, "to_codex_home": str(second_home)}, stored[1])
+        current = env.controller()
+        self.assertEqual(audit, current.status()["last_foreground_transfer"])
+        self.assertGreater(future, ar.parse_iso(audit["at"]))
+        rec = current.guidance_record("amendments")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):  # ambient home still points to the outgoing thread
+            self.assertEqual(TID2, current.verify_foreground_developer()["session_id"])
+            self.assertIsNone(current.foreground_delivery(rec)[0])
+            for k in range(1, len(old_parts) + 1):
+                part = current.effective_task_part(k)
+                self.assertIn(audit["id"], part["part_marker"])
+                self.display_task(part, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
+                self.assertEqual(k == len(old_parts), current.foreground_delivery(rec)[0] is not None)
+
+    def test_thread_only_transfer_preserves_pinned_codex_model_until_owner_replaces_it(self):
+        env = self.env
+        pinned_model, replacement_model = "gpt-6.1-sol", "gpt-6.2-sol"
+        third = str(uuid.uuid4())  # simulated distinct Codex rollout
+        rollout_dir = self.rollout.parent
+
+        def populate_rollout(thread, model):
+            self.rollout = rollout_dir / f"rollout-simulated-{thread}.jsonl"
+            self.rollout.unlink(missing_ok=True)
+            self.record("session_meta", id=thread, source="cli", cli_version="0.172.0-fixture")
+            self.turn(model)
+
+        populate_rollout(TID, pinned_model)
+        self.assertEqual(ar.EXIT_OK, self.transfer(model=pinned_model)[0])
+        populate_rollout(TID2, replacement_model)
+        before = self.state_bytes(env)
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):
+            code, result = self.transfer(from_session=TID)
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("incoming Codex provenance failed", result["refused"])
+        self.assertEqual(before, self.state_bytes(env))
+
+        populate_rollout(third, pinned_model)
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=third):
+            code, result = self.transfer(from_session=TID)
+        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual((pinned_model, pinned_model),
+                         (result["foreground_transfer"]["from_model"], result["foreground_transfer"]["model"]))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):
+            code, result = self.transfer(from_session=third, model=replacement_model)
+        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual((pinned_model, replacement_model),
+                         (result["foreground_transfer"]["from_model"], result["foreground_transfer"]["model"]))
+        self.assertEqual(replacement_model, self.state(env)["codex_developer"]["model"])
+
+    def test_transfer_refuses_damaged_manifest_and_incomplete_state(self):
+        env = self.env
+        before = self.state_bytes(env)
+        manifest = env.wf / "MANIFEST.json"
+        ar.atomic_write_json(manifest, {"files": {}, "fingerprint": "simulated manifest mismatch"})
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("differs from its MANIFEST", result["refused"])
+        self.assertEqual(before, self.state_bytes(env))
+        manifest.unlink()
+
+        state = self.state(env)
+        del state["project"]
+        ar.atomic_write_json(env.dir / "state.json", state)
+        registry = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        files = (env.dir / "state.json", registry, marker)
+        before = [path.read_bytes() for path in files]
+        code, result = self.transfer()
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("incomplete or invalid enrollment state", result["refused"])
+        self.assertIn("project", result["refused"])
+        self.assertEqual(before, [path.read_bytes() for path in files])
+        self.assertEqual([], env.gh.comments_list)
+
+    def test_transfer_reports_real_lock_cleanup_failure_after_replacement(self):
+        env = self.env
+        git_dir = Path(git(env.work, "rev-parse", "--absolute-git-dir"))
+        holder = git_dir / "agent-review.lock.holder.json"
+        real_pr = env.gh.pr
+
+        def replace_holder_during_pr_read(number):
+            result = real_pr(number)
+            # The real locks are already held. Make production Path.unlink fail when it removes the holder.
+            holder.unlink()
+            holder.mkdir()
+            return result
+
+        with mock.patch.object(env.gh, "pr", side_effect=replace_holder_during_pr_read):
+            code, result = self.transfer()
+        self.assertEqual((ar.EXIT_PAUSED, "committed_cleanup_failed"), (code, result["result"]))
+        self.assertIn(holder.name, result["cleanup_error"])
+        holder.rmdir()
+        with env.controller().lock("review"):
+            self.assertTrue(holder.is_file())  # cleanup still released both writer locks
+        saved = self.state(env)
+        self.assertEqual(TID, saved["foreground_session"])
+        self.assertEqual([result["foreground_transfer"]["id"]],
+                         [entry["id"] for entry in saved["foreground_transfers"]])
+        self.assertEqual([], env.gh.comments_list)
+
+    def test_running_review_or_other_states_cannot_be_transferred(self):
+        env = self.env
+        original = self.state(env)
+        for updates, pattern in (
+                ({"mode": "headless"}, "foreground enrollment"),
+                ({"phase": "review"}, "development boundary"),
+                ({"phase": "finalize"}, "development boundary"),
+                ({"archive_pending": {"fixture": True}}, "settle the existing review"),
+                ({"public_ops": [{"kind": "test"}]}, "settle the existing review"),
+                ({"publications": {"post": {"state": "pending", "parts": []}}}, "settle the existing review")):
+            with self.subTest(updates=updates):
+                # Seed the otherwise real enrollment at a boundary the command must leave alone.
+                ar.atomic_write_json(env.dir / "state.json", {**original, **updates})
+                state = self.state_bytes(env)
+                code, result = self.transfer()
+                self.assertEqual(ar.EXIT_USAGE, code, result)
+                self.assertRegex(result["refused"], pattern)
+                self.assertEqual(state, self.state_bytes(env))
+        self.assertEqual([], env.gh.comments_list)
+        self.assertEqual([], env.reviewer.calls)
 
 
 class ForegroundDevelopmentTests(ForegroundFixture, Base):
@@ -11653,6 +12077,19 @@ class ForegroundSprintTests(unittest.TestCase):
         first_gh.body = saved_body
         first_gh.pr_overrides["state"] = "CLOSED"
         self.assertTrue(second.freshness(candidate))
+
+    def test_transfer_cannot_change_a_sprint_childs_pinned_developer_policy(self):
+        env = self.env
+        self.create()
+        state = self.enroll()
+        state_path = env.dir / "state.json"
+        saved = state_path.read_bytes()
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": TID}):
+            with self.assertRaisesRegex(ar.UsageError, "cannot change the pinned foreground sprint developer policy"):
+                env.controller().transfer_foreground(state["enrollment_id"], FOREGROUND_SESSION,
+                                                     "owner attempts to transfer this child")
+        self.assertEqual(saved, state_path.read_bytes())
+        self.assertEqual([], env.gh.comments_list)
 
     def test_expiration_refuses_a_new_child_without_writing_an_enrollment(self):
         status = self.create(hours=1, prior=3599)
