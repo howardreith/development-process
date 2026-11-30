@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agent-review controller: Claude Opus develops, Codex GPT-6.2 Astra reviews.
+"""agent-review controller: Claude or interactive Codex develops, Codex GPT-6.2 Astra reviews.
 
 The controller is the deterministic party. It owns enrollment, candidate
 identity (H/B/M), model launch settings and provenance checks, reviewer-output
@@ -37,6 +37,10 @@ from pathlib import Path, PureWindowsPath
 
 PROTOCOL = "agent-review.v1"
 STATE_SCHEMA = "agent-review.state.v1"
+SPRINT_STATE_SCHEMA = "agent-review.foreground-sprint-state.v1"
+SPRINT_PLAN_SCHEMA = "agent-review.foreground-sprint-plan.v1"
+SPRINT_ID = r"[a-z0-9][a-z0-9-]{0,79}"
+DIAGNOSIS_FIELDS = ("underlying_blocker", "why_repairs_failed", "required_property", "changed_approach", "new_evidence")
 REVIEW_SCHEMA_FILE = "review-result.v1.schema.json"
 REPORT_SCHEMA_FILE = "developer-report.v1.schema.json"
 HERE = Path(__file__).resolve().parent
@@ -50,6 +54,30 @@ POLICY = {
     "developer": {"model": "opus", "effort": "high", "allowed_model_pattern": "^claude-opus-"},
     "reviewer": {"model": "gpt-6.2-astra", "effort": "max"},
 }
+CODEX_DEVELOPER_MODEL = "gpt-6.2-sol"
+CODEX_DEVELOPER_EFFORT = "high"
+
+
+def codex_developer_selection(args):
+    provider = getattr(args, "developer", "claude")
+    model = getattr(args, "developer_model", None)
+    if provider == "claude":
+        if model is not None:
+            raise UsageError("--developer-model requires --developer codex")
+        return None
+    if provider != "codex" or getattr(args, "mode", None) == "headless":
+        raise UsageError("Codex development requires foreground mode")
+    model = CODEX_DEVELOPER_MODEL if model is None else model
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
+        raise UsageError("--developer-model must be an exact Codex model ID")
+    home = pin_dir(os.environ.get("CODEX_HOME") or "~/.codex", "CODEX_HOME", "developer Codex home")
+    return {"provider": "codex", "model": model, "effort": CODEX_DEVELOPER_EFFORT, "home": str(home)}
+
+
+def foreground_caller(codex):
+    return os.environ.get("CODEX_THREAD_ID" if codex else "CLAUDE_CODE_SESSION_ID")
+
+
 STATUS_START, STATUS_END = "<!-- agent-review:status:start -->", "<!-- agent-review:status:end -->"
 STATUS_KEY_RE = re.compile(r"status-\d+-[a-z_]+")
 VERDICT_KEY_RE = re.compile(r"^(r\d+-review|final-status-[0-9a-f]{10})$")
@@ -689,11 +717,13 @@ FOREGROUND_KNOWN_PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto", "
 
 def foreground_session_problems(prov, dev_cfg):
     """Why a foreground session's CLI-recorded provenance does not match the owner policy ([] when it does)."""
-    problems = []
+    problems = list(prov.get("problems", []))
     if not prov.get("found"):
-        problems.append(f"the transcript of Claude session {prov.get('session_id')} was not found")
+        problems.append(f"the transcript of the developer session {prov.get('session_id')} was not found")
     models = prov.get("models") or []
-    if not models or any(not re.match(dev_cfg["allowed_model_pattern"], m) for m in models):
+    codex = dev_cfg.get("provider") == "codex"
+    pattern = re.escape(dev_cfg["model"]) + r"\Z" if codex else dev_cfg["allowed_model_pattern"]
+    if not models or any(not re.match(pattern, m) for m in models):
         problems.append(f"foreground session models {models} are not all {dev_cfg['model']}")
     if prov.get("efforts") != [dev_cfg["effort"]]:
         problems.append(f"foreground session effort {prov.get('efforts')} != {dev_cfg['effort']}")
@@ -706,6 +736,12 @@ def foreground_session_problems(prov, dev_cfg):
     modes = prov.get("permission_modes") or []
     if not modes:
         problems.append("the foreground session's permission mode is not recorded in its transcript")
+    elif codex:
+        if any(m not in {"workspace-write", "read-only"} for m in modes):
+            problems.append("the Codex developer must use workspace-write or read-only sandboxing on every turn")
+        approvals = prov.get("approvals") or []
+        if not approvals or "<invalid>" in approvals:
+            problems.append("the Codex developer's approval policy is missing or unrecognized")
     elif any(m in FOREGROUND_REFUSED_PERMISSION_MODES for m in modes):
         problems.append(f"the foreground session ran with permission mode(s) {modes}, which skip permission checks; "
                         "use a session with normal permission prompts (or auto mode)")
@@ -1401,8 +1437,7 @@ class CodexReviewer:
                 "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)"}
         if not thread_id or not UUID_LIKE_RE.match(thread_id):
             return info
-        matches = [m for m in (self.home / "sessions").rglob(f"rollout-*-{thread_id}.jsonl")]
-        verified = [m for m in matches if (_rollout_header(m) or {}).get("id") == thread_id]
+        verified = verified_rollouts(self.home, thread_id)
         if len(verified) != 1:
             info["provenance_problem"] = f"{len(verified)} rollouts verifiably belong to thread {thread_id}"
             return info
@@ -1433,6 +1468,7 @@ class CodexReviewer:
                 problem(f"the rollout's {key} is not an object")
                 return {}
             return value
+        turn_activity, contexts = set(), set()
         for line in rollout.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
@@ -1440,7 +1476,7 @@ class CodexReviewer:
                 obj = json.loads(line, object_pairs_hook=_no_duplicate_keys)  # duplicate members cannot hide values
             except ValueError:
                 obj = None
-            if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):
+            if not isinstance(obj, dict) or not codex_record_type(obj.get("type")):
                 problem("the rollout contains malformed records")
                 continue
             kind, payload = obj["type"], obj.get("payload")
@@ -1449,20 +1485,32 @@ class CodexReviewer:
                 continue
             payload = payload if isinstance(payload, dict) else {}
             ptype = payload.get("type")
-            if kind in ("event_msg", "response_item") and not isinstance(ptype, str):
+            if kind in ("event_msg", "response_item") and not codex_record_type(ptype):
                 problem(f"a {kind} record has no type discriminator")
                 continue
+            if codex_turn_evidence(kind, payload, thread_id):
+                turn_activity.add(scalar(payload.get("turn_id"), "turn id") or "<missing>")
             if kind == "session_meta":
                 if payload.get("id") != thread_id:
                     problem("the rollout's session metadata names more than one thread")
                 info["cli_version"] = scalar(payload.get("cli_version"), "cli version")
             elif kind == "turn_context":
+                if payload.get("turn_id"):
+                    contexts.add(scalar(payload["turn_id"], "turn id"))
                 info["turn_models"].append(scalar(payload.get("model"), "turn model"))
                 info["turn_efforts"].append(scalar(payload.get("effort"), "turn effort"))
                 info.setdefault("turn_sandboxes", []).append(
                     scalar(obj_at(payload, "sandbox_policy").get("type"), "sandbox type") or "<missing>")
+                if "approval_policy" in payload:
+                    info.setdefault("approvals_seen", []).append(codex_approval(payload["approval_policy"]))
+                if not restricted_codex_profile(payload, reviewer=True):
+                    problem("the reviewer's turn records permissions outside its read-only restricted sandbox")
+            elif kind == "event_msg" and ptype == "model_reroute":
+                info["turn_models"].append(scalar(payload.get("to_model"), "rerouted model") or "<missing>")
             elif ptype == "thread_settings_applied":
                 settings = obj_at(payload, "thread_settings")
+                if not restricted_codex_profile(settings, reviewer=True):
+                    problem("the reviewer's applied permissions exceed its read-only restricted sandbox")
                 info.setdefault("applied_models", []).append(scalar(settings.get("model"), "model") or "<missing>")
                 info.setdefault("applied_efforts", []).append(scalar(settings.get("reasoning_effort"), "reasoning effort")
                                                               or "<missing>")
@@ -1479,6 +1527,8 @@ class CodexReviewer:
                     problem("a tool call record has no tool name")
                 elif name.split(".")[-1] in DELEGATION_TOOLS:
                     info["subagent_suspected"] = True  # a recorded delegation dispatch
+        if turn_activity - contexts:
+            problem("a recorded reviewer turn lacks its corresponding context")
         for field, seen in (("observed_model", "applied_models"), ("observed_effort", "applied_efforts")):
             values = sorted(set(info.pop(seen, [])))  # every applied setting counts; a later one cannot erase another
             info[field] = values[0] if len(values) == 1 else ("<conflicting:" + ",".join(values) + ">" if values else None)
@@ -1502,6 +1552,241 @@ def _rollout_header(path):
     if isinstance(first, dict) and first.get("type") == "session_meta" and isinstance(first.get("payload"), dict):
         return first["payload"]
     return None
+
+
+def verified_rollouts(home, thread_id):
+    if not UUID_LIKE_RE.fullmatch(thread_id or ""):
+        return []
+    return [p for p in (home / "sessions").rglob(f"rollout-*-{thread_id}.jsonl")
+            if (_rollout_header(p) or {}).get("id") == thread_id]
+
+
+CODEX_TURN_EVENTS = {"task_started", "task_complete", "turn_aborted", "item_started", "item_completed"}
+
+
+def codex_record_type(value):
+    """Codex JSONL tags are lower-case identifiers. Malformed tags could hide policy evidence."""
+    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]*", value) is not None
+
+
+def codex_turn_evidence(kind, data, thread_id):
+    """A record attributable to a developer/reviewer turn must have a corresponding settings context."""
+    if kind == "turn_context" or data.get("thread_id", thread_id) != thread_id:
+        return False
+    return ("turn_id" in data or kind == "token_usage_record"
+            or (kind == "event_msg" and data.get("type") in CODEX_TURN_EVENTS))
+
+
+def codex_approval(value):
+    if isinstance(value, str) and value in {"on-request", "untrusted", "never", "on-failure"}:
+        return value
+    if isinstance(value, dict) and set(value) == {"granular"}:
+        flags = value["granular"]
+        required = {"sandbox_approval", "rules", "mcp_elicitations"}
+        if (isinstance(flags, dict) and required <= flags.keys() <= required | {"request_permissions", "skill_approval"}
+                and all(isinstance(flag, bool) for flag in flags.values())):
+            return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return "<invalid>"
+
+
+def restricted_codex_profile(settings, reviewer=False):
+    """Check all explicit permission observations, including newer per-turn fields alongside the legacy sandbox."""
+    profile = settings.get("permission_profile", {})
+    if not isinstance(profile, dict):
+        return False
+    if "type" in profile and profile["type"] != "managed":
+        return False
+    sandbox = settings.get("sandbox_policy", {})
+    if not isinstance(sandbox, dict):
+        return False
+    mode = sandbox.get("type")
+    if "sandbox_policy" in settings and mode not in (("read-only",) if reviewer else ("read-only", "workspace-write")):
+        return False
+    read_only = reviewer or mode == "read-only"
+    if reviewer and (profile.get("network", "restricted") != "restricted" or sandbox.get("network_access")):
+        return False
+    for source, field, discriminator in ((profile, "file_system", "type"),
+                                         (settings, "file_system_sandbox_policy", "kind")):
+        if field not in source or (field == "file_system_sandbox_policy" and source[field] is None):
+            continue
+        filesystem = source[field]
+        if not isinstance(filesystem, dict) or filesystem.get(discriminator) != "restricted":
+            return False
+        entries = filesystem.get("entries", [])
+        if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+            return False
+        for entry in entries:
+            if entry.get("access") not in ("read", "write", "none", "deny"):
+                return False
+            if entry["access"] == "write" and (read_only or
+                    entry.get("path") == {"type": "special", "value": {"kind": "root"}}):
+                return False
+    return True
+
+
+class CodexForeground:
+    """Read the pinned interactive developer's CLI rollout. Never launch or resume that thread."""
+
+    def __init__(self, selection):
+        self.home = Path(selection["home"])
+
+    def records(self, thread_id):
+        matches = verified_rollouts(self.home, thread_id)
+        if len(matches) != 1:
+            raise UsageError(f"expected one verified Codex rollout for the developer thread; found {len(matches)}")
+        with matches[0].open("rb") as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):  # the live writer has not finished this record
+                    break
+                if not line.strip():
+                    continue
+                record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
+                if (not isinstance(record, dict) or not codex_record_type(record.get("type"))
+                        or not isinstance(record.get("payload"), dict)):
+                    raise ValueError("malformed Codex rollout record")
+                if record["type"] in ("event_msg", "response_item"):
+                    discriminator = record["payload"].get("type")
+                    if not codex_record_type(discriminator):
+                        raise ValueError("missing or malformed Codex event discriminator")
+                yield record
+
+    def session_provenance(self, thread_id):
+        models, efforts, modes, approvals = set(), set(), set(), set()
+        activity, contexts = set(), set()
+        problems, headers, cli_version = [], 0, None
+
+        def observe(values, record, key):
+            value = record.get(key)
+            values.add(value if isinstance(value, str) and value else "<missing>")
+
+        try:
+            for record in self.records(thread_id):
+                kind, data = record["type"], record["payload"]
+                if codex_turn_evidence(kind, data, thread_id):
+                    observe(activity, data, "turn_id")
+                if kind == "session_meta":
+                    headers += 1
+                    cli_version = data.get("cli_version")
+                    if data.get("id") != thread_id or data.get("source") not in ("cli", "vscode"):
+                        problems.append("the developer rollout must belong to the enrolled interactive Codex thread")
+                elif kind == "event_msg" and data.get("type") == "model_reroute":
+                    observe(models, data, "to_model")
+                elif kind == "turn_context":
+                    observe(contexts, data, "turn_id")
+                    observe(models, data, "model")
+                    observe(efforts, data, "effort")
+                    sandbox = data.get("sandbox_policy")
+                    observe(modes, sandbox if isinstance(sandbox, dict) else {}, "type")
+                    approvals.add(codex_approval(data.get("approval_policy")))
+                    if not restricted_codex_profile(data):
+                        problems.append("Codex recorded an unrestricted or unrecognized turn permission profile")
+                elif kind == "event_msg" and data.get("type") == "thread_settings_applied":
+                    settings = data.get("thread_settings")
+                    if not isinstance(settings, dict):
+                        raise ValueError("invalid Codex thread settings")
+                    observe(models, settings, "model")
+                    observe(efforts, settings, "reasoning_effort")
+                    approvals.add(codex_approval(settings.get("approval_policy")))
+                    if isinstance(settings.get("sandbox_policy"), dict):
+                        observe(modes, settings["sandbox_policy"], "type")
+                    profile = settings.get("permission_profile")
+                    filesystem = profile.get("file_system") if isinstance(profile, dict) else None
+                    if (not isinstance(filesystem, dict) or profile.get("type") != "managed"
+                            or not restricted_codex_profile(settings)):
+                        problems.append("Codex recorded an unrecognized or unrestricted permission profile")
+        except (OSError, ValueError, UsageError) as exc:
+            problems.append(f"could not verify the Codex rollout ({type(exc).__name__})")
+        if headers != 1 or not contexts:
+            problems.append("Codex developer provenance requires one session header and recorded turn settings")
+        if "<missing>" in contexts | activity or activity - contexts:
+            problems.append("a Codex developer turn is missing its recorded context or identity")
+        return {"found": headers == 1, "session_id": thread_id, "models": sorted(models), "efforts": sorted(efforts),
+                "permission_modes": sorted(modes), "approvals": sorted(approvals), "cli_version": cli_version,
+                "problems": sorted(set(problems)),
+                "source": "Codex interactive session rollout (CLI-recorded thread settings)"}
+
+    def session_delivered_parts(self, thread_id, needle_sets, since_iso):
+        """Count complete text in successful shell results delivered to this thread, including the code-mode bridge."""
+        found, calls, cells = [None] * len(needle_sets), {}, set()
+        since = parse_iso(since_iso)
+        for record in self.records(thread_id):
+            stamp = parse_iso(record.get("timestamp"))
+            if record["type"] != "response_item" or not stamp:
+                continue
+            data = record["payload"]
+            call_id, kind = data.get("call_id"), data.get("type")
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            if kind == "function_call" and data.get("name") in ("exec_command", "shell_command", "write_stdin"):
+                calls[call_id] = ("shell", None)
+            elif kind == "custom_tool_call" and data.get("name") == "exec" and isinstance(data.get("input"), str):
+                calls[call_id] = ("other_exec", None)
+                # Only the direct, unmodified shell result can attest the inner command's exit code.
+                match = re.fullmatch(r"(?:[ \t]*//[ \t]*@exec:[^\r\n]*\r?\n)?"
+                                     r"\s*text\(await tools\.(exec_command|write_stdin)\((\{.*\})\)\);?\s*",
+                                     data.get("input") or "", re.DOTALL)
+                if match:
+                    try:
+                        args = json.loads(match[2], object_pairs_hook=_no_duplicate_keys)
+                    except ValueError:
+                        continue
+                    if isinstance(args, dict) and (isinstance(args.get("cmd"), str) if match[1] == "exec_command"
+                                                   else type(args.get("session_id")) is int):
+                        calls[call_id] = ("bridge", None)
+            elif kind == "function_call" and data.get("name") == "wait":
+                try:
+                    args = json.loads(data.get("arguments") or "{}", object_pairs_hook=_no_duplicate_keys)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(args, dict) and str(args.get("cell_id")) in cells:
+                    calls[call_id] = ("wait", str(args["cell_id"]))
+            elif kind in ("function_call_output", "custom_tool_call_output"):
+                call, cell = calls.pop(call_id, (None, None))
+                output = data.get("output")
+                if isinstance(output, list):
+                    output = "\n".join(p["text"] for p in output if isinstance(p, dict)
+                                       and isinstance(p.get("text"), str))
+                if not isinstance(output, str):
+                    continue
+                output = output.replace("\r\n", "\n")
+                if ((call in ("bridge", "other_exec") and kind == "custom_tool_call_output")
+                        or (call == "wait" and cell in cells and kind == "function_call_output")):
+                    pending = re.match(r"\AScript running with cell ID ([0-9]+)\n", output)
+                    if pending:
+                        if call == "bridge":
+                            cells.add(pending[1])
+                        elif call == "other_exec":
+                            cells.discard(pending[1])
+                        continue
+                    if call == "other_exec":
+                        continue
+                    header, marker, body = output.partition("\nOutput:\n")
+                    if cell and (header.startswith("Script completed\n") or header.startswith("Script terminated\n")):
+                        cells.discard(cell)  # an invalid wait never consumes the still-running shell cell
+                    if not marker or not header.startswith("Script completed\n"):
+                        continue
+                    try:
+                        result = json.loads(body)
+                    except ValueError:
+                        continue
+                    if (not isinstance(result, dict) or type(result.get("exit_code")) is not int
+                            or result["exit_code"] != 0):
+                        continue
+                    body = result.get("output")
+                elif call == "shell" and kind == "function_call_output":
+                    match = re.match(r"\A(?:Exit code: 0\nWall time: [^\n]+|(?:Chunk ID: [^\n]+\n)?"
+                                     r"Wall time: [^\n]+\nProcess exited with code 0(?:\nOriginal token count: \d+)?)"
+                                     r"\n(?:Final output|Output):\n", output)
+                    if not match:
+                        continue
+                    body = output[match.end():]
+                else:
+                    continue
+                if isinstance(body, str) and (not since or stamp >= since):
+                    for i, needles in enumerate(needle_sets):
+                        if found[i] is None and all(n in body for n in needles):
+                            found[i] = record["timestamp"]
+        return found
 
 
 def parse_codex_events(events_path):
@@ -1997,7 +2282,9 @@ class Controller:
         self.state = read_json(self.state_path)
         if not isinstance(self.state, dict):
             raise UsageError(f"the enrollment state {self.state_path} is not a JSON object; repair it under supervision")
-        if self.state.get("schema_version") != STATE_SCHEMA:
+        schema = self.state.get("schema_version")
+        if schema not in (STATE_SCHEMA, SPRINT_STATE_SCHEMA) or (
+                ("sprint" in self.state) != (schema == SPRINT_STATE_SCHEMA)):
             raise UsageError("unsupported enrollment state version")
         self._migrate()
         self.cfg = self.state["project"]
@@ -2030,10 +2317,28 @@ class Controller:
     @property
     def developer(self):
         if self._developer is None:
+            if self.state.get("codex_developer"):
+                self._developer = CodexForeground(self.state["codex_developer"])
+                return self._developer
             self._developer = ClaudeDeveloper(self.cfg["developer"], self.settings_path,
                                               self.wf / REPORT_SCHEMA_FILE, schema_text=self.files[REPORT_SCHEMA_FILE])
             self._developer.helper_token = self.state["developer"].get("helper_token")
         return self._developer
+
+    @property
+    def developer_policy(self):
+        return self.state.get("codex_developer") or self.cfg["developer"]
+
+    @property
+    def developer_name(self):
+        return "Codex" if self.state.get("codex_developer") else "Claude"
+
+    @property
+    def developer_label(self):
+        return f"Codex {self.developer_policy['model']}" if self.state.get("codex_developer") else "Claude Opus"
+
+    def foreground_caller(self):
+        return foreground_caller(self.state.get("codex_developer"))
 
     @property
     def live_path(self):
@@ -2091,6 +2396,101 @@ class Controller:
     def limits(self):
         return self.state["limits"]
 
+    def sprint_record(self):
+        binding = self.state["sprint"]
+        if not isinstance(binding, dict):
+            raise UsageError("invalid foreground sprint binding")
+        sprint, digest = load_foreground_sprint(binding["id"])
+        if digest != binding["sha256"] or sprint["workflow"] != self.snapshot_fp:
+            raise UsageError("the pinned foreground sprint plan or workflow changed")
+        child = sprint["children"].get(binding["chunk"])
+        predecessor = sprint["children"].get(child.get("after")) if child else None
+        target = predecessor["branch"] if predecessor else sprint["target"]
+        dependency = binding.get("dependency")
+        if (child is None or child["branch"] != self.state["branch"] or self.state["mode"] != "foreground"
+                or target != self.state["target"] or target != binding["target"]
+                or (not predecessor and sprint["base"] != binding["base"])
+                or bool(predecessor) != bool(dependency)
+                or (dependency and (dependency["id"] != child.get("after") or dependency["source"] != binding["base"]))
+                or child["acceptance_ids"] != binding["acceptance_ids"]
+                or child["contract_sha256"] != binding["contract_sha256"]
+                or sprint["parent_sha256"] != binding["parent_sha256"]
+                or sprint["developer"] != foreground_sprint_role(self.cfg, self.state.get("codex_developer"))
+                or project_digest(self.cfg) != sprint["project_sha256"]):
+            raise UsageError("the enrollment does not match its pinned foreground sprint child")
+        mission = sprint_child_mission({**sprint, "base": binding["base"]}, child)
+        if sha256_text(mission) != self.state["mission"]["sha256"]:
+            raise UsageError("the mission does not match the captured sprint child and parent")
+        return sprint
+
+    def sprint_dependency_problem(self, base):
+        dependency = (self.state.get("sprint") or {}).get("dependency")
+        if not dependency:
+            return None
+        if base != dependency["archive"]:
+            return "the sprint predecessor's draft branch moved since enrollment"
+        claim = registry_path(self.cfg["repository"], self.state["target"])
+        try:
+            predecessor = prior_claim_state(claim)
+        except UsageError:
+            return "the sprint predecessor's enrollment is unavailable"
+        handoff = predecessor.get("handoff") or {}
+        if (predecessor["enrollment_id"] != dependency["enrollment"]
+                or predecessor["status"] != "AWAITING_OWNER_REVIEW"
+                or handoff.get("H") != dependency["source"] or handoff.get("A") != base):
+            return "the sprint predecessor no longer has its pinned owner-review handoff"
+        pr = self.gh.pr(dependency["pr"])
+        status_section = handoff.get("status_section")
+        if (pr["state"] != "OPEN" or not pr["isDraft"] or pr["headRefName"] != self.state["target"]
+                or pr["headRefOid"] != base or pr.get("isCrossRepository") is not False
+                or not status_section or status_section not in (pr.get("body") or "").replace("\r\n", "\n")):
+            return "the pinned predecessor draft no longer contains the reviewed archive"
+        return None
+
+    def require_sprint_time(self):
+        """Admission only. An operation already started may finish and settle safely."""
+        if "sprint" not in self.state:
+            return
+        sprint = self.sprint_record()
+        if sprint_remaining(sprint) <= 0:
+            raise Stop("BLOCKED", f"foreground sprint {sprint['id']} exhausted its shared work allowance")
+
+    def required_repair_diagnoses(self):
+        """Count rejected correction submissions, excluding discovery and unchanged open blockers."""
+        if "sprint" not in self.state:
+            return {}
+        required = {}
+        for fid, entry in self.state.get("findings", {}).items():
+            if entry["status"] != "open" or not entry.get("blocks_readiness"):
+                continue
+            rounds = {a["round"] for a in entry.get("assessments", [])
+                      if a["assessment"] in REJECTING_ASSESSMENTS}
+            corrections = [r for r in self.state["rounds"] if r["round"] in rounds and r["status"] == "accepted"
+                           and any(d["finding_id"] == fid and d["disposition"] in ("fixed", "rebutted")
+                                   for d in r["report"]["dispositions"])]
+            if len(corrections) >= 2:
+                required[fid] = corrections
+        return required
+
+    def repair_diagnosis_problem(self, report):
+        supplied = report.get("repair_diagnoses", [])
+        diagnoses = {d["finding_id"]: d for d in supplied}
+        required = self.required_repair_diagnoses()
+        if len(supplied) != len(diagnoses) or diagnoses.keys() != required.keys():
+            return "repair_diagnoses must contain one entry for each required finding: " + ", ".join(sorted(required))
+        for fid, corrections in required.items():
+            diagnosis = diagnoses[fid]
+            if any(not diagnosis[k].strip() for k in DIAGNOSIS_FIELDS):
+                return f"{fid}: every diagnosis field needs a specific answer"
+            evidence = diagnosis["new_evidence"].strip()
+            previous = {d["evidence"].strip() for r in corrections for d in r["report"]["dispositions"]
+                        if d["finding_id"] == fid}
+            previous.update(d["new_evidence"].strip() for r in corrections for d in r["report"].get("repair_diagnoses", [])
+                            if d["finding_id"] == fid)
+            if evidence in previous:
+                return f"{fid}: a rejected correction's evidence cannot be resubmitted as new evidence"
+        return None
+
     def lock(self, command):
         return writer_lock(self.cfg["repository"], self.state["branch"], self.state["repo_root"], command)
 
@@ -2126,6 +2526,8 @@ class Controller:
         problem = self.mission_problem()
         if problem:
             raise Stop("BLOCKED", problem)
+        if "sprint" in self.state:
+            self.sprint_record()
         settings = self.settings_path
         if self.state.get("developer_settings_sha256") and (
                 not settings.exists() or sha256_file(settings) != self.state["developer_settings_sha256"]):
@@ -2763,12 +3165,12 @@ class Controller:
         # cannot even be admitted), a running push/verify helper holds the helper lock (checked by admission), and an
         # unended reviewer attempt is refused below.
         foreground_idle = s["mode"] == "foreground" and (s["status"], s["phase"]) in FOREGROUND_AMENDMENT_STATES
-        if foreground_idle and os.environ.get("CLAUDE_CODE_SESSION_ID") != s.get("foreground_session"):
+        if foreground_idle and self.foreground_caller() != s.get("foreground_session"):
             # ordinary editing holds no controller lock, so only the enrolled session itself knows it is between
             # commands; another terminal must not change the task under it
-            raise UsageError(f"{option} refused: while a foreground enrollment is ACTIVE only its enrolled Claude session "
+            raise UsageError(f"{option} refused: while a foreground enrollment is ACTIVE only its enrolled {self.developer_name} session "
                              f"({s.get('foreground_session')}) may apply an amendment, between its own commands; this "
-                             f"process reports session {os.environ.get('CLAUDE_CODE_SESSION_ID')}. Give the instruction "
+                             f"process reports session {self.foreground_caller()}. Give the instruction "
                              "to that session, or apply it once the enrollment is stopped. Nothing was captured or "
                              "changed")
         if (s["status"], s["phase"]) not in AMENDMENT_STATES and not stopped_handoff and not foreground_idle:
@@ -3047,6 +3449,9 @@ class Controller:
         if pr["headRefOid"] != head:
             raise Stop("PAUSED", f"PR head {short(pr['headRefOid'])} does not match candidate {short(head)}")
         base = self.git.fetch(self.state["target"])
+        problem = self.sprint_dependency_problem(base)
+        if problem:
+            raise Stop("BLOCKED", problem)
         return {"H": head, "B": base, "M": self.git("merge-base", head, base)}
 
     def freshness(self, rnd):
@@ -3060,6 +3465,9 @@ class Controller:
             reasons.append(f"branch head is {short(remote)}, not {short(rnd['H'])}")
         base = self.git.fetch(self.state["target"])
         merge_base = self.git("merge-base", rnd["H"], base)
+        problem = self.sprint_dependency_problem(base)
+        if problem:
+            reasons.append(problem)
         if merge_base != rnd["M"]:
             reasons.append(f"merge base moved {short(rnd['M'])} -> {short(merge_base)}")
         elif base != rnd["B"]:
@@ -3233,7 +3641,9 @@ class Controller:
                 f"{reason}\n\n"
                 f"- Enrollment: `{self.state['enrollment_id']}`\n"
                 f"- Phase: `{self.state.get('phase')}`; rounds completed for this checkpoint: "
-                f"{self.state['rounds_completed'].get(cp['id'], 0)}/{self.limits['max_review_rounds_per_checkpoint']}\n"
+                f"{self.state['rounds_completed'].get(cp['id'], 0)}"
+                + (" (shared sprint allowance)\n" if "sprint" in self.state
+                   else f"/{self.limits['max_review_rounds_per_checkpoint']}\n") +
                 f"- Inspect: `python C:/Dev/agent-review/agent_review.py status --enrollment {self.state['enrollment_id']}`\n\n"
                 f"_Posted by the agent-review controller through the owner's GitHub account. Automated status; "
                 f"not a human review._\n")
@@ -3284,24 +3694,54 @@ class Controller:
     def verify_foreground_developer(self):
         """Bind a foreground report to the enrolled interactive Claude session's recorded metadata."""
         expected = self.state.get("foreground_session")
-        current = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        current = self.foreground_caller()
         if not expected or current != expected:
-            raise UsageError(f"foreground reports must come from the enrolled Claude session {expected}; "
+            raise UsageError(f"foreground reports must come from the enrolled {self.developer_name} session {expected}; "
                              f"this process reports session {current}")
         prov = self.developer.session_provenance(expected)
-        problems = foreground_session_problems(prov, self.cfg["developer"])
+        problems = foreground_session_problems(prov, self.developer_policy)
         if problems:
             raise Stop("BLOCKED", "; ".join(problems) + f" (transcript found: {prov.get('found')})")
         return prov
 
     def accept_report(self, report):
         """Validate a developer report; returns an error string for the developer, or None."""
-        errors = validate_schema(report, json.loads(self.files[REPORT_SCHEMA_FILE]))
+        schema = json.loads(self.files[REPORT_SCHEMA_FILE])
+        if "sprint" in self.state:
+            string_type = {"type": "string"}
+            schema["properties"].update(
+                self_review=string_type,
+                criterion_evidence={"type": "object", "additionalProperties": string_type},
+                repair_diagnoses={"type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["finding_id", *DIAGNOSIS_FIELDS],
+                    "properties": {k: string_type for k in ("finding_id", *DIAGNOSIS_FIELDS)},
+                }})
+        errors = validate_schema(report, schema)
         if errors:
             return "report does not match agent-review.developer.v1: " + "; ".join(errors[:8])
         cp = self.checkpoint
         if report["checkpoint_id"] != cp["id"]:
             return f"report is for checkpoint {report['checkpoint_id']}, but the active checkpoint is {cp['id']}"
+        if ("sprint" in self.state and report["status"] == "checkpoint_ready"
+                and report["runtime_restoration"] != "pending"):
+            self.require_sprint_time()
+            assigned = self.state["sprint"]["acceptance_ids"]
+            criterion_evidence = report.get("criterion_evidence", {})
+            if set(criterion_evidence) != set(assigned) or any(
+                    not isinstance(v, str) or not v.strip() for v in criterion_evidence.values()):
+                return "criterion_evidence must cover exactly these acceptance IDs: " + ", ".join(assigned)
+            if not report.get("self_review", "").strip():
+                return "record the bounded self-review before requesting independent review"
+            problem = self.repair_diagnosis_problem(report)
+            if problem:
+                return problem
+            previous = next((r for r in reversed(self.state["rounds"])
+                             if r["status"] == "accepted" and r["decision"] == "changes_required"), None)
+            evidence_keys = ("criterion_evidence", "dispositions", "evidence_refs", "repair_diagnoses", "validation")
+            if previous and previous["H"] == report["candidate_commit"] and all(
+                    previous["report"].get(k) == report.get(k) for k in evidence_keys):
+                return "the candidate and its submitted evidence are unchanged; investigate before asking for another review"
         # headless: the guidance included in the input of the invocation that returned this report (foreground
         # enrollments never carry guidance)
         report_binding = self.binding_of(self.state["developer"].get("launch")) \
@@ -3385,14 +3825,14 @@ class Controller:
         if not report["dispositions"]:
             return
         n = self.last_round_no()
-        lines = [f"### Claude Opus — finding dispositions — round {n}\n",
+        lines = [f"### {self.developer_label} — finding dispositions — round {n}\n",
                  f"Candidate after corrections: `{report['candidate_commit']}`\n"]
         for d in report["dispositions"]:
             commits = ", ".join(f"`{short(c)}`" for c in d["commits"]) or "—"
             lines.append(f"- **{d['finding_id']}** — `{d['disposition']}` — commits: {commits}\n  {d['evidence']}")
         lines.append(self.validation_md(report))
-        lines.append(f"\n_Model-generated developer response (Claude {self.cfg['developer']['model']} / "
-                     f"{self.cfg['developer']['effort']}), posted by the agent-review controller through the owner's "
+        lines.append(f"\n_Model-generated developer response ({self.developer_name} {self.developer_policy['model']} / "
+                     f"{self.developer_policy['effort']}), posted by the agent-review controller through the owner's "
                      f"GitHub account; not a human review._\n")
         # Keyed by content: replaying the same accepted report is idempotent; a different disposition set
         # for the same round gets its own visible comment.
@@ -3421,13 +3861,16 @@ class Controller:
             return self.finish_round(rnd)  # publish a preserved result without rerunning a successful review
         if self.state["mode"] == "foreground":  # anything past here can record a request or launch a reviewer
             self.require_foreground_launcher()
+        self.require_sprint_time()
         completed = self.state["rounds_completed"].get(cp["id"], 0)
-        if completed >= self.limits["max_review_rounds_per_checkpoint"]:
+        if self.budget_exhausted():
             raise Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
                                   f"({completed}/{self.limits['max_review_rounds_per_checkpoint']})")
         if rnd and rnd["status"] in ("requested", "reviewing"):
             self.reconcile_reviewer_attempt(rnd, self.dir / "rounds" / f"r{rnd['round']:02d}")  # before any supersession
         candidate = self.capture_candidate()
+        if "sprint" in self.state and candidate["M"] != self.state["sprint"]["base"]:
+            raise Stop("BLOCKED", "foreground sprint child no longer has its recorded merge base")
         self.verify_transcripts(candidate["H"])
         self.verify_transcript_delta(candidate["M"], candidate["H"])
         contract = {"workflow": self.state["workflow"]["fingerprint"], "project": project_digest(self.cfg)}
@@ -3488,6 +3931,7 @@ class Controller:
         envelope = None
         while len(rnd["attempts"]) < self.limits["max_review_attempts_per_round"]:
             self.check_stop_request()
+            self.require_sprint_time()
             if self.state["mode"] == "foreground":  # current provenance before EVERY fresh attempt, retries included
                 self.require_foreground_launcher()
             envelope = self.review_attempt(rnd, rnd_dir)
@@ -3508,7 +3952,7 @@ class Controller:
         result that failed authentication, reached through finish_round) is started only by the enrolled session whose
         recorded provenance matches the owner policy. Publishing an intact preserved result (the owner's recovery
         route) returns before this check. Refused with nothing launched."""
-        caller = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        caller = self.foreground_caller()
         if caller != self.state.get("foreground_session"):
             raise UsageError(f"review refused: only the enrolled foreground session ({self.state.get('foreground_session')}) "
                              f"may start a review request or reviewer attempt; this process reports session {caller}. "
@@ -3516,7 +3960,7 @@ class Controller:
                              "`resume`.)")
         try:
             problems = foreground_session_problems(self.developer.session_provenance(self.state["foreground_session"]),
-                                                   self.cfg["developer"])
+                                                   self.developer_policy)
         except (OSError, ValueError, UsageError) as exc:
             # the full diagnostic (it can name private paths) stays in local state; the stop reason, which is
             # published, names only the failure type
@@ -3743,6 +4187,9 @@ class Controller:
         reasons, fatal = [], False
         requested = self.reviewer.requested
         result, parsed, raw = None, False, b""
+        if self.state.get("codex_developer") and info.get("thread_id") == self.state["foreground_session"]:
+            reasons.append("the reviewer thread is the enrolled Codex developer thread")
+            fatal = True
         if info.get("timed_out"):
             reasons.append("reviewer timed out")
         if info.get("exit_code") != 0:
@@ -3972,13 +4419,13 @@ class Controller:
                         and r["checkpoint_id"] == rnd["checkpoint_id"]]
             blocking_now = sorted(fid for fid in open_ids if ledger[fid]["blocks_readiness"])
             stuck = [fid for fid in blocking_now if ledger[fid]["rounds_open"] >= self.limits["no_progress_rounds"]]
-            if previous and previous[-1]["H"] == rnd["H"] and sorted(
+            if "sprint" not in self.state and previous and previous[-1]["H"] == rnd["H"] and sorted(
                     fid for fid in previous[-1].get("open_findings", []) if ledger[fid]["blocks_readiness"]) == blocking_now:
                 stop = Stop("BLOCKED", "no progress: the same blocking findings remain on an unchanged candidate")
-            elif stuck:
+            elif stuck and "sprint" not in self.state:
                 stop = Stop("BLOCKED", f"no progress: {', '.join(stuck)} open for "
                                        f"{self.limits['no_progress_rounds']} consecutive reviews")
-            elif self.state["rounds_completed"][cp["id"]] >= self.limits["max_review_rounds_per_checkpoint"]:
+            elif self.budget_exhausted():
                 stop = Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
                                        f"({self.state['rounds_completed'][cp['id']]}/{self.limits['max_review_rounds_per_checkpoint']}); "
                                        "findings are preserved for an owner-authorized extension")
@@ -4026,6 +4473,10 @@ class Controller:
         if not prov:
             return "not recorded"
         if "models" in prov:
+            if self.state.get("codex_developer"):
+                return (f"foreground Codex thread `{prov.get('session_id')}`, CLI {prov.get('cli_version') or 'unknown'}, "
+                        f"models {prov['models']}, effort {prov['efforts']}, sandbox {prov['permission_modes']}, "
+                        f"approvals {prov['approvals']} (CLI-recorded)")
             return (f"foreground session `{prov.get('session_id')}`: models {prov['models']}, effort {prov['efforts']}, "
                     f"permission modes {prov.get('permission_modes') or 'not recorded'} (CLI-recorded transcript; the "
                     "headless permission profile does not apply to a foreground session)")
@@ -4035,7 +4486,11 @@ class Controller:
     def request_body(self, rnd, guidance_text=None, amendments_text=None):
         report = rnd.get("report") or {}
         rev = self.cfg["reviewer"]
-        lines = [f"### Claude Opus — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
+        sprint = self.state.get("sprint")
+        round_budget = (f"Shared foreground sprint `{sprint['id']}`" if sprint else
+                        f"{self.state['rounds_completed'].get(rnd['checkpoint_id'], 0) + 1} of "
+                        f"{self.limits['max_review_rounds_per_checkpoint']}")
+        lines = [f"### {self.developer_label} — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
                  "| Field | Value |", "|---|---|",
                  f"| Request ID | `{rnd['request_id']}` |",
                  f"| Checkpoint | `{rnd['checkpoint_id']}` ({rnd['checkpoint_type']}) |",
@@ -4047,12 +4502,18 @@ class Controller:
                  f"| Owner amendments | {self.guidance_label(rnd.get('amendment_sha256'), rnd.get('amendment_revision'))} |",
                  f"| Developer observed | {self.provenance_line(rnd.get('developer_provenance'))} |",
                  f"| Reviewer requested | Codex `{rev['model']}`, effort `{rev['effort']}`, read-only sandbox |",
-                 f"| Round budget | {self.state['rounds_completed'].get(rnd['checkpoint_id'], 0) + 1} of "
-                 f"{self.limits['max_review_rounds_per_checkpoint']} |",
+                 f"| {'Review allowance' if sprint else 'Round budget'} | {round_budget} |",
                  "", f"**Scope:** {self.checkpoint['scope']}", "",
                  "**Exit conditions:**", *[f"- {c}" for c in self.checkpoint["exit_conditions"]], ""]
         if report:
             lines += ["**Developer summary:**", "", report.get("summary", ""), self.validation_md(report)]
+            if sprint:
+                lines += ["", "**Child acceptance evidence**",
+                          *[f"- {key} — {value}" for key, value in report["criterion_evidence"].items()],
+                          "", "**Developer self-review**", report["self_review"]]
+                for item in report.get("repair_diagnoses", []):
+                    lines += ["", f"**Repair diagnosis for {item['finding_id']}**",
+                              *[f"- {key.replace('_', ' ')} — {item[key]}" for key in DIAGNOSIS_FIELDS]]
             if report.get("evidence_refs"):
                 lines += ["", "**Evidence references:**", *[f"- {e}" for e in report["evidence_refs"]]]
         if rnd["pending_findings"]:
@@ -4060,7 +4521,7 @@ class Controller:
         lines += self.amendments_public_section(rnd, amendments_text)
         lines += self.guidance_public_section(rnd, guidance_text)
         lines += ["", "_Posted by the agent-review controller through the owner's GitHub account on behalf of the "
-                      "Claude Opus developer. Automated request; not a human review._"]
+                      f"{self.developer_label} developer. Automated request; not a human review._"]
         return "\n".join(lines) + "\n"
 
     def review_body(self, rnd, envelope, stale=None):
@@ -4166,6 +4627,7 @@ class Controller:
 
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
+        fields.update(developer_label=self.developer_label, developer_name=self.developer_name)
         fields.update({"request_id": rnd["request_id"], "round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
                        "M": rnd["M"], "review_scope": self.review_scope(rnd),
                        "snapshot": str(snapshot), "diff_path": str(inputs["diff"]),
@@ -4314,6 +4776,10 @@ class Controller:
 
     def run_gate(self, gate_id, extra=()):
         """Run a project-declared validation gate on the clean candidate and write a receipt bound to it."""
+        try:
+            self.require_sprint_time()
+        except Stop as stop:
+            raise UsageError(stop.reason) from stop
         gate = (self.cfg.get("gates") or {}).get(gate_id)
         if not gate:
             raise UsageError(f"project {self.cfg['project_id']} declares no gate '{gate_id}'")
@@ -4487,8 +4953,8 @@ class Controller:
         PR. Read-only: usable while the owning controller holds the writer lock."""
         s, problems = self.state, []
         if s["mode"] == "foreground":
-            if os.environ.get("CLAUDE_CODE_SESSION_ID") != s.get("foreground_session"):
-                problems.append("the caller is not the enrolled foreground Claude session")
+            if self.foreground_caller() != s.get("foreground_session"):
+                problems.append(f"the caller is not the enrolled foreground {self.developer_name} session")
         elif os.environ.get("AGENT_REVIEW_HELPER_TOKEN") != s["developer"].get("helper_token"):
             problems.append("the caller is not this enrollment's headless developer process")
         if s["status"] != "ACTIVE" or s["phase"] != "develop":
@@ -4583,6 +5049,8 @@ class Controller:
         return "CANCELLED"
 
     def budget_exhausted(self, limit=None):  # noqa: D401
+        if "sprint" in self.state:
+            return False  # admission for these foreground children uses the shared elapsed allowance
         limit = limit or self.limits["max_review_rounds_per_checkpoint"]
         return self.state["rounds_completed"].get(self.checkpoint["id"], 0) >= limit
 
@@ -4616,6 +5084,8 @@ class Controller:
                 raise UsageError(f"unknown phase {phase}")
 
     def activate(self, refresh_project=None):
+        if "sprint" in self.state:
+            raise UsageError("foreground sprint children keep the captured workflow and project for their full run")
         """Accept a reviewed workflow version. Results validated under the previous rules are not reused.
         With refresh_project, the enrollment's pinned project configuration is replaced by the reviewed one from
         this package (identity fields must not change); the replaced snapshot's digest is kept in history."""
@@ -4701,6 +5171,7 @@ class Controller:
         if guidance is not None and amendment is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
         if amendment is not None:
+            self.require_sprint_time()
             return self._resume_with_amendment(reason, max_rounds, resend_undelivered, amendment)
         if guidance is not None:
             return self._resume_with_guidance(reason, max_rounds, resend_undelivered, guidance)
@@ -4724,6 +5195,10 @@ class Controller:
                         int(self.limits["max_review_rounds_per_checkpoint"]), extend_to=max_rounds)
         if self.state["phase"] == "cancelled":
             raise UsageError("enrollment was cancelled")
+        if ("sprint" in self.state and (self.state["phase"] == "develop"
+                or (self.state["phase"] == "review" and (self.active() or {}).get("status") != "validated"))):
+            self.settle_publications()
+            self.require_sprint_time()
         authorized = int(self.limits["max_review_rounds_per_checkpoint"])  # the persisted authorized limit
         # the limit this resume proposes (admitted by admit_round_limit), or the authorized one when none is given
         limit = int(max_rounds) if max_rounds is not None else authorized
@@ -4883,6 +5358,8 @@ class Controller:
         command is refused with nothing changed."""
         if max_rounds is None:
             return
+        if "sprint" in self.state:
+            raise RefusedUnchanged("foreground sprint children use the shared work allowance; --max-rounds is inapplicable")
         cp = self.checkpoint["id"]
         spent = self.state["rounds_completed"].get(cp, 0)
         authorized = int(self.limits["max_review_rounds_per_checkpoint"])
@@ -4922,6 +5399,8 @@ class Controller:
             return result
         if self.state["phase"] == "finalize":
             return self.finalize()
+        if self.state["phase"] == "develop":
+            self.require_sprint_time()
         return "ACTIVE (foreground: continue with `review --report`)"
 
     def _resume_updates(self, reason, max_rounds, note=""):
@@ -5242,6 +5721,9 @@ class Controller:
             reasons.append(problem)
         base_now = self.git.fetch(self.state["target"])
         merge_base = self.git("merge-base", ready["H"], base_now)
+        problem = self.sprint_dependency_problem(base_now)
+        if problem:
+            reasons.append("merge base moved or dependency stale: " + problem)
         if merge_base != ready["M"]:
             reasons.append(f"merge base moved {short(ready['M'])} -> {short(merge_base)}; the reviewed comparison is stale")
         elif base_now != ready["B"]:
@@ -5387,7 +5869,7 @@ class Controller:
                     f"`{self.transcript_folder()}/` (path-, mode-, inventory- and hash-checked)."),
                  f"- Merge base M: `{ready['M']}`; reviewed target tip B: `{ready['B']}`"
                  + (f"; target observed at acceptance: `{ready['B_at_acceptance']}`" if ready.get("B_at_acceptance") else ""),
-                 f"- Developer: Claude `{self.cfg['developer']['model']}` / `{self.cfg['developer']['effort']}`; "
+                 f"- Developer: {self.developer_name} `{self.developer_policy['model']}` / `{self.developer_policy['effort']}`; "
                  f"observed {self.provenance_line(self.state.get('last_report_provenance'))}",
                  "- Review rounds: " + ", ".join(f"{k}: {v}" for k, v in self.state["rounds_completed"].items()),
                  "", f"**Delivered behavior (reviewer summary):** {summary['delivered_behavior']}", "",
@@ -5628,9 +6110,13 @@ class Controller:
             return {"session_id": self.state["foreground_session"],
                     "problems": [f"transcript unreadable: {type(exc).__name__}: {exc}"]}
         return {"session_id": self.state["foreground_session"], "models": prov.get("models"),
+                **({"cli_version": prov.get("cli_version"), "approvals": prov.get("approvals")}
+                   if self.state.get("codex_developer") else {}),
                 "efforts": prov.get("efforts"), "permission_modes": prov.get("permission_modes"),
-                "problems": foreground_session_problems(prov, self.cfg["developer"]),
-                "permissions": "the owner's interactive Claude Code settings and approvals; the enrollment's headless "
+                "provider": self.developer_name, "requested_model": self.developer_policy["model"],
+                "requested_effort": self.developer_policy["effort"],
+                "problems": foreground_session_problems(prov, self.developer_policy),
+                "permissions": f"the owner's interactive {self.developer_name} settings and approvals; the enrollment's headless "
                                "permission profile is not applied to a foreground session",
                 "source": prov.get("source")}
 
@@ -5670,7 +6156,8 @@ class Controller:
             "rounds_completed": s["rounds_completed"], "round_limit": self.limits["max_review_rounds_per_checkpoint"],
             "last_round": {k: s["rounds"][-1].get(k) for k in ("round", "status", "decision", "H")} if s["rounds"] else None,
             "open_findings": sorted(f for f, e in s.get("findings", {}).items() if e["status"] == "open"),
-            "developer_session": s["developer"]["session_id"], "developer_invocations": s["developer"]["invocations"],
+            "developer_session": s.get("foreground_session") or s["developer"]["session_id"],
+            "developer_invocations": s["developer"]["invocations"],
             "developer_running": pid_alive(s["developer"].get("active_pid")),
             "lock_holder": holder, "stop_requested": self.stop_path.exists(),
             # the same settled/unsettled rule guidance admission uses: superseded and withdrawn records are terminal
@@ -5707,6 +6194,22 @@ class Controller:
                     out["handoff_superseded_by"] = moved
             except Exception as exc:
                 out["handoff_current"] = f"unknown: {exc}"
+        if "sprint" in s:
+            out["round_limit"] = None
+            out["sprint"] = {**s["sprint"], "repair_diagnoses_required": sorted(self.required_repair_diagnoses())}
+            try:
+                sprint = self.sprint_record()
+                out["sprint"]["remaining_seconds"] = sprint_remaining(sprint)
+            except UsageError as exc:
+                out["sprint"]["problem"] = str(exc)
+            review = s.get("ready_review") or {}
+            source = review.get("H")
+            out["readiness"] = {
+                "substantive_review": ({"candidate": source, "round": review["round"]} if source else None),
+                "verification": ({"candidate": source, "missing_gates": self.missing_gates(source)} if source else None),
+                "administrative_handoff": s.get("handoff"),
+                "handoff_current": out.get("handoff_current"),
+            }
         return out
 
 
@@ -6127,6 +6630,193 @@ def registry_path(repository, branch):
     return host_dir() / "registry" / f"{branch_key(repository, branch)}.json"
 
 
+def foreground_sprint_path(sprint_id):
+    if not isinstance(sprint_id, str) or not re.fullmatch(SPRINT_ID, sprint_id):
+        raise UsageError("invalid foreground sprint ID")
+    return host_dir() / "foreground-sprints" / f"{sprint_id}.json"
+
+
+def load_foreground_sprint(sprint_id):
+    path = foreground_sprint_path(sprint_id)
+    try:
+        data = path.read_bytes()
+        sprint = json.loads(data, object_pairs_hook=_no_duplicate_keys)
+        if sprint["schema_version"] != SPRINT_PLAN_SCHEMA or sprint["id"] != sprint_id:
+            raise ValueError("unexpected sprint identity")
+        sprint_remaining(sprint)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise UsageError(f"foreground sprint {sprint_id} cannot be read: {exc}") from exc
+    return sprint, sha256_bytes(data)
+
+
+def sprint_elapsed(sprint):
+    started = parse_iso(sprint["started_at"])
+    now = parse_iso(now_iso())
+    if started is None or now < started:
+        raise ValueError("the sprint clock is invalid or has moved before its start")
+    return int((now - started).total_seconds()) + sprint["prior_active_seconds"]
+
+
+def sprint_remaining(sprint):
+    return max(0, sprint["allowance_seconds"] - sprint_elapsed(sprint))
+
+
+def foreground_sprint_role(cfg, codex):
+    developer = codex or cfg["developer"]
+    return {"provider": "codex" if codex else "claude", "model": developer["model"], "effort": developer["effort"]}
+
+
+def sprint_child_mission(sprint, child):
+    return (
+        f"# Governing child contract — {sprint['id']} / {child['id']}\n\n"
+        f"Declared launch base: {sprint['base']}\n\n"
+        f"Review the complete child outcome against only its assigned acceptance IDs "
+        f"({', '.join(child['acceptance_ids'])}). The parent is context for boundaries and shared rules. "
+        "Other children's outcomes are reviewed separately.\n\n"
+        f"{child['contract']}\n\n"
+        f"# Parent mission context (SHA-256 {sprint['parent_sha256']})\n\n{sprint['parent']}\n"
+    )
+
+
+def create_foreground_sprint(args, root=HERE):
+    """Capture an owner-declared, elapsed-only allowance for independent foreground children."""
+    started = now_iso()
+    path = foreground_sprint_path(args.id)
+    if args.hours <= 0 or not 0 <= args.prior_active_seconds < args.hours * 3600:
+        raise UsageError("the allowance must be positive and prior active seconds must fit inside it")
+    cfg = load_project(args.project, root)
+    developer = foreground_sprint_role(cfg, codex_developer_selection(args))
+    git = Git(args.repo)
+    if cfg.get("enrollment_allowed") is False or git.remote_url() not in cfg["allowed_remote_urls"]:
+        raise UsageError("the repository is not eligible under the selected sprint project")
+    target = cfg["default_target_branch"]
+    base = git.remote_head(target)
+    if not base or not git.ok("cat-file", "-e", f"{base}^{{commit}}"):
+        raise UsageError(f"fetch the current {target} into this repository before capturing its launch base")
+
+    source = Path(args.contracts).resolve()
+    try:
+        plan = json.loads(source.read_bytes(), object_pairs_hook=_no_duplicate_keys)
+        if (not isinstance(plan, dict) or set(plan) != {"parent", "children"}
+                or not isinstance(plan["children"], list) or not plan["children"]):
+            raise ValueError("expected a parent path and a nonempty children array")
+        parent = read_guidance(source.parent / plan["parent"])
+        children, branches, assigned = {}, set(), set()
+        for child in plan["children"]:
+            fields = {"id", "branch", "contract", "acceptance_ids"}
+            if not isinstance(child, dict) or not fields <= child.keys() <= fields | {"after"}:
+                raise ValueError("each child needs id, branch, contract and acceptance_ids, and optionally after")
+            chunk, branch, ids = child["id"], child["branch"], child["acceptance_ids"]
+            if not re.fullmatch(SPRINT_ID, chunk) or chunk in children:
+                raise ValueError(f"invalid or duplicate child ID: {chunk}")
+            if "after" in child and child["after"] not in children:
+                raise ValueError(f"{chunk} must name a preceding child as its dependency")
+            if branch in branches or not re.fullmatch(cfg["branch_pattern"], branch) \
+                    or not git.ok("check-ref-format", "--branch", branch):
+                raise ValueError(f"invalid or duplicate child branch: {branch}")
+            if (not isinstance(ids, list) or not ids
+                    or not all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", i) for i in ids)
+                    or len(set(ids)) != len(ids) or assigned.intersection(ids)):
+                raise ValueError(f"invalid or duplicate acceptance IDs for {chunk}")
+            contract = read_guidance(source.parent / child["contract"])
+            children[chunk] = {**child, "contract": contract["text"], "contract_sha256": contract["sha256"]}
+            assigned.update(ids)
+            branches.add(branch)
+    except (OSError, ValueError, TypeError) as exc:
+        raise UsageError(f"invalid sprint contracts {source}: {exc}") from exc
+
+    sprint = {"schema_version": SPRINT_PLAN_SCHEMA, "id": args.id, "repository": cfg["repository"],
+              "developer": developer,
+              "project_sha256": project_digest(cfg), "workflow": workflow_fingerprint(root),
+              "target": target, "base": base, "parent": parent["text"], "parent_sha256": parent["sha256"],
+              "children": children, "started_at": started, "allowance_seconds": args.hours * 3600,
+              "prior_active_seconds": args.prior_active_seconds}
+    with Lock(path.with_suffix(".lock"), "create foreground sprint"):
+        if path.exists() or path.is_symlink():
+            raise UsageError(f"foreground sprint {args.id} already exists; use sprint-status")
+        for branch in branches:
+            claim = registry_path(cfg["repository"], branch)
+            if claim.exists() or claim.is_symlink():
+                raise UsageError(f"foreground sprint child branch {branch} already has an enrollment")
+        atomic_write_json(path, sprint)
+    return foreground_sprint_status(args.id)
+
+
+def foreground_sprint_status(sprint_id):
+    sprint, digest = load_foreground_sprint(sprint_id)
+    children = []
+    for chunk, child in sprint["children"].items():
+        claim = registry_path(sprint["repository"], child["branch"])
+        row = {"id": chunk, "branch": child["branch"], "acceptance_ids": child["acceptance_ids"],
+               "contract_sha256": child["contract_sha256"], "after": child.get("after"), "enrollment": None}
+        if claim.exists() or claim.is_symlink():
+            try:
+                state = prior_claim_state(claim)
+                binding = state.get("sprint") or {}
+                if (binding.get("id"), binding.get("chunk"), binding.get("sha256")) != (sprint_id, chunk, digest):
+                    raise UsageError("the branch's enrollment is not bound to this child contract")
+                row["enrollment"] = state["enrollment_id"]
+                row["inspect"] = f"status --enrollment {state['enrollment_id']} --remote"
+            except UsageError as exc:
+                row["problem"] = str(exc)
+        children.append(row)
+    return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at", "developer",
+                                   "allowance_seconds", "prior_active_seconds")} | {
+        "sprint_sha256": digest, "elapsed_seconds": sprint_elapsed(sprint),
+        "remaining_seconds": sprint_remaining(sprint), "children": children}
+
+
+def bind_foreground_sprint(args, cfg, git, root, gh, codex):
+    sprint_id, chunk = getattr(args, "sprint", None), getattr(args, "chunk", None)
+    if not sprint_id and not chunk:
+        return None, None
+    if (not sprint_id or not chunk or args.mode != "foreground" or args.plan != "single"
+            or args.max_rounds is not None or args.mission is not None or args.target is not None):
+        raise UsageError("--sprint and --chunk require foreground --plan single without --mission, --target or --max-rounds")
+    sprint, digest = load_foreground_sprint(sprint_id)
+    if project_digest(cfg) != sprint["project_sha256"] or workflow_fingerprint(root) != sprint["workflow"]:
+        raise UsageError("the sprint was captured for a different project configuration or workflow")
+    if foreground_sprint_role(cfg, codex) != sprint["developer"]:
+        raise UsageError("the developer provider, model and effort must match the captured sprint")
+    if sprint_remaining(sprint) <= 0:
+        raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
+    child = sprint["children"].get(chunk)
+    if child is None or child["branch"] != git.branch():
+        raise UsageError("the selected branch does not belong to this sprint child")
+    base, target = sprint["base"], sprint["target"]
+    dependency = None
+    if child.get("after"):
+        predecessor = sprint["children"][child["after"]]
+        target = predecessor["branch"]
+        claim = registry_path(cfg["repository"], target)
+        prior = prior_claim_state(claim)
+        prior_binding = prior.get("sprint") or {}
+        if (prior_binding.get("sha256") != digest or prior_binding.get("chunk") != child["after"]
+                or prior.get("status") != "AWAITING_OWNER_REVIEW"):
+            raise UsageError("the predecessor must have a current owner-review handoff for this sprint")
+        predecessor_controller = Controller(Path(read_json(claim)["dir"]), github=gh, workflow_root=root)
+        if predecessor_controller.handoff_superseded() is not None:
+            raise UsageError("the predecessor's owner-review handoff is no longer current")
+        handoff = predecessor_controller.state["handoff"]
+        base, archive = handoff["H"], handoff["A"]
+        if git.remote_head(target) != archive or not git.ok("cat-file", "-e", f"{archive}^{{commit}}"):
+            raise UsageError("fetch the predecessor's current draft branch to verify its archive")
+        if git("merge-base", git.head(), archive) != base:
+            raise UsageError("start the dependent worktree at the predecessor's reviewed source, without its archive")
+        dependency = {"id": child["after"], "source": base, "archive": archive,
+                      "pr": prior["pr"]["number"], "enrollment": predecessor_controller.state["enrollment_id"]}
+    if not git.is_ancestor(base, git.head()):
+        raise UsageError("the child branch does not contain the recorded source base")
+    if sprint_remaining(sprint) <= 0:
+        raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
+    binding = {"id": sprint_id, "sha256": digest, "chunk": chunk, "base": base, "target": target,
+               "acceptance_ids": child["acceptance_ids"], "contract_sha256": child["contract_sha256"],
+               "parent_sha256": sprint["parent_sha256"]}
+    if dependency:
+        binding["dependency"] = dependency
+    return binding, sprint_child_mission({**sprint, "base": base}, child)
+
+
 def prior_claim_state(claim: Path):
     """The state an existing ownership claim points to, or UsageError when ownership cannot be established from
     readable, valid prior state. A missing or unreadable state file means "ownership needs inspection", never
@@ -6155,20 +6845,22 @@ def prior_claim_state(claim: Path):
     return old
 
 
-def resolve_enroll_mode(mode):
+def resolve_enroll_mode(mode, codex=None):
     """An omitted --mode selects foreground in an interactive Claude session (the session that runs `enroll` develops);
     elsewhere it is refused, so an omission can never silently select a separate headless developer."""
     if mode:
         return mode
-    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+    if foreground_caller(codex):
         return "foreground"
-    raise UsageError("--mode was omitted outside an interactive Claude session: run `enroll` from the Claude session "
+    provider = "Codex" if codex else "Claude"
+    raise UsageError(f"--mode was omitted outside an interactive {provider} session: run `enroll` from the {provider} session "
                      "that will develop (foreground), or pass --mode headless explicitly for unattended development. "
                      "Nothing was created")
 
 
 def enroll(args, github=None, root=HERE, developer=None):
-    args.mode = resolve_enroll_mode(getattr(args, "mode", None))  # first: a refusal touches nothing
+    codex = codex_developer_selection(args)
+    args.mode = resolve_enroll_mode(getattr(args, "mode", None), codex)
     cfg, machine = load_project_effective(args.project, root)
     unstable = machine_value_problems(cfg)
     if unstable:  # refused before anything is created: a pinned value must keep its meaning
@@ -6188,25 +6880,29 @@ def enroll(args, github=None, root=HERE, developer=None):
         raise UsageError("GitHub actor does not match the project's expected actor")
     foreground_session = None
     if args.mode == "foreground":
-        foreground_session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        foreground_session = foreground_caller(codex)
         if not foreground_session:
-            raise UsageError("foreground enrollment must be run from the Claude session that will develop "
-                             "(CLAUDE_CODE_SESSION_ID is not set)")
+            variable = "CODEX_THREAD_ID" if codex else "CLAUDE_CODE_SESSION_ID"
+            raise UsageError(f"run foreground enrollment from the developer session ({variable} is not set)")
         # the interactive session is the developer: its recorded model, effort and permission mode must match the
         # owner policy before anything is created (the headless permission profile does not apply to it)
-        developer = developer or ClaudeDeveloper(cfg["developer"], None, root / REPORT_SCHEMA_FILE)
-        problems = foreground_session_problems(developer.session_provenance(foreground_session), cfg["developer"])
+        developer = developer or (CodexForeground(codex) if codex else
+                                  ClaudeDeveloper(cfg["developer"], None, root / REPORT_SCHEMA_FILE))
+        problems = foreground_session_problems(developer.session_provenance(foreground_session), codex or cfg["developer"])
         if problems:
             raise UsageError("foreground enrollment refused; nothing was created: " + "; ".join(problems))
-    mission = Path(args.mission).resolve()
-    if not mission.is_file():
-        raise UsageError(f"mission not found: {mission}")
     with writer_lock(cfg["repository"], branch, top, "enroll"):
+        sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh, codex)
+        mission = Path(args.mission).resolve() if args.mission else None
+        if sprint is None and (mission is None or not mission.is_file()):
+            raise UsageError(f"mission not found: {mission}; pass --mission or enroll a declared sprint child")
         reg = registry_path(cfg["repository"], branch)
         marker = Path(git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
         for claim in (reg, marker):  # machine registry and the worktree's own marker (independent of the home)
             if claim.exists() or claim.is_symlink():
                 old = prior_claim_state(claim)  # refuses when ownership cannot be established
+                if sprint is not None or old.get("sprint") is not None:
+                    raise UsageError(f"branch {branch} already has an enrollment; preserve and resume its existing history")
                 if old.get("status") not in ("AWAITING_OWNER_REVIEW", "CANCELLED"):
                     raise UsageError(f"branch {branch} already has an active enrollment: {old['enrollment_id']}")
                 if old.get("archived") and old.get("pr", {}).get("number"):
@@ -6224,17 +6920,21 @@ def enroll(args, github=None, root=HERE, developer=None):
         folder.mkdir()
         try:
             return _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root,
-                                foreground_session, machine)
+                                foreground_session, machine, codex, sprint, mission_text)
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)  # a refused enrollment leaves no partial state
             raise
 
 
 def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root, foreground_session,
-                 machine=None):
-    snapshot = folder / "mission" / mission.name
+                 machine=None, codex=None, sprint=None, mission_text=None):
+    snapshot = folder / "mission" / (f"{sprint['chunk']}.md" if sprint else mission.name)
     snapshot.parent.mkdir()
-    shutil.copy2(mission, snapshot)
+    if sprint:
+        write_text(snapshot, mission_text)
+        mission = snapshot
+    else:
+        shutil.copy2(mission, snapshot)
     digest = sha256_file(mission)
     if sha256_file(snapshot) != digest:
         raise UsageError("mission snapshot does not match the mission file")
@@ -6243,16 +6943,18 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     settings_sha = sha256_bytes(settings_text.encode("utf-8"))
     settings_path = folder / f"developer-settings-{settings_sha[:16]}.json"  # content-addressed, selected by state
     settings_path.write_bytes(settings_text.encode("utf-8"))
-    target = args.target or cfg["default_target_branch"]
+    target = sprint["target"] if sprint else (args.target or cfg["default_target_branch"])
     if args.pr:
         number = int(args.pr)
     else:
         if git.remote_head(branch) != git.head() or not git.clean():
             raise UsageError("push a clean branch head through the guarded wrapper before creating the PR")
         body = folder / "outbox" / "pr-create.md"
+        policy = codex or cfg["developer"]
+        provider = "Codex" if codex else "Claude"
         write_text(body, sanitize(
             f"Draft PR for mission `{plan['mission_id']}` under the agent-review workflow "
-            f"(Claude {cfg['developer']['model']} / {cfg['developer']['effort']} developer, Codex "
+            f"({provider} {policy['model']} / {policy['effort']} developer, Codex "
             f"{cfg['reviewer']['model']} / {cfg['reviewer']['effort']} independent reviewer).\n\n"
             "Review requests, model-generated reviews, developer dispositions and status are posted as PR comments "
             "by the controller through the owner's account; none is a human review. Records are archived under "
@@ -6277,6 +6979,7 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         "schema_version": STATE_SCHEMA, "protocol": PROTOCOL, "enrollment_id": enrollment_id,
         "project_id": cfg["project_id"], "project": cfg, "machine_profile": machine, "plan": plan, "mode": args.mode,
         "foreground_session": foreground_session,
+        "codex_developer": codex,
         "repo_root": top, "branch": branch, "target": target,
         "pr": {"number": number, "url": pr["url"]},
         "mission": {"path": str(mission), "sha256": digest, "snapshot": str(snapshot)},
@@ -6289,6 +6992,8 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         "publications": {}, "archived": {}, "archived_keys": [], "archive_pending": None,
         "created_at": now_iso(), "transitions": [],
     }
+    if sprint:
+        state.update(schema_version=SPRINT_STATE_SCHEMA, sprint=sprint)
     ledger = records_ledger_path(cfg["repository"], number)
     if ledger.exists():  # records an earlier (cancelled) enrollment wrote for this PR stay recognized
         head = git.head()
@@ -6422,19 +7127,18 @@ def permission_isolation_probe(cfg, root, work):
             "source": "Claude Code stream-json tool_use/tool_result records and result permission_denials (CLI-recorded)"}
 
 
-def preflight(cfg, root=HERE, machine=None):
+def preflight(cfg, root=HERE, machine=None, codex=None):
     """Real bounded calls to both configured models; records requested vs observed metadata. The temporary work
     directory is removed whether the calls succeed or fail."""
     import tempfile
     work = Path(tempfile.mkdtemp(prefix="agent-review-preflight-"))
     try:
-        return _preflight(cfg, root, machine, work)
+        return _preflight(cfg, root, machine, work, codex)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _preflight(cfg, root, machine, work):
-    out = {"at": now_iso(), "project": cfg["project_id"], "machine": machine_facts(cfg, machine)}
+def preflight_claude(cfg, root, work):
     atomic_write_json(work / "developer-settings.json", compose_developer_settings(cfg, root, "preflight"))
     dev = ClaudeDeveloper(cfg["developer"], work / "developer-settings.json", root / REPORT_SCHEMA_FILE)
     sid = str(uuid.uuid4())
@@ -6442,8 +7146,7 @@ def _preflight(cfg, root, machine, work):
                       'checkpoint_id "preflight", candidate_commit null, summary "preflight", empty arrays, '
                       'runtime_restoration "not_applicable", blocker null, owner_decision_needed null. Run no tools.',
                       sid, False, work, work / "claude.jsonl", work / "claude.err", 600)
-    allowed = re.compile(cfg["developer"]["allowed_model_pattern"])
-    out["developer"] = {"cli": dev.version(), "requested": dev.requested, "session_id": sid,
+    result = {"cli": dev.version(), "requested": dev.requested, "session_id": sid,
                         "observed_model_init": dev_out["init_model"], "observed_models_api": dev_out["main_models"],
                         "observed_models_transcript": dev_out.get("transcript_models", []),
                         "observed_effort_transcript": dev_out["observed_effort"],
@@ -6455,7 +7158,23 @@ def _preflight(cfg, root, machine, work):
                         and dev_out["session_id"] == sid and isinstance(dev_out["structured_output"], dict)
                         and not validate_schema(dev_out["structured_output"], read_json(root / REPORT_SCHEMA_FILE))
                         and dev_out["structured_output"].get("status") == "paused"}
-    out["developer"]["permission_isolation"] = permission_isolation_probe(cfg, root, work)
+    result["permission_isolation"] = permission_isolation_probe(cfg, root, work)
+    return result
+
+
+def _preflight(cfg, root, machine, work, codex=None):
+    out = {"at": now_iso(), "project": cfg["project_id"], "machine": machine_facts(cfg, machine)}
+    if codex:
+        thread_id = foreground_caller(codex)
+        prov = CodexForeground(codex).session_provenance(thread_id)
+        problems = foreground_session_problems(prov, codex)
+        out["developer"] = {"provider": "codex", "requested_model": codex["model"], "requested_effort": codex["effort"],
+                            "session": prov, "problems": problems, "ok": not problems}
+        if problems:
+            out["reviewer"] = {"ok": False, "skipped": "foreground developer verification failed"}
+            return out
+    else:
+        out["developer"] = preflight_claude(cfg, root, work)
     rev = CodexReviewer(cfg["reviewer"])
     schema = work / "schema.json"
     atomic_write_json(schema, {"type": "object", "additionalProperties": False, "required": ["ok"],
@@ -6464,6 +7183,8 @@ def _preflight(cfg, root, machine, work):
                    work / "codex.err", 600, skip_git=True)
     prov = rev.provenance(info["thread_id"])
     problems, _ = invocation_problems(info, prov, rev.requested)
+    if codex and info.get("thread_id") == foreground_caller(codex):
+        problems.append("reviewer and developer used the same thread")
     out["reviewer"] = {"cli": rev.version(), "auth": rev.auth_route(), "requested": rev.requested, "run": info,
                        "observed": prov, "problems": problems,
                        "ok": info["exit_code"] == 0 and not problems and _json_file(work / "codex.json") == {"ok": True}}
@@ -6475,6 +7196,8 @@ def _preflight(cfg, root, machine, work):
         "Cost: Claude reports list-price cost even on subscription auth; Codex reports tokens and plan type only. "
         "No precise combined cost is claimed.",
     ]
+    if codex:
+        out["limitations"] = [out["limitations"][1]]
     return out
 
 
@@ -7260,12 +7983,19 @@ def main(argv=None, root=HERE):
     return dispatch(parser.parse_args(argv), root)
 
 
+def developer_arguments(parser):
+    parser.add_argument("--developer", choices=("claude", "codex"), default="claude",
+                        help="developer provider (default: claude). Codex uses the calling interactive thread")
+    parser.add_argument("--developer-model", help=f"exact foreground Codex model ID (default: {CODEX_DEVELOPER_MODEL})")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("install", help="copy this workflow version to a pinned location with a manifest")
     p.add_argument("--dest", required=True)
-    p = sub.add_parser("preflight", help="real bounded calls to the configured developer and reviewer models")
+    p = sub.add_parser("preflight", help="verify developer and independent reviewer on this machine")
+    developer_arguments(p)
     p.add_argument("--project", required=True)
     p.add_argument("--out")
     p = sub.add_parser("probe-permissions", help="observe headless permission isolation (real Claude launches)")
@@ -7289,15 +8019,28 @@ def build_parser():
     p = sub.add_parser("check-project", help="validate a project config against its repository and GitHub")
     p.add_argument("--project", required=True)
     p.add_argument("--repo", required=True)
+    p = sub.add_parser("sprint-create", help="capture an opt-in foreground sprint's child contracts and shared allowance")
+    developer_arguments(p)
+    p.add_argument("--id", required=True)
+    p.add_argument("--project", required=True)
+    p.add_argument("--repo", required=True)
+    p.add_argument("--contracts", required=True)
+    p.add_argument("--hours", required=True, type=int)
+    p.add_argument("--prior-active-seconds", default=0, type=int)
+    p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
+    p.add_argument("--id", required=True)
     sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
     p = sub.add_parser("enroll", help="enroll a branch, draft PR, mission and plan")
+    developer_arguments(p)
     p.add_argument("--project", required=True)
     p.add_argument("--worktree", required=True)
     p.add_argument("--plan", required=True)
-    p.add_argument("--mission", required=True)
+    p.add_argument("--mission")
+    p.add_argument("--sprint", help="capture authority from a declared foreground sprint instead of --mission")
+    p.add_argument("--chunk", help="the declared child contract ID in --sprint")
     p.add_argument("--mode", choices=["headless", "foreground"], default=None,
-                   help="foreground (default inside an interactive Claude session: that session develops) or headless "
-                        "(unattended; must be chosen explicitly). Omitted outside a Claude session: refused")
+                   help="foreground uses the selected provider's interactive session (default inside that session). "
+                        "Headless launches Claude and must be chosen explicitly")
     p.add_argument("--pr", type=int)
     p.add_argument("--title")
     p.add_argument("--target")
@@ -7395,7 +8138,7 @@ def dispatch(args, root=HERE):
                 unstable = machine_value_problems(cfg)
                 if unstable:  # the values enrollment refuses are never launched with
                     raise UsageError("invalid machine values: " + "; ".join(unstable))
-                result = preflight(cfg, machine=machine)
+                result = preflight(cfg, machine=machine, codex=codex_developer_selection(args))
             except (UsageError, CommandError, OSError, subprocess.SubprocessError) as exc:  # unresolvable, unstartable or timed-out CLI
                 result = {"at": now_iso(), "project": cfg["project_id"], "machine": machine_facts(cfg, machine),
                           "ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -7405,7 +8148,7 @@ def dispatch(args, root=HERE):
             print(text)
             if result.get("error"):
                 return EXIT_BLOCKED
-            isolation = result["developer"]["permission_isolation"]["ok"] is not False  # None: nothing to probe
+            isolation = result["developer"].get("permission_isolation", {}).get("ok") is not False  # None: nothing to probe
             return EXIT_OK if result["developer"]["ok"] and isolation and result["reviewer"]["ok"] else EXIT_BLOCKED
         if args.command == "init-project":
             path, cfg = init_project(args)
@@ -7421,6 +8164,10 @@ def dispatch(args, root=HERE):
                 problems = controller.helper_authority_problems()  # works while the owning controller holds its lock
                 if problems:
                     raise UsageError("push refused: " + "; ".join(problems))
+                try:
+                    controller.require_sprint_time()
+                except Stop as stop:
+                    raise UsageError(stop.reason) from stop
                 head = guarded_push(controller.state, controller.cfg)
             print(json.dumps({"pushed": head, "branch": controller.state["branch"]}, indent=2))
             return EXIT_OK
@@ -7440,12 +8187,18 @@ def dispatch(args, root=HERE):
             problems, facts = check_project(cfg, args.repo, machine)
             print(json.dumps({"project": args.project, "problems": problems, **facts}, indent=2))
             return EXIT_OK if not problems else EXIT_BLOCKED
+        if args.command in ("sprint-create", "sprint-status"):
+            result = (create_foreground_sprint(args, root) if args.command == "sprint-create"
+                      else foreground_sprint_status(args.id))
+            print(json.dumps(result, indent=2))
+            return EXIT_OK
         if args.command == "list":
             print(json.dumps(list_enrollments(), indent=2))
             return EXIT_OK
         if args.command == "enroll":
-            folder, state = enroll(args)
+            folder, state = enroll(args, root=root)
             print(json.dumps({"enrollment": state["enrollment_id"], "dir": str(folder), "pr": state["pr"]["url"],
+                              **({"sprint": state["sprint"]} if "sprint" in state else {}),
                               "mode": state["mode"], "developer_self_review": DEVELOPER_SELF_REVIEW}, indent=2))
             return EXIT_OK
         if args.command == "resume" and args.guidance is not None and args.amend_mission is not None:

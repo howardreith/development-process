@@ -122,13 +122,14 @@ class FakeGitHub:
 class FakeReviewer:
     """Simulated Codex boundary. Each scripted item is a labeled simulated response."""
 
-    def __init__(self):
+    def __init__(self, effort="high"):
+        self.effort = effort
         self.script, self.calls, self.prov = [], [], {}
         self.during_run = None
 
     @property
     def requested(self):
-        return {"model": "gpt-6.2-astra", "effort": "high", "sandbox": "read-only"}
+        return {"model": "gpt-6.2-astra", "effort": self.effort, "sandbox": "read-only"}
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
             on_start=None):
@@ -152,11 +153,11 @@ class FakeReviewer:
             assert (inbox / name).is_file(), f"{name} missing from the reviewer's workspace"
         if self.during_run:
             self.during_run()
-        thread = f"thread-{len(self.calls)}"
+        thread = item.get("thread_id", f"thread-{len(self.calls)}")
         self.prov[thread] = {"rollout_found": True, "observed_model": item.get("model", "gpt-6.2-astra"),
-                             "observed_effort": item.get("effort", "high"),
+                             "observed_effort": item.get("effort", self.effort),
                              "turn_models": [item.get("model", "gpt-6.2-astra")],
-                             "turn_efforts": item.get("turn_efforts", ["high"]), "sandbox": "read-only",
+                             "turn_efforts": item.get("turn_efforts", [self.effort]), "sandbox": "read-only",
                              "approval_policy": "never", "network": "restricted", "cli_version": "simulated",
                              "usage": None, "plan_type": None, "subagent_suspected": False, "source": "SIMULATED"}
         Path(stderr_path).write_text(item.get("stderr", ""), encoding="utf-8")
@@ -270,7 +271,7 @@ def fixed(fid, sha):
 
 class Env:
     def __init__(self, mode="foreground", max_rounds=None, cfg_overrides=None, plan=None, mission_text=None,
-                 extra_files=None, extra_wf_files=None):
+                 extra_files=None, extra_wf_files=None, auto_enroll=True):
         # Plain mkdir (inherited ACLs), not tempfile.mkdtemp: on Windows mkdtemp applies an owner-only
         # ACL that the Codex sandbox identity cannot read, which would make the live smoke unrepresentative.
         root = Path(tempfile.gettempdir()) / f"agent-review-test-{uuid.uuid4().hex[:10]}"
@@ -315,8 +316,9 @@ class Env:
         self.mission = root / "mission.md"
         self.mission.write_text(mission_text or "# Fixture mission\n", encoding="utf-8")
         self.gh, self.reviewer, self.developer = FakeGitHub(self), FakeReviewer(), FakeDeveloper(self)
-        self.dir, _ = ar.enroll(self.args(mode=mode, max_rounds=max_rounds), github=self.gh, root=self.wf,
-                                developer=self.developer)
+        if auto_enroll:
+            self.dir, _ = ar.enroll(self.args(mode=mode, max_rounds=max_rounds), github=self.gh, root=self.wf,
+                                    developer=self.developer)
 
     def args(self, **overrides):
         base = dict(project=str(self.wf / "projects" / "test.json"), worktree=str(self.work),
@@ -8284,6 +8286,277 @@ class ForegroundFixture(OwnerFlowFixture):
                 config / "projects" / "C--fixture" / f"{FOREGROUND_SESSION}.jsonl")
 
 
+class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
+    """Real enrollment, reports, guards and archive against a simulated interactive Codex rollout."""
+
+    def setUp(self):
+        self.env = self.fg_env()
+        ctl = self.env.controller()
+        ctl.verify_inputs()
+        ctl.cancel("fixture: enroll the Codex session")
+        self.env.developer = None
+        self.env.reviewer = FakeReviewer(effort="max")
+        home = self.env.root / "codex"
+        self.rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
+        self.rollout.parent.mkdir(parents=True)
+        settings = mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID)
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.record("session_meta", id=TID, source="cli", cli_version="0.172.0-fixture")
+
+    def record(self, kind, timestamp=None, **payload):
+        with self.rollout.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": kind, "payload": payload, "timestamp": timestamp or ar.now_iso()}) + "\n")
+
+    def turn(self, model, effort="high", sandbox="workspace-write", turn_id="simulated-turn", approval="on-request",
+             **fields):
+        self.record("event_msg", type="task_started", turn_id=turn_id)
+        self.record("turn_context", turn_id=turn_id, model=model, effort=effort, approval_policy=approval,
+                    sandbox_policy={"type": sandbox}, **fields)
+
+    def enroll(self, **options):
+        args = self.env.args(developer="codex", **options)
+        self.env.dir, _ = ar.enroll(args, github=self.env.gh, root=self.env.wf)
+        return self.env.controller()
+
+    def test_default_developer_completes_review_repair_and_archive(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll(mode=None)
+        self.assertEqual([], ctl.helper_authority_problems())
+        self.assertEqual([], ctl.foreground_session_status()["problems"])
+        self.assertEqual(["on-request"], ctl.foreground_session_status()["approvals"])
+        self.assertEqual("0.172.0-fixture", ctl.foreground_session_status()["cli_version"])
+        self.env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                                    {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.review_cmd(self.env)[1]["result"])
+        head = self.env.commit("feature.txt", "fixed\n", "repair")
+        self.env.push()
+        self.assertEqual("ready_for_owner_review", self.review_cmd(self.env, dispositions=[fixed("R1-F1", head)])[1]["result"])
+        self.assertEqual("AWAITING_OWNER_REVIEW", self.finalize_cmd(self.env)[1]["status"])
+        final = self.state(self.env)
+        invocation = ar.read_json(final["rounds"][-1]["envelope_path"])["invocation"]
+        self.assertEqual(("gpt-6.2-astra", "max", "never"),
+                         (invocation["observed"]["observed_model"], invocation["observed"]["observed_effort"],
+                          invocation["observed"]["approval_policy"]))
+        receipt = self.env.gh.comments_list[-1]["body"]
+        self.assertIn("Codex `gpt-6.2-astra` / `max`", receipt)
+        archive = self.env.work / ctl.transcript_folder()
+        request = next(archive.glob("*r01-request.md")).read_text(encoding="utf-8")
+        self.assertIn("0.172.0-fixture", request)
+        self.assertIn("on-request", request)
+        self.assertIn("Continuation for Codex", self.env.reviewer.calls[0]["prompt"])
+        self.assertTrue(any("Codex gpt-6.2-sol — finding dispositions" in h for h in self.env.gh.headings()))
+
+    def test_explicit_model_and_thread_binding_survive_a_new_process_and_changed_environment(self):
+        self.turn("provider/gpt-oss:20b")
+        with self.assertRaisesRegex(ar.UsageError, "gpt-6.2-sol"):
+            self.enroll()
+        self.enroll(developer_model="provider/gpt-oss:20b")
+        with mock.patch.dict(os.environ, CODEX_HOME=str(self.env.root / "other"), CODEX_THREAD_ID=TID2):
+            ctl = self.env.controller()
+            self.assertEqual([], ctl.foreground_session_status()["problems"])
+            self.assertTrue(ctl.helper_authority_problems())
+            with self.assertRaises(ar.UsageError):
+                ctl.verify_foreground_developer()
+            with self.assertRaises(ar.UsageError):
+                ctl.require_foreground_launcher()
+        self.turn("gpt-6.1-sol", turn_id="second-turn")
+        with self.assertRaisesRegex(ar.Stop, "models"):
+            self.env.controller().require_foreground_launcher()
+        self.assertFalse(self.env.reviewer.calls)
+
+    def test_rerouted_model_and_turn_without_a_context_block_review_admission(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        self.record("event_msg", type="item_completed", turn_id="other", item={"type": "AgentMessage"})
+        with self.assertRaisesRegex(ar.Stop, "missing its recorded context"):
+            ctl.require_foreground_launcher()
+        with self.assertRaisesRegex(ar.UsageError, "missing its recorded context"):
+            self.enroll()
+        self.turn("gpt-6.2-sol", turn_id="other")
+        ctl.require_foreground_launcher()
+        self.record("token_usage_record", thread_id=TID, turn_id="response-only", response_id="response-b")
+        with self.assertRaisesRegex(ar.Stop, "missing its recorded context"):
+            ctl.verify_foreground_developer()
+        self.turn("gpt-6.2-sol", turn_id="response-only")
+        ctl.verify_foreground_developer()
+        self.record("event_msg", type="model_reroute", from_model="gpt-6.2-sol", to_model="gpt-6-sol")
+        with self.assertRaisesRegex(ar.Stop, "models"):
+            ctl.accept_report(report(self.env, "final"))
+
+    def test_granular_approval_and_per_turn_filesystem_are_verified(self):
+        flags = {"sandbox_approval": True, "rules": True, "mcp_elicitations": False}
+        self.turn("gpt-6.2-sol", approval={"granular": flags})
+        ctl = self.enroll()
+        self.assertIsNone(ctl.accept_report(report(self.env, "final")))
+        self.turn("gpt-6.2-sol", approval={"granular": {**flags, "rules": "true"}}, turn_id="bad-approval")
+        with self.assertRaisesRegex(ar.Stop, "approval policy"):
+            ctl.require_foreground_launcher()
+        self.turn("gpt-6.2-sol", turn_id="full-access",
+                  permission_profile={"type": "managed", "file_system": {"type": "unrestricted"}})
+        with self.assertRaisesRegex(ar.Stop, "permission profile"):
+            ctl.require_foreground_launcher()
+
+    def test_read_only_turn_cannot_claim_filesystem_write_permission(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        self.turn("gpt-6.2-sol", turn_id="conflict", sandbox="read-only", permission_profile={"type": "managed",
+                  "file_system": {"type": "restricted", "entries": [{"access": "write",
+                  "path": {"type": "special", "value": {"kind": "project_roots"}}}]}})
+        with self.assertRaisesRegex(ar.Stop, "permission profile"):
+            ctl.verify_foreground_developer()
+
+    def test_missing_or_malformed_event_discriminator_is_reported_in_status_and_review(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        original = self.rollout.read_bytes()
+        for outer, payload in (("event_msg", {}), ("event_msg", {"type": []}),
+                               ("", {"type": "model_reroute", "to_model": "other"}),
+                               (" event_msg", {"type": "model_reroute", "to_model": "other"}),
+                               ("event_msg", {"type": "model_reroute ", "to_model": "other"})):
+            with self.subTest(outer=outer, payload=payload):
+                self.rollout.write_bytes(original)
+                self.record(outer, **payload)
+                self.assertTrue(ctl.foreground_session_status()["problems"])
+                with self.assertRaisesRegex(ar.Stop, "could not verify"):
+                    ctl.verify_foreground_developer()
+
+    def test_real_reviewer_rollout_reader_rejects_reroute_and_contradictory_turn_settings(self):
+        reviewer = ar.CodexReviewer({"executable": sys.executable, "codex_home": str(self.rollout.parent.parent),
+                                     "model": "gpt-6.2-astra", "effort": "max"})
+        self.record("event_msg", type="thread_settings_applied", thread_settings={
+            "model": "gpt-6.2-astra", "reasoning_effort": "max", "approval_policy": "never",
+            "permission_profile": {"type": "managed", "network": "restricted", "file_system": {"type": "restricted"}}})
+        self.turn("gpt-6.2-astra", "max", "read-only", approval="never")
+        def reasons():
+            return ar.invocation_problems({"completed": True}, reviewer.provenance(TID), reviewer.requested)[0]
+        self.assertEqual([], reasons())
+        self.record("token_usage_record", thread_id=TID, turn_id="b", response_id="response-b")
+        self.assertIn("context", " ".join(reasons()))
+        self.turn("gpt-6.2-astra", "max", "read-only", turn_id="b", approval="never")
+        self.assertEqual([], reasons())
+        original = self.rollout.read_bytes()
+        for outer, inner in (("", "model_reroute"), ("event_msg ", "model_reroute"), ("event_msg", "model_reroute ")):
+            with self.subTest(outer=outer, inner=inner):
+                self.record(outer, type=inner, to_model="other")
+                self.assertTrue(reasons())
+                self.rollout.write_bytes(original)
+        self.record("event_msg", type="thread_settings_applied", thread_settings={
+            "model": "gpt-6.2-astra", "reasoning_effort": "max", "approval_policy": "never",
+            "permission_profile": {"network": "restricted"}, "sandbox_policy": {"type": "workspace-write"}})
+        self.assertIn("permissions", " ".join(reasons()))
+        self.rollout.write_bytes(original)
+        self.turn("gpt-6.2-astra", "max", "read-only", turn_id="unsafe",
+                  permission_profile={"type": "managed", "file_system": {"type": "unrestricted"}})
+        self.assertIn("sandbox/approval", " ".join(reasons()))
+        self.assertIn("permissions", " ".join(reasons()))
+        self.record("event_msg", type="model_reroute", to_model="gpt-6.1-sol")
+        self.assertIn("reviewer model", " ".join(reasons()))
+
+    def assert_reviewer_refused(self, **simulated):
+        self.turn("gpt-6.2-sol")
+        self.enroll()
+        self.env.reviewer.script = [{"decision": "ready_for_owner_review", **simulated}]
+        code, out, _ = self.review_cmd(self.env)
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertFalse(self.state(self.env).get("ready_review"))
+
+    def test_high_effort_reviewer_is_refused(self):
+        self.assert_reviewer_refused(effort="high")
+
+    def test_developer_thread_cannot_return_a_reviewer_verdict(self):
+        self.assert_reviewer_refused(thread_id=TID)
+
+    def test_incomplete_or_unrestricted_rollouts_and_headless_selection_are_refused(self):
+        self.turn("gpt-6.2-sol", sandbox="danger-full-access")
+        with self.assertRaisesRegex(ar.UsageError, "sandboxing"):
+            self.enroll()
+        with self.assertRaisesRegex(ar.UsageError, "foreground mode"):
+            self.enroll(mode="headless")
+        self.rollout.unlink()
+        self.record("session_meta", id=TID, source="cli")
+        self.turn("gpt-6.2-sol")
+        self.record("event_msg", type="task_started", turn_id="missing-context")
+        with self.assertRaisesRegex(ar.UsageError, "missing its recorded context"):
+            self.enroll()
+        self.assertFalse(ar.registry_path("owner/repo", self.env.branch).exists())
+
+    def test_amendment_delivery_uses_successful_tool_output_in_the_enrolled_thread(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        text = self.doc(self.env, "amend.md", self.A1)
+        self.resume(ctl, "owner instruction", amendment=text)
+        ctl.reload()
+        task = ctl.effective_task()
+        rec = task["amendments"]
+        body = json.dumps(task, indent=2)
+
+        def simulate_result(code, output, started=None):
+            self.record("response_item", timestamp=started, type="custom_tool_call", name="exec",
+                        input=code, call_id="simulated")
+            self.record("response_item", type="custom_tool_call_output", call_id="simulated", output=[
+                {"type": "text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+                {"type": "text", "text": json.dumps(output)}])
+
+        call = 'text(await tools.exec_command({"cmd":"python agent_review.py status --instructions"}))'
+        simulate_result(call, {"exit_code": 1, "output": body})
+        simulate_result("text(" + json.dumps(body) + ")", {"exit_code": 0, "output": body})
+        self.assertIsNone(ctl.foreground_delivery(rec)[0])
+        simulate_result(call, {"exit_code": 0, "output": body}, started="2001-01-01T00:00:00Z")
+        submission = report(self.env, "final")
+        submission["evidence_refs"] = [rec["report_citation"]]
+        self.assertIsNone(ctl.accept_report(submission))
+
+    def test_amended_report_accepts_completion_of_a_yielded_shell_command(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        self.record("response_item", type="function_call", name="exec_command", call_id="start",
+                    arguments=json.dumps({"cmd": "python agent_review.py resume --amend-mission update.md"}))
+        self.resume(ctl, "owner instruction", amendment=self.doc(self.env, "update.md", self.A1))
+        ctl.reload()
+        task = ctl.effective_task()
+        self.record("response_item", type="function_call_output", call_id="start",
+                    output="Process running with session ID 42\nOutput:\n")
+        self.assertIsNone(ctl.foreground_delivery(task["amendments"])[0])
+        self.record("response_item", type="function_call", name="write_stdin", call_id="poll",
+                    arguments=json.dumps({"session_id": 42, "chars": ""}))
+        self.record("response_item", type="function_call_output", call_id="poll",
+                    output="Chunk ID: 123\nWall time: 1 second\nProcess exited with code 0\nFinal output:\n" + json.dumps(task))
+        submission = report(self.env, "final")
+        submission["evidence_refs"] = [task["amendments"]["report_citation"]]
+        self.assertIsNone(ctl.accept_report(submission))
+
+    def test_only_a_wait_for_the_original_shell_cell_proves_amendment_delivery(self):
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        self.record("response_item", type="custom_tool_call", name="exec", call_id="poll",
+                    input='// @exec: {"yield_time_ms":1000}\ntext(await tools.write_stdin({"session_id":42,"chars":""}))')
+        self.record("response_item", type="custom_tool_call_output", call_id="poll",
+                    output="Script running with cell ID 31\nWall time 1 second\nOutput:\n")
+        self.resume(ctl, "owner instruction", amendment=self.doc(self.env, "update.md", self.A1))
+        ctl.reload()
+        task = ctl.effective_task()
+        success = [{"type": "input_text", "text": "Script completed\nWall time 1 second\nOutput:\n"},
+                   {"type": "input_text", "text": json.dumps({"exit_code": 0, "output": json.dumps(task)})}]
+
+        def wait(call, cell, result):
+            self.record("response_item", type="function_call", name="wait", call_id=call,
+                        arguments=json.dumps({"cell_id": cell, "yield_time_ms": 1000}))
+            self.record("response_item", type="function_call_output", call_id=call, output=result)
+
+        wait("unrelated", "99", success)
+        wait("pending", "31", "Script running with cell ID 31\nWall time 1 second\nOutput:\n")
+        self.record("response_item", type="function_call", name="wait", call_id="bad-args",
+                    arguments=json.dumps({"cell_id": "31", "max_tokens": -1}))
+        self.record("response_item", type="function_call_output", call_id="bad-args",
+                    output="Error parsing function call: max_tokens must be nonnegative")
+        self.assertIsNone(ctl.foreground_delivery(task["amendments"])[0])
+        wait("complete", "31", success)
+        submission = report(self.env, "final")
+        submission["evidence_refs"] = [task["amendments"]["report_citation"]]
+        self.assertIsNone(ctl.accept_report(submission))
+
+
 class ForegroundDevelopmentTests(ForegroundFixture, Base):
     """Foreground (main-conversation) development: the enrolled interactive session develops, `review --report`
     returns the accepted review for it to continue from, reviewer activity and gate output are readable while they
@@ -11203,6 +11476,236 @@ class ForegroundRoundElevenLiveLaunchTests(ForegroundFixture, unittest.TestCase)
         state = self.state(env)
         self.assertEqual({"final": 1}, state["rounds_completed"])
         self.assertEqual((0, 1), (len(env.developer.calls), len(env.reviewer.calls)))
+
+
+class ForegroundSprintTests(unittest.TestCase):
+    def setUp(self):
+        self.env = Env(auto_enroll=False, cfg_overrides={
+            "required_gates": ["unit"],
+            "gates": {"unit": {"argv": [sys.executable, "-c", "print('disposable gate')"]}},
+        })
+        self.addCleanup(self.env.cleanup)
+        env = self.env
+        self.second_branch = "codex/second"
+        self.second_work = env.root / "second"
+        git(env.work, "worktree", "add", "-b", self.second_branch, str(self.second_work), "master")
+        (self.second_work / "second.txt").write_text("independent child\n", encoding="utf-8")
+        git(self.second_work, "add", "second.txt")
+        git(self.second_work, "commit", "-m", "second child")
+        git(self.second_work, "push", "origin", self.second_branch)
+        self.contracts = env.root / "contracts.json"
+        (env.root / "first.md").write_text("# First outcome\nDo the first thing.\n", encoding="utf-8")
+        (env.root / "second.md").write_text("# Second outcome\nDo the second thing.\n", encoding="utf-8")
+        ar.atomic_write_json(self.contracts, {
+            "parent": env.mission.name,
+            "children": [
+                {"id": "a", "branch": env.branch, "contract": "first.md", "acceptance_ids": ["A1", "A2"]},
+                {"id": "b", "branch": self.second_branch, "contract": "second.md", "acceptance_ids": ["B1"]},
+            ],
+        })
+
+    def create(self, hours=12, prior=180, **options):
+        env = self.env
+        args = argparse.Namespace(id="tabletop-sprint", project=env.args().project, repo=str(env.work),
+                                  contracts=str(self.contracts), hours=hours, prior_active_seconds=prior, **options)
+        return ar.create_foreground_sprint(args, env.wf)
+
+    def enroll(self, chunk="a", **kwargs):
+        env = self.env
+        args = env.args(plan="single", mission=None, sprint="tabletop-sprint", chunk=chunk, **kwargs)
+        env.dir, state = ar.enroll(args, github=env.gh, root=env.wf, developer=env.developer)
+        return state
+
+    def child_report(self, dispositions=()):
+        return {**report(self.env, "final", dispositions), "self_review": "Checked the complete child diff and receipts.",
+                "criterion_evidence": {"A1": "feature.txt at the candidate", "A2": "unit gate receipt"}}
+
+    def submit(self, ctl, data):
+        error = ctl.admit_report(data, "simulated foreground submission")
+        self.assertIsNone(error)
+        return ctl.review_round()
+
+    def test_child_contract_and_shared_clock_bind_independent_worktrees(self):
+        first = self.create()
+        self.assertEqual(self.env.base_root, first["base"])
+        self.assertEqual(180, first["prior_active_seconds"])
+        with self.assertRaisesRegex(ar.UsageError, "already exists"):
+            self.create()
+        with self.assertRaisesRegex(ar.UsageError, "does not belong"):
+            self.enroll("b")
+        a = self.enroll()
+        self.assertEqual(["A1", "A2"], a["sprint"]["acceptance_ids"])
+        self.env.work, self.env.branch = self.second_work, self.second_branch
+        b = self.enroll("b", pr=8)
+        self.assertEqual(["B1"], b["sprint"]["acceptance_ids"])
+        status = ar.foreground_sprint_status("tabletop-sprint")
+        self.assertEqual(first["started_at"], status["started_at"])
+        self.assertLessEqual(status["remaining_seconds"], first["remaining_seconds"])
+        self.assertEqual(a["sprint"]["sha256"], b["sprint"]["sha256"])
+        self.assertEqual([a["enrollment_id"], b["enrollment_id"]], [c["enrollment"] for c in status["children"]])
+
+    def test_reviewer_gets_child_and_parent_and_handoff_stays_separate(self):
+        env = self.env
+        self.create()
+        self.enroll()
+        ctl = env.controller()
+        data = self.child_report()
+        self.assertIn("criterion_evidence", ctl.admit_report({**data, "criterion_evidence": {"A1": "x"}}, "test"))
+        self.assertIn("self-review", ctl.admit_report({**data, "self_review": ""}, "test"))
+        self.assertIn("controller-run gates", ctl.admit_report(data, "test"))
+        self.assertFalse(env.reviewer.calls)
+        self.assertTrue(ctl.run_gate("unit")["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, data))
+        mission = env.reviewer.calls[0]["mission"].decode()
+        self.assertIn("# First outcome", mission)
+        self.assertIn("# Fixture mission", mission)
+        self.assertNotIn("# Second outcome", mission)
+        env.gh.fail_next = ctl.limits["publication_attempts"]
+        with self.assertRaises(ar.Stop):
+            ctl.finalize()
+        readiness = env.controller().status()["readiness"]
+        self.assertEqual(data["candidate_commit"], readiness["substantive_review"]["candidate"])
+        self.assertEqual([], readiness["verification"]["missing_gates"])
+        self.assertIsNone(readiness["administrative_handoff"])
+
+    def test_two_rejected_repairs_require_diagnosis_without_a_round_stop(self):
+        env = self.env
+        cfg_path = env.wf / "projects" / "test.json"
+        cfg = ar.read_json(cfg_path)
+        cfg["limits"].update(max_review_rounds_per_checkpoint=1, no_progress_rounds=1)
+        ar.atomic_write_json(cfg_path, cfg)
+        self.create()
+        self.enroll()
+        ctl = env.controller()
+        ctl.run_gate("unit")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual("changes_required", self.submit(ctl, self.child_report()))
+        self.assertEqual([], ctl.status()["sprint"]["repair_diagnoses_required"])
+        for number in (1, 2):
+            head = env.commit("feature.txt", f"attempt {number}\n", f"correction {number}")
+            env.push()
+            ctl.run_gate("unit")
+            env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                    "assessments": [("R1-F1", "fix_rejected")]}]
+            data = self.child_report([{**fixed("R1-F1", head), "evidence": f"fixture {number}"}])
+            self.assertEqual("changes_required", self.submit(ctl, data))
+        ctl = env.controller()  # each foreground command reloads durable state
+        data = self.child_report([{**fixed("R1-F1", head), "evidence": "fixture 2"}])
+        self.assertEqual(["R1-F1"], ctl.status()["sprint"]["repair_diagnoses_required"])
+        self.assertIn("R1-F1", ctl.admit_report(data, "missing diagnosis"))
+        diagnosis = {key: "specific investigation" for key in ar.DIAGNOSIS_FIELDS}
+        data["repair_diagnoses"] = [{"finding_id": "R1-F1", **diagnosis, "new_evidence": "fixture 2"}]
+        self.assertIn("cannot be resubmitted", ctl.admit_report(data, "same evidence"))
+        self.assertEqual(3, len(env.reviewer.calls))
+        data["repair_diagnoses"][0]["new_evidence"] = "fixture exercises the failed boundary and positive neighbor"
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, data))
+
+    def test_stacked_child_compares_from_reviewed_source_without_predecessor_archive(self):
+        env = self.env
+        contracts = ar.read_json(self.contracts)
+        contracts["children"][1]["after"] = "a"
+        ar.atomic_write_json(self.contracts, contracts)
+        self.create()
+        self.enroll()
+        first = env.controller()
+        first.run_gate("unit")
+        data = self.child_report()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(first, data))
+        first.finalize()
+        head, archive = (first.state["handoff"][key] for key in ("H", "A"))
+        self.assertNotEqual(head, archive)
+        first_branch, first_gh = env.branch, env.gh
+        first_gh.env = argparse.Namespace(origin=env.origin, branch=first_branch)
+
+        class StackedGitHub(FakeGitHub):
+            def pr(self, number):
+                if number == 7:
+                    return first_gh.pr(number)
+                return {**super().pr(number), "baseRefName": first_branch}
+
+            def comments(self, number):
+                return first_gh.comments(number) if number == 7 else super().comments(number)
+
+            def comment(self, comment_id):
+                return super().comment(comment_id) or first_gh.comment(comment_id)
+
+        env.work, env.branch = self.second_work, self.second_branch
+        env.gh = StackedGitHub(env)
+        with self.assertRaisesRegex(ar.UsageError, "start the dependent worktree"):
+            self.enroll("b", pr=8)
+        git(env.work, "merge", "--no-edit", head)  # fixture only: the distinct B change was made first
+        env.push()
+        state = self.enroll("b", pr=8)
+        self.assertEqual(first_branch, state["target"])
+        self.assertEqual({"id": "a", "source": head, "archive": archive, "pr": 7,
+                          "enrollment": first.state["enrollment_id"]}, state["sprint"]["dependency"])
+        second = env.controller()
+        candidate = second.capture_candidate()
+        self.assertEqual((archive, head), (candidate["B"], candidate["M"]))
+        second.verify_transcript_delta(head, candidate["H"])
+        self.assertFalse(second.git.is_ancestor(archive, candidate["H"]))
+        self.assertFalse(second.freshness(candidate))
+        saved_body, first_gh.body = first_gh.body, "The handoff was removed."
+        self.assertTrue(second.freshness(candidate))
+        first_gh.body = saved_body
+        first_gh.pr_overrides["state"] = "CLOSED"
+        self.assertTrue(second.freshness(candidate))
+
+    def test_expiration_refuses_a_new_child_without_writing_an_enrollment(self):
+        status = self.create(hours=1, prior=3599)
+        time.sleep(status["remaining_seconds"] + 0.1)
+        self.assertEqual(0, ar.foreground_sprint_status("tabletop-sprint")["remaining_seconds"])
+        with self.assertRaisesRegex(ar.UsageError, "exhausted"):
+            self.enroll()
+        self.assertFalse(ar.registry_path("owner/repo", self.env.branch).exists())
+
+    def test_expiration_refuses_new_evidence_but_lets_ready_archive_finish(self):
+        self.create(hours=1, prior=3585)
+        self.enroll()
+        ctl = self.env.controller()
+        ctl.run_gate("unit")
+        self.env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, self.child_report()))
+        seconds = ar.foreground_sprint_status("tabletop-sprint")["remaining_seconds"]
+        time.sleep(seconds + 0.1)
+        with self.assertRaisesRegex(ar.UsageError, "exhausted"):
+            ctl.run_gate("unit")
+        with self.assertRaisesRegex(ar.Stop, "exhausted"):
+            ctl.require_sprint_time()
+        ctl.finalize()
+        self.assertTrue(ctl.status(remote=True)["handoff_current"])
+        self.assertEqual(1, len(self.env.reviewer.calls))
+
+    def test_codex_sprint_pins_the_foreground_provider_and_uses_independent_review(self):
+        env = self.env
+        home = env.root / "codex"
+        rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
+        records = [
+            {"type": "session_meta", "payload": {"id": TID, "source": "cli", "cli_version": "fixture"}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": TID2}},
+            {"type": "turn_context", "payload": {"turn_id": TID2, "model": "gpt-6.2-sol", "effort": "high",
+                                                "approval_policy": "on-request",
+                                                "sandbox_policy": {"type": "workspace-write"}}},
+        ]
+        ar.write_text(rollout, "".join(json.dumps(record) + "\n" for record in records))
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID):
+            status = self.create(developer="codex", developer_model="gpt-6.2-sol")
+            self.assertEqual({"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}, status["developer"])
+            with self.assertRaisesRegex(ar.UsageError, "must match the captured sprint"):
+                self.enroll()  # simulated Claude provenance alone does not authorize a role change
+            env.developer = None  # exercise the production Codex rollout parser
+            self.enroll(developer="codex", developer_model="gpt-6.2-sol")
+            ctl = env.controller()
+            self.assertEqual([], ctl.foreground_session_status()["problems"])
+            ctl.run_gate("unit")
+            env.reviewer = FakeReviewer(effort="max")
+            env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+            self.assertEqual("ready_for_owner_review", self.submit(env.controller(), self.child_report()))
+            self.assertIn("Continuation for Codex", env.reviewer.calls[0]["prompt"])
+            self.assertEqual("max", env.reviewer.requested["effort"])
 
 
 if __name__ == "__main__":
