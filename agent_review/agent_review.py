@@ -57,8 +57,11 @@ def codex_developer_selection(args):
         return None
     if provider != "codex" or getattr(args, "mode", None) == "headless":
         raise UsageError("Codex development requires foreground mode")
-    model = CODEX_DEVELOPER_MODEL if model is None else model
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
+    return codex_foreground_policy(CODEX_DEVELOPER_MODEL if model is None else model)
+
+
+def codex_foreground_policy(model):
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
         raise UsageError("--developer-model must be an exact Codex model ID")
     home = pin_dir(os.environ.get("CODEX_HOME") or "~/.codex", "CODEX_HOME", "developer Codex home")
     return {"provider": "codex", "model": model, "effort": CODEX_DEVELOPER_EFFORT, "home": str(home)}
@@ -122,6 +125,14 @@ class LockUnavailable(UsageError):
 class RefusedUnchanged(UsageError):
     """A refusal raised inside a command after admission but before anything changed: the command guard records
     no note for it, so the state file stays byte-identical."""
+
+
+class ForegroundTransferCommitted(Exception):
+    """Transfer state was replaced before lock cleanup failed."""
+
+    def __init__(self, record, problem):
+        super().__init__(str(problem))
+        self.record = record
 
 
 class NotDelivered(Exception):
@@ -1814,17 +1825,25 @@ class Lock:
                 who = {}
             raise UsageError(f"locked by pid {who.get('pid')} on {who.get('host')} ({who.get('command')}, since "
                              f"{who.get('started')}); one controller writer per branch at a time")
+        try:
+            atomic_write_json(self.holder, {"pid": os.getpid(), "host": socket.gethostname(), "started": now_iso(),
+                                            "command": self.command})
+        except BaseException:
+            handle.close()
+            raise
         self.handle = handle
-        atomic_write_json(self.holder, {"pid": os.getpid(), "host": socket.gethostname(), "started": now_iso(),
-                                        "command": self.command})
         return self
 
     def __exit__(self, *exc):
         if self.handle:
-            self.holder.unlink(missing_ok=True)
-            _os_unlock(self.handle)
-            self.handle.close()
-            self.handle = None
+            handle, self.handle = self.handle, None
+            try:
+                self.holder.unlink(missing_ok=True)
+            finally:
+                try:
+                    _os_unlock(handle)
+                finally:
+                    handle.close()
 
     def held_elsewhere(self) -> bool:
         try:
@@ -1838,26 +1857,21 @@ class MultiLock:
     """Acquire several locks in order (host branch lock + the worktree's own git-dir lock)."""
 
     def __init__(self, locks):
-        self.locks, self.held = locks, []
+        self.locks = locks
 
     @property
     def holder(self):
         return self.locks[0].holder
 
     def __enter__(self):
-        try:
+        with contextlib.ExitStack() as acquired:
             for lock in self.locks:
-                lock.__enter__()
-                self.held.append(lock)
-        except BaseException:
-            self.__exit__()
-            raise
+                acquired.enter_context(lock)
+            self.acquired = acquired.pop_all()
         return self
 
     def __exit__(self, *exc):
-        for lock in reversed(self.held):
-            lock.__exit__()
-        self.held = []
+        self.acquired.close()
 
 
 def writer_lock(repository, branch, worktree, command):
@@ -2408,15 +2422,19 @@ class Controller:
 
     def delivery_marker(self, rec, part=None, parts=None):
         what = f"part {part}/{parts} " if part else ""
-        return (f"agent-review effective task {what}delivered: enrollment {self.state['enrollment_id']}, owner "
-                f"amendments revision {rec['revision']}, sha256 {rec['sha256']}")
+        marker = (f"agent-review effective task {what}delivered: enrollment {self.state['enrollment_id']}, owner "
+                  f"amendments revision {rec['revision']}, sha256 {rec['sha256']}")
+        transfers = self.state.get("foreground_transfers")
+        if transfers:
+            marker += f", foreground transfer {transfers[-1]['id']}"
+        return marker
 
     def foreground_delivery(self, rec):
         """(timestamp or None, problem or None): whether the selected amendments reached the enrolled foreground session
         as content. Evidence is CLI-recorded in its transcript, at or after the capture: one successful tool result
         holding the complete captured text (JSON-encoded exactly as `effective_task` prints it) followed by the delivery
-        marker naming this enrollment, revision and digest; or, for a document too long for one tool result, a
-        successful tool result for EVERY numbered part holding that part's text and its part marker (the latest of
+        marker naming this enrollment, revision, digest and any current transfer; or, for a document too long for
+        one tool result, a successful tool result for EVERY numbered part holding its text and marker (the latest of
         those times is returned). A digest alone (for example in `status` or a refusal), a failed command, a truncated
         display or a missing part does not qualify."""
         data = self.read_guidance_snapshot(rec["sha256"], "amendments")
@@ -2429,8 +2447,14 @@ class Controller:
             needle_sets = [(json.dumps(p), json.dumps(self.delivery_marker(rec, k, len(parts))))
                            for k, p in enumerate(parts, 1)]
         try:
-            found = self.developer.session_delivered_parts(self.state["foreground_session"], needle_sets,
-                                                           rec.get("captured_at"))
+            since = rec.get("captured_at")
+            transfers = self.state.get("foreground_transfers")
+            if transfers:
+                transferred_at = transfers[-1]["at"]
+                captured_at = parse_iso(since)
+                if captured_at is None or parse_iso(transferred_at) > captured_at:
+                    since = transferred_at
+            found = self.developer.session_delivered_parts(self.state["foreground_session"], needle_sets, since)
         except (OSError, ValueError, UsageError) as exc:
             return None, f"the foreground session transcript could not be read ({type(exc).__name__}: {exc})"
         if any(stamp is None for stamp in found):
@@ -2544,9 +2568,15 @@ class Controller:
         for claim in (registry_path(self.cfg["repository"], s["branch"]),
                       Path(self.git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"):
             data = read_json(claim) if claim.is_file() else {}  # malformed JSON: ValueError, refused by the caller
-            if not isinstance(data, dict) or data.get("enrollment_id") != expected_id or \
-                    not same_path(data.get("dir") or "", self.dir):
-                return f"the ownership claim {claim} does not name enrollment {expected_id} at {self.dir}"
+            refusal = f"the ownership claim {claim} does not name enrollment {expected_id} at {self.dir}"
+            if not isinstance(data, dict) or data.get("enrollment_id") != expected_id:
+                return refusal
+            directories = [data.get("dir")]
+            if "state_dir" in data:  # older claims carry only dir
+                directories.append(data["state_dir"])
+            if any(not isinstance(folder, str) or not Path(folder).is_absolute() or not same_path(folder, self.dir)
+                   for folder in directories):
+                return refusal
         return None
 
     def admit_guidance(self, guidance, max_rounds=None, resend_undelivered=False, expected_id=None, kind="guidance"):
@@ -4011,7 +4041,7 @@ class Controller:
         if not prov:
             return "not recorded"
         if "models" in prov:
-            if self.state.get("codex_developer"):
+            if "approvals" in prov:
                 return (f"foreground Codex thread `{prov.get('session_id')}`, CLI {prov.get('cli_version') or 'unknown'}, "
                         f"models {prov['models']}, effort {prov['efforts']}, sandbox {prov['permission_modes']}, "
                         f"approvals {prov['approvals']} (CLI-recorded)")
@@ -4543,6 +4573,75 @@ class Controller:
 
     def helper_lock(self, command):
         return Lock(self.dir / "helper.lock", command)
+
+    def pending_publications(self):
+        return sorted(key for key, publication in self.state.get("publications", {}).items()
+                      if publication["state"] not in ("posted", "superseded", "withdrawn")
+                      or any(part.get("posting_since") and not part.get("comment_id")
+                             for part in publication.get("parts", [])))
+
+    def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None):
+        """Owner-authorized handoff to the calling Codex thread, between foreground development commands."""
+        command = "transfer-foreground"
+        committed = False
+        try:
+            with self.lock(command), self.helper_lock(command):
+                self.reload()
+                state = self.state
+                problem = self.guidance_target_problem(enrollment_id)
+                if problem:
+                    raise UsageError(problem)
+                if (state["mode"] != "foreground" or state["phase"] != "develop"
+                        or state["status"] not in {"ACTIVE", "PAUSED", "BLOCKED"}):
+                    raise UsageError("transfer requires a foreground enrollment at its development boundary")
+                if not from_session or from_session != state.get("foreground_session"):
+                    raise UsageError("--from-session does not match the current foreground binding")
+                if not reason.strip():
+                    raise UsageError("an owner transfer reason is required")
+                target = foreground_caller(True)
+                if not target:
+                    raise UsageError("run the transfer from the incoming Codex thread (CODEX_THREAD_ID is missing)")
+                if target == from_session:
+                    raise UsageError("the calling thread is already the foreground session")
+                if (self.active() or state.get("ready_review") or state.get("handoff") or state.get("archive_pending")
+                        or state.get("public_ops") or self.pending_publications()):
+                    raise UsageError("settle the existing review, archive or publication before transferring")
+                self.assert_no_active_developer()
+                self.verify_inputs(rebind=False)
+                if not self.git.clean():
+                    raise UsageError("transfer requires a clean enrolled worktree")
+                if (state.get("last_report") or {}).get("runtime_restoration") == "pending":
+                    raise UsageError("the last developer report declares a runtime restoration still pending")
+
+                previous_codex = state.get("codex_developer")
+                if developer_model is None:
+                    developer_model = previous_codex["model"] if previous_codex else CODEX_DEVELOPER_MODEL
+                codex = codex_foreground_policy(developer_model)
+                incoming = CodexForeground(codex)
+                problems = foreground_session_problems(incoming.session_provenance(target), codex)
+                if problems:
+                    raise UsageError("incoming Codex provenance failed: " + "; ".join(problems))
+                if self.runtime_active():
+                    raise UsageError("a runtime transaction is active; let it restore first")
+
+                record = {"id": uuid.uuid4().hex, "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                          "from_session": from_session, "from_provider": self.developer_name,
+                          "from_model": self.developer_policy["model"], "from_effort": self.developer_policy["effort"],
+                          "to_session": target, "to_provider": "Codex", "model": codex["model"],
+                          "effort": codex["effort"], "reason": reason.strip()}
+                audit = {**record, "from_codex_home": previous_codex["home"] if previous_codex else None,
+                         "to_codex_home": codex["home"]}
+                with self.txn():
+                    state.setdefault("foreground_transfers", []).append(audit)
+                    state.update(foreground_session=target, codex_developer=codex, last_report_for=None)
+                    self.transition("develop", "owner transferred the foreground developer to Codex", save=False)
+                committed = True
+                self._developer = incoming
+                return record
+        except Exception as exc:
+            if committed:
+                raise ForegroundTransferCommitted(record, exc) from exc
+            raise
 
     def cancel(self, reason):
         try:
@@ -5669,10 +5768,7 @@ class Controller:
             "lock_holder": holder, "stop_requested": self.stop_path.exists(),
             # the same settled/unsettled rule guidance admission uses: superseded and withdrawn records are terminal
             # (never sent again), but any part whose POST outcome is still unknown keeps its record listed
-            "pending_publications": sorted(k for k, p in s.get("publications", {}).items()
-                                           if p["state"] not in ("posted", "superseded", "withdrawn")
-                                           or any(q.get("posting_since") and not q.get("comment_id")
-                                                  for q in p.get("parts", []))),
+            "pending_publications": self.pending_publications(),
             "archive_pending": bool(s.get("archive_pending")),
             "workflow_fingerprint_matches": fp_ok, "updated_at": s.get("updated_at"),
         }
@@ -5682,6 +5778,11 @@ class Controller:
         out["live_log"] = str(self.live_path)  # readable progress (tail it); never evidence
         if s["mode"] == "foreground":
             out["foreground_session"] = self.foreground_session_status()
+            if s.get("foreground_transfers"):
+                out["last_foreground_transfer"] = {
+                    k: v for k, v in s["foreground_transfers"][-1].items()
+                    if k not in ("from_codex_home", "to_codex_home")
+                }
             try:
                 rec = self.guidance_record("amendments")
             except Stop:
@@ -7242,6 +7343,29 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
         controller.release_guidance_admission()  # never left held, whatever happened before capture
 
 
+def transfer_foreground_command(args, root):
+    """Distinguish refusals before replacement from a committed transfer whose cleanup failed."""
+    try:
+        controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
+        record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason, args.developer_model)
+    except ForegroundTransferCommitted as exc:
+        print(json.dumps({"result": "committed_cleanup_failed", "enrollment": args.enrollment,
+                          "foreground_transfer": exc.record, "cleanup_error": str(exc)}, indent=2))
+        return EXIT_PAUSED
+    except (KeyError, TypeError, AttributeError) as exc:
+        problem = f"incomplete or invalid enrollment state ({type(exc).__name__}: {exc})"
+    except (Stop, UsageError, CommandError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        problem = getattr(exc, "reason", exc)
+    else:
+        print(json.dumps({"result": "transferred", "enrollment": args.enrollment, "foreground_transfer": record,
+                          "status": controller.state["status"], "phase": controller.state["phase"]}, indent=2))
+        return EXIT_OK
+    print(json.dumps({"result": "refused", "enrollment": args.enrollment,
+                      "refused": f"transfer-foreground refused: {problem}; enrollment unchanged"}, indent=2),
+          file=sys.stderr)
+    return EXIT_USAGE
+
+
 def review_command(controller, report_path):
     """Foreground `review --report FILE`: admit the interactive developer's report and run one review round under the
     writer lock. The accepted result (verdict, the reviewer's continuation, the review reference, the candidate,
@@ -7328,6 +7452,12 @@ def build_parser():
     p.add_argument("--target")
     p.add_argument("--max-rounds", type=int)
     p.add_argument("--state-root")
+    p = sub.add_parser("transfer-foreground", help="owner operation: bind an existing foreground enrollment to this verified Codex thread")
+    p.add_argument("--enrollment", required=True)
+    p.add_argument("--from-session", required=True, help="exact current developer_session from status")
+    p.add_argument("--developer-model", help=f"exact incoming model ID (default: current Codex model, or "
+                   f"{CODEX_DEVELOPER_MODEL} when transferring from Claude)")
+    p.add_argument("--reason", required=True, help="record the owner's transfer decision")
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),
                             ("status", "show enrollment status"), ("stop", "request a safe stop at the next boundary"),
@@ -7487,6 +7617,8 @@ def dispatch(args, root=HERE):
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
                                   enrollment_id=args.enrollment,
                                   **({"guidance": document} if kind == "guidance" else {"amendment": document}))
+        if args.command == "transfer-foreground":
+            return transfer_foreground_command(args, root)
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
         if args.command == "status":
             if getattr(args, "instructions", False):  # read-only; prints the amendments text with its digest

@@ -383,8 +383,8 @@ For Codex, start the interactive developer thread with the desired model at
 `gpt-6.2-sol`. To use another available model, such as `gpt-6.1-sol`,
 `gpt-6-sol` or `gpt-5.6-sol`, pass its exact ID with `--developer-model`.
 The controller binds the enrollment to `CODEX_THREAD_ID`, the developer's
-`CODEX_HOME` (default `~/.codex`) and that model. A different model needs a
-fresh thread and enrollment. The reviewer runs separately at `gpt-6.2-astra`
+`CODEX_HOME` (default `~/.codex`) and that model. A different model needs a fresh thread and an explicit
+owner enrollment or transfer. The reviewer runs separately at `gpt-6.2-astra`
 with max effort in a detached read-only worktree.
 
 To check a session before enrolling, run `preflight --project <name>
@@ -432,6 +432,41 @@ iterations need no owner relay.
 5. Repeat until `ready_for_owner_review`, then `finalize`. The configured
    review-round limit, no-progress rule, dispositions, gates, GitHub history
    and the owner merge boundary are unchanged.
+
+### Owner transfer to an interactive Codex thread
+
+Use this after the owner approves a handoff and the outgoing developer has stopped editing. Use an installed,
+reviewed workflow version activated for the existing enrollment. From the incoming Codex thread at high effort,
+read the current `developer_session` from `status` and run:
+
+```powershell
+python $ar status --enrollment <id>
+python $ar transfer-foreground --enrollment <id> --from-session <current-session> --reason "owner decision"
+python $ar status --enrollment <id>
+```
+
+A transfer from Claude defaults to `gpt-6.2-sol`. A transfer from Codex keeps the model pinned to that enrollment.
+To change the model, start a thread with the owner-selected model and pass its exact ID with `--developer-model`.
+The controller verifies the calling thread's recorded model, effort, sandbox and approvals. Under the writer and
+helper locks, it checks that both ownership claims name the same enrollment and that every recorded claim
+directory is absolute and matches the locked state directory. It also rechecks the draft PR.
+
+Transfer requires an idle foreground enrollment in the development phase, a clean enrolled worktree, and settled
+review, archive and publication work. Active runtime locks and a last report declaring pending restoration both
+prevent transfer. The private record keeps both session bindings, their Codex rollout homes where applicable, and
+the owner's reason. The enrollment, PR, mission, findings, previous reports, gate evidence and counters retain
+their identities. A pending stop and its reason still apply. Use a separate owner
+`resume` only when authorized to lift a stop.
+
+The new session uses the existing guarded push, verify and review commands. If amendments are selected, display
+the complete effective task in that session after transfer using `status --instructions` and its numbered parts
+where required. The full display and every numbered part carry the current transfer ID. The next submission needs
+the incoming session's verified provenance and the current amendment citation. Previous reviews keep their original
+developer provenance.
+
+The command returns a JSON `result` of `transferred` on success (exit 0) or `refused` when the enrollment was
+unchanged (exit 4). If lock cleanup fails after the state was replaced, the result is `committed_cleanup_failed`
+(exit 3). Check `status` to confirm the incoming binding before taking further action.
 
 **Session verification (models, effort, permissions).** A foreground session
 runs under the owner's own Claude Code settings and interactive approvals. The
@@ -1152,7 +1187,7 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | GitHub | The existing `gh` login (ADMIN on every onboarded repository) is reused; no new tokens, Actions, webhooks or status writes. The token is not branch-limited, so the controller enforces repository, PR number, same-repository head, head/base, draft state, the actor at every mutation, and the author of every posted comment. |
 | Push | Repository wrapper where configured (Gunslinger, Buff Planner), otherwise the guarded helper: live enrollment in development, open draft PR, enrolled branch matching the project's prefix, clean tree, every effective push URL approved, fast-forward, no credential patterns in the feature diff, never force. |
 | Headless developer | `settings/developer.base.json` + project extras, composed and hash-pinned per enrollment; `--permission-mode dontAsk`. Reads anywhere; edits only inside the worktree; git inspection/add/`commit -m/-F` (no amend/no-verify); the `push` (when no wrapper) and `verify` helpers for its own enrollment; the project's validation commands. Denied: direct push, `gh`, history rewriting, network fetchers, every other controller subcommand, edits to transcripts, `.claude/`, `AGENTS.md`, `CLAUDE.md`, plus per-project deploy/publish/production paths. The prompt lists the allowed prefixes. Running tests and builds the developer writes is inherent to development; the boundary is no blanket shell, no bypass mode and no GitHub writes. |
-| Foreground session | The owner's own Claude Code settings and interactive approvals; the enrollment's headless permission profile is **not** applied. User-level allowances in `~/.claude-personal/settings.json` cover the controller's `status`, `review`, `finalize`, `archive`, `stop` and `push` subcommands (owner-authorized 2026-11-20). `run`, `resume` (including `--amend-mission`), `enroll`, `activate`, `install`, `cancel` and `init-project` stay owner-initiated. The controller verifies the session's recorded model, effort and permission mode (not `bypassPermissions`) at enrollment, at every review and in `status`. |
+| Foreground session | The owner's own Claude Code settings and interactive approvals; the enrollment's headless permission profile is **not** applied. User-level allowances in `~/.claude-personal/settings.json` cover the controller's `status`, `review`, `finalize`, `archive`, `stop` and `push` subcommands (owner-authorized 2026-11-20). `run`, `resume` (including `--amend-mission`), `enroll`, `transfer-foreground`, `activate`, `install`, `cancel` and `init-project` stay owner-initiated. The controller verifies the session's recorded model, effort and permission mode (not `bypassPermissions`) at enrollment, at every review and in `status`. |
 | Reviewer | Read-only filesystem sandbox, restricted network, approvals `never`, user config ignored (no MCP servers, plugins, hooks), connectors/browser/computer-use/image generation disabled; any sub-agent call invalidates the review. `~/.codex/config.toml` is untouched. |
 
 ## Recovery

@@ -63,7 +63,7 @@ workflow version.
 For foreground Codex the owner selects an exact model at enrollment with
 `--developer codex --developer-model <id>`. The default is `gpt-6.2-sol`.
 High effort and the selected model must be observed on every recorded turn.
-The session, model and rollout home stay pinned for that enrollment. The
+The session, model and rollout home stay pinned until an explicit owner transfer to a verified incoming Codex thread. The
 controller launches the independent reviewer in a different thread.
 
 Use explicit launch settings for the Claude developer, including resumed
@@ -391,6 +391,20 @@ only when the owner explicitly asks for unattended work. In foreground:
   writer lock. Codex receives the amendments document
   byte-exact, and the existing freshness rules make older reports, reviews,
   ready results and handoffs ineligible.
+- An owner may transfer an existing foreground enrollment to the calling interactive Codex thread
+  with `transfer-foreground`. The supplied current session must still own the binding after the
+  controller takes both locks. Both ownership claims and all their recorded directories must agree
+  with the locked state directory. Check the workflow, mission and open draft PR, then verify the
+  incoming thread under the enrollment's existing provenance policy. An omitted incoming model keeps
+  an existing pinned Codex model or selects `gpt-6.2-sol` on a transfer from Claude. Require a
+  clean worktree in the development phase, settled review, archive and
+  publication work, and completed runtime restoration according to both the locks and the last report.
+  Retain the status, stop request, review counters, findings, immutable records and evidence in the
+  same enrollment. Clear the prior report's eligibility for future review and atomically record both
+  session bindings, their applicable Codex rollout homes and the owner reason. The new session must
+  see the currently selected owner amendments with the current transfer ID and meet the normal
+  report admission checks. The command distinguishes an unchanged refusal from a committed transfer
+  followed by a lock cleanup failure.
 - Section 9's verification of the session (model and effort on every logical
   main-thread turn, an identifiable permission mode) replaces the headless
   permission profile, which is not applied to an interactive session.

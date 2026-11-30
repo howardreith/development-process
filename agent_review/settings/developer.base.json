@@ -89,6 +89,8 @@
       "PowerShell(python {helper} run*)",
       "Bash(python {helper} resume*)",
       "PowerShell(python {helper} resume*)",
+      "Bash(python {helper} transfer-foreground*)",
+      "PowerShell(python {helper} transfer-foreground*)",
       "Bash(python {helper} review*)",
       "PowerShell(python {helper} review*)",
       "Bash(python {helper} finalize*)",
