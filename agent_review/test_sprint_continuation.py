@@ -137,6 +137,7 @@ class ExistingSprintContinuationTests(unittest.TestCase):
             ({"sprint_id": "another-sprint"}, "original contract"),
             ({"sprint_sha256": "f" * 64}, "original contract"),
             ({"authority_sha256": "f" * 64}, "authority hash"),
+            ({"allowance_seconds": 21601}, "requested allowance"),
             ({"to_workflow": self.original["workflow"]}, "immutable reviewed installation"),
             ({"historical_exception": wrong_episode}, "episode identities"),
             ({"historical_exception": wrong_exception}, "existing report"),
@@ -217,6 +218,9 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         applied = self.state_bytes()
         self.assertEqual(final["sha256"], self.admission(self.terms)["continuation"]["sha256"])
         self.assertEqual(applied, self.state_bytes())
+        with self.assertRaisesRegex(ar.UsageError, "another continuation authority"):
+            self.admission({**self.terms, "prior_active_seconds": 21511})
+        self.assertEqual(applied, self.state_bytes())
         for name in "cde":
             self.assertEqual(before[name], applied[name])
             frozen = self.controller(name, self.env.wf)
@@ -233,6 +237,12 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                        historical_restoration_exception=final["historical_restoration_exception_sha256"])
         self.assertIn("not been verifiably displayed", a.admit_report(amended, "old report"))
         amended = self.consent_seen("a", amended)
+        work = self.children["a"].work
+        (work / "disposition.md").write_text("Owner-accepted historical limitation.\n", encoding="utf-8")
+        git(work, "add", "disposition.md")
+        git(work, "commit", "-qm", "Record amended historical disposition")
+        git(work, "push", "origin", "HEAD:refs/heads/" + self.children["a"].branch)
+        amended["candidate_commit"] = a.git.head()
         self.assertIn("controller-run gates", a.admit_report(amended, "old gate"))
         a.run_gate("unit")
         runtime_lock.touch()

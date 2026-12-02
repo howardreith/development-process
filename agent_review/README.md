@@ -485,7 +485,8 @@ terms document selects the exact records affected by that message:
 | `allowance_seconds`, `prior_active_seconds`, `prior_work_evidence` | Total new window, already consumed portion, and timestamp/evidence provenance for that debit |
 | `historical_exception` | Null, or one object with `enrollment`, `report_sha256`, `finding`, `criterion`, `episodes` (a list), and `disposition` equal to `not-established` |
 
-The report digest uses sorted JSON keys and compact separators, equivalent to
+Read the report digest from `sprint.last_report_sha256` in `status`. It uses
+sorted JSON keys and compact separators, equivalent to
 `sha256(json.dumps(report, sort_keys=True, separators=(",", ":")).encode("utf-8"))`.
 The exception can address only a latest `needs_owner_decision` report whose
 single unresolved disposition is the named readiness-blocking finding. The

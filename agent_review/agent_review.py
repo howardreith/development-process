@@ -2781,8 +2781,9 @@ class Controller:
             return []
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+        owner_control = "the controller's sprint continuation" if self.state.get("sprint_continuation") else "`resume --amend-mission`"
         return ["", f"**Owner amendments to the mission — revision {rnd['amendment_revision']}, captured-source sha256 "
-                    f"`{rnd['amendment_sha256']}`.** Applied by the owner with `resume --amend-mission`; each owner "
+                    f"`{rnd['amendment_sha256']}`.** Applied by the owner with {owner_control}; each owner "
                     "message is preserved verbatim, in order. The effective task is the original mission plus these "
                     "amendments. The reported work comes from a developer invocation whose input included them, and "
                     "the reviewer of this round receives a byte-exact copy of the captured document. Public rendering "
@@ -3299,7 +3300,7 @@ class Controller:
                              "match it and is never overwritten. Nothing was captured or changed")
         return document
 
-    def amendment_document(self, message, current):
+    def amendment_document(self, message, current, *, captured_at=None):
         """The next cumulative owner-amendments document: the current revision's verified bytes (or a fixed header)
         followed by one labeled entry holding the owner message's exact bytes. Owner amendment N is revision N."""
         if current:
@@ -3311,7 +3312,7 @@ class Controller:
         g = self.state.get("amendments")
         n = max([r["revision"] for r in (g or {}).get("revisions", [])
                  if isinstance(r, dict) and self._revision_number(r.get("revision"))] or [0]) + 1
-        stamp, data = now_iso(), message["data"]
+        stamp, data = captured_at or now_iso(), message["data"]
         entry = (f"\n----- BEGIN OWNER AMENDMENT {n} (captured {stamp}; message sha256 {message['sha256']}) -----\n"
                  ).encode("utf-8") + data + (b"" if data.endswith(b"\n") else b"\n") + \
             f"----- END OWNER AMENDMENT {n} -----\n".encode("utf-8")
@@ -4703,7 +4704,7 @@ class Controller:
                 f"- Owner amendments to the mission, revision {rnd['amendment_revision']} (sha256 "
                 f"`{rnd['amendment_sha256']}`): `{inputs['amendments']}` (`.agent-review-inputs/owner-amendments.md`). "
                 "The owner applied these explicit task amendments through the controller's owner control path "
-                "(`resume --amend-mission`); each owner message is preserved verbatim, in order, under its label. "
+                "(`resume --amend-mission` or `sprint-continue`); each owner message is preserved verbatim under its label. "
                 f"{AMENDMENT_PRECEDENCE} Evaluate the candidate against that effective task: do not keep enforcing a "
                 f"requirement the owner explicitly withdrew, while unrelated requirements stay binding. {AMENDMENT_REVIEW}")
         else:
@@ -6249,6 +6250,8 @@ class Controller:
         if "sprint" in s:
             out["round_limit"] = None
             out["sprint"] = {**s["sprint"], "repair_diagnoses_required": sorted(self.required_repair_diagnoses())}
+            if s.get("last_report"):
+                out["sprint"]["last_report_sha256"] = canonical_digest(s["last_report"])
             try:
                 sprint = self.sprint_record()
                 continued = self.continuation_record(sprint, s["sprint"]["sha256"])
@@ -6870,6 +6873,12 @@ def sprint_continuation_child(controller, chunk, sprint, digest, terms, message,
     if old and (old["source"] != controller.git.head() or old["previous_workflow"] != state["workflow"]
                 or old["state_sha256"] != sha256_file(controller.state_path)):
         raise UsageError(f"{chunk} changed after continuation admission; inspect its frozen transition intent")
+    if old:
+        saved = old["captured_document"]
+        expected = controller.amendment_document({**message, "source": saved["source"]},
+            controller.guidance_record("amendments"), captured_at=saved["captured_at"])
+        if saved != {key: value for key, value in expected.items() if key != "data"}:
+            raise UsageError(f"{chunk} continuation amendment no longer matches its captured owner authority")
     return document
 
 
