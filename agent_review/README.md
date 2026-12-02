@@ -454,6 +454,178 @@ limitations. A stacked child's reviewed H gives the combined source when it
 already contains the other reviewed changes. Leave the draft PRs for owner
 approval.
 
+#### Continuing an expired foreground sprint
+
+An owner can authorize a one-time continuation for the already-enrolled unfinished
+children of an expired foreground sprint through `sprint-continue`. Use a clean,
+independently reviewed installed controller. Completed siblings retain their
+existing accepted handoffs and remain bound to their previous controller.
+
+The continuation has a single shared deadline. The original capture, clock, and
+enrollment bindings remain in the record. A retry of the same authorization
+completes an interrupted application without granting time again.
+
+```powershell
+python <reviewed-versions-directory>/agent_review.py sprint-continue --id <sprint-id> --terms <terms.json> --authority <owner-message.md> --authority-binding <captured-sha256> --prior-work-receipt <interval.json>
+python <reviewed-versions-directory>/agent_review.py sprint-status --id <sprint-id>
+```
+
+The owner supplies the exact UTF-8 message. It must state the new allowance in
+seconds and, for a historical exception, name the finding/criterion pair and
+each episode as a UTC identifier of the form `20261201T061336Z`. The separate
+terms document selects the exact records affected by that message. At owner
+intake, capture the digest of the approved terms and message together, using
+the canonical JSON form shown below for the object
+`{"terms": terms, "owner_message": exact_utf8_text}`. Retain that digest
+separately from the editable inputs. Use the captured digest for admission and
+retries. Before capture, verify the debit evidence and the clean installation
+manifest against the owner's decision and reviewed candidate.
+
+The receipt is a UTF-8 JSON object with `schema_version` equal to
+`agent-review.prior-work-interval.v1`, the same `earliest_start` and
+`latest_end` written in the terms, and a nonempty `provenance` explaining
+the retained timing observations and conservative bounds. Put the SHA-256 of
+the original receipt bytes in `prior_work_evidence.source_sha256`. The
+controller reads the receipt, compares the bytes and bounds, and retains
+the original receipt with the captured authority. The interval must
+end no later than actual admission. Use the same receipt when replaying
+the command.
+
+| Field | Binding |
+| --- | --- |
+| `schema_version` | `agent-review.sprint-continuation.v1` |
+| `sprint_id`, `sprint_sha256` | The original sprint ID and SHA-256 from `sprint-status` |
+| `authority_sha256` | SHA-256 of the exact owner-message bytes |
+| `from_workflow`, `to_workflow`, `reviewed_source` | Original and new workflow fingerprints, and the independently reviewed Git commit in the clean new installation manifest |
+| `children` | Object mapping the two selected existing child IDs to enrollment IDs. If either has a dependency, its predecessor must remain frozen. |
+| `allowance_seconds`, `prior_active_seconds`, `prior_work_evidence` | Total new window, already consumed portion, and an evidence record with `earliest_start`, `latest_end`, `source` and `source_sha256`. The debit equals the difference between the conservative time bounds. |
+| `historical_exception` | Null, or one object with `enrollment`, `report_sha256`, `finding`, `criterion`, `episodes` (a list), `disposition` equal to `not-established`, `evidence`, and `validation_scope` (defined below) |
+
+Read the report digest from `sprint.last_report_sha256` in `status`. It uses
+sorted JSON keys and compact separators, equivalent to
+`sha256(json.dumps(report, sort_keys=True, separators=(",", ":")).encode("utf-8"))`.
+The exception can address only a latest `needs_owner_decision` report whose
+single unresolved disposition is the named readiness-blocking finding for that
+criterion. Each evidence entry names a `chunk`, Git `source`, relative JSON
+`path` under `docs/`, blob `sha256`, and exact `episodes` in that record.
+The selected evidence must cover every immutable recovery-gap reconciliation
+cited in the prior report's evidence list, affected criterion, disposition,
+owner-decision request, or original validation. GitHub query suffixes and line
+anchors identify the same blob. The pinned report retains the original text.
+An explicit adverse protected-host outcome blocks admission, including in
+an individual session record from the reviewed source of a frozen sibling.
+A separately restored receipt remains separate. The union of unresolved
+episodes must match the owner message.
+
+Record `validation_scope` as an object keyed by the canonical SHA-256 of each
+original validation row. Each value contains `scope`, `support` copied from
+the row's `scope_and_limits`, and `gap_citation` (null for nonhistorical scopes).
+A historical row documents only the absence of historical staging evidence.
+It names `Historical staging for <UTC episode> remains not established.`
+and points to that unique episode through an immutable citation in the
+original report. A historical row without a named episode must cite its
+own reconciliation. Current or ambiguous failures block admission. An
+independently identifiable package dependency check such as `dotnet restore`
+keeps its original separate outcome and still needs fresh evidence for the
+later checkpoint.
+
+A legacy confirmation cites immutable completed-restoration evidence on its
+candidate. A verified unique `transactionId` shared with the pending receipt
+identifies the same operation, including when progress text changes. A legacy
+receipt can also identify a pending report by `restorationOf`, `pendingSource`
+(which may be null) and, for a repeated payload, the one-based
+`pendingSubmission`. Each receipt must state `outcome: restored_confirmed`.
+Ready confirmations belong to subsequent accepted legacy rounds. A paused
+or owner-decision report may confirm verified restoration and leave separate
+feature work open. The controller matches each independent receipt, rejects
+adverse outcomes and forbids reuse by Git blob identity. For a null pending
+candidate the receipt must be new on the confirming commit.
+
+All selected children must be idle in develop on the original bindings.
+Run the operation in the original foreground session for an active child.
+An idle paused or blocked child can be admitted from another session. A
+cooperatively acknowledged stop remains in history. If a new stop arrives
+between an admitted grant and its interrupted child transition, first verify
+the child is safely paused or blocked and capture the owner's acknowledgment.
+From `status`, use `stop_request_sha256` with
+`--acknowledge-stop <child>=<sha256>` to accept that exact marker on replay.
+The controller retains the marker and respects any later stop. Unselected
+children must have current archived handoffs under their original packages.
+Admission checks the branch, live comparison base, worktree, project,
+mission, reviewer/developer boundaries and runtime transaction locks. The
+operation cannot change models, gates, prior counts or the sprint's original
+contract. Ordinary `activate` remains unavailable for sprint children.
+
+The admission record preserves the owner authority, previous workflow
+snapshots, debit, admission time and deadline. Remote checks and bounded
+Git verify-only HEAD preparation finish before the clock starts. The
+controller holds the verified sources and exclusive runtime path claims
+through publication. These are the same files guarded runtimes create
+exclusively. Windows claims disappear on handle close. If a peer reaches
+one path first, publication refuses and releases its own claims. The final
+write also rechecks the enrolled source and stop requests. A Git lock cleanup
+error after replacement leaves the admission and deadline authoritative.
+
+The elapsed clock runs continuously from admission. Existing sprint status
+retains the expired original clock and shows the new clock in its
+`continuation` object. If projection onto a child is interrupted, the
+clock continues. An outstanding obligation on a migrated child blocks any
+remaining transition. Restore the safe boundary and rerun the same command
+with identical terms, authority bytes and package. A replay retains the
+admission time and deadline, and an unapplied child's original source and
+material state must still match. Expiration refuses new substantive dispatch
+while allowing admitted operations to settle.
+
+Read each child's effective amendment through the normal `status --instructions`
+flow, submit fresh reports and use the new package for their gates and reviews.
+The excepted child's report should use `runtime_restoration: historical_exception`
+when there is no new runtime work to restore, with
+`historical_restoration_exception` set to the digest printed by `sprint-status`.
+A current pending restoration blocks review for either migrated child.
+Use a stable `restoration_operation` for each protected transaction. A retry
+of the same operation supersedes only its own pending submission. Distinct
+operations retain distinct obligations. Report `restored_confirmed` for one
+operation with its current submission identity from `status.pending_restorations`
+as `confirms_restoration_report`. The confirmation must name the live candidate. Keep this report focused on
+the exact operation's restoration. Every included verification must pass,
+and feature validation belongs in a separate progress or review report.
+This preserves unrelated outcomes without guessing which failed row concerns
+the underlying restoration. Keep the separate historical digest for the excepted child.
+
+An enrolled foreground developer can settle completed cleanup without
+launching a review, even after the shared clock expires.
+
+```powershell
+python <reviewed-versions-directory>/agent_review.py settle-restoration --enrollment <id> --report <paused-report.json> --receipt <restoration-receipt.json>
+```
+
+The paused report declares `restored_confirmed` for the exact operation and
+includes the receipt's raw SHA-256 in `evidence_refs`. The UTF-8 receipt has
+`schema_version` equal to `agent-review.restoration-settlement.v1` and provides
+`enrollment`, `operation`, `pending_submission`, `candidate`,
+`outcome: restored_confirmed`, and `evidence` identifying the completed
+restoration and its retained proof. The command holds the enrolled branch and
+live candidate together with exclusive runtime claims through state replacement,
+records the exact receipt and leaves the clock and reviewer history intact.
+The developer still gives a finding disposition
+under the amended requirement and the independent reviewer still accepts or
+rejects it. Frozen siblings are inspected using their original package.
+
+Changes to this operation require both the ordinary unit gate and the
+expired-sprint behavior fixture on the same clean candidate. The fixture uses
+real wall-clock expiry and runs separately so the standard unit gate keeps its
+existing time limit.
+
+```powershell
+python -m unittest discover -s agent_review/qualification -p "test_sprint_continuation.py" -v
+```
+
+The fixture loads the previous reviewed implementation from its Git commit.
+Keep the execution output, exit status, digest and clean source commit in
+the review evidence. A local Git note in a separate qualification ref is
+readable from the controller's detached review worktree without altering
+the reviewed source or the archive.
+
 ### Foreground development (the default for interactive work)
 
 For Codex, start the interactive developer thread with the desired model at
