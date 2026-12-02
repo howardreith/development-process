@@ -509,9 +509,11 @@ single unresolved disposition is the named readiness-blocking finding for that
 criterion. Each evidence entry names a `chunk`, Git `source`, relative JSON
 `path` under `docs/`, blob `sha256`, and exact `episodes` in that record.
 The selected evidence must cover every immutable recovery-gap reconciliation
-cited in the prior report's evidence list, the affected criterion, or the
-finding's disposition. GitHub line anchors identify the same blob, and the
-original cited text remains in the immutable report. A reconciliation with
+cited in the prior report's evidence list, the affected criterion, the
+finding's disposition, or the pinned validation evidence. GitHub query
+suffixes and line anchors identify the same blob. The original cited text
+remains in the immutable report. An explicit adverse protected-host outcome
+blocks admission at any cited reconciliation. A reconciliation with
 `exactOriginalSharedCopyRestoration: not-established` supplies its explicit
 historical gap, original protected-host result and `historicalSessions`.
 A separately restored receipt remains separate. A related episode can come
@@ -522,20 +524,29 @@ The original report stays in history. Record `validation_scope` as an object
 keyed by the canonical SHA-256 of each original validation row. Each value
 contains `scope` (`historical_restoration`, `current_restoration`, or `other`),
 `support` copied from the row's `scope_and_limits`, and `gap_citation`.
-A historical attribution needs an immutable citation to the authorized
-reconciliation and source text describing that historical gap. Use null
+A historical attribution needs an immutable citation in the original
+validation row to the authorized reconciliation and source text describing
+that historical gap. A statement about current restoration conflicts with
+historical attribution regardless of wording order. Use null
 for the gap citation on a nonhistorical row. A restoration-related row
 conflicts with an unrelated classification. A current restoration check
 must pass. Unrelated feature checks and an accepted historical gap retain
 the prior outcome and must be accounted for in the fresh ready report.
 
-A legacy confirmation names one exact pending report in its evidence list
-as `Restored pending report sha256 <digest>`. Its immutable candidate receipt
-names that digest in `restorationOf`, the pending report's original candidate
-(or null) in `pendingSource`, and `restored_confirmed` in `outcome`. A ready
-confirmation must belong to a subsequent accepted legacy round. A confirmation
-on a successor resolves its named operation through that receipt. A pause
-or resubmission of an old confirmation leaves current obligations intact.
+A legacy confirmation cites immutable completed-restoration evidence on its
+candidate. That receipt names the pending report digest in `restorationOf`,
+the pending report's original candidate (or null) in `pendingSource`, and
+`restored_confirmed` in `outcome`. Additional transaction and verification
+metadata is preserved. A ready confirmation must belong to a subsequent
+accepted legacy round. A paused confirmation may cite a receipt on a
+successor, with the original report and chronology intact.
+
+Identical legacy submissions stay distinct unless their own immutable pending
+receipt identifies the same transaction. An ambiguous completed receipt
+cannot clear more than one submission. For a specific occurrence it may
+name the one-based `pendingSubmission` in the legacy report history. If
+the pending receipt identified the transaction, confirmation must carry
+that `transactionId`. A previously used receipt cannot settle later work.
 
 All selected children must be idle in develop on the original bindings.
 Run the operation in the original foreground session for an active child.
@@ -562,7 +573,11 @@ a child is interrupted, the clock continues. A recorded current obligation
 on an already migrated child also blocks application to the remaining child
 until it is explicitly confirmed. A live lock or new stop is checked again
 after staging each child state file, before it becomes durable. The controller
-also rechecks each authorized local HEAD after staging the grant and projections. Restore the safe boundary and
+also rechecks each authorized local HEAD after staging the grant and projections,
+then holds Git's verify-only HEAD transactions and checks the enrolled branches.
+The transactions remain open through the atomic replace. Stops and runtime
+locks are checked immediately before replacement, and Git abort releases
+its reference locks without writing a ref. Restore the safe boundary and
 rerun the same command with the same terms, owner bytes and immutable package.
 An unapplied child's original state and head must still match. If they changed
 after admission, inspect the recorded transition before proceeding. An
@@ -581,8 +596,9 @@ Use a stable `restoration_operation` for each protected transaction. A retry
 of the same operation supersedes only its own pending submission. Distinct
 operations retain distinct obligations. Report `restored_confirmed` for one
 operation with its current submission identity from `status.pending_restorations`
-as `confirms_restoration_report`. The confirmation must name the live candidate.
-Keep the separate historical digest for the excepted child.
+as `confirms_restoration_report`. The confirmation must name the live candidate. A current restoration check
+showing failure or missing execution keeps the obligation pending. Unrelated
+feature validation stays separate. Keep the separate historical digest for the excepted child.
 
 An enrolled foreground developer can settle completed cleanup without
 launching a review, even after the shared clock expires.
