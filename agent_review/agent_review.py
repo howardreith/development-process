@@ -19,6 +19,7 @@ import http.client
 import ipaddress
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -45,6 +46,7 @@ REVIEW_SCHEMA_FILE = "review-result.v1.schema.json"
 REPORT_SCHEMA_FILE = "developer-report.v1.schema.json"
 HERE = Path(__file__).resolve().parent
 COMMENT_LIMIT = 60000
+REF_PREPARE_TIMEOUT = 10
 EXIT_OK, EXIT_BLOCKED, EXIT_PAUSED, EXIT_USAGE = 0, 2, 3, 4
 
 # Owner-selected models (protocol section 3). Pinned in code so a caller-supplied
@@ -897,13 +899,24 @@ class Git:
     @contextlib.contextmanager
     def hold_head(self, commit, branch):
         """Hold Git's verify-only HEAD transaction through the caller's durable write."""
-        argv = ["git", "-C", self.root, "update-ref", "--stdin"]
+        argv = ["git", "-c", "core.filesRefLockTimeout=1000", "-C", self.root, "update-ref", "--stdin"]
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        reply = queue.Queue(maxsize=1)
+
+        def read_prepared():
+            reply.put((proc.stdout.readline().strip(), proc.stdout.readline().strip()))
+
+        reader = threading.Thread(target=read_prepared, daemon=True)
         try:
             proc.stdin.write(f"start\nverify HEAD {commit}\nprepare\n".encode("ascii"))
             proc.stdin.flush()
-            started = proc.stdout.readline().strip()
-            prepared = proc.stdout.readline().strip()
+            reader.start()
+            try:
+                started, prepared = reply.get(timeout=REF_PREPARE_TIMEOUT)
+            except queue.Empty as exc:
+                proc.kill()
+                reader.join()
+                raise UsageError(f"Git source lock preparation timed out for {branch}") from exc
             if (started, prepared) != (b"start: ok", b"prepare: ok"):
                 _, detail = proc.communicate(timeout=10)
                 raise UsageError(f"source moved or Git could not lock {branch}: {detail.decode('utf-8', 'replace').strip()}")
@@ -2511,8 +2524,8 @@ class Controller:
             if (value != "restored_confirmed" or operation not in pending or not confirmation
                     or confirmation != pending[operation] or report["candidate_commit"] != self.git.head()):
                 return "a restoration confirmation must name the current pending report and live source"
-            if any(runtime_restoration_check(check) and check["result"] != "pass" for check in report["validation"]):
-                return "current restoration verification is not passing"
+            if any(check["result"] != "pass" for check in report["validation"]):
+                return "current restoration verification is not passing; record feature validation separately"
         if ((pending and report["status"] == "checkpoint_ready" and value != "pending"
              and (value != "restored_confirmed" or len(pending) != 1))
                 or value == "historical_exception" and (pending or (prior.get("runtime_restoration") == "pending"
@@ -6967,69 +6980,110 @@ def committed_json(controller, source, path):
     return json.loads(controller.git("show", f"{source}:{path}").lstrip("\ufeff"), object_pairs_hook=_no_duplicate_keys)
 
 
+def adverse_restoration_receipt(receipt):
+    return (any(receipt.get(key) is False for key in (
+                "verifiedOriginalHostRestoration", "transactionSucceeded", "restorationVerified"))
+            or isinstance(receipt.get("hostChecks"), dict) and receipt["hostChecks"].get("transactionSucceeded") is False)
+
+
 def legacy_restoration_pending(controller, historical_report):
     state = controller.state
     entries = state.get("reports", [])
     current = state.get("last_report")
     if current and not any(entry["report"] == current for entry in entries):
         entries = [*entries, {"at": state["updated_at"], "report": current}]
-    pending, proven_retries, seen, used_receipts = {}, {}, set(), set()
+    pending, seen, used_receipts = {}, set(), set()
+
+    def receipts(report):
+        for (source, path), _ in report_blob_citations(controller, report["evidence_refs"]):
+            if source == report["candidate_commit"]:
+                data = committed_json(controller, source, path)
+                if isinstance(data, dict) and data.get("outcome") in ("pending", "restored_confirmed"):
+                    yield source, path, data
+
+    def transaction_id(receipt):
+        value = receipt.get("transactionId")
+        return value if isinstance(value, str) and value.strip() else None
+
+    def remember(sequence, entry, digest, identity=None):
+        if identity is not None:
+            # This relationship comes from the same immutable transaction proof,
+            # independent of changes to the report's progress wording.
+            for earlier in [n for n, (_, _, previous) in pending.items() if previous == identity]:
+                pending.pop(earlier)
+        pending[sequence] = (digest, entry, identity)
+
+    def is_fresh(source, blob, prior):
+        if prior:
+            if not controller.git.is_ancestor(prior, source):
+                return False
+            boundaries = [prior]
+        else:
+            # A null legacy candidate gives no earlier Git anchor. Accept a new
+            # receipt on the confirmation commit, never an inherited artifact.
+            boundaries = controller.git("rev-list", "--parents", "-n", "1", source).split()[1:]
+        return all(not controller.git("log", "-1", "--format=%H", f"--find-object={blob}", base, "--")
+                   for base in boundaries)
+
     for sequence, entry in enumerate(entries, 1):
         report = entry["report"]
         digest = canonical_digest(report)
-        value = report.get("runtime_restoration")
-        if value == "pending" and digest != historical_report:
-            proof = set()
-            for (source, path), _ in report_blob_citations(controller, report["evidence_refs"]):
-                if source != report["candidate_commit"]:
-                    continue
-                receipt = committed_json(controller, source, path)
-                if (isinstance(receipt, dict) and receipt.get("outcome") == "pending"
-                        and isinstance(receipt.get("transactionId"), str) and receipt["transactionId"].strip()):
-                    proof.add((source, path, receipt["transactionId"]))
-            transaction = None
-            if len(proof) == 1:
-                identity = proof.pop()
-                transaction = identity[2]
-                retry = (digest, identity)
-                pending.pop(proven_retries.get(retry), None)
-                proven_retries[retry] = sequence
-            pending[sequence] = (digest, entry, transaction)
-        if value != "restored_confirmed" or digest in seen:
+        outcome = report.get("runtime_restoration")
+        if outcome == "pending" and digest != historical_report:
+            proof = {(source, path, transaction_id(data)) for source, path, data in receipts(report)
+                     if data["outcome"] == "pending" and transaction_id(data)}
+            remember(sequence, entry, digest, proof.pop() if len(proof) == 1 else None)
+        if outcome != "restored_confirmed" or digest in seen:
             seen.add(digest)
             continue
         seen.add(digest)
         candidate = report["candidate_commit"]
-        if not candidate or report["status"] not in ("checkpoint_ready", "paused"):
-            continue
         if report["status"] == "checkpoint_ready" and not any(
                 rnd["status"] == "accepted" and rnd.get("report") == report and rnd["H"] == candidate
                 and parse_iso(rnd["created_at"]) >= parse_iso(entry["at"]) for rnd in state.get("rounds", [])):
             continue
-        if any(runtime_restoration_check(check) and check["result"] != "pass" for check in report["validation"]):
+
+        proof = list(receipts(report))
+        failed = any(check["result"] != "pass" and not unrelated_legacy_dependency(check)
+                     for check in report["validation"])
+        if failed or any(adverse_restoration_receipt(data) for _, _, data in proof):
+            used_receipts.update(controller.git("rev-parse", f"{source}:{path}") for source, path, _ in proof)
+            ids = {(source, path, transaction_id(data)) for source, path, data in proof if transaction_id(data)}
+            if not any((identity is not None and any(item[2] == identity[2] for item in ids))
+                       or any(data.get("restorationOf") == previous for _, _, data in proof)
+                       for previous, _, identity in pending.values()):
+                remember(sequence, entry, digest, ids.pop() if len(ids) == 1 else None)
             continue
-        for identity, _ in report_blob_citations(controller, report["evidence_refs"]):
-            source, path = identity
-            if source != candidate or identity in used_receipts:
+        for source, path, receipt in proof:
+            if receipt["outcome"] != "restored_confirmed":
                 continue
-            receipt = committed_json(controller, source, path)
-            if not isinstance(receipt, dict) or receipt.get("outcome") != "restored_confirmed":
+            blob = controller.git("rev-parse", f"{source}:{path}")
+            if blob in used_receipts:
                 continue
-            used_receipts.add(identity)
-            matches = [(n, original) for n, (original_digest, original, transaction) in pending.items()
-                       if (original_digest == receipt.get("restorationOf")
-                           and "pendingSource" in receipt
-                           and original["report"]["candidate_commit"] == receipt["pendingSource"]
-                           and (not transaction or transaction == receipt.get("transactionId"))
-                           and ("pendingSubmission" not in receipt or receipt["pendingSubmission"] == n))]
-            if len(matches) != 1:
-                continue
-            n, original = matches[0]
-            prior = original["report"]["candidate_commit"]
-            if not prior or controller.git.is_ancestor(prior, candidate):
-                pending.pop(n)
-                break
+            used_receipts.add(blob)
+            transaction = transaction_id(receipt)
+            matches = [(n, original) for n, (original_digest, original, identity) in pending.items()
+                       if ((identity is not None and transaction == identity[2]
+                            and "restorationOf" not in receipt and "pendingSource" not in receipt)
+                           or (original_digest == receipt.get("restorationOf")
+                               and "pendingSource" in receipt
+                               and original["report"]["candidate_commit"] == receipt["pendingSource"]
+                               and (identity is None or transaction == identity[2])))
+                       and ("pendingSubmission" not in receipt or receipt["pendingSubmission"] == n)]
+            if len(matches) == 1:
+                n, original = matches[0]
+                if is_fresh(source, blob, original["report"]["candidate_commit"]):
+                    pending.pop(n)
     return bool(pending)
+
+
+def unrelated_legacy_dependency(check):
+    # The old report format had no typed feature/restoration field. Recognize
+    # the documented dependency command without treating the word "restore"
+    # or package registry errors as evidence about runtime files.
+    return (check["command"].strip().casefold() in {"dotnet restore", "dotnet restore --locked-mode"}
+            and not re.search(r"\b(installed|protected|owner saves|shared copy|fixture)\b",
+                              check["scope_and_limits"].casefold()))
 
 
 def runtime_restoration_check(check):
@@ -7040,7 +7094,7 @@ def runtime_restoration_check(check):
         r"|\b(restor\w*|cleanup|staging)\b.{0,40}\b(runtime|fixture|shared copy|registry)\b", words))
 
 
-def continuation_validation_scope(assessments, report, controller, staging_records):
+def continuation_validation_scope(assessments, report, controller, staging_records, original_citations):
     checks = {canonical_digest(check): check for check in report["validation"]}
     if (len(checks) != len(report["validation"]) or not isinstance(assessments, dict)
             or set(assessments) != set(checks)):
@@ -7054,17 +7108,27 @@ def continuation_validation_scope(assessments, report, controller, staging_recor
             raise UsageError("historical exception contains a conflicting prior validation attribution")
         scope = assessment["scope"]
         words = f"{check['command']} {check['scope_and_limits']}".casefold()
-        current = re.search(r"\b(current|isolated|later|active runtime|protected.owner|owner files|owner saves|registry)\b", words)
         if scope == "historical_restoration":
-            cited = {key for key, ref in report_blob_citations(controller, [check["command"], check["scope_and_limits"]])
-                     if ref == assessment["gap_citation"]}
-            if (current or not re.search(r"\b(historical|pre-session)\b", words)
-                    or len(cited) != 1 or not cited <= staging_records):
+            support = check["scope_and_limits"]
+            local = list(report_blob_citations(controller, [support, check["command"]]))
+            cited = {key for key, ref in original_citations if ref == assessment["gap_citation"]}
+            if len(cited) != 1 or not cited <= staging_records.keys():
+                raise UsageError("historical validation lacks support for the authorized staging gap")
+            for _, ref in local:
+                support = support.replace(ref, "")
+            match = re.fullmatch(r"Historical (?:shared-copy )?staging(?: for ([0-9]{8}T[0-9]{6}Z))?"
+                                 r" remains not established\.?\s*", support.strip())
+            key = cited.pop()
+            selected_episode = match[1] if match else None
+            if (not match or (selected_episode is None and key not in {link for link, _ in local})
+                    or (selected_episode is not None and
+                        [link for link, ids in staging_records.items() if selected_episode in ids] != [key])):
                 raise UsageError("historical validation lacks support for the authorized staging gap")
         elif assessment["gap_citation"] is not None:
             raise UsageError("a nonhistorical validation has a historical gap citation")
-        elif scope == "other" and runtime_restoration_check(check):
-            raise UsageError("historical exception contains a conflicting restoration validation attribution")
+        elif scope == "other" and not unrelated_legacy_dependency(check) and (
+                runtime_restoration_check(check) or check["result"] != "pass"):
+            raise UsageError("historical exception contains a conflicting or unresolved restoration validation attribution")
         elif scope == "current_restoration" and check["result"] != "pass":
             raise UsageError("a current restoration validation is outstanding")
 
@@ -7079,22 +7143,22 @@ def prove_continuation_episodes(exception, controllers, terms):
     criterion = report.get("criterion_evidence", {}).get(exception["criterion"], "")
     disposition = next(d["evidence"] for d in report["dispositions"] if d["finding_id"] == exception["finding"])
     validation_text = [check[field] for check in report["validation"] for field in ("command", "scope_and_limits")]
-    citations = {key for key, _ in report_blob_citations(owner, [
-        *report["evidence_refs"], criterion, disposition, *validation_text])}
-    staging_records = set()
-    for source, path in sorted(citations):
+    original_citations = list(report_blob_citations(owner, [*report["evidence_refs"], criterion, disposition,
+                                                          report.get("owner_decision_needed") or "", *validation_text]))
+    staging_records = {}
+    for source, path in sorted({key for key, _ in original_citations}):
         value = committed_json(owner, source, path)
         if not isinstance(value, dict):
             continue
         sessions = value.get("historicalSessions")
-        if (value.get("verifiedOriginalHostRestoration") is False
-                or isinstance(sessions, list) and any(
-                    isinstance(session, dict) and isinstance(session.get("hostChecks"), dict)
-                    and session["hostChecks"].get("transactionSucceeded") is False for session in sessions)):
+        if (adverse_restoration_receipt(value) or isinstance(sessions, list) and any(
+                isinstance(session, dict) and adverse_restoration_receipt(session) for session in sessions)):
             raise UsageError("report-cited evidence records an adverse protected-host restoration outcome")
         if value.get("exactOriginalSharedCopyRestoration") == "not-established":
-            staging_records.add((source, path))
-    continuation_validation_scope(exception["validation_scope"], report, owner, staging_records)
+            staging_records[(source, path)] = {match[1] for row in sessions or []
+                if isinstance(row, dict) and isinstance(row.get("sessionId"), str)
+                and (match := re.match(r"^([0-9]{8}T[0-9]{6}Z)(?:-|$)", row["sessionId"]))}
+    continuation_validation_scope(exception["validation_scope"], report, owner, staging_records, original_citations)
     covered, selected_staging_records = set(), set()
     pattern = r"^([0-9]{8}T[0-9]{6}Z)(?:-|$)"
     for item in evidence:
@@ -7109,6 +7173,8 @@ def prove_continuation_episodes(exception, controllers, terms):
         data = committed_json(ctl, source, path)
         if not isinstance(data, dict):
             raise UsageError("historical episode evidence must be a JSON object")
+        if adverse_restoration_receipt(data):
+            raise UsageError("selected episode records an adverse protected-host restoration outcome")
         if state["enrollment_id"] == exception["enrollment"]:
             if ((source, path) not in staging_records
                     or data.get("verifiedOriginalHostRestoration") is not True):
@@ -7135,7 +7201,7 @@ def prove_continuation_episodes(exception, controllers, terms):
         if not named or named != found or covered & named:
             raise UsageError("historical record names different or duplicate episodes")
         covered.update(named)
-    if not staging_records or staging_records != selected_staging_records:
+    if not staging_records or staging_records.keys() != selected_staging_records:
         raise UsageError("the historical exception must include every report-cited staging reconciliation")
     if covered != set(exception["episodes"]):
         raise UsageError("the pending report and related frozen evidence do not cover exactly the authorized episodes")
@@ -7209,6 +7275,38 @@ def sprint_continuation_child(controller, chunk, sprint, digest, terms, message,
     return document, identity
 
 
+@contextlib.contextmanager
+def hold_runtime_paths(controllers):
+    """Claim the same independent paths that the guarded runtimes acquire exclusively."""
+    names = {os.path.normcase(os.path.abspath(expand(path)))
+             for controller in controllers for path in controller.cfg.get("runtime_lock_paths", [])}
+    temporary = getattr(os, "O_TEMPORARY", 0)
+    with contextlib.ExitStack() as claims:
+        owned = {}
+        for name in sorted(names):
+            path = Path(name)
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | temporary, 0o600)
+            except FileExistsError as exc:
+                raise UsageError("a runtime transaction lock appeared before continuation commit; let it restore first") from exc
+            identity = os.fstat(fd)
+
+            def release(path=path, fd=fd, identity=identity):
+                os.close(fd)
+                if not temporary and os.path.samestat(path.lstat(), identity):
+                    path.unlink()
+
+            claims.callback(release)
+            os.write(fd, b"agent-review continuation publication\n")
+            owned[path] = identity
+        yield owned
+
+
+def verify_runtime_claims(owned):
+    if any(not os.path.samestat(path.lstat(), identity) for path, identity in owned.items()):
+        raise UsageError("a runtime claim changed before continuation commit")
+
+
 def continue_foreground_sprint(args, root=HERE, github_factory=None):
     """Commit one shared authority before applying recoverable, individually locked child transitions."""
     root = Path(root).resolve()
@@ -7262,10 +7360,13 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                 if document:
                     pending[chunk] = document, identity
 
-            def check_signals():
+            def check_stops():
                 for chunk, (_, identity) in pending.items():
                     if stop_snapshot(controllers[chunk].stop_path) != identity["stop"]:
                         raise UsageError(f"{chunk} received a new stop before continuation commit")
+
+            def check_signals():
+                check_stops()
                 if any(ctl.runtime_active() for ctl in controllers.values()):
                     raise UsageError("a runtime transaction lock appeared before continuation commit; let it restore first")
 
@@ -7297,12 +7398,21 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                             raise UsageError(f"{chunk} independent comparison base moved before continuation commit")
                 check_local_heads()
 
-            def protect_sources(stack):
+            def prepare_publication(stack):
                 check_local_heads()
                 for chunk, (_, identity) in pending.items():
                     ctl = controllers[chunk]
                     stack.enter_context(ctl.git.hold_head(identity["source"], ctl.state["branch"]))
                 check_signals()
+                return stack.enter_context(hold_runtime_paths(controllers.values()))
+
+            def verify_publication(runtime_claims):
+                check_local_heads()
+                verify_runtime_claims(runtime_claims)
+                check_stops()
+
+            def prepare_projection(stack):
+                verify_publication(prepare_publication(stack))
 
             if not record:
                 exception = terms["historical_exception"]
@@ -7312,23 +7422,24 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                 transitions = {
                     chunk: {**identity, "captured_document": {k: v for k, v in doc.items() if k != "data"}}
                     for chunk, (doc, identity) in pending.items()}
-                check_signals()
-                admitted_at = dt.datetime.now(dt.timezone.utc)
-                if parse_iso(terms["prior_work_evidence"]["latest_end"]) > admitted_at:
-                    raise UsageError("the prior-work receipt ends after actual admission")
-                deadline = admitted_at + dt.timedelta(
-                    seconds=terms["allowance_seconds"] - terms["prior_active_seconds"])
-                record = {"terms": terms, "authority": message["text"], "package": package,
-                          "installation": str(root), "authority_binding": authority_binding,
-                          "debit_receipt": debit_receipt, "admitted_at": admitted_at.isoformat().replace("+00:00", "Z"),
-                          "deadline": deadline.isoformat().replace("+00:00", "Z"), "transitions": transitions,
-                          "frozen": {chunk: ctl.state["handoff"] for chunk, ctl in controllers.items()
-                                     if chunk not in terms["children"]}}
-                data = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-                with contextlib.ExitStack() as source_locks:
+                with contextlib.ExitStack() as publication:
+                    runtime_claims = prepare_publication(publication)
+                    admitted_at = dt.datetime.now(dt.timezone.utc)
+                    if parse_iso(terms["prior_work_evidence"]["latest_end"]) > admitted_at:
+                        raise UsageError("the prior-work receipt ends after actual admission")
+                    deadline = admitted_at + dt.timedelta(
+                        seconds=terms["allowance_seconds"] - terms["prior_active_seconds"])
+                    record = {"terms": terms, "authority": message["text"], "package": package,
+                              "installation": str(root), "authority_binding": authority_binding,
+                              "debit_receipt": debit_receipt, "admitted_at": admitted_at.isoformat().replace("+00:00", "Z"),
+                              "deadline": deadline.isoformat().replace("+00:00", "Z"), "transitions": transitions,
+                              "frozen": {chunk: ctl.state["handoff"] for chunk, ctl in controllers.items()
+                                         if chunk not in terms["children"]}}
+                    data = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
                     atomic_write_bytes(path.with_suffix(".continuation.json"), data,
-                                       before_replace=lambda: protect_sources(source_locks))
-                selected_digest = sha256_bytes(data)
+                                       before_replace=lambda: verify_publication(runtime_claims))
+                    admitted = record
+                    selected_digest = sha256_bytes(data)
             admitted = record
             for chunk, controller in controllers.items():
                 if chunk not in pending:
@@ -7339,7 +7450,7 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                 doc = {**doc, "data": doc["text"].encode("utf-8")}
                 controller.stage_guidance(doc, kind="amendments")
                 with contextlib.ExitStack() as source_locks, controller.txn(
-                        before_replace=lambda: protect_sources(source_locks)):
+                        before_replace=lambda: prepare_projection(source_locks)):
                     controller.wf = root
                     controller.snapshot_fp, _, controller.files = load_workflow(root)
                     controller.bind_developer_settings(compose_developer_settings(
@@ -8736,7 +8847,17 @@ def settle_restoration_command(controller, report_path, receipt_path):
                     or controller.pr_view()["headRefOid"] != source):
                 raise RefusedUnchanged("settlement source does not match the remote draft")
             check_local()
-            with controller.txn(before_replace=check_local):
+
+            def protect_settlement(stack):
+                try:
+                    stack.enter_context(controller.git.hold_head(source, controller.state["branch"]))
+                    check_local()
+                    runtime_claims = stack.enter_context(hold_runtime_paths([controller]))
+                    verify_runtime_claims(runtime_claims)
+                except UsageError as exc:
+                    raise RefusedUnchanged(str(exc)) from exc
+
+            with contextlib.ExitStack() as locks, controller.txn(before_replace=lambda: protect_settlement(locks)):
                 try:
                     problem = controller.accept_report(report)
                 except Stop as stopped:
