@@ -2472,13 +2472,20 @@ class Controller:
         if exception and report["status"] == "checkpoint_ready" and value != "pending" and marker is None:
             return "the report must retain its admitted historical restoration exception"
         prior = self.state.get("last_report") or {}
-        pending = self.state.get("continuation_pending_restoration")
+        pending = self.state.get("continuation_pending_restoration", {})
+        operation = report.get("restoration_operation")
         confirmation = report.get("confirms_restoration_report")
+        if operation is not None and (not record or value not in ("pending", "restored_confirmed")
+                                      or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}", operation)):
+            return "invalid continuation restoration operation"
+        if record and value == "pending" and not operation:
+            return "a pending restoration must name its operation"
         if confirmation is not None or (pending and value == "restored_confirmed"):
-            if (not pending or value != "restored_confirmed" or confirmation != pending
-                    or report["candidate_commit"] != self.git.head()):
+            if (not pending or value != "restored_confirmed" or not operation
+                    or confirmation != pending.get(operation) or report["candidate_commit"] != self.git.head()):
                 return "a restoration confirmation must name the current pending report and live source"
-        if (pending and report["status"] == "checkpoint_ready" and value not in ("pending", "restored_confirmed")
+        if ((pending and report["status"] == "checkpoint_ready" and value != "pending"
+             and (value != "restored_confirmed" or len(pending) != 1))
                 or value == "historical_exception" and (pending or (prior.get("runtime_restoration") == "pending"
                     and canonical_digest(prior) != exception["report_sha256"]))):
             return "a current restoration is pending; report verified current restoration before requesting review"
@@ -2487,13 +2494,16 @@ class Controller:
         return None
 
     def remember_current_restoration(self, report):
-        """A pause about other work cannot overwrite a current obligation."""
-        if self.state.get("sprint_continuation"):
-            if report["runtime_restoration"] == "pending":
-                self.state["continuation_pending_restoration"] = canonical_digest({
-                    "report": report, "submission": len(self.state["reports"])})
-            elif report["runtime_restoration"] == "restored_confirmed":
-                self.state.pop("continuation_pending_restoration", None)
+        if not self.state.get("sprint_continuation"):
+            return
+        operation = report.get("restoration_operation")
+        if report["runtime_restoration"] == "pending":
+            self.state.setdefault("continuation_pending_restoration", {})[operation] = canonical_digest({
+                "report": report, "submission": len(self.state["reports"])})
+        elif report.get("confirms_restoration_report"):
+            self.state["continuation_pending_restoration"].pop(operation)
+            if not self.state["continuation_pending_restoration"]:
+                self.state.pop("continuation_pending_restoration")
 
     def sprint_dependency_problem(self, base):
         dependency = (self.state.get("sprint") or {}).get("dependency")
@@ -6267,7 +6277,7 @@ class Controller:
             "workflow_fingerprint_matches": fp_ok, "updated_at": s.get("updated_at"),
         }
         if s.get("continuation_pending_restoration"):
-            out["pending_restoration_report_sha256"] = s["continuation_pending_restoration"]
+            out["pending_restorations"] = s["continuation_pending_restoration"]
         if s.get("sprint") and out["stop_requested"] and (marker := stop_snapshot(self.stop_path)):
             out["stop_request_sha256"] = canonical_digest(marker)
         out["machine_profile"] = self.machine_profile_status()
@@ -6913,46 +6923,97 @@ def continuation_state_digest(state):
     return canonical_digest({key: value for key, value in state.items() if key not in administrative})
 
 
-def legacy_restoration_pending(state, historical_report):
+def report_blob_citations(controller, texts):
+    prefix = f"https://github.com/{controller.cfg['repository']}/blob/"
+    pattern = (re.escape(prefix) + r"([a-f0-9]{40})/(docs/[a-zA-Z0-9._/-]+\.json)"
+               r"(?:#L[1-9][0-9]*(?:-L[1-9][0-9]*)?)?(?![a-zA-Z0-9/#?_-])")
+    for text in texts:
+        for match in re.finditer(pattern, text):
+            source, path = match.groups()
+            if ".." not in Path(path).parts:
+                yield (source, path), match[0]
+
+
+def committed_json(controller, source, path):
+    return json.loads(controller.git("show", f"{source}:{path}").lstrip("\ufeff"), object_pairs_hook=_no_duplicate_keys)
+
+
+def legacy_restoration_pending(controller, historical_report):
+    state = controller.state
     entries = state.get("reports", [])
     current = state.get("last_report")
     if current and not any(entry["report"] == current for entry in entries):
         entries = [*entries, {"at": state["updated_at"], "report": current}]
-    index = next((i for i in range(len(entries) - 1, -1, -1)
-                  if entries[i]["report"].get("runtime_restoration") == "pending"
-                  and canonical_digest(entries[i]["report"]) != historical_report), None)
-    if index is None:
-        return False
-    pending = entries[index]
-    for entry in entries[index + 1:]:
+    pending, seen = {}, set()
+    for entry in entries:
         report = entry["report"]
-        if (report.get("runtime_restoration") != "restored_confirmed"
-                or report["candidate_commit"] != pending["report"]["candidate_commit"]
-                or any(previous["report"] == report for previous in entries[:index])):
+        digest = canonical_digest(report)
+        value = report.get("runtime_restoration")
+        if value == "pending" and digest != historical_report:
+            pending[digest] = entry
+        if value != "restored_confirmed" or digest in seen:
+            seen.add(digest)
             continue
-        if report["status"] != "checkpoint_ready":
-            # The legacy controller records a non-ready declaration directly. Limit it
-            # to a new declaration on the same source as this specific pending report.
-            return False
-        if any(rnd["status"] == "accepted" and rnd.get("report") == report
-               and rnd["H"] == report["candidate_commit"]
-               and parse_iso(rnd["created_at"]) >= parse_iso(entry["at"])
-               and parse_iso(rnd["created_at"]) > parse_iso(pending["at"])
-               for rnd in state.get("rounds", [])):
-            return False
-    return True
+        seen.add(digest)
+        refs = report["evidence_refs"]
+        named = {m[1] for ref in refs
+                 if (m := re.fullmatch(r"Restored pending report sha256 ([a-f0-9]{64})", ref))}
+        if len(named) != 1:
+            continue
+        token = named.pop()
+        if not (original := pending.get(token)):
+            continue
+        candidate = report["candidate_commit"]
+        prior = original["report"]["candidate_commit"]
+        if not candidate:
+            continue
+        if report["status"] == "checkpoint_ready":
+            if not any(rnd["status"] == "accepted" and rnd.get("report") == report and rnd["H"] == candidate
+                       and parse_iso(rnd["created_at"]) >= parse_iso(entry["at"])
+                       and parse_iso(rnd["created_at"]) >= parse_iso(original["at"])
+                       for rnd in state.get("rounds", [])):
+                continue
+            if prior and not controller.git.is_ancestor(prior, candidate):
+                continue
+        elif candidate != prior:
+            continue
+        for (source, path), _ in report_blob_citations(controller, refs):
+            if source == candidate and committed_json(controller, source, path) == {
+                    "restorationOf": token, "pendingSource": prior, "outcome": "restored_confirmed"}:
+                pending.pop(token)
+                break
+    return bool(pending)
 
 
-def continuation_validation_scope(assessments, report):
-    validation = report["validation"]
-    if not isinstance(assessments, list) or len(assessments) != len(validation):
-        raise UsageError("historical exception needs an explanation of each exact prior validation entry")
-    for assessment, check in zip(assessments, validation, strict=True):
-        if (not isinstance(assessment, dict) or set(assessment) != {"scope", "reason"}
-                or assessment["scope"] not in ("historical_restoration", "current_restoration", "other")
-                or not isinstance(assessment["reason"], str) or not assessment["reason"].strip()):
-            raise UsageError("historical exception contains an invalid prior validation attribution")
-        if assessment["scope"] == "current_restoration" and check["result"] != "pass":
+def continuation_validation_scope(assessments, report, controller, staging_records):
+    checks = {canonical_digest(check): check for check in report["validation"]}
+    if (len(checks) != len(report["validation"]) or not isinstance(assessments, dict)
+            or set(assessments) != set(checks)):
+        raise UsageError("historical exception needs an unambiguous attribution for each exact prior validation entry")
+    for identity, check in checks.items():
+        assessment = assessments[identity]
+        if (not isinstance(assessment, dict) or set(assessment) != {"scope", "support", "gap_citation"}
+                or assessment["support"] != check["scope_and_limits"]
+                or (assessment["gap_citation"] is not None and not isinstance(assessment["gap_citation"], str))
+                or assessment["scope"] not in ("historical_restoration", "current_restoration", "other")):
+            raise UsageError("historical exception contains a conflicting prior validation attribution")
+        scope = assessment["scope"]
+        words = f"{check['command']} {check['scope_and_limits']}".casefold()
+        current = re.search(r"\b(current|isolated|later)\b.{0,36}\b(restor\w*|cleanup)\b"
+                            r"|\b(protected.owner|owner files|owner saves|registry|active runtime)\b", words)
+        historical = (("historical" in words or "pre-session" in words)
+                      and ("staging" in words or "shared" in words) and not current)
+        protects = current or re.search(r"\b(restor\w*|rollback|cleanup|staging)\b", words)
+        if scope == "historical_restoration":
+            cited = {key for key, ref in report_blob_citations(controller, [assessment["gap_citation"] or ""])
+                     if ref == assessment["gap_citation"]}
+            if not historical or len(cited) != 1 or not cited <= staging_records:
+                raise UsageError("historical validation lacks support for the authorized staging gap")
+        elif assessment["gap_citation"] is not None:
+            raise UsageError("a nonhistorical validation has a historical gap citation")
+        elif scope == "other" and protects:
+            raise UsageError("historical exception contains a conflicting restoration validation attribution")
+        elif scope == "current_restoration" and check["result"] != "pass":
             raise UsageError("a current restoration validation is outstanding")
 
 
@@ -6963,20 +7024,15 @@ def prove_continuation_episodes(exception, controllers, terms):
     owner = next(ctl for ctl in controllers.values()
                  if ctl.state["enrollment_id"] == exception["enrollment"])
     report = owner.state["last_report"]
-    prefix = f"https://github.com/{owner.cfg['repository']}/blob/"
+    criterion = report.get("criterion_evidence", {}).get(exception["criterion"], "")
+    disposition = next(d["evidence"] for d in report["dispositions"] if d["finding_id"] == exception["finding"])
+    citations = {key for key, _ in report_blob_citations(owner, [*report["evidence_refs"], criterion, disposition])}
     staging_records = set()
-    for ref in report["evidence_refs"]:
-        if not ref.startswith(prefix):
-            continue
-        match = re.fullmatch(r"([a-f0-9]{40})/(docs/[a-zA-Z0-9._/-]+\.json)", ref[len(prefix):])
-        if not match or ".." in Path(match[2]).parts:
-            continue
-        source, path = match.groups()
-        value = json.loads(owner.git("show", f"{source}:{path}").lstrip("\ufeff"),
-                           object_pairs_hook=_no_duplicate_keys)
-        if isinstance(value, dict) and ("exactOriginalSharedCopyRestoration" in value or
-                                        "historicalSessions" in value):
+    for source, path in sorted(citations):
+        value = committed_json(owner, source, path)
+        if isinstance(value, dict) and value.get("exactOriginalSharedCopyRestoration") == "not-established":
             staging_records.add((source, path))
+    continuation_validation_scope(exception["validation_scope"], report, owner, staging_records)
     covered, selected_staging_records = set(), set()
     pattern = r"^([0-9]{8}T[0-9]{6}Z)(?:-|$)"
     for item in evidence:
@@ -6988,13 +7044,11 @@ def prove_continuation_episodes(exception, controllers, terms):
                 or not re.fullmatch(r"[0-9a-f]{40}", source)
                 or ctl.git.blob_sha256(source, path) != item["sha256"]):
             raise UsageError("historical episode evidence file or hash differs")
-        data = json.loads(ctl.git("show", f"{source}:{path}").lstrip("\ufeff"), object_pairs_hook=_no_duplicate_keys)
+        data = committed_json(ctl, source, path)
         if not isinstance(data, dict):
             raise UsageError("historical episode evidence must be a JSON object")
         if state["enrollment_id"] == exception["enrollment"]:
-            report = state["last_report"]
-            citation = f"https://github.com/{ctl.cfg['repository']}/blob/{source}/{path}"
-            if (citation not in report["evidence_refs"] or data.get("exactOriginalSharedCopyRestoration") != "not-established"
+            if ((source, path) not in staging_records
                     or data.get("verifiedOriginalHostRestoration") is not True):
                 raise UsageError("historical episode evidence is not the report-cited, exact old staging gap")
             sessions = data.get("historicalSessions")
@@ -7074,9 +7128,8 @@ def sprint_continuation_child(controller, chunk, sprint, digest, terms, message,
                 or finding.get("status") != "open" or not finding.get("blocks_readiness")
                 or unresolved != [exception["finding"]]):
             raise UsageError(f"{chunk} historical exception does not bind its existing report and sole restoration blocker")
-        continuation_validation_scope(exception["validation_scope"], prior)
         report_digest = exception["report_sha256"]
-    if legacy_restoration_pending(state, report_digest):
+    if legacy_restoration_pending(controller, report_digest):
         raise UsageError(f"{chunk} has an unconfirmed current restoration in the legacy report history")
     document = controller.amendment_refusal(message, historical_report=report_digest, owner_control="sprint-continue")
     if controller.reconcile_uncertain_deliveries("sprint-continue"):
@@ -7182,6 +7235,10 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                             raise UsageError(f"{chunk} independent comparison base moved before continuation commit")
                 check_local_heads()
 
+            def before_replace():
+                check_local_heads()
+                check_signals()
+
             if not record:
                 exception = terms["historical_exception"]
                 if exception:
@@ -7203,7 +7260,7 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                           "frozen": {chunk: ctl.state["handoff"] for chunk, ctl in controllers.items()
                                      if chunk not in terms["children"]}}
                 data = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-                atomic_write_bytes(path.with_suffix(".continuation.json"), data, before_replace=check_signals)
+                atomic_write_bytes(path.with_suffix(".continuation.json"), data, before_replace=before_replace)
                 selected_digest = sha256_bytes(data)
             admitted = record
             for chunk, controller in controllers.items():
@@ -7214,7 +7271,7 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                 doc = record["transitions"][chunk]["captured_document"]
                 doc = {**doc, "data": doc["text"].encode("utf-8")}
                 controller.stage_guidance(doc, kind="amendments")
-                with controller.txn(before_replace=check_signals):
+                with controller.txn(before_replace=before_replace):
                     controller.wf = root
                     controller.snapshot_fp, _, controller.files = load_workflow(root)
                     controller.bind_developer_settings(compose_developer_settings(
@@ -8424,6 +8481,7 @@ def list_enrollments():
 
 
 COMMAND_STATUSES = {"run": {"ACTIVE"}, "review": {"ACTIVE"}, "finalize": {"ACTIVE"},
+                    "settle-restoration": {"ACTIVE", "PAUSED", "BLOCKED"},
                     "archive": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
                     "resume": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
                     "cancel": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
@@ -8567,6 +8625,66 @@ def review_command(controller, report_path):
                    on_locked=lambda: before.update(accepted=controller.accepted_rounds()))  # before any guard
 
 
+def settle_restoration_command(controller, report_path, receipt_path):
+    """Record a previously admitted cleanup without starting development or review."""
+    try:
+        report = read_json(report_path)
+        with Path(receipt_path).open("rb") as handle:
+            data = handle.read(65537)
+        if len(data) > 65536:
+            raise ValueError("restoration receipt exceeds 64 KiB")
+        text = data.decode("utf-8")
+        receipt = json.loads(text, object_pairs_hook=_no_duplicate_keys)
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"cannot read restoration settlement: {exc}") from exc
+
+    def admit():
+        state = controller.state
+        if (state["mode"] != "foreground" or state["phase"] != "develop" or state.get("active_round")
+                or not state.get("sprint_continuation") or not isinstance(report, dict)
+                or report.get("status") != "paused" or report.get("runtime_restoration") != "restored_confirmed"):
+            raise RefusedUnchanged("settlement requires an idle continued foreground enrollment and a paused confirmation")
+        operation = report.get("restoration_operation")
+        token = report.get("confirms_restoration_report")
+        if (not isinstance(operation, str) or not token
+                or state.get("continuation_pending_restoration", {}).get(operation) != token):
+            raise RefusedUnchanged("settlement does not identify a current pending restoration")
+        expected = {"schema_version": "agent-review.restoration-settlement.v1", "enrollment": state["enrollment_id"],
+                    "operation": operation, "pending_submission": token, "candidate": report.get("candidate_commit"),
+                    "outcome": "restored_confirmed"}
+        refs = report.get("evidence_refs")
+        if (not isinstance(receipt, dict) or set(receipt) != expected.keys() | {"evidence"}
+                or any(receipt[key] != value for key, value in expected.items())
+                or not isinstance(receipt["evidence"], str) or not receipt["evidence"].strip()
+                or not isinstance(refs, list) or sha256_bytes(data) not in refs):
+            raise RefusedUnchanged("settlement receipt does not bind the exact obligation, candidate and report")
+
+    def check_local():
+        if controller.git.head() != report["candidate_commit"] or controller.runtime_active():
+            raise RefusedUnchanged("settlement requires the confirmed live source and cleared runtime locks")
+
+    def settle():
+        with controller.helper_lock("settle-restoration"):
+            source = report["candidate_commit"]
+            if (controller.git.remote_head(controller.state["branch"]) != source
+                    or controller.pr_view()["headRefOid"] != source):
+                raise RefusedUnchanged("settlement source does not match the remote draft")
+            check_local()
+            with controller.txn(before_replace=check_local):
+                try:
+                    problem = controller.accept_report(report)
+                except Stop as stopped:
+                    if stopped.status != "PAUSED" or controller.state.get("last_report") != report:
+                        raise RefusedUnchanged(stopped.reason) from stopped
+                else:
+                    raise RefusedUnchanged(problem or "settlement did not record a paused confirmation")
+                controller.state.setdefault("continuation_restoration_receipts", []).append({
+                    "at": now_iso(), "sha256": sha256_bytes(data), "receipt": text})
+            return "restoration settled; no review dispatched"
+
+    return guarded(controller, "settle-restoration", settle, admit=admit)
+
+
 def main(argv=None, root=HERE):
     parser = build_parser()
     return dispatch(parser.parse_args(argv), root)
@@ -8627,6 +8745,10 @@ def build_parser():
     p.add_argument("--prior-work-receipt", required=True, metavar="JSON")
     p.add_argument("--acknowledge-stop", action="append", default=[], metavar="CHILD=SHA256",
                    help="explicitly acknowledge an exact stop on an idle paused or blocked child")
+    p = sub.add_parser("settle-restoration", help="record completed continuation cleanup, including after expiry")
+    p.add_argument("--enrollment", required=True)
+    p.add_argument("--report", required=True)
+    p.add_argument("--receipt", required=True)
     sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
     p = sub.add_parser("enroll", help="enroll a branch, draft PR, mission and plan")
     developer_arguments(p)
@@ -8851,6 +8973,8 @@ def dispatch(args, root=HERE):
             return EXIT_OK
         if args.command == "resume":
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered)
+        if args.command == "settle-restoration":
+            return settle_restoration_command(controller, args.report, args.receipt)
         if controller.state["status"] in ("BLOCKED", "PAUSED", "AWAITING_OWNER_REVIEW") and \
                 args.command not in ("archive", "cancel"):
             raise UsageError(f"enrollment is {controller.state['status']}: {controller.state.get('status_reason')}; "

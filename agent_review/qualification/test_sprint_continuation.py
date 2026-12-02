@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import types
 import time
 import unittest
 import zipfile
@@ -75,6 +76,10 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                         "exactOriginalSharedCopyRestoration": "not-established", "verifiedOriginalHostRestoration": True,
                     })
                 ar.atomic_write_json(work / "docs/evidence/unrelated.json", {"unrelated": True})
+                ar.atomic_write_json(work / "docs/evidence/restored-control.json", {
+                    "exactOriginalSharedCopyRestoration": "restored-confirmed",
+                    "historicalSessions": [{"sessionId": "20261201T071105Z-separate"}],
+                })
             if name == "c":
                 ar.atomic_write_json(work / "docs/evidence/related.json", {"sessionId": "20261201T061601Z-related"})
             git(work, "add", ".")
@@ -133,9 +138,11 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                                owner_decision_needed="Accept the historical restoration evidence gap for R1-F6/A1.")
                 pending["evidence_refs"] = [
                     *(f"https://github.com/owner/repo/blob/{pending['candidate_commit']}/docs/evidence/{stem}.json"
-                      for stem in ("old-staging", "other-staging", "unrelated")),
+                      for stem in ("old-staging", "unrelated", "restored-control")),
                     old_task["amendments"]["report_citation"],
                 ]
+                pending["criterion_evidence"]["A1"] += (
+                    f" See https://github.com/owner/repo/blob/{pending['candidate_commit']}/docs/evidence/other-staging.json#L1-L8.")
                 pending["validation"] = [
                     dict(command=command, required=True, result=result, duration=result, scope_and_limits=scope)
                     for command, result, scope in [
@@ -159,9 +166,16 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                                           "assessments": [("R1-F1", "fix_verified")]}]
                 self.assertEqual("changes_required", self.submit(ctl, second))
                 initial = self.data("b")
+                operations = [{**initial, "status": "paused", "runtime_restoration": "pending",
+                               "summary": "Legacy current fixture restoration remains pending."},
+                              {**initial, "status": "paused", "runtime_restoration": "pending",
+                               "candidate_commit": None, "summary": "A different legacy operation has no candidate."}]
+                for pending_operation in operations:
+                    self.assertEqual(self.legacy.EXIT_PAUSED, self.legacy_review(ctl, pending_operation))
+                    self.assertEqual(self.legacy.EXIT_OK, self.legacy_resume(ctl, "inspect recorded legacy operation"))
                 self.assertEqual(self.legacy.EXIT_PAUSED, self.legacy_review(ctl, {
-                    **initial, "status": "paused", "runtime_restoration": "pending",
-                    "summary": "Legacy current fixture restoration remains pending.",
+                    **initial, "status": "paused", "runtime_restoration": "not_applicable",
+                    "summary": "Pause to inspect the two independently pending operations.",
                 }))
                 self.assertEqual(self.legacy.EXIT_OK, self.legacy_resume(ctl, "inspect legacy current restoration"))
                 self.assertEqual(self.legacy.EXIT_PAUSED, self.legacy_review(ctl, {
@@ -179,11 +193,31 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                     }))
                 self.unconfirmed_b = ctl.state_path.read_bytes()
                 self.assertEqual(self.legacy.EXIT_OK, self.legacy_resume(ctl, "verify legacy restoration"))
-                self.assertEqual(self.legacy.EXIT_PAUSED, self.legacy_review(ctl, {
-                    **initial, "status": "paused", "runtime_restoration": "restored_confirmed",
-                    "summary": "Legacy current restoration explicitly confirmed.",
-                }))
-                self.assertEqual(self.legacy.EXIT_OK, self.legacy_resume(ctl, "return after legacy confirmation"))
+                for remaining, pending_operation in enumerate(reversed(operations), 3):
+                    token = ar.canonical_digest(pending_operation)
+                    path = f"docs/evidence/restoration-{remaining}.json"
+                    ar.atomic_write_json(child.work / path, {
+                        "restorationOf": token, "pendingSource": pending_operation["candidate_commit"],
+                        "outcome": "restored_confirmed",
+                    })
+                    git(child.work, "add", path)
+                    git(child.work, "commit", "-qm", "Record the exact pending operation's restoration")
+                    git(child.work, "push", "origin", "HEAD:refs/heads/" + child.branch)
+                    ctl.run_gate("unit")
+                    old_finding = f"R{remaining - 1}-F1"
+                    confirmed = {**self.data("b", [fixed(old_finding, ctl.git.head())]),
+                                 "runtime_restoration": "restored_confirmed", "evidence_refs": [
+                                     f"Restored pending report sha256 {token}",
+                                     f"https://github.com/owner/repo/blob/{ctl.git.head()}/{path}"]}
+                    child.reviewer.script = [{"decision": "changes_required", "findings": [finding(f"R{remaining}-F1")],
+                                              "assessments": [(old_finding, "fix_verified")]}]
+                    self.assertEqual("changes_required", self.submit(ctl, confirmed))
+                    if remaining == 3:
+                        self.assertEqual(self.legacy.EXIT_PAUSED, self.legacy_review(ctl, {
+                            **self.data("b"), "status": "paused",
+                            "summary": "One separately pending legacy operation remains."}))
+                        self.one_unconfirmed_b = ctl.state_path.read_bytes()
+                        self.assertEqual(self.legacy.EXIT_OK, self.legacy_resume(ctl, "inspect the other legacy operation"))
                 self.active_b = ctl.state_path.read_bytes()
                 self.stop("b", acknowledge=True)
         os.environ["CLAUDE_CODE_SESSION_ID"] = caller
@@ -212,10 +246,7 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                                   self.episode("a", self.pending["candidate_commit"], "other-staging", "20261201T065533Z"),
                                   self.episode("c", self.controller("c", old).state["handoff"]["H"],
                                                "related", "20261201T061601Z")],
-                              "validation_scope": [
-                                  {"scope": "historical_restoration", "reason": "The report-cited historical staging reconciliations."},
-                                  {"scope": "other", "reason": "The paused report excludes this unrelated feature validation from restoration."},
-                                  {"scope": "other", "reason": "A later feature checkpoint owns this test."}]})
+                              "validation_scope": self.validation_scopes(self.pending)})
         self.args = argparse.Namespace(id=self.sprint_id, terms=self.terms_path, authority=self.authority,
                                        authority_binding=self.authority_binding(self.terms),
                                        prior_work_receipt=self.debit_receipt, acknowledge_stop=[])
@@ -274,10 +305,19 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         self.children[name].developer.show(json.dumps({"effective_task": task}))
         return {**data, "evidence_refs": data["evidence_refs"] + [task["amendments"]["report_citation"]]}
 
-    def confirmation(self, ctl, report):
-        pending = ctl.status()["pending_restoration_report_sha256"]
+    def validation_scopes(self, report):
+        first, *rest = report["validation"]
+        return {ar.canonical_digest(check): {"scope": scope, "support": check["scope_and_limits"],
+                                            "gap_citation": link}
+                for check, scope, link in [(first, "historical_restoration", report["evidence_refs"][0]),
+                                            *((check, "other", None) for check in rest)]}
+
+    def confirmation(self, ctl, report, operation=None):
+        pending = ctl.status()["pending_restorations"]
+        operation = operation or next(iter(pending))
         return {**report, "status": "paused", "runtime_restoration": "restored_confirmed",
-                "confirms_restoration_report": pending, "summary": "Confirmed the exact pending operation."}
+                "restoration_operation": operation, "confirms_restoration_report": pending[operation],
+                "summary": "Confirmed the exact pending operation."}
 
     def review(self, controller, data):
         path = self.env.root / "foreground-report.json"
@@ -315,6 +355,22 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         self.assertEqual(before, self.state_bytes())
         self.assertIsNone(ar.load_sprint_continuation(self.sprint_id, self.original["sprint_sha256"])[0])
 
+    @contextlib.contextmanager
+    def after_flush(self, path, action):
+        stage = path.with_name(path.name + f".{os.getpid()}.tmp")
+        actual = os.fsync
+        observed = []
+
+        def flush(fd):
+            actual(fd)
+            if stage.exists() and os.path.samestat(os.fstat(fd), stage.stat()):
+                action()
+                observed.append(True)
+
+        with mock.patch.object(ar.os, "fsync", flush):
+            yield
+        self.assertEqual([True], observed)
+
     def test_existing_handoffs_shared_admission_refusals_recovery_and_review(self):
         self.assertEqual(self.original["workflow"], self.legacy.workflow_fingerprint(self.env.wf))
         self.assertNotEqual(self.new_fp, self.original["workflow"])
@@ -327,7 +383,8 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         old_b.stop_path.unlink()
         try:
             for snapshot, problem in ((self.active_b, "original foreground session"),
-                                      (self.unconfirmed_b, "unconfirmed current restoration")):
+                                      (self.unconfirmed_b, "unconfirmed current restoration"),
+                                      (self.one_unconfirmed_b, "unconfirmed current restoration")):
                 old_b.state_path.write_bytes(snapshot)
                 self.assert_refusal(self.terms, problem, self.state_bytes())
         finally:
@@ -390,19 +447,35 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         self.assert_refusal({**self.terms, "historical_exception": {**self.terms["historical_exception"],
             "evidence": wrong_evidence}}, "different or duplicate episodes", before, derived=True)
         a_state = self.children["a"].dir / "state.json"
+        previous = types.ModuleType("round4_validation")
+        previous.__file__ = ar.__file__
+        round4 = git(Path(ar.__file__).resolve().parent, "show",
+                     "3842c14c3fccc81433d955730e13736dd6383851:agent_review/agent_review.py")
+        exec(compile(round4, ar.__file__, "exec"), previous.__dict__)
         for result in ("not_run", "fail"):
+            feature = dict(command="focused feature test", required=True, result="pass",
+                           duration="fixture", scope_and_limits="The product feature assertions passed.")
+            runtime = dict(command="current runtime restoration", required=True, result=result,
+                           duration="fixture", scope_and_limits="Unexcepted current restoration.")
+            candidate = {**self.pending, "validation": [feature, runtime]}
             changed_state = ar.read_json(a_state)
-            second_failure = {**self.pending, "validation": [{
-                "command": "current runtime restoration", "required": True, "result": result,
-                "duration": "fixture", "scope_and_limits": "Unexcepted current restoration.",
-            }]}
-            changed_state["last_report"] = changed_state["reports"][-1]["report"] = second_failure
+            changed_state["last_report"] = changed_state["reports"][-1]["report"] = candidate
             ar.atomic_write_json(a_state, changed_state)
+            correct = {ar.canonical_digest(check): dict(scope=scope, support=check["scope_and_limits"], gap_citation=None)
+                       for check, scope in ((feature, "other"), (runtime, "current_restoration"))}
+            feature_key, runtime_key = map(ar.canonical_digest, (feature, runtime))
+            swapped = {feature_key: correct[runtime_key], runtime_key: correct[feature_key]}
+            reassigned = {key: {**correct[key], "scope": swapped[key]["scope"]} for key in correct}
+            old_swapped = [{"scope": swapped[key]["scope"], "reason": swapped[key]["support"]}
+                           for key in (feature_key, runtime_key)]
+            self.assertIsNone(previous.continuation_validation_scope(old_swapped, candidate))
             try:
-                self.assert_refusal({**self.terms, "historical_exception": {**self.terms["historical_exception"],
-                    "report_sha256": ar.canonical_digest(second_failure), "validation_scope": [
-                        {"scope": "current_restoration", "reason": "Current restore obligation remains pending."}]}},
-                    "current restoration validation is outstanding", self.state_bytes(), derived=True)
+                for assessments, error in ((correct, "current restoration validation is outstanding"),
+                                           (swapped, "conflicting prior validation"),
+                                           (reassigned, "conflicting restoration validation")):
+                    self.assert_refusal({**self.terms, "historical_exception": {**exception,
+                        "report_sha256": ar.canonical_digest(candidate), "validation_scope": assessments}},
+                        error, self.state_bytes(), derived=True)
             finally:
                 a_state.write_bytes(before["a"])
 
@@ -436,12 +509,15 @@ class ExistingSprintContinuationTests(unittest.TestCase):
             git(a_work, "push", "origin", "HEAD:refs/heads/" + self.children["a"].branch)
             modified_report = {**self.pending, "candidate_commit": changed_head, "evidence_refs": [
                 ref.replace(a_head, changed_head) for ref in self.pending["evidence_refs"]]}
+            modified_report["criterion_evidence"] = {
+                key: value.replace(a_head, changed_head) for key, value in self.pending["criterion_evidence"].items()}
             modified_state = ar.read_json(a_state)
             modified_state["last_report"] = modified_state["reports"][-1]["report"] = modified_report
             ar.atomic_write_json(a_state, modified_state)
             exception = self.terms["historical_exception"]
             altered = {**self.terms, "historical_exception": {**exception,
-                "report_sha256": ar.canonical_digest(modified_report), "evidence": [
+                "report_sha256": ar.canonical_digest(modified_report),
+                "validation_scope": self.validation_scopes(modified_report), "evidence": [
                     self.episode("a", changed_head, "old-staging", "20261201T061336Z"),
                     self.episode("a", changed_head, "other-staging", "20261201T065533Z"), exception["evidence"][2]]}}
             try:
@@ -504,6 +580,15 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                 last_gh.pr, second_gh.pr = last_view, second_view
                 runtime_lock.unlink(missing_ok=True)
                 a.stop_path.unlink(missing_ok=True)
+
+        grant_path = ar.foreground_sprint_path(self.sprint_id).with_suffix(".continuation.json")
+        head_tree = git(a_work, "rev-parse", "HEAD^{tree}")
+        a_moved = git(a_work, "commit-tree", head_tree, "-p", a_head, "-m", "Move source during grant flush")
+        try:
+            with self.after_flush(grant_path, lambda: git(a_work, "update-ref", "HEAD", a_moved, a_head)):
+                self.assert_refusal(self.terms, "source moved", before)
+        finally:
+            git(a_work, "update-ref", "HEAD", a_head, a_moved)
 
         # A real filesystem obstruction interrupts the second child projection after
         # the first and the grant are committed. The stopped transaction is replayable.
@@ -583,14 +668,25 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                   "evidence_refs": ["The proposed report has new evidence but no amendment citation."],
                   "historical_restoration_exception": first["historical_restoration_exception_sha256"]}
         self.assertIn("not been verifiably displayed", a.admit_report(unseen, "undisplayed amendment"))
-        pending_a = self.consent_seen("a", {**self.data("a"), "status": "paused", "runtime_restoration": "pending"})
+        pending_a = self.consent_seen("a", {**self.data("a"), "status": "paused", "runtime_restoration": "pending", "restoration_operation": "replay-a"})
         self.assertEqual(ar.EXIT_PAUSED, self.review(a, pending_a)[0])
+        self.assertEqual(ar.EXIT_OK, self.resume(a, "inspect the separately pending workspace"))
+        pending_b = {**pending_a, "restoration_operation": "replay-b",
+                     "summary": "A different protected fixture is pending."}
+        self.assertEqual(ar.EXIT_PAUSED, self.review(a, pending_b)[0])
+        self.assertEqual(ar.EXIT_OK, self.resume(a, "confirm the second protected fixture"))
+        self.assertEqual(ar.EXIT_PAUSED, self.review(a, self.confirmation(a, pending_b, "replay-b"))[0])
+        self.assertEqual({"replay-a"}, set(a.status()["pending_restorations"]))
+        self.assertEqual(ar.EXIT_OK, self.resume(a, "attempt a ready claim before completing the first fixture"))
+        calls = len(self.children["a"].reviewer.calls)
+        with self.assertRaisesRegex(ar.UsageError, "current restoration is pending"):
+            self.review(a, unseen)
+        self.assertEqual(calls, len(self.children["a"].reviewer.calls))
         waiting_b = old_b.state_path.read_bytes()
         with self.assertRaisesRegex(ar.UsageError, "current pending restoration on the admitted grant"):
             self.admission(self.terms)
         self.assertEqual(waiting_b, old_b.state_path.read_bytes())
         self.assertEqual(first["sha256"], ar.foreground_sprint_status(self.sprint_id)["continuation"]["sha256"])
-        self.assertEqual(ar.EXIT_OK, self.resume(a, "verify the current restoration before replay"))
         confirmed_a = self.confirmation(a, pending_a)
         self.assertEqual(ar.EXIT_PAUSED, self.review(a, confirmed_a)[0])
         self.assertEqual(ar.EXIT_OK, self.resume(a, "restored current workspace"))
@@ -623,6 +719,15 @@ class ExistingSprintContinuationTests(unittest.TestCase):
             self.assertEqual(first["sha256"], ar.foreground_sprint_status(self.sprint_id)["continuation"]["sha256"])
         finally:
             runtime_lock.unlink(missing_ok=True)
+        try:
+            with self.after_flush(old_b.state_path, lambda: git(b_work, "update-ref", "HEAD", b_moved, b_head)):
+                with self.assertRaisesRegex(ar.UsageError, "source moved"):
+                    self.admission(self.terms, acknowledgments=[f"b={stop_identity}"])
+            self.assertEqual(waiting_b, old_b.state_path.read_bytes())
+            retained = ar.foreground_sprint_status(self.sprint_id)["continuation"]
+            self.assertEqual((first["sha256"], first["deadline"]), (retained["sha256"], retained["deadline"]))
+        finally:
+            git(b_work, "update-ref", "HEAD", b_head, b_moved)
         final = self.admission(self.terms, acknowledgments=[f"b={stop_identity}"])["continuation"]
         self.assertTrue(old_b.stop_path.exists())
         self.assertEqual((first["sha256"], first["admitted_at"], first["deadline"]),
@@ -674,7 +779,7 @@ class ExistingSprintContinuationTests(unittest.TestCase):
             self.assertIn("runtime transaction lock", a.admit_report(amended, "active lock"))
         finally:
             runtime_lock.unlink()
-        self.assertEqual(ar.EXIT_PAUSED, self.review(a, {**amended, "runtime_restoration": "pending",
+        self.assertEqual(ar.EXIT_PAUSED, self.review(a, {**amended, "runtime_restoration": "pending", "restoration_operation": "current-a",
             "summary": amended["summary"] + " A new current runtime restoration failure."})[0])
         self.assertEqual(ar.EXIT_OK, self.resume(a, "inspect the unexcepted current restoration"))
         neutral = {key: value for key, value in amended.items() if key != "historical_restoration_exception"}
@@ -703,7 +808,8 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         b.run_gate("unit")
         report_b = self.consent_seen("b", self.data("b"))
         self.assertEqual(ar.EXIT_PAUSED, self.review(b, {**report_b, "status": "paused",
-            "runtime_restoration": "pending", "summary": "The first ordinary operation is pending."})[0])
+            "runtime_restoration": "pending", "restoration_operation": "ordinary-a",
+            "summary": "The first ordinary operation is pending."})[0])
         self.assertEqual(ar.EXIT_OK, self.resume(b, "inspect the first ordinary obligation"))
         earlier_confirmation = self.confirmation(b, report_b)
         self.assertEqual(ar.EXIT_PAUSED, self.review(b, earlier_confirmation)[0])
@@ -712,8 +818,8 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         git(b_work, "commit", "--allow-empty", "-qm", "New migrated B candidate")
         git(b_work, "push", "origin", "HEAD:refs/heads/" + self.children["b"].branch)
         b.run_gate("unit")
-        report_b = self.consent_seen("b", self.data("b", [fixed("R2-F1", b.git.head())]))
-        newer_pending = {**report_b, "status": "paused", "runtime_restoration": "pending",
+        report_b = self.consent_seen("b", self.data("b", [fixed("R4-F1", b.git.head())]))
+        newer_pending = {**report_b, "status": "paused", "runtime_restoration": "pending", "restoration_operation": "ordinary-b",
                          "summary": "The newer ordinary operation is pending."}
         self.assertEqual(ar.EXIT_PAUSED, self.review(b, newer_pending)[0])
         self.assertEqual(ar.EXIT_OK, self.resume(b, "inspect the newer ordinary obligation"))
@@ -730,7 +836,7 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         self.assertEqual(ar.EXIT_PAUSED, self.review(b, self.confirmation(b, report_b))[0])
         self.assertEqual(ar.EXIT_OK, self.resume(b, "ordinary child has confirmed the newer restoration"))
         self.children["b"].reviewer.script = [{"decision": "ready_for_owner_review",
-                                                "assessments": [("R2-F1", "fix_verified")]}]
+                                                "assessments": [("R4-F1", "fix_verified")]}]
         self.children["b"].reviewer.during_run = lambda: time.sleep(
             ar.foreground_sprint_status(self.sprint_id)["continuation"]["remaining_seconds"] + .05)
         self.assertEqual("ready_for_owner_review", self.submit(b, report_b))
@@ -752,3 +858,70 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         print(json.dumps({"producing_source": self.legacy_source, "producing_workflow": self.original["workflow"],
                           "consuming_fixture_workflow": self.new_fp, "legacy_archive_blobs_preserved": True,
                           "historical_only_fresh_review": True, "recovered_grant": final["sha256"]}, sort_keys=True))
+
+    def test_expired_interrupted_grant_settles_through_public_command(self):
+        remaining = ar.foreground_sprint_status(self.sprint_id)["remaining_seconds"]
+        time.sleep(remaining + .05)
+        interval = {"earliest_start": "2026-12-01T05:00:00Z", "latest_end": "2026-12-01T10:59:35Z"}
+        ar.atomic_write_json(self.debit_receipt, {**ar.read_json(self.debit_receipt), **interval})
+        terms = {**self.terms, "prior_active_seconds": 21575,
+                 "prior_work_evidence": {**self.terms["prior_work_evidence"], **interval,
+                                         "source_sha256": ar.sha256_file(self.debit_receipt)}}
+        b = self.controller("b", self.env.wf)
+        composed = ar.compose_developer_settings(b.cfg, self.installed, b.state["enrollment_id"], b.state["repo_root"])
+        token = ar.sha256_text(json.dumps(composed, indent=2) + "\n")[:16]
+        obstruction = b.dir / f"developer-settings-{token}.json"
+        obstruction.mkdir()
+        try:
+            with self.assertRaisesRegex(ar.UsageError, "the shared allowance was admitted"):
+                self.admission(terms, derived_authority=True)
+        finally:
+            obstruction.rmdir()
+        legacy_b = b.state_path.read_bytes()
+        a = self.controller("a")
+        initial = ar.foreground_sprint_status(self.sprint_id)["continuation"]
+        pending = self.consent_seen("a", {**self.data("a"), "status": "paused", "runtime_restoration": "pending",
+                                           "restoration_operation": "admitted-cleanup"})
+        self.assertEqual(ar.EXIT_PAUSED, self.review(a, pending)[0])
+        self.assertGreater(ar.foreground_sprint_status(self.sprint_id)["continuation"]["remaining_seconds"], 0)
+        time.sleep(ar.foreground_sprint_status(self.sprint_id)["continuation"]["remaining_seconds"] + .05)
+        with self.assertRaisesRegex(ar.UsageError, "current pending restoration"):
+            self.admission(terms, derived_authority=True)
+        self.assertEqual(legacy_b, b.state_path.read_bytes())
+        confirmation = self.confirmation(a, pending)
+        proof = self.env.root / "admitted-cleanup-receipt.json"
+        ar.atomic_write_json(proof, {
+            "schema_version": "agent-review.restoration-settlement.v1", "enrollment": self.children["a"].enrollment,
+            "operation": "admitted-cleanup", "pending_submission": confirmation["confirms_restoration_report"],
+            "candidate": confirmation["candidate_commit"], "outcome": "restored_confirmed",
+            "evidence": "The fixture transaction completed and its protected state was verified.",
+        })
+        confirmation["evidence_refs"].append(ar.sha256_file(proof))
+        report_path = self.env.root / "restoration-settlement-report.json"
+        ar.atomic_write_json(report_path, confirmation)
+        argv = ["settle-restoration", "--enrollment", self.children["a"].enrollment, "--report", str(report_path),
+                "--receipt", str(proof)]
+        calls = len(self.children["a"].reviewer.calls)
+        runtime_lock = self.env.root / "runtime.lock"
+        with (mock.patch.object(ar, "GitHub", return_value=self.children["a"].gh),
+              mock.patch.object(ar, "ClaudeDeveloper", return_value=self.children["a"].developer),
+              contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO())):
+            runtime_lock.touch()
+            try:
+                self.assertEqual(ar.EXIT_USAGE, ar.main(argv, root=self.installed))
+            finally:
+                runtime_lock.unlink()
+            self.assertEqual(ar.EXIT_OK, ar.main(argv, root=self.installed))
+            self.assertEqual(ar.EXIT_USAGE, ar.main(argv, root=self.installed))
+        self.assertEqual(calls, len(self.children["a"].reviewer.calls))
+        a.reload()
+        self.assertNotIn("continuation_pending_restoration", a.state)
+        self.assertEqual(ar.sha256_file(proof), a.state["continuation_restoration_receipts"][-1]["sha256"])
+        final = self.admission(terms, derived_authority=True)["continuation"]
+        self.assertEqual((initial["sha256"], initial["admitted_at"], initial["deadline"]),
+                         (final["sha256"], final["admitted_at"], final["deadline"]))
+        self.assertEqual(0, final["remaining_seconds"])
+        self.assertEqual(final["sha256"], self.controller("b").state["sprint_continuation"])
+        for ctl in (a, self.controller("b")):
+            with self.assertRaisesRegex(ar.Stop, "shared work allowance"):
+                ctl.require_sprint_time()
