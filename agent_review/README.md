@@ -466,7 +466,7 @@ enrollment bindings remain in the record. A retry of the same authorization
 completes an interrupted application without granting time again.
 
 ```powershell
-python <reviewed-versions-directory>/agent_review.py sprint-continue --id <sprint-id> --terms <terms.json> --authority <owner-message.md> --authority-binding <captured-sha256>
+python <reviewed-versions-directory>/agent_review.py sprint-continue --id <sprint-id> --terms <terms.json> --authority <owner-message.md> --authority-binding <captured-sha256> --prior-work-receipt <interval.json>
 python <reviewed-versions-directory>/agent_review.py sprint-status --id <sprint-id>
 ```
 
@@ -480,6 +480,15 @@ the canonical JSON form shown below for the object
 separately from the editable inputs. Use the captured digest for admission and
 retries. Before capture, verify the debit evidence and the clean installation
 manifest against the owner's decision and reviewed candidate.
+
+The receipt is a UTF-8 JSON object with `schema_version` equal to
+`agent-review.prior-work-interval.v1`, the same `earliest_start` and
+`latest_end` written in the terms, and a nonempty `provenance` explaining
+the retained timing observations and conservative bounds. Put the SHA-256 of
+the original receipt bytes in `prior_work_evidence.source_sha256`. The
+controller reads the receipt, compares the bytes and bounds, and retains
+the original receipt with the captured authority. Use the same receipt
+when replaying the command.
 
 | Field | Binding |
 | --- | --- |
@@ -502,20 +511,32 @@ At least one entry must be the prior report's cited staging reconciliation,
 with its explicit historical gap, original protected-host result and
 `historicalSessions`. A related episode can come from the reviewed source of
 a frozen sibling, with its exact `sessionId`. The union must match the owner
-message. The original report stays in history.
+message. Unidentified sessions and repeated episode identifiers refuse admission.
+The original report stays in history. Unfinished required checks may remain
+`not_run` in that historical report and require fresh evidence before review.
+A failed required check or another unconfirmed legacy restoration blocks
+the transition even after a later unrelated pause.
 
 All selected children must be idle in develop on the original bindings.
-Run the operation in the bound session of each active child, or cooperatively
-stop and acknowledge that child first. The acknowledged marker stays in the
-record and any newer stop still applies. Unselected children must have current archived handoffs
-under their original packages. The admission checks branch, worktree, project,
+Run the operation in the original foreground session for an active child.
+An idle paused or blocked child can be admitted from another session. A
+cooperatively acknowledged stop remains in history. If a new stop arrives
+between an admitted grant and its interrupted child transition, first verify
+the child is safely paused or blocked and capture the owner's acknowledgment.
+From `status`, use `stop_request_sha256` with
+`--acknowledge-stop <child>=<sha256>` to accept that exact marker on replay.
+The controller retains the marker and respects any later stop. Unselected
+children must have current archived handoffs under their original packages.
+Admission checks the branch, live comparison base, worktree, project,
 mission, reviewer/developer boundaries and runtime transaction locks. The
 operation cannot change models, gates, prior counts or the sprint's original
 contract. Ordinary `activate` remains unavailable for sprint children.
 
 The admission record preserves the authority and previous workflow snapshots,
-one prior-work debit, admission time and deadline. The elapsed clock runs
-continuously from admission. Existing sprint status retains the expired original
+one prior-work debit, admission time and deadline. Source, target and PR
+checks finish before the admission timestamp. The controller rechecks
+runtime locks and stop markers immediately before publishing the record.
+The elapsed clock runs continuously from admission. Existing sprint status retains the expired original
 clock and shows the new clock in its `continuation` object. If projection onto
 a child is interrupted, the clock continues. Restore the safe boundary and
 rerun the same command with the same terms, owner bytes and immutable package.
@@ -531,7 +552,7 @@ flow, submit fresh reports and use the new package for their gates and reviews.
 The excepted child's report should use `runtime_restoration: historical_exception`
 when there is no new runtime work to restore, with
 `historical_restoration_exception` set to the digest printed by `sprint-status`.
-A current pending restoration still blocks. A subsequent verified current
+A current pending restoration still blocks review for either migrated child. A subsequent verified current
 restoration uses `restored_confirmed` for that current operation and retains the
 separate historical digest. The developer still gives a finding disposition
 under the amended requirement and the independent reviewer still accepts or
