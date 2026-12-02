@@ -520,6 +520,15 @@ separate historical digest. The developer still gives a finding disposition
 under the amended requirement and the independent reviewer still accepts or
 rejects it. Frozen siblings are inspected using their original package.
 
+Changes to this operation require both the ordinary unit gate and the
+expired-sprint behavior fixture on the same clean candidate. The fixture uses
+real wall-clock expiry and runs separately so the standard unit gate keeps its
+existing time limit.
+
+```powershell
+python -m unittest discover -s agent_review -p "qualify_sprint_continuation.py" -v
+```
+
 ### Foreground development (the default for interactive work)
 
 For Codex, start the interactive developer thread with the desired model at

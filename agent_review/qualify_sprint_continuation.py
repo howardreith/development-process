@@ -1,4 +1,8 @@
-"""An expired five-child sprint, real Git archives and real contention."""
+"""Elapsed-time qualification for an expired five-child sprint.
+
+Run explicitly with `python -m unittest discover -s agent_review -p "qualify_sprint_continuation.py" -v`.
+This exercises real wall-clock expiration in addition to the standard unit gate.
+"""
 
 import argparse
 import contextlib
