@@ -535,6 +535,8 @@ class ExistingSprintContinuationTests(unittest.TestCase):
                            "e2927eb208476e69f1a0d39456f6989bd1f5bb67:agent_review/agent_review.py")
         exec(compile(prior_source, ar.__file__, "exec"), review5.__dict__)
         reversed_current, _ = adverse_cases[0]
+        # Isolate the false acceptance from the old, separately overbroad dependency classifier.
+        reversed_current = {**reversed_current, "validation": reversed_current["validation"][:1]}
         self.assertIsNone(review5.continuation_validation_scope(
             self.validation_scopes(reversed_current), reversed_current, self.controller("a", self.env.wf),
             {(self.pending["candidate_commit"], "docs/evidence/old-staging.json")}))
@@ -788,7 +790,14 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         with self.assertRaisesRegex(ar.UsageError, "current restoration is pending"):
             self.review(a, unseen)
         original_pending = a.status()["pending_restorations"]
-        mistaken = {**unseen, "runtime_restoration": "restored_confirmed", "restoration_operation": "unknown"}
+        ready_claim = self.consent_seen("a", {
+            **self.data("a", [{"finding_id": "R1-F6", "disposition": "rebutted", "commits": [],
+                               "evidence": "OWNER AMENDMENT 2 accepts the exact historical staging gap."}]),
+            "runtime_restoration": "restored_confirmed",
+            "historical_restoration_exception": first["historical_restoration_exception_sha256"],
+        })
+        a.run_gate("unit")
+        mistaken = {**ready_claim, "restoration_operation": "unknown"}
         with self.assertRaisesRegex(ar.UsageError, "must name the current pending report and live source"):
             self.review(a, mistaken)
         self.assertEqual("develop", a.state["phase"])
