@@ -2463,12 +2463,21 @@ class Controller:
         if exception and report["status"] == "checkpoint_ready" and value != "pending" and marker is None:
             return "the report must retain its admitted historical restoration exception"
         prior = self.state.get("last_report") or {}
-        if (value == "historical_exception" and prior.get("runtime_restoration") == "pending"
-                and canonical_digest(prior) != exception["report_sha256"]):
+        if (value == "historical_exception" and (self.state.get("continuation_pending_restoration")
+                or (prior.get("runtime_restoration") == "pending"
+                    and canonical_digest(prior) != exception["report_sha256"]))):
             return "a current restoration is pending; the historical exception cannot cover it"
         if value != "pending" and exception and self.runtime_active():
             return "a runtime transaction lock exists; the historical exception cannot cover it"
         return None
+
+    def remember_current_restoration(self, report):
+        """A pause about other work cannot overwrite a current obligation."""
+        if self.state.get("sprint_continuation"):
+            if report["runtime_restoration"] == "pending":
+                self.state["continuation_pending_restoration"] = canonical_digest(report)
+            elif report["runtime_restoration"] == "restored_confirmed":
+                self.state.pop("continuation_pending_restoration", None)
 
     def sprint_dependency_problem(self, base):
         dependency = (self.state.get("sprint") or {}).get("dependency")
@@ -2781,9 +2790,11 @@ class Controller:
             return []
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
-        owner_control = "the controller's sprint continuation" if self.state.get("sprint_continuation") else "`resume --amend-mission`"
+        owner_control = next((rev["owner_control"] for rev in self.state.get("amendments", {}).get("revisions", [])
+                              if rev.get("owner_control") and rev["revision"] == rnd["amendment_revision"]
+                              and rev["sha256"] == rnd["amendment_sha256"]), "resume --amend-mission")
         return ["", f"**Owner amendments to the mission — revision {rnd['amendment_revision']}, captured-source sha256 "
-                    f"`{rnd['amendment_sha256']}`.** Applied by the owner with {owner_control}; each owner "
+                    f"`{rnd['amendment_sha256']}`.** Applied by the owner with `{owner_control}`; each owner "
                     "message is preserved verbatim, in order. The effective task is the original mission plus these "
                     "amendments. The reported work comes from a developer invocation whose input included them, and "
                     "the reviewer of this round receives a byte-exact copy of the captured document. Public rendering "
@@ -3230,7 +3241,8 @@ class Controller:
                              "(after an activation: `run`, which pauses at once on the stop file), then retry. Nothing "
                              "was captured or changed")
         prior = s.get("last_report") or {}
-        if prior.get("runtime_restoration") == "pending" and canonical_digest(prior) != historical_report:
+        if (s.get("continuation_pending_restoration") or (
+                prior.get("runtime_restoration") == "pending" and canonical_digest(prior) != historical_report)):
             raise UsageError(f"{option} refused: the last developer report declares a runtime restoration still "
                              "pending; it must finish (and be reported) first. Nothing was captured or changed")
         if max_rounds is not None and int(max_rounds) != int(self.limits["max_review_rounds_per_checkpoint"]):
@@ -3812,6 +3824,7 @@ class Controller:
                     "amendment_revision": report_amendments[0], "amendment_sha256": report_amendments[1]}
         self.state.setdefault("reports", []).append({"at": now_iso(), "report": report, **bindings})
         if report["status"] != "checkpoint_ready" or report["runtime_restoration"] == "pending":
+            self.remember_current_restoration(report)
             self.state["last_report"] = report  # stops are remembered; ready reports only once accepted
             self.state["last_report_for"] = None
             self.state["last_report_instructions"] = bindings  # always the bindings of the report last_report names
@@ -3862,6 +3875,7 @@ class Controller:
         for item in report["dispositions"]:
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
+        self.remember_current_restoration(report)
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
@@ -5108,8 +5122,17 @@ class Controller:
         return self.state["rounds_completed"].get(self.checkpoint["id"], 0) >= limit
 
     def check_stop_request(self):
-        if self.stop_path.exists():
-            raise Stop("PAUSED", "stop requested: " + self.stop_path.read_text(encoding="utf-8").strip())
+        if "continuation_acknowledged_stop" not in self.state:
+            if self.stop_path.exists():
+                raise Stop("PAUSED", "stop requested: " + self.stop_path.read_text(encoding="utf-8").strip())
+            return
+        stop = self.effective_stop_request()
+        if stop:
+            raise Stop("PAUSED", "stop requested: " + stop["text"])
+
+    def effective_stop_request(self):
+        stop = stop_snapshot(self.stop_path)
+        return None if stop == self.state.get("continuation_acknowledged_stop") else stop
 
     def run_loop(self):
         if self.state["mode"] != "headless":
@@ -5717,7 +5740,7 @@ class Controller:
         if unresolved:
             reasons.append("blocking findings without reviewer-accepted dispositions: " + ", ".join(unresolved))
         report = self.state.get("last_report") or {}
-        if report.get("runtime_restoration") == "pending":
+        if report.get("runtime_restoration") == "pending" or self.state.get("continuation_pending_restoration"):
             reasons.append("runtime restoration is pending")
         if self.runtime_active():
             reasons.append("a runtime transaction lock is present (" + ", ".join(self.cfg.get("runtime_lock_paths", []))
@@ -6212,7 +6235,8 @@ class Controller:
             "developer_session": s.get("foreground_session") or s["developer"]["session_id"],
             "developer_invocations": s["developer"]["invocations"],
             "developer_running": pid_alive(s["developer"].get("active_pid")),
-            "lock_holder": holder, "stop_requested": self.stop_path.exists(),
+            "lock_holder": holder, "stop_requested": (self.effective_stop_request() is not None
+                if "continuation_acknowledged_stop" in s else self.stop_path.exists()),
             # the same settled/unsettled rule guidance admission uses: superseded and withdrawn records are terminal
             # (never sent again), but any part whose POST outcome is still unknown keeps its record listed
             "pending_publications": sorted(k for k, p in s.get("publications", {}).items()
@@ -6757,7 +6781,8 @@ def load_sprint_continuation(sprint_id, digest):
         if (terms["schema_version"], terms["sprint_id"], terms["sprint_sha256"]) != (
                 SPRINT_CONTINUATION_SCHEMA, sprint_id, digest):
             raise ValueError("continuation does not name the original sprint contract")
-        if sha256_text(record["authority"]) != terms["authority_sha256"]:
+        if (sha256_text(record["authority"]) != terms["authority_sha256"]
+                or canonical_digest({"terms": terms, "owner_message": record["authority"]}) != record["authority_binding"]):
             raise ValueError("captured owner authority changed")
         if parse_iso(record["deadline"]) != parse_iso(record["admitted_at"]) + dt.timedelta(
                 seconds=terms["allowance_seconds"] - terms["prior_active_seconds"]):
@@ -6790,23 +6815,33 @@ def read_sprint_continuation_terms(args, root, sprint, digest):
             raise ValueError("new workflow must be the named clean, immutable reviewed installation")
         if (terms["authority_sha256"] != message["sha256"] or message["data"].decode("utf-8") != message["text"]):
             raise ValueError("owner authority hash differs")
+        authority_binding = canonical_digest({"terms": terms, "owner_message": message["text"]})
+        if authority_binding != args.authority_binding:
+            raise ValueError("operator terms differ from the captured owner authority binding")
         if (type(terms["allowance_seconds"]) is not int or type(terms["prior_active_seconds"]) is not int
-                or not 0 <= terms["prior_active_seconds"] < terms["allowance_seconds"]
-                or not isinstance(terms["prior_work_evidence"], str) or not terms["prior_work_evidence"].strip()):
+                or not 0 <= terms["prior_active_seconds"] < terms["allowance_seconds"]):
             raise ValueError("invalid allowance or missing prior-work provenance")
+        debit = terms["prior_work_evidence"]
+        if (not isinstance(debit, dict) or set(debit) != {"earliest_start", "latest_end", "source", "source_sha256"}
+                or not isinstance(debit["source"], str) or not debit["source"].strip()
+                or not re.fullmatch(r"[0-9a-f]{64}", debit["source_sha256"])):
+            raise ValueError("the prior-work debit requires its conservative interval and evidence digest")
+        start, end = parse_iso(debit["earliest_start"]), parse_iso(debit["latest_end"])
+        if start is None or end is None or (end - start).total_seconds() != terms["prior_active_seconds"]:
+            raise ValueError("the prior-work debit disagrees with its recorded interval")
         amounts = re.findall(r"(?<![\d,])([\d,]+)\s+seconds\b", message["text"])
         if str(terms["allowance_seconds"]) not in {amount.replace(",", "") for amount in amounts}:
             raise ValueError("the owner authority does not state the requested allowance in seconds")
         children = terms["children"]
-        if (not isinstance(children, dict) or not children or children.keys() - sprint["children"].keys()
+        if (not isinstance(children, dict) or len(children) != 2 or children.keys() - sprint["children"].keys()
                 or not all(isinstance(value, str) and value for value in children.values())
                 or len(set(children.values())) != len(children)
-                or any(sprint["children"][chunk].get("after") for chunk in children)):
-            raise ValueError("name each selected existing independent child and its enrollment")
+                or any(sprint["children"][chunk].get("after") in children for chunk in children)):
+            raise ValueError("name the two existing enrollments; a predecessor must remain frozen")
         exception = terms["historical_exception"]
         if exception is not None:
             if (not isinstance(exception, dict) or set(exception) != {"enrollment", "report_sha256", "finding",
-                    "criterion", "episodes", "disposition"}
+                    "criterion", "episodes", "disposition", "evidence"}
                     or exception["enrollment"] not in children.values()
                     or exception["disposition"] != "not-established"
                     or not re.fullmatch(r"[0-9a-f]{64}", exception["report_sha256"])):
@@ -6816,13 +6851,71 @@ def read_sprint_continuation_terms(args, root, sprint, digest):
             episodes = exception["episodes"]
             if (not isinstance(episodes, list) or not episodes or len(set(episodes)) != len(episodes)
                     or set(episodes) != named
-                    or f"{exception['finding']}/{exception['criterion']}" not in message["text"]):
+                    or not re.search(r"(?<![\w.-])" + re.escape(f"{exception['finding']}/{exception['criterion']}")
+                                     + r"(?![\w.-])", message["text"])):
                 raise ValueError("historical finding, criterion or episode identities differ from the owner authority")
             for episode in episodes:
                 dt.datetime.strptime(episode, "%Y%m%dT%H%M%SZ")
-        return terms, message, manifest["package"]
+        return terms, message, manifest["package"], authority_binding
     except (KeyError, TypeError, ValueError, OSError, Stop) as exc:
         raise UsageError(f"sprint-continue refused: {getattr(exc, 'reason', exc)}") from exc
+
+
+def stop_snapshot(path):
+    try:
+        with path.open("rb") as handle:
+            data = handle.read()
+            stamp = os.fstat(handle.fileno()).st_mtime_ns
+    except FileNotFoundError:
+        return None
+    return {"text": data.decode("utf-8").strip(), "sha256": sha256_bytes(data), "mtime_ns": stamp}
+
+
+def continuation_state_digest(state):
+    # An expired legacy resume appends notes/transitions and resumes notice delivery.
+    # Binding, workflow, source obligations, reports and all review counters remain material.
+    administrative = {"updated_at", "status", "status_reason", "notes", "transitions", "publications"}
+    return canonical_digest({key: value for key, value in state.items() if key not in administrative})
+
+
+def prove_continuation_episodes(exception, controllers, terms):
+    evidence = exception["evidence"]
+    if not isinstance(evidence, list) or not evidence:
+        raise UsageError("historical exception requires committed episode evidence")
+    covered, pending_cited = set(), False
+    pattern = r"^([0-9]{8}T[0-9]{6}Z)(?:-|$)"
+    for item in evidence:
+        if not isinstance(item, dict) or set(item) != {"chunk", "path", "source", "sha256", "episodes"}:
+            raise UsageError("invalid historical episode evidence reference")
+        ctl = controllers[item["chunk"]]
+        state, path, source = ctl.state, item["path"], item["source"]
+        if (not re.fullmatch(r"docs/[a-zA-Z0-9._/-]+\.json", path) or ".." in Path(path).parts
+                or not re.fullmatch(r"[0-9a-f]{40}", source)
+                or ctl.git.blob_sha256(source, path) != item["sha256"]):
+            raise UsageError("historical episode evidence file or hash differs")
+        data = json.loads(ctl.git("show", f"{source}:{path}").lstrip("\ufeff"), object_pairs_hook=_no_duplicate_keys)
+        if state["enrollment_id"] == exception["enrollment"]:
+            report = state["last_report"]
+            citation = f"https://github.com/{ctl.cfg['repository']}/blob/{source}/{path}"
+            if (source != report["candidate_commit"] or citation not in report["evidence_refs"]
+                    or data.get("exactOriginalSharedCopyRestoration") != "not-established"
+                    or data.get("verifiedOriginalHostRestoration") is not True):
+                raise UsageError("historical episode evidence is not the report-cited, exact old staging gap")
+            sessions = data["historicalSessions"]
+            if not all(session.get("hostChecks", {}).get("transactionSucceeded") is True for session in sessions):
+                raise UsageError("historical evidence includes an unexcepted runtime transaction failure")
+            pending_cited = True
+        else:
+            if item["chunk"] in terms["children"] or source != (state.get("handoff") or {}).get("H"):
+                raise UsageError("related episode evidence must be from the reviewed source of a frozen sibling")
+            sessions = [data]
+        found = {match[1] for session in sessions if (match := re.match(pattern, session.get("sessionId", "")))}
+        named = set(item["episodes"])
+        if not named or named != found or covered & named:
+            raise UsageError("historical record names different or duplicate episodes")
+        covered.update(named)
+    if not pending_cited or covered != set(exception["episodes"]):
+        raise UsageError("the pending report and related frozen evidence do not cover exactly the authorized episodes")
 
 
 def sprint_continuation_child(controller, chunk, sprint, digest, terms, message, old=None):
@@ -6840,15 +6933,19 @@ def sprint_continuation_child(controller, chunk, sprint, digest, terms, message,
         problem = controller.handoff_superseded() if state["status"] == "AWAITING_OWNER_REVIEW" else state["status"]
         if problem is not None:
             raise UsageError(f"unselected child {chunk} lacks a current frozen handoff: {problem}")
-        return None
+        return None, None
+    stop = stop_snapshot(controller.stop_path)
+    acknowledged = stop is not None and (
+        (state["status"] == "PAUSED" and state.get("status_reason") == "stop requested: " + stop["text"])
+        or (old is not None and old["stop"] == stop))
     if ((state["status"], state["phase"]) not in {("ACTIVE", "develop"), ("PAUSED", "develop"), ("BLOCKED", "develop")}
             or state.get("active_round") or state.get("ready_review") or state.get("handoff")
-            or state.get("public_ops") or controller.stop_path.exists()):
+            or state.get("public_ops") or (stop is not None and not acknowledged)):
         raise UsageError(f"{chunk} is not at the idle unfinished foreground develop boundary")
-    if controller.foreground_caller() != state.get("foreground_session"):
-        raise UsageError(f"{chunk} must be continued from its original foreground session")
-    if controller.git.remote_head(state["branch"]) != controller.git.head() or (
-            controller.pr_view()["headRefOid"] != controller.git.head()):
+    if not acknowledged and controller.foreground_caller() != state.get("foreground_session"):
+        raise UsageError(f"{chunk} must be continued from its original foreground session unless cooperatively stopped")
+    source = controller.git.head()
+    if controller.git.remote_head(state["branch"]) != source or controller.pr_view()["headRefOid"] != source:
         raise UsageError(f"{chunk} local, remote and draft heads differ")
     exception = terms["historical_exception"]
     prior = state.get("last_report") or {}
@@ -6860,18 +6957,21 @@ def sprint_continuation_child(controller, chunk, sprint, digest, terms, message,
         reports = state.get("reports") or [{}]
         if (canonical_digest(prior) != exception["report_sha256"] or reports[-1].get("report") != prior
                 or prior.get("runtime_restoration") != "pending" or prior.get("status") != "needs_owner_decision"
-                or prior.get("candidate_commit") != controller.git.head()
+                or prior.get("candidate_commit") != source
                 or exception["criterion"] not in binding["acceptance_ids"]
+                or exception["criterion"] not in finding.get("finding", {}).get("acceptance_ids", [])
                 or exception["finding"] not in state["pending_findings"]
                 or finding.get("status") != "open" or not finding.get("blocks_readiness")
-                or unresolved != [exception["finding"]]):
+                or unresolved != [exception["finding"]]
+                or any(v["required"] and v["result"] != "pass" for v in prior.get("validation", []))):
             raise UsageError(f"{chunk} historical exception does not bind its existing report and sole restoration blocker")
         report_digest = exception["report_sha256"]
     document = controller.amendment_refusal(message, historical_report=report_digest)
     if controller.reconcile_uncertain_deliveries("sprint-continue"):
         raise UsageError(f"{chunk} must settle its earlier publications before continuation")
-    if old and (old["source"] != controller.git.head() or old["previous_workflow"] != state["workflow"]
-                or old["state_sha256"] != sha256_file(controller.state_path)):
+    identity = {"source": source, "previous_workflow": state["workflow"], "stop": stop,
+                "state_sha256": continuation_state_digest(state)}
+    if old and any(old[key] != value for key, value in identity.items()):
         raise UsageError(f"{chunk} changed after continuation admission; inspect its frozen transition intent")
     if old:
         saved = old["captured_document"]
@@ -6879,7 +6979,7 @@ def sprint_continuation_child(controller, chunk, sprint, digest, terms, message,
             controller.guidance_record("amendments"), captured_at=saved["captured_at"])
         if saved != {key: value for key, value in expected.items() if key != "data"}:
             raise UsageError(f"{chunk} continuation amendment no longer matches its captured owner authority")
-    return document
+    return document, identity
 
 
 def continue_foreground_sprint(args, root=HERE, github_factory=None):
@@ -6891,7 +6991,7 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
         with contextlib.ExitStack() as locks:
             locks.enter_context(Lock(path.with_suffix(".lock"), "sprint-continue"))
             sprint, digest = load_foreground_sprint(args.id)
-            terms, message, package = read_sprint_continuation_terms(args, root, sprint, digest)
+            terms, message, package, authority_binding = read_sprint_continuation_terms(args, root, sprint, digest)
             record, selected_digest = load_sprint_continuation(args.id, digest)
             if record and (record["terms"] != terms or record["package"] != package
                            or not same_path(record["installation"], root)):
@@ -6916,35 +7016,61 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                         raise UsageError(f"{chunk} has an unexpected continuation binding")
                     controller.verify_inputs(rebind=False)
                     continue
-                document = sprint_continuation_child(controller, chunk, sprint, digest, terms, message,
-                                                     record["transitions"].get(chunk) if record else None)
+                document, identity = sprint_continuation_child(controller, chunk, sprint, digest, terms, message,
+                    record["transitions"].get(chunk) if record else None)
                 if document:
-                    pending[chunk] = document
+                    pending[chunk] = document, identity
 
-            def check_runtime_boundary():
+            def check_local_boundary():
                 if any(ctl.runtime_active() for ctl in controllers.values()):
                     raise UsageError("a runtime transaction lock appeared before continuation commit; let it restore first")
+                for chunk, (_, identity) in pending.items():
+                    ctl = controllers[chunk]
+                    if stop_snapshot(ctl.stop_path) != identity["stop"]:
+                        raise UsageError(f"{chunk} received a new stop before continuation commit")
+                    if ctl.git.head() != identity["source"]:
+                        raise UsageError(f"{chunk} source moved before continuation commit")
+
+            def check_admission_boundary():
+                for chunk, (_, identity) in pending.items():
+                    ctl = controllers[chunk]
+                    if (ctl.git.remote_head(ctl.state["branch"]) != identity["source"]
+                            or ctl.pr_view()["headRefOid"] != identity["source"]):
+                        raise UsageError(f"{chunk} remote source moved before continuation commit")
+                    dependency = ctl.state["sprint"].get("dependency")
+                    if dependency:
+                        predecessor = controllers[dependency["id"]].state
+                        handoff = predecessor["handoff"]
+                        if ((dependency["source"], dependency["archive"]) != (handoff["H"], handoff["A"])
+                                or ctl.sprint_dependency_problem(ctl.git.remote_head(ctl.state["target"]))
+                                or ctl.git("merge-base", identity["source"], dependency["archive"]) != dependency["source"]):
+                            raise UsageError(f"{chunk} frozen predecessor binding moved")
+                check_local_boundary()
 
             if not record:
+                exception = terms["historical_exception"]
+                if exception:
+                    prove_continuation_episodes(exception, controllers, terms)
+                check_admission_boundary()
                 transitions = {
-                    chunk: {"source": controllers[chunk].git.head(),
-                            "previous_workflow": controllers[chunk].state["workflow"],
-                            "state_sha256": sha256_file(controllers[chunk].state_path),
-                            "captured_document": {k: v for k, v in doc.items() if k != "data"}}
-                    for chunk, doc in pending.items()}
+                    chunk: {**identity, "captured_document": {k: v for k, v in doc.items() if k != "data"}}
+                    for chunk, (doc, identity) in pending.items()}
                 admitted_at = now_iso()
                 deadline = parse_iso(admitted_at) + dt.timedelta(
                     seconds=terms["allowance_seconds"] - terms["prior_active_seconds"])
                 record = {"terms": terms, "authority": message["text"], "package": package,
-                          "installation": str(root), "admitted_at": admitted_at,
-                          "deadline": deadline.strftime("%Y-%m-%dT%H:%M:%SZ"), "transitions": transitions}
+                          "installation": str(root), "authority_binding": authority_binding, "admitted_at": admitted_at,
+                          "deadline": deadline.strftime("%Y-%m-%dT%H:%M:%SZ"), "transitions": transitions,
+                          "frozen": {chunk: ctl.state["handoff"] for chunk, ctl in controllers.items()
+                                     if chunk not in terms["children"]}}
                 data = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-                atomic_write_bytes(path.with_suffix(".continuation.json"), data, before_replace=check_runtime_boundary)
+                atomic_write_bytes(path.with_suffix(".continuation.json"), data, before_replace=check_admission_boundary)
                 selected_digest = sha256_bytes(data)
             admitted = record
             for chunk, controller in controllers.items():
                 if chunk not in pending:
                     continue
+                check_admission_boundary()
                 doc = record["transitions"][chunk]["captured_document"]
                 doc = {**doc, "data": doc["text"].encode("utf-8")}
                 controller.stage_guidance(doc, kind="amendments")
@@ -6956,11 +7082,13 @@ def continue_foreground_sprint(args, root=HERE, github_factory=None):
                     controller.state["workflow"] = {"fingerprint": controller.snapshot_fp, "root": str(root),
                         "activated_at": now_iso(), "previous": terms["from_workflow"]}
                     controller.state["sprint_continuation"] = selected_digest
+                    controller.state["continuation_acknowledged_stop"] = pending[chunk][1]["stop"]
                     revision = controller.select_amendment(doc, "owner-authorized shared sprint continuation")
+                    revision["owner_control"] = "sprint-continue"
                     controller.apply_amendment(revision)
                     controller.state.update(status="ACTIVE", status_reason="owner-authorized shared sprint continuation")
                     controller.transition("develop", "existing sprint continuation admitted " + selected_digest, save=False)
-                    check_runtime_boundary()
+                    check_local_boundary()
         return foreground_sprint_status(args.id)
     except (UsageError, Stop, CommandError, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as exc:
         result = (f"the shared allowance was admitted at {admitted['admitted_at']} and expires at {admitted['deadline']}; "
@@ -7071,7 +7199,11 @@ def foreground_sprint_status(sprint_id):
                         row["continuation"] = ("applied" if state.get("sprint_continuation") == continuation_digest
                                                else "admitted; transition pending")
                     else:
-                        row["continuation"] = "original binding; accepted handoff preserved"
+                        admitted = continued["frozen"][chunk]
+                        row["continuation"] = {"frozen_at": continued["admitted_at"],
+                            "source_at_admission": admitted["H"], "archive_at_admission": admitted["A"],
+                            "recorded_status": state["status"],
+                            "recorded_handoff_matches_admission": state.get("handoff") == admitted}
             except UsageError as exc:
                 row["problem"] = str(exc)
         children.append(row)
@@ -8349,6 +8481,8 @@ def build_parser():
     p.add_argument("--id", required=True)
     p.add_argument("--terms", required=True, metavar="JSON")
     p.add_argument("--authority", required=True, metavar="OWNER_MESSAGE")
+    p.add_argument("--authority-binding", required=True, metavar="SHA256",
+                   help="digest of the owner message and its exact captured terms together")
     sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
     p = sub.add_parser("enroll", help="enroll a branch, draft PR, mission and plan")
     developer_arguments(p)

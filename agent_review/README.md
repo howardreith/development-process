@@ -466,14 +466,20 @@ enrollment bindings remain in the record. A retry of the same authorization
 completes an interrupted application without granting time again.
 
 ```powershell
-python <reviewed-versions-directory>/agent_review.py sprint-continue --id <sprint-id> --terms <terms.json> --authority <owner-message.md>
+python <reviewed-versions-directory>/agent_review.py sprint-continue --id <sprint-id> --terms <terms.json> --authority <owner-message.md> --authority-binding <captured-sha256>
 python <reviewed-versions-directory>/agent_review.py sprint-status --id <sprint-id>
 ```
 
 The owner supplies the exact UTF-8 message. It must state the new allowance in
 seconds and, for a historical exception, name the finding/criterion pair and
 each episode as a UTC identifier of the form `20261201T061336Z`. The separate
-terms document selects the exact records affected by that message:
+terms document selects the exact records affected by that message. At owner
+intake, capture the digest of the approved terms and message together, using
+the canonical JSON form shown below for the object
+`{"terms": terms, "owner_message": exact_utf8_text}`. Retain that digest
+separately from the editable inputs. Use the captured digest for admission and
+retries. Before capture, verify the debit evidence and the clean installation
+manifest against the owner's decision and reviewed candidate.
 
 | Field | Binding |
 | --- | --- |
@@ -481,18 +487,27 @@ terms document selects the exact records affected by that message:
 | `sprint_id`, `sprint_sha256` | The original sprint ID and SHA-256 from `sprint-status` |
 | `authority_sha256` | SHA-256 of the exact owner-message bytes |
 | `from_workflow`, `to_workflow`, `reviewed_source` | Original and new workflow fingerprints, and the independently reviewed Git commit in the clean new installation manifest |
-| `children` | Object mapping the selected existing independent child IDs to enrollment IDs |
-| `allowance_seconds`, `prior_active_seconds`, `prior_work_evidence` | Total new window, already consumed portion, and timestamp/evidence provenance for that debit |
-| `historical_exception` | Null, or one object with `enrollment`, `report_sha256`, `finding`, `criterion`, `episodes` (a list), and `disposition` equal to `not-established` |
+| `children` | Object mapping the two selected existing child IDs to enrollment IDs. If either has a dependency, its predecessor must remain frozen. |
+| `allowance_seconds`, `prior_active_seconds`, `prior_work_evidence` | Total new window, already consumed portion, and an evidence record with `earliest_start`, `latest_end`, `source` and `source_sha256`. The debit equals the difference between the conservative time bounds. |
+| `historical_exception` | Null, or one object with `enrollment`, `report_sha256`, `finding`, `criterion`, `episodes` (a list), `disposition` equal to `not-established`, and `evidence` (defined below) |
 
 Read the report digest from `sprint.last_report_sha256` in `status`. It uses
 sorted JSON keys and compact separators, equivalent to
 `sha256(json.dumps(report, sort_keys=True, separators=(",", ":")).encode("utf-8"))`.
 The exception can address only a latest `needs_owner_decision` report whose
-single unresolved disposition is the named readiness-blocking finding. The
-original report stays in history. All selected children must be idle in develop,
-on the same original bindings, and the command must be run in their bound
-foreground session. Unselected children must have current archived handoffs
+single unresolved disposition is the named readiness-blocking finding for that
+criterion. Each evidence entry names a `chunk`, Git `source`, relative JSON
+`path` under `docs/`, blob `sha256`, and exact `episodes` in that record.
+At least one entry must be the prior report's cited staging reconciliation,
+with its explicit historical gap, original protected-host result and
+`historicalSessions`. A related episode can come from the reviewed source of
+a frozen sibling, with its exact `sessionId`. The union must match the owner
+message. The original report stays in history.
+
+All selected children must be idle in develop on the original bindings.
+Run the operation in the bound session of each active child, or cooperatively
+stop and acknowledge that child first. The acknowledged marker stays in the
+record and any newer stop still applies. Unselected children must have current archived handoffs
 under their original packages. The admission checks branch, worktree, project,
 mission, reviewer/developer boundaries and runtime transaction locks. The
 operation cannot change models, gates, prior counts or the sprint's original
@@ -505,7 +520,9 @@ clock and shows the new clock in its `continuation` object. If projection onto
 a child is interrupted, the clock continues. Restore the safe boundary and
 rerun the same command with the same terms, owner bytes and immutable package.
 An unapplied child's original state and head must still match. If they changed
-after admission, inspect the recorded transition before proceeding. Replays do
+after admission, inspect the recorded transition before proceeding. An
+administrative stop status or publication from an expired legacy resume is
+preserved and does not by itself change the bound source or report. Replays do
 not restart or extend time. Normal expiration rules allow settlement of an
 already-admitted operation and refuse new substantive dispatch.
 
@@ -528,6 +545,12 @@ existing time limit.
 ```powershell
 python -m unittest discover -s agent_review/qualification -p "test_sprint_continuation.py" -v
 ```
+
+The fixture loads the previous reviewed implementation from its Git commit.
+Keep the execution output, exit status, digest and clean source commit in
+the review evidence. A local Git note in a separate qualification ref is
+readable from the controller's detached review worktree without altering
+the reviewed source or the archive.
 
 ### Foreground development (the default for interactive work)
 
