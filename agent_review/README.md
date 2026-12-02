@@ -526,7 +526,7 @@ real wall-clock expiry and runs separately so the standard unit gate keeps its
 existing time limit.
 
 ```powershell
-python -m unittest discover -s agent_review -p "qualify_sprint_continuation.py" -v
+python -m unittest discover -s agent_review/qualification -p "test_sprint_continuation.py" -v
 ```
 
 ### Foreground development (the default for interactive work)

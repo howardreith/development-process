@@ -1,6 +1,6 @@
 """Elapsed-time qualification for an expired five-child sprint.
 
-Run explicitly with `python -m unittest discover -s agent_review -p "qualify_sprint_continuation.py" -v`.
+Run explicitly with `python -m unittest discover -s agent_review/qualification -p "test_sprint_continuation.py" -v`.
 This exercises real wall-clock expiration in addition to the standard unit gate.
 """
 
@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_agent_review import Env, FakeDeveloper, FakeGitHub, FakeReviewer, ar, finding, git, report
 
 
