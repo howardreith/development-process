@@ -487,8 +487,9 @@ The receipt is a UTF-8 JSON object with `schema_version` equal to
 the retained timing observations and conservative bounds. Put the SHA-256 of
 the original receipt bytes in `prior_work_evidence.source_sha256`. The
 controller reads the receipt, compares the bytes and bounds, and retains
-the original receipt with the captured authority. Use the same receipt
-when replaying the command.
+the original receipt with the captured authority. The interval must
+end no later than actual admission. Use the same receipt when replaying
+the command.
 
 | Field | Binding |
 | --- | --- |
@@ -498,7 +499,7 @@ when replaying the command.
 | `from_workflow`, `to_workflow`, `reviewed_source` | Original and new workflow fingerprints, and the independently reviewed Git commit in the clean new installation manifest |
 | `children` | Object mapping the two selected existing child IDs to enrollment IDs. If either has a dependency, its predecessor must remain frozen. |
 | `allowance_seconds`, `prior_active_seconds`, `prior_work_evidence` | Total new window, already consumed portion, and an evidence record with `earliest_start`, `latest_end`, `source` and `source_sha256`. The debit equals the difference between the conservative time bounds. |
-| `historical_exception` | Null, or one object with `enrollment`, `report_sha256`, `finding`, `criterion`, `episodes` (a list), `disposition` equal to `not-established`, and `evidence` (defined below) |
+| `historical_exception` | Null, or one object with `enrollment`, `report_sha256`, `finding`, `criterion`, `episodes` (a list), `disposition` equal to `not-established`, `evidence`, and `validation_scope` (defined below) |
 
 Read the report digest from `sprint.last_report_sha256` in `status`. It uses
 sorted JSON keys and compact separators, equivalent to
@@ -507,15 +508,24 @@ The exception can address only a latest `needs_owner_decision` report whose
 single unresolved disposition is the named readiness-blocking finding for that
 criterion. Each evidence entry names a `chunk`, Git `source`, relative JSON
 `path` under `docs/`, blob `sha256`, and exact `episodes` in that record.
-At least one entry must be the prior report's cited staging reconciliation,
-with its explicit historical gap, original protected-host result and
-`historicalSessions`. A related episode can come from the reviewed source of
-a frozen sibling, with its exact `sessionId`. The union must match the owner
-message. Unidentified sessions and repeated episode identifiers refuse admission.
-The original report stays in history. Unfinished required checks may remain
-`not_run` in that historical report and require fresh evidence before review.
-A failed required check or another unconfirmed legacy restoration blocks
-the transition even after a later unrelated pause.
+The selected entries must include every staging reconciliation cited from
+the prior report source. Each such file supplies the explicit historical
+gap, original protected-host result and `historicalSessions`. Unrelated
+cited evidence stays outside this inventory. A related episode can come
+from the reviewed source of a frozen sibling, with its exact `sessionId`.
+The union must match the owner message. Unidentified sessions and repeated
+episode identifiers refuse admission.
+
+The original report stays in history. Record `validation_scope` as one
+object per exact prior validation entry, in the same order. Each object
+has `scope` (one of `historical_restoration`, `current_restoration`, or
+`other`) and a `reason` identifying the scope shown by the pinned report
+or its evidence. Capture these at owner intake as part of the sealed
+terms. A current restoration check must pass. A retained historical or
+unfinished feature check may still show a failure or missing run, and the
+fresh ready report must satisfy its current requirements. Another
+unconfirmed legacy restoration blocks the transition even after a later
+unrelated pause or replay of an old report.
 
 All selected children must be idle in develop on the original bindings.
 Run the operation in the original foreground session for an active child.
@@ -538,7 +548,10 @@ checks finish before the admission timestamp. The controller rechecks
 runtime locks and stop markers immediately before publishing the record.
 The elapsed clock runs continuously from admission. Existing sprint status retains the expired original
 clock and shows the new clock in its `continuation` object. If projection onto
-a child is interrupted, the clock continues. Restore the safe boundary and
+a child is interrupted, the clock continues. A recorded current obligation
+on an already migrated child also blocks application to the remaining child
+until it is explicitly confirmed. A live lock or new stop is checked again
+after staging each child state file, before it becomes durable. Restore the safe boundary and
 rerun the same command with the same terms, owner bytes and immutable package.
 An unapplied child's original state and head must still match. If they changed
 after admission, inspect the recorded transition before proceeding. An
@@ -552,9 +565,12 @@ flow, submit fresh reports and use the new package for their gates and reviews.
 The excepted child's report should use `runtime_restoration: historical_exception`
 when there is no new runtime work to restore, with
 `historical_restoration_exception` set to the digest printed by `sprint-status`.
-A current pending restoration still blocks review for either migrated child. A subsequent verified current
-restoration uses `restored_confirmed` for that current operation and retains the
-separate historical digest. The developer still gives a finding disposition
+A current pending restoration still blocks review for either migrated child.
+For a subsequent verified current restoration, report `restored_confirmed`
+with `confirms_restoration_report` equal to
+`pending_restoration_report_sha256` from `status`. The digest binds the saved report and its submission number.
+The confirmation must name the live candidate. Retain the separate historical digest for the
+excepted child. The developer still gives a finding disposition
 under the amended requirement and the independent reviewer still accepts or
 rejects it. Frozen siblings are inspected using their original package.
 
