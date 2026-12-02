@@ -454,6 +454,17 @@ limitations. A stacked child's reviewed H gives the combined source when it
 already contains the other reviewed changes. Leave the draft PRs for owner
 approval.
 
+#### Continuing an expired foreground sprint
+
+An owner can authorize a one-time continuation for the already-enrolled unfinished
+children of an expired foreground sprint through `sprint-continue`. Use a clean,
+independently reviewed installed controller. Completed siblings retain their
+existing accepted handoffs and remain bound to their previous controller.
+
+The continuation has a single shared deadline. The original capture, clock, and
+enrollment bindings remain in the record. A retry of the same authorization
+completes an interrupted application without granting time again.
+
 ### Foreground development (the default for interactive work)
 
 For Codex, start the interactive developer thread with the desired model at
