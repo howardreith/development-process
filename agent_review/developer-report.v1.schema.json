@@ -39,7 +39,8 @@
       }
     },
     "evidence_refs": {"type": "array", "items": {"type": "string"}},
-    "runtime_restoration": {"type": "string", "enum": ["not_applicable", "restored_confirmed", "pending"]},
+    "runtime_restoration": {"type": "string", "enum": ["not_applicable", "restored_confirmed", "pending", "historical_exception"]},
+    "historical_restoration_exception": {"type": "string"},
     "blocker": {"type": ["string", "null"]},
     "owner_decision_needed": {"type": ["string", "null"]}
   }

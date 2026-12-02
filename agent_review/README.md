@@ -465,6 +465,60 @@ The continuation has a single shared deadline. The original capture, clock, and
 enrollment bindings remain in the record. A retry of the same authorization
 completes an interrupted application without granting time again.
 
+```powershell
+python <reviewed-versions-directory>/agent_review.py sprint-continue --id <sprint-id> --terms <terms.json> --authority <owner-message.md>
+python <reviewed-versions-directory>/agent_review.py sprint-status --id <sprint-id>
+```
+
+The owner supplies the exact UTF-8 message. It must state the new allowance in
+seconds and, for a historical exception, name the finding/criterion pair and
+each episode as a UTC identifier of the form `20261201T061336Z`. The separate
+terms document selects the exact records affected by that message:
+
+| Field | Binding |
+| --- | --- |
+| `schema_version` | `agent-review.sprint-continuation.v1` |
+| `sprint_id`, `sprint_sha256` | The original sprint ID and SHA-256 from `sprint-status` |
+| `authority_sha256` | SHA-256 of the exact owner-message bytes |
+| `from_workflow`, `to_workflow`, `reviewed_source` | Original and new workflow fingerprints, and the independently reviewed Git commit in the clean new installation manifest |
+| `children` | Object mapping the selected existing independent child IDs to enrollment IDs |
+| `allowance_seconds`, `prior_active_seconds`, `prior_work_evidence` | Total new window, already consumed portion, and timestamp/evidence provenance for that debit |
+| `historical_exception` | Null, or one object with `enrollment`, `report_sha256`, `finding`, `criterion`, `episodes` (a list), and `disposition` equal to `not-established` |
+
+The report digest uses sorted JSON keys and compact separators, equivalent to
+`sha256(json.dumps(report, sort_keys=True, separators=(",", ":")).encode("utf-8"))`.
+The exception can address only a latest `needs_owner_decision` report whose
+single unresolved disposition is the named readiness-blocking finding. The
+original report stays in history. All selected children must be idle in develop,
+on the same original bindings, and the command must be run in their bound
+foreground session. Unselected children must have current archived handoffs
+under their original packages. The admission checks branch, worktree, project,
+mission, reviewer/developer boundaries and runtime transaction locks. The
+operation cannot change models, gates, prior counts or the sprint's original
+contract. Ordinary `activate` remains unavailable for sprint children.
+
+The admission record preserves the authority and previous workflow snapshots,
+one prior-work debit, admission time and deadline. The elapsed clock runs
+continuously from admission. Existing sprint status retains the expired original
+clock and shows the new clock in its `continuation` object. If projection onto
+a child is interrupted, the clock continues. Restore the safe boundary and
+rerun the same command with the same terms, owner bytes and immutable package.
+An unapplied child's original state and head must still match. If they changed
+after admission, inspect the recorded transition before proceeding. Replays do
+not restart or extend time. Normal expiration rules allow settlement of an
+already-admitted operation and refuse new substantive dispatch.
+
+Read each child's effective amendment through the normal `status --instructions`
+flow, submit fresh reports and use the new package for their gates and reviews.
+The excepted child's report should use `runtime_restoration: historical_exception`
+when there is no new runtime work to restore, with
+`historical_restoration_exception` set to the digest printed by `sprint-status`.
+A current pending restoration still blocks. A subsequent verified current
+restoration uses `restored_confirmed` for that current operation and retains the
+separate historical digest. The developer still gives a finding disposition
+under the amended requirement and the independent reviewer still accepts or
+rejects it. Frozen siblings are inspected using their original package.
+
 ### Foreground development (the default for interactive work)
 
 For Codex, start the interactive developer thread with the desired model at
