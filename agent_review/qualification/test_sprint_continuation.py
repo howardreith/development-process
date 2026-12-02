@@ -580,6 +580,7 @@ class ExistingSprintContinuationTests(unittest.TestCase):
         os.environ["CLAUDE_CODE_SESSION_ID"] = self.children["a"].session
         self.assertEqual(self.pending, a.state["last_report"])
         unseen = {**self.data("a"), "runtime_restoration": "historical_exception",
+                  "evidence_refs": ["The proposed report has new evidence but no amendment citation."],
                   "historical_restoration_exception": first["historical_restoration_exception_sha256"]}
         self.assertIn("not been verifiably displayed", a.admit_report(unseen, "undisplayed amendment"))
         pending_a = self.consent_seen("a", {**self.data("a"), "status": "paused", "runtime_restoration": "pending"})
