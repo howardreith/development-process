@@ -278,9 +278,11 @@ class Env:
         root.mkdir()
         self.root = root
         self._saved_env = {k: os.environ.get(k) for k in ("AGENT_REVIEW_HOME", "AGENT_REVIEW_HOST_DIR",
-                                                          "CLAUDE_CODE_SESSION_ID")}
+                                                          "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}
         os.environ["AGENT_REVIEW_HOME"] = str(root / "home")
         os.environ["AGENT_REVIEW_HOST_DIR"] = str(root / "host")  # explicit test isolation of host-wide claims
+        # The simulated Claude developer is the caller, whichever real session (Claude or Codex) runs the suite.
+        os.environ.pop("CODEX_THREAD_ID", None)
         os.environ["CLAUDE_CODE_SESSION_ID"] = FOREGROUND_SESSION
         self.origin, self.work, self.branch = root / "origin.git", root / "work", "codex/feature"
         subprocess.run(["git", "init", "--quiet", "--bare", "-b", "master", str(self.origin)], check=True)
@@ -8880,6 +8882,40 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
                 self.assertEqual(before, [path.read_bytes() for path in files])
         self.assertEqual([], env.gh.comments_list)
 
+    def test_ordinary_activation_refuses_an_incomplete_reference_and_a_missing_binding(self):
+        env = self.env
+        state_path = env.dir / "state.json"
+        original = self.state(env)
+        prompt = env.wf / "prompts" / "reviewer.md"
+        captured = prompt.read_bytes()
+        for label, data, pattern in (
+                ("null-round legacy record", {**original, "active_round": {"status": "pending", "round": None},
+                                              "rounds": []}, "nonterminal legacy active-round record"),
+                ("missing session binding", {k: v for k, v in original.items() if k != "foreground_session"},
+                 "no bound developer session")):
+            with self.subTest(label):
+                ar.atomic_write_json(state_path, data)
+                saved = state_path.read_bytes()
+                prompt.write_bytes(captured + b"\nReviewed new rules (fixture).\n")
+                with self.assertRaisesRegex(ar.UsageError, "activation refused; nothing was changed.*" + pattern):
+                    env.controller().activate()
+                self.assertEqual(saved, state_path.read_bytes())
+                prompt.write_bytes(captured)
+                with self.calling():  # a caller with neither identifier
+                    problems = env.controller().helper_authority_problems()
+                self.assertTrue(problems)  # push and verify both refuse on these problems
+                if label == "missing session binding":
+                    self.assertIn("the enrollment has no bound foreground session", problems)
+                    with self.calling(), self.assertRaisesRegex(ar.UsageError, "No reviewer was launched"):
+                        env.controller().require_foreground_launcher()
+                else:
+                    code, result = self.transfer()
+                    self.assertEqual(ar.EXIT_USAGE, code, result)
+                    self.assertIn("settle the existing review", result["refused"])
+                self.assertEqual(saved, state_path.read_bytes())
+        self.assertEqual([], list((env.dir / "evidence").glob("gate-*")) if (env.dir / "evidence").exists() else [])
+        self.assertEqual([], env.gh.comments_list)
+
     def test_transfer_refuses_replaced_state_directory_while_helper_lock_is_open(self):
         self.check_state_directory_replacement(during_save=False)
 
@@ -9476,6 +9512,133 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         code, result = self.transfer(INCOMING_CLAUDE, provider=None, reason="owner returns the work to Codex")
         self.assertEqual(ar.EXIT_OK, code, result)
         self.assertEqual((TID, None), (self.state(env)["foreground_session"], self.state(env)["claude_developer"]))
+
+    def test_activation_keeps_the_stop_of_a_paused_handoff_until_owner_resume(self):
+        env = self.env
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
+        self.assertEqual("AWAITING_OWNER_REVIEW", self.finalize_cmd(env)[1]["status"])
+
+        def failing_pr(number):
+            raise OSError("simulated temporary PR read failure")
+        env.gh.pr = failing_pr
+        try:
+            code, _ = self.resume(env.controller(), "ordinary resume")
+        finally:
+            del env.gh.pr
+        self.assertEqual(ar.EXIT_PAUSED, code)
+        paused = self.state(env)
+        self.assertEqual(("PAUSED", True), (paused["status"], bool(paused["handoff"])))
+        self.activate_new_rules(env)
+        after = self.state(env)
+        self.assertEqual(("PAUSED", paused["status_reason"], None, "review"),
+                         (after["status"], after["status_reason"], after["handoff"], after["phase"]))
+        self.claude_turn()
+        code, result = self.transfer(FOREGROUND_SESSION)
+        self.assertEqual((ar.EXIT_OK, "PAUSED"), (code, result["status"]), result)
+        env.developer = None
+        with self.calling(claude=INCOMING_CLAUDE):
+            self.assertTrue(any("helpers act only during development" in p
+                                for p in env.controller().helper_authority_problems()))  # push and verify refused
+        self.resume(env.controller(), "owner resumes the replacement developer")
+        with self.calling(claude=INCOMING_CLAUDE):
+            self.assertEqual([], env.controller().helper_authority_problems())
+
+    def test_activation_corrects_every_superseded_public_review_record(self):
+        env = self.env
+        posted = lambda key: sum(f" key={key} part=" in c["body"] for c in env.gh.comments_list)  # noqa: E731
+        # 1. The request was stored on GitHub, its response was lost and the listing does not show it yet.
+        real_comments, hide = env.gh.comments, {"on": True}
+        env.gh.comments = lambda number: [c for c in real_comments(number)
+                                          if not (hide["on"] and "review request — round 1" in c["body"])]
+        env.gh.lose_next_response = 1
+        code, out, _ = self.review_cmd(env)
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        saved = self.state_bytes(env)
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        with self.assertRaisesRegex(ar.UsageError, "delivery of r01-request is uncertain"):
+            env.controller().activate()
+        self.assertEqual(saved, self.state_bytes(env))
+        hide["on"] = False  # the stored comment becomes visible: ordinary reconciliation records it
+        env.controller().settle_publications()
+        ctl = env.controller()
+        self.assertEqual(["round 1 request"], ctl.activate()["invalidated"])
+        ctl.settle_after_activation()
+        self.assertEqual((1, 1), (posted("r01-request"), posted("r01-request-withdrawn")))  # never sent twice
+        self.assertEqual("posted", self.state(env)["publications"]["r01-request"]["state"])
+
+    def test_activation_withdraws_a_posted_request_whose_verdict_was_not_published(self):
+        env = self.env
+        real_run = env.reviewer.run
+
+        def review_then_fail_publication(*args, **kwargs):
+            outcome = real_run(*args, **kwargs)
+            env.gh.fail_next = 99  # SIMULATED: the verdict cannot be posted
+            return outcome
+        env.reviewer.run = review_then_fail_publication
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        code, out, _ = self.review_cmd(env)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        env.gh.fail_next = 0
+        self.assertEqual("validated", self.state(env)["rounds"][0]["status"])
+        self.assertEqual(["round 1 result"], self.activate_new_rules(env)["invalidated"])
+        bodies = [c["body"] for c in env.gh.comments_list]
+        self.assertTrue(any("round 1 review request is withdrawn" in b for b in bodies))
+        self.assertFalse(any("finding dispositions" in b or "R1-F1" in b for b in bodies if "withdrawn" not in b))
+
+    def test_activation_corrects_a_posted_ready_decision_before_finalization(self):
+        env = self.env
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
+        self.assertFalse(any(k.startswith("final-status-") for k in self.state(env)["publications"]))
+        self.assertEqual(["ready result"], self.activate_new_rules(env)["invalidated"])
+        self.assertTrue(any("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
+
+    def test_incoming_report_reuses_the_required_receipt_for_an_unchanged_candidate(self):
+        developer = dict(ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"],
+                         config_dir=str(self.config))
+        for amended in (False, True):
+            with self.subTest(amended=amended):
+                self.env = env = self.fg_env(developer=developer, required_gates=["unit"],
+                                             gates={"unit": {"argv": [sys.executable, "-c", "print('fixture gate')"]}})
+                cite = []
+                if amended:
+                    _, update = self.resume(env.controller(), "owner amendment", amendment=self.doc(env, "a.md", self.A1))
+                    cite = [update["effective_task"]["amendments"]["report_citation"]]
+                    env.developer.show(json.dumps(update))
+                head = git(env.work, "rev-parse", "HEAD")
+                self.assertTrue(env.controller().run_gate("unit")["passed"])
+                receipts = sorted(str(path) for path, *_ in env.controller().gate_receipts(head))
+                env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                                       {"decision": "ready_for_owner_review",
+                                        "assessments": [("R1-F1", "rebuttal_accepted")]}]
+                self.assertEqual("changes_required", self.review_cmd(env, cite=cite or None)[1]["result"])
+                outgoing = self.last_report_path
+                session = f"incoming-{int(amended)}"
+                self.claude_turn(session=session)
+                code, result = self.transfer(FOREGROUND_SESSION, incoming=session)
+                self.assertEqual(ar.EXIT_OK, code, result)
+                env.developer = None
+                transferred = env.controller()
+                with self.calling(claude=session):
+                    if amended:
+                        with self.transcript(session).open("a", encoding="utf-8") as stream:
+                            stream.write(cli_tool_result(json.dumps(transferred.effective_task()),
+                                                         stamp=ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
+                                         + "\n")
+                    with self.assertRaisesRegex(ar.UsageError, "not bound to the current developer assignment"):
+                        self.review_cmd(env, path=outgoing)
+                    rebuttal = {"finding_id": "R1-F1", "disposition": "rebutted", "commits": [],
+                                "evidence": "simulated: the reported behavior is intended"}
+                    code, out, _ = self.review_cmd(env, cite=cite + [result["report_transfer_citation"]],
+                                                   dispositions=[rebuttal])
+                self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, out["result"]))
+                current = env.controller()
+                self.assertEqual(head, self.state(env)["rounds"][-1]["H"])
+                self.assertEqual(receipts, sorted(str(path) for path, *_ in current.gate_receipts(head)))  # no rerun
+                self.assertEqual([], current.missing_gates(head))
+                self.assertEqual(session, self.state(env)["rounds"][-1]["developer_provenance"]["session_id"])
 
     def activate_new_rules(self, env):
         prompt = env.wf / "prompts" / "reviewer.md"
@@ -12613,7 +12776,27 @@ class ForegroundSprintTests(unittest.TestCase):
             self.enroll("b", pr=8)
         git(env.work, "merge", "--no-edit", head)  # fixture only: the distinct B change was made first
         env.push()
-        state = self.enroll("b", pr=8)
+        prompt = env.wf / "prompts" / "reviewer.md"
+        captured_prompt = prompt.read_bytes()
+        predecessor_state = (first.dir / "state.json").read_bytes()
+        overlapping, real_enroll_into = [], ar._enroll_into
+
+        def predecessor_activation_overlaps(*args, **kwargs):
+            prompt.write_bytes(captured_prompt + b"\nReviewed new rules (fixture).\n")
+            try:
+                ar.Controller(first.dir, github=first_gh, reviewer=env.reviewer, workflow_root=env.wf
+                              ).activate_sprint_child(first.state["enrollment_id"], "owner moves the predecessor")
+            except ar.UsageError as exc:
+                overlapping.append(str(exc))
+            finally:
+                prompt.write_bytes(captured_prompt)
+            return real_enroll_into(*args, **kwargs)
+
+        with mock.patch.object(ar, "_enroll_into", side_effect=predecessor_activation_overlaps):
+            state = self.enroll("b", pr=8)
+        self.assertEqual(1, len(overlapping))
+        self.assertRegex(overlapping[0], "lock|held|running")
+        self.assertEqual(predecessor_state, (first.dir / "state.json").read_bytes())
         self.assertEqual(first_branch, state["target"])
         self.assertEqual({"id": "a", "source": head, "archive": archive, "pr": 7,
                           "enrollment": first.state["enrollment_id"]}, state["sprint"]["dependency"])
@@ -12839,7 +13022,8 @@ class ForegroundSprintTests(unittest.TestCase):
 
     def activate_cli(self, enrollment, reason="owner moves this child to the reviewed version"):
         env = self.env
-        args = ar.build_parser().parse_args(["activate", "--enrollment", enrollment, "--sprint-child-reason", reason])
+        args = ar.build_parser().parse_args(["activate", "--enrollment", enrollment]
+                                            + (["--sprint-child-reason", reason] if reason else []))
         controller = ar.Controller
 
         def simulated_boundaries(folder, *, workflow_root):
@@ -12890,6 +13074,120 @@ class ForegroundSprintTests(unittest.TestCase):
         self.assertEqual(1, len(ar.read_json(a_dir / "state.json")["sprint_workflow_transitions"]))
         self.assertEqual(before[1], (b_dir / "state.json").read_bytes())  # the other child is untouched
         self.assertEqual(b["workflow"], ar.read_json(b_dir / "state.json")["workflow"])
+        # The sibling's restored workflow and transition record are not an owner decision for b.
+        moved = ar.read_json(a_dir / "state.json")
+        ar.atomic_write_json(b_dir / "state.json", {**ar.read_json(b_dir / "state.json"), "workflow": moved["workflow"],
+                                                    "sprint_workflow_transitions": moved["sprint_workflow_transitions"]})
+        with self.assertRaisesRegex(ar.UsageError, "not a recognized chain"):
+            ar.Controller(b_dir, github=env.gh, workflow_root=env.wf).sprint_record()
+        ar.Controller(a_dir, github=env.gh, workflow_root=env.wf).sprint_record()  # the authorized child's record
+
+    def test_bare_activate_misdirected_to_an_ordinary_enrollment_is_refused(self):
+        env = self.env
+        self.create()
+        first_branch = env.branch
+        a = self.enroll()
+        env.work, env.branch = self.second_work, self.second_branch  # an ordinary enrollment on another branch
+        ordinary_dir, _ = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+        claim = ar.registry_path("owner/repo", first_branch)
+        ar.atomic_write_json(claim, {**ar.read_json(claim), "dir": str(ordinary_dir)})
+        (env.wf / "prompts" / "reviewer.md").write_bytes(b"Reviewed new rules (fixture).\n")
+        saved = (ordinary_dir / "state.json").read_bytes()
+        code, result = self.activate_cli(a["enrollment_id"], reason=None)
+        self.assertEqual(ar.EXIT_USAGE, code, result)
+        self.assertIn(f"not the requested {a['enrollment_id']}", result["refused"])
+        self.assertEqual(saved, (ordinary_dir / "state.json").read_bytes())
+
+    def test_sprint_activation_writes_only_into_the_held_directory(self):
+        env = self.env
+        self.create()
+        a = self.enroll()
+        base = env.wf / "settings" / "developer.base.json"
+        permissions = ar.read_json(base)
+        permissions["permissions"]["allow"].append("Bash(git status)")  # the new version stages a new permission file
+        ar.atomic_write_json(base, permissions)
+        replacement = env.dir.with_name("restored-copy")
+        original = env.dir.with_name("original-before-restore")
+        old_alias = env.dir.with_name("original-alias")
+        shutil.copytree(env.dir, replacement)
+        env.dir.rename(original)
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(env.dir), str(original)],
+                           check=True, capture_output=True)
+        else:
+            env.dir.symlink_to(original, target_is_directory=True)
+        (replacement / "helper.lock").touch()
+        replaced_state = (replacement / "state.json").read_bytes()
+        replaced_files = sorted(p.name for p in replacement.iterdir())
+        real_compose = ar.compose_developer_settings
+
+        def redirect_then_compose(*args, **kwargs):  # the alias is redirected after admission, before staging
+            env.dir.rename(old_alias)
+            replacement.rename(env.dir)
+            return real_compose(*args, **kwargs)
+
+        ctl = ar.Controller(env.dir, github=env.gh, reviewer=env.reviewer, workflow_root=env.wf)
+        with mock.patch.object(ar, "compose_developer_settings", side_effect=redirect_then_compose), \
+                self.assertRaisesRegex(ar.Stop, "activation was committed"):
+            ctl.activate_sprint_child(a["enrollment_id"], "owner moves child a")
+        committed = ar.read_json(original / "state.json")
+        selected = original / committed["developer_settings_file"]
+        self.assertEqual(1, len(committed["sprint_workflow_transitions"]))
+        self.assertNotEqual(a["developer_settings_file"], committed["developer_settings_file"])
+        self.assertEqual(committed["developer_settings_sha256"], ar.sha256_file(selected))  # readable where committed
+        self.assertEqual(replaced_state, (env.dir / "state.json").read_bytes())  # the replacement is untouched
+        self.assertEqual(replaced_files, sorted(p.name for p in env.dir.iterdir()))  # nothing was staged there
+
+    def test_sprint_activation_waits_for_a_reported_restoration(self):
+        env = self.env
+        self.create()
+        a = self.enroll()
+        path = env.root / "restoration.json"
+        ar.atomic_write_json(path, report(env, "final", status="paused", restoration="pending"))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ar.EXIT_PAUSED, ar.review_command(env.controller(), str(path)))
+        base = env.wf / "settings" / "developer.base.json"
+        permissions = ar.read_json(base)
+        permissions["permissions"]["allow"].append("Bash(git status)")
+        ar.atomic_write_json(base, permissions)
+        saved, files = (env.dir / "state.json").read_bytes(), sorted(p.name for p in env.dir.iterdir())
+        code, result = self.activate_cli(a["enrollment_id"])
+        self.assertEqual(ar.EXIT_USAGE, code, result)
+        self.assertIn("runtime restoration still pending", result["refused"])
+        self.assertEqual((saved, files), ((env.dir / "state.json").read_bytes(), sorted(p.name for p in env.dir.iterdir())))
+
+    def test_a_transfer_acknowledgement_is_not_new_evidence_for_a_rejected_repair(self):
+        env = self.env
+        self.create()
+        self.enroll()
+        ctl = env.controller()
+        ctl.run_gate("unit")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual("changes_required", self.submit(ctl, self.child_report()))
+        head = env.commit("feature.txt", "attempt\n", "correction")
+        env.push()
+        ctl.run_gate("unit")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        rejected = self.child_report([{**fixed("R1-F1", head), "evidence": "fixture attempt"}])
+        self.assertEqual("changes_required", self.submit(ctl, rejected))
+        thread = self.codex_thread()
+        record = self.transfer(thread, sprint_reason="owner assigns child a to Codex")
+        env.developer = None
+        with mock.patch.dict(os.environ, thread):
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            incoming = env.controller()
+            citation = incoming.transfer_citation()
+            self.assertIn(record["id"], citation)
+            same = {**rejected, "evidence_refs": list(rejected["evidence_refs"]) + [citation]}
+            self.assertIn("unchanged", incoming.admit_report(same, "resubmitted repair"))
+            self.assertEqual(2, len(env.reviewer.calls))  # no review was spent on it
+            changed = {**same, "dispositions": [{**fixed("R1-F1", head), "evidence": "fixture covers the boundary"}]}
+            env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+            self.assertIsNone(incoming.admit_report(changed, "materially new evidence"))
+            self.assertEqual("ready_for_owner_review", incoming.review_round())
+        self.assertEqual(3, len(env.reviewer.calls))
+
 
     def test_sprint_activation_refuses_incomplete_active_round_references(self):
         env = self.env
@@ -12899,12 +13197,13 @@ class ForegroundSprintTests(unittest.TestCase):
         original = ar.read_json(state_path)
         prompt = env.wf / "prompts" / "reviewer.md"
         captured_prompt = prompt.read_bytes()
-        for reference, rounds in ((1, []), (1, [{}]), ({"status": "pending", "round": None}, [])):
+        for reference, rounds in ((1, []), (1, [{}]), ({"status": "pending", "round": None}, []),
+                                  (1, [{"round": 1}]), (1, [{"round": 1, "status": "restored-unknown"}])):
             with self.subTest(reference=reference, rounds=rounds):
                 ar.atomic_write_json(state_path, {**original, "active_round": reference, "rounds": rounds})
                 saved = state_path.read_bytes()
                 prompt.write_bytes(captured_prompt + b"\nReviewed new rules (fixture).\n")
-                with self.assertRaisesRegex(ar.UsageError, "not one this version can transition"):
+                with self.assertRaisesRegex(ar.UsageError, "activation refused; nothing was changed"):
                     env.controller().activate(sprint_reason="owner decision")
                 self.assertEqual(saved, state_path.read_bytes())
                 prompt.write_bytes(captured_prompt)  # under the captured version the transfer refusal still holds

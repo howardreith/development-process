@@ -452,11 +452,13 @@ verification, and each child's actual assignment is recorded separately. A child
 with one role changes role only by a transfer that records a separate owner policy decision in the
 child's own state; the frozen sprint record is never edited. A child keeps its captured workflow
 unless the owner authorizes an audited workflow transition for it. That transition runs under the writer
-and helper locks on the requested physical enrollment only, and only for state the new version
-validates. Admitted roles and audit records must belong to this child's sprint and transfers, and the
+and helper locks on the requested physical enrollment only, serialized with dependent enrollment, and
+only for state the new version validates. Admitted roles and audit records must belong to this child's sprint and transfers, and the
 active-round reference must be complete. A child with an enrolled dependent is refused. The transition
 preserves the frozen plan, contracts, project, history and shared clock, and retires or invalidates
-work from the previous version, leaving a boundary a replacement developer can take over.
+work from the previous version, leaving a boundary a replacement developer can take over. Any
+activation refuses while a publication's delivery is uncertain, retires superseded public requests
+and ready decisions visibly, and preserves an existing pause or blocker until an owner resume.
 
 For ordinary enrollments, suggested initial limits are five completed review rounds per checkpoint, bounded
 per-process deadlines, and a separately recorded overall mission budget chosen

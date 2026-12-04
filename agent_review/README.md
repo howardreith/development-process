@@ -461,13 +461,20 @@ directory and both ownership claims must agree. The move is refused, with nothin
 conditions:
 
 - The option is missing, or `--refresh-project` is given (the sprint pins the project).
-- A developer helper, a gate or a runtime transaction is active.
+- A developer helper, a gate or a runtime transaction is active, or the last report declares a runtime restoration
+  pending.
+- Any of the conditions that refuse an ordinary activation applies (above).
 - The child already uses this version.
 - The child's state is not one this version understands. That covers a recorded workflow or sprint binding that does
   not validate, a role the current owner policy does not admit, or audit records from another sprint or transfer.
 - The active-round reference is incomplete: no matching round record, or a nonterminal legacy record.
 - An enrolled child depends on this child's reviewed source and archive. Moving it would supersede the handoff that
-  dependent compares from.
+  dependent compares from. The command holds each dependent branch's enrollment lock while it checks and commits,
+  so a dependent enrolling at the same moment, under any installed controller version, either finishes first and is seen, or
+  is refused.
+
+The state, the selected permission file and any queued correction are written to the held physical directory.
+Each workflow transition names its enrollment and child, so a sibling's restored record is not accepted.
 
 On success, a transition naming the previous and new fingerprints, the reason, the sprint digest and the captured
 workflow is appended to the child's own state. The frozen sprint file, the child's binding and contract, the mission,
@@ -597,8 +604,9 @@ it names a transcript file and is never used as a pattern. Every foreground comm
 environment names both a Claude session and a Codex thread as unidentifiable. That includes transfer, guarded push,
 verify, report admission and reviewer launch. This happens in a process started from the other provider's session,
 for example a resumed outgoing thread that inherited the incoming identifier. An unsupported client, with neither
-identifier, is also refused. A Claude session bound by transfer keeps the config directory whose transcript was
-verified at takeover, so later commands read the same store whatever their own `CLAUDE_CONFIG_DIR` is.
+identifier, is also refused, as is a foreground enrollment with no bound session. A Claude session bound by transfer
+keeps the config directory whose transcript was verified at takeover. That directory, configured or inherited, is
+resolved to an absolute path once, so later commands read the same store whatever their own `CLAUDE_CONFIG_DIR` is.
 
 Under the writer and helper locks, transfer verifies these conditions before anything changes:
 
@@ -630,7 +638,8 @@ returns `needs_report` for the same candidate). The next report must come from t
 verified provenance. It must also carry, in `evidence_refs`, the entry
 `prepared by the developer assigned by foreground transfer <transfer ID>`. The transfer result and `status` print it
 as `report_transfer_citation`. A report file written before the transfer, or for an earlier one, is refused even for
-an unchanged candidate. Valid gate receipts for that candidate still count. If amendments are selected, display the complete effective task in that session with
+an unchanged candidate. Valid gate receipts for that candidate still count. In a sprint child, the acknowledgement is
+not new evidence: an otherwise unchanged resubmission of a rejected repair is still refused before review. If amendments are selected, display the complete effective task in that session with
 `status --instructions` and every numbered part it lists. Each display carries the current transfer ID, so a display
 in the old session or before the transfer does not count. Cite the current amendment revision. The outgoing session
 loses guarded push, verify, report admission and reviewer launch. The independent reviewer is still a fresh
@@ -1294,12 +1303,18 @@ enrollment has activated. Activation and transfer are separate owner operations:
 3. Check `status` (`workflow_fingerprint_matches`).
 4. Run `transfer-foreground` from the incoming session.
 
-Activation does not change the developer. It keeps an enrollment in `develop` there. It retires a requested round,
-withdrawing any request part not yet posted, and invalidates a validated round, a ready result or an owner-review
-handoff. In those cases the enrollment moves to `review` with nothing requested, a boundary transfer accepts. The
-incoming session then submits a fresh report, and the candidate receives a fresh independent review. Counters,
-findings and history are kept, and a stop still needs an owner `resume`. A review that is actually running, and
-unsettled publication work, still refuse transfer.
+Activation does not change the developer, and it keeps an enrollment in `develop` there. Activation refuses, with
+nothing changed, in three cases. A publication's delivery may be uncertain; check the PR and reconcile it first,
+for example with an owner `resume --resend-undelivered`. The active-round reference may not identify a recognized
+round record. Or a foreground enrollment may have no bound session.
+
+Activation retires a requested round, and invalidates a validated round, a ready result or an owner-review handoff.
+A posted request receives a withdrawal correction, and unsent request parts are never sent. A posted ready decision
+without a final receipt receives a correction; final receipts are retired as before. The enrollment then moves to
+`review` with nothing requested, a boundary transfer accepts. An enrollment that was `PAUSED` or `BLOCKED` keeps that
+status and reason until an owner `resume`. The incoming session submits a fresh report, and the candidate receives a
+fresh independent review. Counters, findings and history are kept. A running review and unsettled publication work
+still refuse transfer.
 
 Activation is a per-enrollment owner decision. It can invalidate a previous
 validated or ready result, which is then reviewed again. Enrollments that are
