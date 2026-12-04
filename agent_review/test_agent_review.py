@@ -9640,6 +9640,31 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
                 self.assertEqual([], current.missing_gates(head))
                 self.assertEqual(session, self.state(env)["rounds"][-1]["developer_provenance"]["session_id"])
 
+    def test_a_relative_inherited_claude_directory_is_persisted_as_the_verified_absolute_store(self):
+        inherited = Path(tempfile.gettempdir()) / f"agent-review-inherited-{uuid.uuid4().hex[:10]}"
+        (inherited / "projects" / "C--fixture").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, inherited, True)
+        developer = ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"]
+        developer.pop("config_dir")
+        self.env = env = self.fg_env(developer=developer)
+        self.config = inherited
+        self.addCleanup(os.chdir, os.getcwd())  # runs before the fixture's own cleanup
+        os.chdir(inherited.parent)
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=inherited.name):  # relative to this working directory
+            self.to_codex()
+            self.claude_turn()
+            code, result = self.transfer(TID)
+        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual(str(inherited.resolve()), self.state(env)["claude_developer"]["config_dir"])
+        os.chdir(env.root)  # another working directory and no inherited directory at all
+        env.developer = None
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            fresh = env.controller()
+            self.assertEqual([], fresh.foreground_session_status()["problems"])
+            with self.calling(claude=INCOMING_CLAUDE):
+                self.assertEqual(INCOMING_CLAUDE, fresh.verify_foreground_developer()["session_id"])
+
     def activate_new_rules(self, env):
         prompt = env.wf / "prompts" / "reviewer.md"
         prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
