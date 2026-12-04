@@ -8258,7 +8258,7 @@ class ForegroundFixture(OwnerFlowFixture):
             path = env.root / f"report-{uuid.uuid4().hex[:6]}.json"
             data = report(env, checkpoint, dispositions)
             if cite:
-                data["evidence_refs"] = [cite]
+                data["evidence_refs"] = list(cite) if isinstance(cite, (list, tuple)) else [cite]
             path.write_text(json.dumps(data), encoding="utf-8")
         self.last_report_path = path
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
@@ -8287,14 +8287,31 @@ class ForegroundFixture(OwnerFlowFixture):
 
 
 class CodexRolloutFixture:
-    def codex_rollout(self, env):
+    def codex_rollout(self, env, caller=True):
+        """A SIMULATED interactive Codex thread TID. With caller, it runs the test's commands, so the environment names
+        that thread and no Claude session (a real Codex thread carries only its own identifier). Without, the Claude
+        session stays the caller and the thread acts through calling()."""
         home = env.root / "codex"
         self.rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
         self.rollout.parent.mkdir(parents=True)
-        settings = mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID)
+        settings = mock.patch.dict(os.environ, CODEX_HOME=str(home), **({"CODEX_THREAD_ID": TID} if caller else {}))
         settings.start()
         self.addCleanup(settings.stop)
+        if caller:
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)  # restored when the patch stops
         self.record("session_meta", id=TID, source="cli", cli_version="0.172.0-fixture")
+
+    @contextlib.contextmanager
+    def calling(self, codex=None, claude=None):
+        """SIMULATED caller environment: exactly the identifier of the session running the enclosed commands."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CODEX_THREAD_ID", None)
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            if codex:
+                os.environ["CODEX_THREAD_ID"] = codex
+            if claude:
+                os.environ["CLAUDE_CODE_SESSION_ID"] = claude
+            yield
 
     def record(self, kind, timestamp=None, **payload):
         with self.rollout.open("a", encoding="utf-8") as stream:
@@ -8471,6 +8488,14 @@ class CodexForegroundTests(CodexRolloutFixture, ForegroundFixture, unittest.Test
     def test_developer_thread_cannot_return_a_reviewer_verdict(self):
         self.assert_reviewer_refused(thread_id=TID)
 
+    def test_a_caller_naming_both_providers_cannot_enroll(self):
+        self.turn("gpt-6.2-sol")
+        for developer in ("codex", "claude"):
+            with self.subTest(developer), self.calling(codex=TID, claude=FOREGROUND_SESSION), \
+                    self.assertRaisesRegex(ar.UsageError, "cannot be identified"):
+                ar.enroll(self.env.args(developer=developer), github=self.env.gh, root=self.env.wf)
+        self.assertFalse(ar.registry_path("owner/repo", self.env.branch).exists())
+
     def test_incomplete_or_unrestricted_rollouts_and_headless_selection_are_refused(self):
         self.turn("gpt-6.2-sol", sandbox="danger-full-access")
         with self.assertRaisesRegex(ar.UsageError, "sandboxing"):
@@ -8566,7 +8591,7 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
 
     def setUp(self):
         self.env = self.fg_env()
-        self.codex_rollout(self.env)
+        self.codex_rollout(self.env, caller=False)
         self.turn("gpt-6.2-sol")
 
     def transfer(self, from_session=FOREGROUND_SESSION, reason="owner approved Codex takeover", model=None,
@@ -8588,6 +8613,7 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         with mock.patch.object(ar, "Controller", new=simulated_boundaries), mock.patch.dict(os.environ), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            os.environ.setdefault("CODEX_THREAD_ID", TID)  # an enclosing patch may name another (or no) thread
             if claude_session:
                 os.environ["CLAUDE_CODE_SESSION_ID"] = claude_session
             code = ar.dispatch(args, env.wf)
@@ -8609,6 +8635,7 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
                                {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
         self.assertEqual("changes_required", self.review_cmd(env, cite=citation)[1]["result"])
+        outgoing_report = self.last_report_path
         before = self.state(env)
         # An old-binding display in the target thread can have a timestamp beyond the forthcoming transfer.
         future = ar.dt.datetime.now(ar.dt.timezone.utc) + ar.dt.timedelta(minutes=1)
@@ -8635,22 +8662,37 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         transferred = env.controller()
         self.assertEqual(audit, transferred.status()["last_foreground_transfer"])
         self.assertIn("foreground session", transferred.provenance_line(after["last_report_provenance"]))
-        with mock.patch.dict(os.environ, CODEX_THREAD_ID=""):
+        with self.calling(claude=FOREGROUND_SESSION):  # the outgoing Claude session
             self.assertTrue(any("not the enrolled foreground Codex" in problem
                                 for problem in transferred.helper_authority_problems()))
             with self.assertRaisesRegex(ar.UsageError, "enrolled Codex session"):
                 transferred.verify_foreground_developer()
-        self.assertEqual([], transferred.helper_authority_problems())
-        self.assertIsNone(transferred.foreground_delivery(task["amendments"])[0])
-        head = env.commit("feature.txt", "fixed\n", "repair from the incoming session")
-        env.push()
-        with self.assertRaisesRegex(ar.UsageError, "not been verifiably displayed"):
-            self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
-        fresh_task = transferred.effective_task()
-        self.assertIn(audit["id"], fresh_task["amendments"]["delivery_marker"])
-        self.display_task(fresh_task, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
-        self.assertIsNotNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
-        code, result, _ = self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
+        with self.calling(codex=TID, claude=FOREGROUND_SESSION):  # a resumed caller carrying both identifiers
+            self.assertIn(ar.AMBIGUOUS_CALLER, transferred.helper_authority_problems())
+            with self.assertRaisesRegex(ar.UsageError, "identifiable session"):
+                transferred.verify_foreground_developer()
+            with self.assertRaisesRegex(ar.UsageError, "No reviewer was launched"):
+                transferred.require_foreground_launcher()
+        bound = result["report_transfer_citation"]
+        self.assertEqual(f"prepared by the developer assigned by foreground transfer {audit['id']}", bound)
+        with self.calling(codex=TID):
+            self.assertEqual([], transferred.helper_authority_problems())
+            self.assertIsNone(transferred.foreground_delivery(task["amendments"])[0])
+            with self.assertRaisesRegex(ar.UsageError, "not been verifiably displayed"):
+                self.review_cmd(env, path=outgoing_report)
+            fresh_task = transferred.effective_task()
+            self.assertIn(audit["id"], fresh_task["amendments"]["delivery_marker"])
+            self.display_task(fresh_task, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
+            self.assertIsNotNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
+            # The outgoing report, unchanged and for the unchanged candidate, cannot be replayed by the incoming thread.
+            unchanged = {k: self.state(env)[k] for k in ("reports", "rounds", "last_report", "last_report_for", "phase")}
+            with self.assertRaisesRegex(ar.UsageError, "not bound to the current developer assignment"):
+                self.review_cmd(env, path=outgoing_report)
+            self.assertEqual(unchanged, {k: self.state(env)[k] for k in unchanged})  # only the refusal note is added
+            self.assertEqual(bound, transferred.status()["report_transfer_citation"])
+            head = env.commit("feature.txt", "fixed\n", "repair from the incoming session")
+            env.push()
+            code, result, _ = self.review_cmd(env, cite=[citation, bound], dispositions=[fixed("R1-F1", head)])
         self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, result["result"]))
         current = self.state(env)
         self.assertEqual({"final": 2}, current["rounds_completed"])
@@ -8939,7 +8981,7 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         self.assertEqual(audit, current.status()["last_foreground_transfer"])
         self.assertGreater(future, ar.parse_iso(audit["at"]))
         rec = current.guidance_record("amendments")
-        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):  # ambient home still points to the outgoing thread
+        with self.calling(codex=TID2):  # ambient home still points to the outgoing thread
             self.assertEqual(TID2, current.verify_foreground_developer()["session_id"])
             self.assertIsNone(current.foreground_delivery(rec)[0])
             for k in range(1, len(old_parts) + 1):
@@ -8947,6 +8989,28 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
                 self.assertIn(audit["id"], part["part_marker"])
                 self.display_task(part, ar.dt.datetime.now(ar.dt.timezone.utc).isoformat())
                 self.assertEqual(k == len(old_parts), current.foreground_delivery(rec)[0] is not None)
+
+    def test_a_former_codex_thread_cannot_review_after_a_codex_to_codex_transfer(self):
+        env = self.env
+        self.assertEqual(ar.EXIT_OK, self.transfer()[0])  # Claude -> Codex TID
+        self.rollout = self.rollout.parent / f"rollout-simulated-{TID2}.jsonl"
+        self.record("session_meta", id=TID2, source="cli", cli_version="0.172.0-fixture")
+        self.turn("gpt-6.2-sol")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID2):
+            code, result = self.transfer(from_session=TID)  # TID transfers out without submitting a round
+        self.assertEqual(ar.EXIT_OK, code, result)
+        env.developer = None
+        current = env.controller()
+        self.assertEqual({TID, TID2}, current.codex_contributors())
+        head = env.commit("feature.txt", "from the second thread\n", "work from the second Codex thread")
+        env.push()
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "thread_id": TID}]  # the former contributor
+        with self.calling(codex=TID2):
+            code, out, _ = self.review_cmd(env, cite=result["report_transfer_citation"])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertFalse(self.state(env).get("ready_review"))
+        self.assertIn("contributed to this enrollment", json.dumps(self.state(env)["rounds"][-1]["attempts"]))
+        self.assertEqual(head, self.state(env)["rounds"][-1]["H"])
 
     def test_thread_only_transfer_preserves_pinned_codex_model_until_owner_replaces_it(self):
         env = self.env
@@ -9039,7 +9103,6 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         original = self.state(env)
         for updates, pattern in (
                 ({"mode": "headless"}, "foreground enrollment"),
-                ({"phase": "review"}, "development boundary"),
                 ({"phase": "finalize"}, "development boundary"),
                 ({"archive_pending": {"fixture": True}}, "settle the existing review"),
                 ({"public_ops": [{"kind": "test"}]}, "settle the existing review"),
@@ -9071,7 +9134,7 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         developer = dict(ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"],
                          config_dir=str(self.config))
         self.env = self.fg_env(developer=developer)
-        self.codex_rollout(self.env)
+        self.codex_rollout(self.env, caller=False)
         self.turn("gpt-6.2-sol")
 
     def transcript(self, session=INCOMING_CLAUDE):
@@ -9110,6 +9173,8 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
                 os.environ.pop("CODEX_THREAD_ID", None)
                 if incoming is not None:
                     os.environ["CLAUDE_CODE_SESSION_ID"] = incoming
+            else:
+                os.environ.setdefault("CODEX_THREAD_ID", TID)
             os.environ.update(inherited or {})
             code = ar.dispatch(args, env.wf)
         return code, json.loads(out.getvalue() or err.getvalue())
@@ -9166,14 +9231,23 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         self.assertEqual(("Claude", []), (transferred.developer_name,
                                           transferred.foreground_session_status()["problems"]))
         # The outgoing Codex thread no longer holds authority; the incoming Claude session does.
-        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID, CLAUDE_CODE_SESSION_ID=""):
+        with self.calling(codex=TID):
             self.assertTrue(any("not the enrolled foreground Claude" in problem
                                 for problem in transferred.helper_authority_problems()))
             with self.assertRaisesRegex(ar.UsageError, "enrolled Claude session"):
                 transferred.verify_foreground_developer()
             with self.assertRaisesRegex(ar.UsageError, "No reviewer was launched"):
                 transferred.require_foreground_launcher()
-        with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=INCOMING_CLAUDE):
+        # The resumed outgoing thread inheriting the incoming identifier cannot act as the incoming session.
+        with self.calling(codex=TID, claude=INCOMING_CLAUDE):
+            self.assertIn(ar.AMBIGUOUS_CALLER, transferred.helper_authority_problems())
+            with self.assertRaisesRegex(ar.UsageError, "identifiable session"):
+                transferred.verify_foreground_developer()
+            with self.assertRaisesRegex(ar.UsageError, "No reviewer was launched"):
+                transferred.require_foreground_launcher()
+        self.assertEqual(1, len(env.reviewer.calls))
+        bound = transferred.transfer_citation()
+        with self.calling(claude=INCOMING_CLAUDE):
             self.assertEqual([], transferred.helper_authority_problems())
             transferred.verify_foreground_developer()
             transferred.require_foreground_launcher()
@@ -9196,7 +9270,7 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
                 stream.write(cli_tool_result(json.dumps(fresh_task),
                                              stamp=ar.dt.datetime.now(ar.dt.timezone.utc).isoformat()) + "\n")
             self.assertIsNotNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
-            code, result, _ = self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
+            code, result, _ = self.review_cmd(env, cite=[citation, bound], dispositions=[fixed("R1-F1", head)])
         self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, result["result"]))
         current = self.state(env)
         self.assertEqual({"final": 2}, current["rounds_completed"])
@@ -9287,7 +9361,7 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
             self.assertEqual(prior[key], after[key], key)
         self.assertEqual("owner stop still requested", stop.read_text(encoding="utf-8"))
         stopped.developer = None
-        with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=INCOMING_CLAUDE):
+        with self.calling(claude=INCOMING_CLAUDE):
             self.assertTrue(any("helpers act only during development" in p
                                 for p in stopped.controller().helper_authority_problems()))
 
@@ -9323,24 +9397,139 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
 
         env.developer = None
         transferred = env.controller()
-        with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=FOREGROUND_SESSION):
+        with self.calling(claude=FOREGROUND_SESSION):
             self.assertTrue(transferred.helper_authority_problems())
             with self.assertRaisesRegex(ar.UsageError, "enrolled Claude session"):
                 transferred.verify_foreground_developer()
             with self.assertRaisesRegex(ar.UsageError, "No reviewer was launched"):
                 transferred.require_foreground_launcher()
         self.assertEqual(1, len(env.reviewer.calls))
-        with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=INCOMING_CLAUDE):
+        with self.calling(claude=INCOMING_CLAUDE):
             # The previous report cannot authorize a submission: the same candidate needs a fresh report.
             self.assertEqual("needs_report", transferred.review_round())
             head = env.commit("feature.txt", "fixed\n", "repair from the replacement session")
             env.push()
-            code, result, _ = self.review_cmd(env, dispositions=[fixed("R1-F1", head)])
+            code, result, _ = self.review_cmd(env, cite=transferred.transfer_citation(),
+                                              dispositions=[fixed("R1-F1", head)])
         self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, result["result"]))
         current = self.state(env)
         self.assertEqual(FOREGROUND_SESSION, current["rounds"][0]["developer_provenance"]["session_id"])
         self.assertEqual(INCOMING_CLAUDE, current["rounds"][1]["developer_provenance"]["session_id"])
         self.assertEqual({"final": 2}, current["rounds_completed"])
+
+
+    def incoming_claude_report(self, env, transferred, head=None, **kw):
+        head = head or env.commit("feature.txt", f"incoming {uuid.uuid4().hex[:6]}\n", "work from the incoming session")
+        env.push()
+        with self.calling(claude=INCOMING_CLAUDE):
+            return self.review_cmd(env, cite=transferred.transfer_citation(), **kw)
+
+    def test_former_codex_contributors_cannot_review_after_transfer_to_claude(self):
+        env = self.env
+        self.to_codex()  # the Codex thread TID is assigned and transfers out before submitting any round
+        self.claude_turn()
+        self.assertEqual(ar.EXIT_OK, self.transfer(TID)[0])
+        env.developer = None
+        transferred = env.controller()
+        self.assertEqual({TID}, transferred.codex_contributors())
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "thread_id": TID}]
+        code, out, _ = self.incoming_claude_report(env, transferred)
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertFalse(self.state(env).get("ready_review"))
+        self.assertIn("contributed to this enrollment", json.dumps(self.state(env)["rounds"][-1]["attempts"]))
+
+    def test_transferred_claude_session_keeps_its_verified_transcript_store(self):
+        """A project that inherits CLAUDE_CONFIG_DIR: later commands read the store verified at takeover."""
+        inherited = Path(tempfile.gettempdir()) / f"agent-review-inherited-{uuid.uuid4().hex[:10]}"
+        (inherited / "projects" / "C--fixture").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, inherited, True)
+        developer = ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"]
+        developer.pop("config_dir")
+        self.env = env = self.fg_env(developer=developer)
+        self.config = inherited
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(inherited)):
+            self.to_codex()
+            self.claude_turn()
+            unchanged = self.state_bytes(env)
+            # A pattern that would match the incoming transcript is not a session identity.
+            code, result = self.transfer(TID, incoming="fixture-incoming-*")
+            self.assertEqual(ar.EXIT_USAGE, code, result)
+            self.assertIn("not a literal session identifier", result["refused"])
+            self.assertEqual(unchanged, self.state_bytes(env))
+            self.assertEqual(ar.EXIT_OK, self.transfer(TID)[0])
+        self.assertEqual({"config_dir": str(inherited)}, self.state(env)["claude_developer"])
+        elsewhere = env.root / "another-claude-config"
+        (elsewhere / "projects").mkdir(parents=True)
+        env.developer = None
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(elsewhere)):
+            fresh = env.controller()
+            self.assertEqual([], fresh.foreground_session_status()["problems"])
+            self.assertNotIn("to_claude_config_dir", fresh.status()["last_foreground_transfer"])
+            with self.calling(claude=INCOMING_CLAUDE):
+                self.assertEqual(INCOMING_CLAUDE, fresh.verify_foreground_developer()["session_id"])
+            env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+            code, out, _ = self.incoming_claude_report(env, fresh)  # admitted with the verified store's provenance
+            self.assertEqual((ar.EXIT_OK, "changes_required"), (code, out["result"]))
+            self.assertEqual(INCOMING_CLAUDE, self.state(env)["rounds"][-1]["developer_provenance"]["session_id"])
+            self.assertEqual([], fresh.developer._transcripts("fixture-*"))  # never a pattern lookup
+        # A later transfer to Codex drops the Claude store binding.
+        code, result = self.transfer(INCOMING_CLAUDE, provider=None, reason="owner returns the work to Codex")
+        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual((TID, None), (self.state(env)["foreground_session"], self.state(env)["claude_developer"]))
+
+    def activate_new_rules(self, env):
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        ctl = env.controller()
+        result = ctl.activate()
+        ctl.settle_after_activation()
+        return result
+
+    def test_activation_that_retires_a_ready_result_leaves_a_takeover_route(self):
+        env = self.env  # the simulated Claude developer FOREGROUND_SESSION, which then becomes unavailable
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
+        self.assertEqual(["ready result"], self.activate_new_rules(env)["invalidated"])
+        retired = self.state(env)
+        self.assertEqual(("review", None, None), (retired["phase"], retired["ready_review"], retired["active_round"]))
+        self.claude_turn()
+        code, result = self.transfer(FOREGROUND_SESSION, reason="owner: the first conversation is gone")
+        self.assertEqual((ar.EXIT_OK, "transferred", "develop"), (code, result["result"], result["phase"]), result)
+        after = self.state(env)
+        for key in ("rounds", "rounds_completed", "findings", "limits", "workflow"):
+            self.assertEqual(retired[key], after[key], key)
+        env.developer = None
+        transferred = env.controller()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out, _ = self.incoming_claude_report(env, transferred, head=git(env.work, "rev-parse", "HEAD"))
+        self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, out["result"]))
+        self.assertEqual(({"final": 2}, 2), (self.state(env)["rounds_completed"], len(env.reviewer.calls)))
+        self.assertEqual(INCOMING_CLAUDE, self.state(env)["rounds"][-1]["developer_provenance"]["session_id"])
+
+    def test_activation_retires_an_unsent_request_before_a_takeover(self):
+        env = self.env
+        ctl = env.controller()
+        env.gh.fail_next = ctl.limits["publication_attempts"]  # SIMULATED: the request cannot be posted
+        code, out, _ = self.review_cmd(env)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        interrupted = self.state(env)
+        self.assertEqual("requested", interrupted["rounds"][0]["status"])
+        self.assertEqual([], env.reviewer.calls)
+        self.assertEqual(["round 1 request"], self.activate_new_rules(env)["invalidated"])
+        retired = self.state(env)
+        self.assertEqual(("superseded", "withdrawn"), (retired["rounds"][0]["status"],
+                                                        retired["publications"]["r01-request"]["state"]))
+        self.assertFalse(any("review request — round 1" in c["body"] for c in env.gh.comments_list))
+        self.claude_turn()
+        code, result = self.transfer(FOREGROUND_SESSION)
+        self.assertEqual((ar.EXIT_OK, "develop", "PAUSED"), (code, result["phase"], result["status"]), result)
+        env.developer = None
+        self.resume(env.controller(), "owner continues after the takeover")  # the preserved stop needs the owner
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out, _ = self.incoming_claude_report(env, env.controller(), head=git(env.work, "rev-parse", "HEAD"))
+        self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, out["result"]))
+        self.assertFalse(any("review request — round 1" in c["body"] for c in env.gh.comments_list))
+        self.assertTrue(any("review request — round 2" in c["body"] for c in env.gh.comments_list))
 
 
 class ForegroundDevelopmentTests(ForegroundFixture, Base):
@@ -12434,6 +12623,17 @@ class ForegroundSprintTests(unittest.TestCase):
         second.verify_transcript_delta(head, candidate["H"])
         self.assertFalse(second.git.is_ancestor(archive, candidate["H"]))
         self.assertFalse(second.freshness(candidate))
+        # Moving the predecessor would supersede the handoff this enrolled dependent compares from: refused.
+        prompt = env.wf / "prompts" / "reviewer.md"
+        original_prompt = prompt.read_bytes()
+        prompt.write_bytes(original_prompt + b"\nReviewed new rules (fixture).\n")
+        predecessor = (first.dir / "state.json").read_bytes()
+        with self.assertRaisesRegex(ar.UsageError, "depend on this child"):
+            ar.Controller(first.dir, github=first_gh, reviewer=env.reviewer,
+                          workflow_root=env.wf).activate(sprint_reason="owner moves the predecessor")
+        self.assertEqual(predecessor, (first.dir / "state.json").read_bytes())
+        prompt.write_bytes(original_prompt)
+        self.assertFalse(second.freshness(candidate))  # the dependent keeps its verified comparison
         saved_body, first_gh.body = first_gh.body, "The handoff was removed."
         self.assertTrue(second.freshness(candidate))
         first_gh.body = saved_body
@@ -12468,8 +12668,10 @@ class ForegroundSprintTests(unittest.TestCase):
 
     def test_owner_permitted_roles_let_a_new_sprint_child_change_developer(self):
         env = self.env
-        with self.assertRaisesRegex(ar.UsageError, "--permit-developer takes"):
-            self.create(permit_developer=["gemini"])
+        for malformed in (["gemini"], ["codex:"], ["claude:opus"]):
+            with self.subTest(malformed), self.assertRaisesRegex(ar.UsageError, "--permit-developer takes"):
+                self.create(permit_developer=malformed)
+        self.assertFalse(ar.foreground_sprint_path("tabletop-sprint").exists())  # the ID stays available
         status = self.create(permit_developer=["codex:gpt-6.2-sol", "claude"])
         self.assertEqual(self.CLAUDE_ROLE, status["developer"])
         self.assertEqual([self.CLAUDE_ROLE, self.CODEX_ROLE], status["permitted_developers"])
@@ -12494,6 +12696,7 @@ class ForegroundSprintTests(unittest.TestCase):
         # Another child may be enrolled with any permitted role; the actual assignment is its own.
         env.work, env.branch, env.developer = self.second_work, self.second_branch, None
         with mock.patch.dict(os.environ, self.codex_thread(TID2)):
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)  # the enrolling Codex thread's own environment
             second = self.enroll("b", pr=8, developer="codex", developer_model="gpt-6.2-sol")
         self.assertEqual((TID2, "codex"), (second["foreground_session"], second["codex_developer"]["provider"]))
 
@@ -12551,10 +12754,13 @@ class ForegroundSprintTests(unittest.TestCase):
         self.transfer(self.codex_thread(TID2))
         final = ar.read_json(env.dir / "state.json")
         self.assertEqual((TID2, [change]), (final["foreground_session"], final["sprint_developer_policy"]))
-        damaged = dict(final, sprint_developer_policy=[{**change, "reason": ""}])
-        ar.atomic_write_json(env.dir / "state.json", damaged)
-        with self.assertRaisesRegex(ar.UsageError, "policy changes are not recognized"):
-            env.controller().sprint_record()
+        for label, row in (("empty reason", {**change, "reason": ""}),
+                           ("missing transfer", {**change, "transfer": "no-such-transfer"}),
+                           ("another sprint's digest", {**change, "sprint_sha256": "0" * 64})):
+            with self.subTest(label):
+                ar.atomic_write_json(env.dir / "state.json", dict(final, sprint_developer_policy=[row]))
+                with self.assertRaisesRegex(ar.UsageError, "policy changes are not recognized"):
+                    env.controller().sprint_record()
 
     def test_owner_authorized_activation_moves_a_sprint_child_to_a_new_workflow(self):
         env = self.env
@@ -12618,13 +12824,113 @@ class ForegroundSprintTests(unittest.TestCase):
                  dict(original, workflow={**original["workflow"], "fingerprint": "0" * 64})),
                 ("unrecognized transition chain",
                  dict(original, sprint_workflow_transitions=[{"from": "unknown", "to": original["workflow"]["fingerprint"],
-                                                              "reason": "unrecorded"}]))):
+                                                              "reason": "unrecorded"}])),
+                ("transition naming another sprint's digest",
+                 dict(original, sprint_workflow_transitions=[{
+                     "from": original["workflow"]["fingerprint"], "to": original["workflow"]["fingerprint"],
+                     "reason": "restored from elsewhere", "sprint": original["sprint"]["id"], "sprint_sha256": "0" * 64,
+                     "captured_workflow": original["workflow"]["fingerprint"]}]))):
             with self.subTest(label):
                 ar.atomic_write_json(state_path, data)
                 saved = state_path.read_bytes()
                 with self.assertRaisesRegex(ar.UsageError, "not one this version can transition"):
                     env.controller().activate(sprint_reason="owner decision")
                 self.assertEqual(saved, state_path.read_bytes())
+
+    def activate_cli(self, enrollment, reason="owner moves this child to the reviewed version"):
+        env = self.env
+        args = ar.build_parser().parse_args(["activate", "--enrollment", enrollment, "--sprint-child-reason", reason])
+        controller = ar.Controller
+
+        def simulated_boundaries(folder, *, workflow_root):
+            return controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                              sleep=lambda _: None, workflow_root=workflow_root)
+
+        with mock.patch.object(ar, "Controller", new=simulated_boundaries), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = ar.dispatch(args, env.wf)
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def test_sprint_activation_moves_only_the_selected_child_between_its_commands(self):
+        env = self.env
+        self.create()
+        first_work, first_branch = env.work, env.branch
+        a = self.enroll()
+        a_dir = env.dir
+        env.work, env.branch = self.second_work, self.second_branch
+        b = self.enroll("b", pr=8)
+        b_dir = env.dir
+        claim_a = ar.registry_path("owner/repo", first_branch)
+        marker_a = Path(git(first_work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        files = [a_dir / "state.json", b_dir / "state.json", claim_a, marker_a,
+                 ar.registry_path("owner/repo", self.second_branch)]
+        before = [path.read_bytes() for path in files]
+
+        def refused(pattern):
+            code, result = self.activate_cli(a["enrollment_id"])
+            self.assertEqual(ar.EXIT_USAGE, code, result)
+            self.assertRegex(result["refused"], pattern)
+
+        for path, label in ((claim_a, "registry entry"), (marker_a, "worktree marker")):
+            with self.subTest(label):  # a misdirected claim that leads to (or names) the other child's directory
+                saved = path.read_bytes()
+                ar.atomic_write_json(path, {**json.loads(saved), "dir": str(b_dir)})
+                refused("belongs to enrollment|does not name enrollment")
+                path.write_bytes(saved)
+                self.assertEqual(before, [p.read_bytes() for p in files])
+        with ar.Controller(a_dir, github=env.gh, workflow_root=env.wf).helper_lock("verify"):  # a running gate
+            refused("lock")
+        self.assertEqual(before, [path.read_bytes() for path in files])
+        self.assertEqual([], env.gh.comments_list)
+
+        code, result = self.activate_cli(a["enrollment_id"])
+        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual(1, len(ar.read_json(a_dir / "state.json")["sprint_workflow_transitions"]))
+        self.assertEqual(before[1], (b_dir / "state.json").read_bytes())  # the other child is untouched
+        self.assertEqual(b["workflow"], ar.read_json(b_dir / "state.json")["workflow"])
+
+    def test_sprint_activation_refuses_incomplete_active_round_references(self):
+        env = self.env
+        self.create()
+        self.enroll()
+        state_path = env.dir / "state.json"
+        original = ar.read_json(state_path)
+        prompt = env.wf / "prompts" / "reviewer.md"
+        captured_prompt = prompt.read_bytes()
+        for reference, rounds in ((1, []), (1, [{}]), ({"status": "pending", "round": None}, [])):
+            with self.subTest(reference=reference, rounds=rounds):
+                ar.atomic_write_json(state_path, {**original, "active_round": reference, "rounds": rounds})
+                saved = state_path.read_bytes()
+                prompt.write_bytes(captured_prompt + b"\nReviewed new rules (fixture).\n")
+                with self.assertRaisesRegex(ar.UsageError, "not one this version can transition"):
+                    env.controller().activate(sprint_reason="owner decision")
+                self.assertEqual(saved, state_path.read_bytes())
+                prompt.write_bytes(captured_prompt)  # under the captured version the transfer refusal still holds
+                with self.assertRaisesRegex(ar.UsageError, "settle the existing review"):
+                    self.transfer(self.codex_thread())
+                self.assertEqual(saved, state_path.read_bytes())
+
+    def test_a_consistently_recorded_but_ineligible_role_is_refused(self):
+        env = self.env
+        self.create(permit_developer=["codex:gpt-6.2-sol"])
+        self.enroll()
+        plan_path = ar.foreground_sprint_path("tabletop-sprint")
+        plan = ar.read_json(plan_path)
+        plan["permitted_developers"][1]["effort"] = "medium"  # as a different policy version might have recorded it
+        ar.atomic_write_json(plan_path, plan)
+        state = ar.read_json(env.dir / "state.json")
+        state["sprint"]["sha256"] = ar.sha256_bytes(plan_path.read_bytes())  # consistently re-pinned
+        ar.atomic_write_json(env.dir / "state.json", state)
+        saved = (env.dir / "state.json").read_bytes()
+        with self.assertRaisesRegex(ar.UsageError, "does not match its pinned foreground sprint child"):
+            env.controller().sprint_record()
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        with self.assertRaisesRegex(ar.UsageError, "not one this version can transition"):
+            env.controller().activate(sprint_reason="owner decision")
+        self.assertEqual(saved, (env.dir / "state.json").read_bytes())
 
     def test_expiration_refuses_a_new_child_without_writing_an_enrollment(self):
         status = self.create(hours=1, prior=3599)
@@ -12664,9 +12970,12 @@ class ForegroundSprintTests(unittest.TestCase):
         ]
         ar.write_text(rollout, "".join(json.dumps(record) + "\n" for record in records))
         with mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID):
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)  # a real Codex thread carries only its own identifier
             status = self.create(developer="codex", developer_model="gpt-6.2-sol")
             self.assertEqual({"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}, status["developer"])
-            with self.assertRaisesRegex(ar.UsageError, "must match the captured sprint"):
+            with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=FOREGROUND_SESSION), \
+                    self.assertRaisesRegex(ar.UsageError, "must match the captured sprint"):
+                os.environ.pop("CODEX_THREAD_ID")  # the Claude session's own environment
                 self.enroll()  # simulated Claude provenance alone does not authorize a role change
             env.developer = None  # exercise the production Codex rollout parser
             self.enroll(developer="codex", developer_model="gpt-6.2-sol")

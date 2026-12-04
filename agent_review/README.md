@@ -419,7 +419,8 @@ python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --
 Use the same owner-selected provider and model for preflight, sprint capture
 and enrollment. Omitting the developer arguments selects Claude Opus/high.
 To let children change developer during the sprint, the owner can name further roles at capture. For example, add
-`--permit-developer claude --permit-developer codex:gpt-6.2-sol` (repeatable; `codex` alone means `gpt-6.2-sol`).
+`--permit-developer claude --permit-developer codex:gpt-6.2-sol` (repeatable; `codex` alone means `gpt-6.2-sol`; an
+empty `codex:` is refused).
 Every role keeps high effort and its provider's normal verification. A child may then be enrolled with, or
 transferred to, any permitted role. Each child's actual assignment is recorded in its own state and transfer history.
 `sprint-status` lists `permitted_developers`.
@@ -455,11 +456,18 @@ authorizes a move to a reviewed new version:
 python $ar activate --enrollment <child-id> --sprint-child-reason "<owner decision>"
 ```
 
-The move is refused, with nothing changed, under any of these conditions:
+The command takes the writer and helper locks and acts only on the requested physical enrollment: the ID, state
+directory and both ownership claims must agree. The move is refused, with nothing changed, under any of these
+conditions:
 
 - The option is missing, or `--refresh-project` is given (the sprint pins the project).
+- A developer helper, a gate or a runtime transaction is active.
 - The child already uses this version.
-- The child's recorded workflow and sprint binding do not validate as the state this version understands.
+- The child's state is not one this version understands. That covers a recorded workflow or sprint binding that does
+  not validate, a role the current owner policy does not admit, or audit records from another sprint or transfer.
+- The active-round reference is incomplete: no matching round record, or a nonterminal legacy record.
+- An enrolled child depends on this child's reviewed source and archive. Moving it would supersede the handoff that
+  dependent compares from.
 
 On success, a transition naming the previous and new fingerprints, the reason, the sprint digest and the captured
 workflow is appended to the child's own state. The frozen sprint file, the child's binding and contract, the mission,
@@ -584,15 +592,20 @@ The adapter is chosen by the destination provider, and each is verified as a for
   policy. A transfer from Claude defaults to `gpt-6.2-sol`; a transfer from Codex keeps the enrollment's pinned model
   unless the owner selects another exact model with `--developer-model`.
 
-The controller never copies a session ID or relabels a transcript. If the calling environment names both a Claude
-session and a Codex thread, the transfer is refused: that happens in a process started from the other provider's
-session, so the caller cannot be identified. An unsupported client, with neither identifier, is also refused.
+The controller never copies a session ID or relabels a transcript. A Claude session ID must be a literal identifier;
+it names a transcript file and is never used as a pattern. Every foreground command treats a caller whose
+environment names both a Claude session and a Codex thread as unidentifiable. That includes transfer, guarded push,
+verify, report admission and reviewer launch. This happens in a process started from the other provider's session,
+for example a resumed outgoing thread that inherited the incoming identifier. An unsupported client, with neither
+identifier, is also refused. A Claude session bound by transfer keeps the config directory whose transcript was
+verified at takeover, so later commands read the same store whatever their own `CLAUDE_CONFIG_DIR` is.
 
 Under the writer and helper locks, transfer verifies these conditions before anything changes:
 
 - `--from-session` is still the current binding.
 - Both ownership claims name this enrollment, and every recorded claim directory is the held directory.
-- The enrollment is foreground, in the development phase, at an idle boundary (`ACTIVE`, `PAUSED` or `BLOCKED`).
+- The enrollment is foreground and idle (`ACTIVE`, `PAUSED` or `BLOCKED`). It is in `develop`, or in `review`
+  with nothing requested: a report admitted but not yet reviewed, or a review an activation retired.
 - The worktree is clean, and the workflow, mission and draft PR all check out.
 - Review, archive and publication work is settled; a recorded active-round reference refuses even without its record.
 - No developer or helper command is running, and no runtime lock is held.
@@ -614,11 +627,16 @@ freshness rules apply unchanged.
 
 **What the incoming developer provides anew.** The previous report can no longer authorize a submission (`review`
 returns `needs_report` for the same candidate). The next report must come from the incoming session, with its own
-verified provenance. If amendments are selected, display the complete effective task in that session with
+verified provenance. It must also carry, in `evidence_refs`, the entry
+`prepared by the developer assigned by foreground transfer <transfer ID>`. The transfer result and `status` print it
+as `report_transfer_citation`. A report file written before the transfer, or for an earlier one, is refused even for
+an unchanged candidate. Valid gate receipts for that candidate still count. If amendments are selected, display the complete effective task in that session with
 `status --instructions` and every numbered part it lists. Each display carries the current transfer ID, so a display
 in the old session or before the transfer does not count. Cite the current amendment revision. The outgoing session
 loses guarded push, verify, report admission and reviewer launch. The independent reviewer is still a fresh
-controller-launched Codex thread, separate from every developer session.
+controller-launched Codex thread. A result from any Codex thread that ever developed the enrollment is rejected:
+the current binding, either side of a recorded transfer, or a round's recorded developer. That includes a thread
+that transferred out before submitting anything.
 
 **Sprint children.** A sprint child accepts any role its sprint permits (see below). A frozen sprint captured with
 one role refuses a different incoming role unless the transfer also passes `--sprint-developer-reason "<owner
@@ -1276,11 +1294,12 @@ enrollment has activated. Activation and transfer are separate owner operations:
 3. Check `status` (`workflow_fingerprint_matches`).
 4. Run `transfer-foreground` from the incoming session.
 
-Activation does not change the developer or the phase of an enrollment in `develop`, the state transfer requires.
-It invalidates any requested or validated round. If the enrollment held a ready result or an owner-review handoff,
-activation invalidates that too and returns it to `review` for the same candidate. Only the enrolled session can
-resubmit that review, and transfer refuses outside `develop`. If that developer is gone, do not activate such an
-enrollment; finish or owner-review its result under the pinned version.
+Activation does not change the developer. It keeps an enrollment in `develop` there. It retires a requested round,
+withdrawing any request part not yet posted, and invalidates a validated round, a ready result or an owner-review
+handoff. In those cases the enrollment moves to `review` with nothing requested, a boundary transfer accepts. The
+incoming session then submits a fresh report, and the candidate receives a fresh independent review. Counters,
+findings and history are kept, and a stop still needs an owner `resume`. A review that is actually running, and
+unsettled publication work, still refuse transfer.
 
 Activation is a per-enrollment owner decision. It can invalidate a previous
 validated or ready result, which is then reviewed again. Enrollments that are

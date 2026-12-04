@@ -410,15 +410,20 @@ only when the owner explicitly asks for unattended work. In foreground:
   policy and permitted permission modes. A Codex thread is verified from its `CODEX_THREAD_ID` rollout at
   the exact model and high effort under the restricted-profile rules. An omitted Codex model keeps an
   existing pinned Codex model or selects `gpt-6.2-sol`; another exact model is an explicit owner selection.
-  Refuse a caller whose environment names both providers' identifiers, and a caller with neither.
+  Every foreground command (transfer, push, verify, report admission, reviewer launch) treats a caller whose
+  environment names both providers' identifiers as unidentifiable, and refuses a caller with neither. A
+  Claude session ID must be literal, and a transferred Claude assignment keeps reading the config directory
+  verified at takeover.
 - Under both locks, the supplied current session must still own the binding. Both ownership claims and all
   their recorded directories must agree with the locked state directory. Check the workflow, mission and
-  open draft PR. Require a clean worktree in the development phase, settled review, archive and
-  publication work, no running developer command, and completed runtime restoration according to both the
-  locks and the last report. A refusal changes nothing.
+  open draft PR. Require a clean worktree in `develop`, or in `review` with nothing requested. Also require
+  settled review, archive and publication work, no running developer command, and completed runtime
+  restoration according to both the locks and the last report. A refusal changes nothing.
 - Retain the status, stop request, review counters, findings, immutable records, gate evidence and each
-  round's original developer provenance in the same enrollment. Clear the prior report's eligibility, so
-  the incoming session submits a fresh report. Atomically record both bindings, the observed incoming
+  round's original developer provenance in the same enrollment. Clear the prior report's eligibility. The
+  incoming session's report must cite the current transfer ID, so a pre-transfer report cannot be replayed
+  under new provenance; valid gate receipts for an unchanged candidate still count. Any Codex thread that
+  has developed the enrollment stays ineligible to review it. Atomically record both bindings, the observed incoming
   provenance, any applicable private rollout home or config directory and the owner reason. The new
   session must see the currently selected owner amendments with the current transfer ID and meet the
   normal report admission checks. The outgoing session loses push, verify, report and reviewer-launch
@@ -446,9 +451,12 @@ The owner may permit further developer roles at capture. Each role keeps its mod
 verification, and each child's actual assignment is recorded separately. A child of a sprint captured
 with one role changes role only by a transfer that records a separate owner policy decision in the
 child's own state; the frozen sprint record is never edited. A child keeps its captured workflow
-unless the owner authorizes an audited workflow transition for it. That transition is accepted only
-for state the new version validates, preserves the frozen plan, contracts, project, history and
-shared clock, and invalidates results validated under the previous version.
+unless the owner authorizes an audited workflow transition for it. That transition runs under the writer
+and helper locks on the requested physical enrollment only, and only for state the new version
+validates. Admitted roles and audit records must belong to this child's sprint and transfers, and the
+active-round reference must be complete. A child with an enrolled dependent is refused. The transition
+preserves the frozen plan, contracts, project, history and shared clock, and retires or invalidates
+work from the previous version, leaving a boundary a replacement developer can take over.
 
 For ordinary enrollments, suggested initial limits are five completed review rounds per checkpoint, bounded
 per-process deadlines, and a separately recorded overall mission budget chosen
