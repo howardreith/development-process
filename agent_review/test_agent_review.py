@@ -8882,6 +8882,106 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
                 self.assertEqual(before, [path.read_bytes() for path in files])
         self.assertEqual([], env.gh.comments_list)
 
+    def activate_cli(self):
+        env = self.env
+        args = ar.build_parser().parse_args(["activate", "--enrollment", self.state(env)["enrollment_id"]])
+        controller = ar.Controller
+
+        def simulated_boundaries(folder, *, workflow_root):
+            return controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                              sleep=lambda _: None, workflow_root=workflow_root)
+
+        with mock.patch.object(ar, "Controller", new=simulated_boundaries), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = ar.dispatch(args, env.wf)
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def new_permission_version(self):
+        base = self.env.wf / "settings" / "developer.base.json"
+        permissions = ar.read_json(base)
+        permissions["permissions"]["allow"].append("Bash(git status)")  # the new version stages a new permission file
+        ar.atomic_write_json(base, permissions)
+
+    def test_ordinary_activation_stays_bound_to_the_held_directory(self):
+        env = self.env
+        enrollment = self.state(env)["enrollment_id"]
+        selected_before = self.state(env)["developer_settings_file"]
+        self.new_permission_version()
+        replacement = env.dir.with_name("restored-copy")
+        original = env.dir.with_name("original-before-restore")
+        old_alias = env.dir.with_name("original-alias")
+        shutil.copytree(env.dir, replacement)
+        env.dir.rename(original)
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(env.dir), str(original)],
+                           check=True, capture_output=True)
+        else:
+            env.dir.symlink_to(original, target_is_directory=True)
+        (replacement / "helper.lock").touch()
+        replaced = (replacement / "state.json").read_bytes(), sorted(p.name for p in replacement.iterdir())
+        original_state = (original / "state.json").read_bytes()
+
+        def redirect():
+            env.dir.rename(old_alias)
+            replacement.rename(env.dir)
+
+        def redirect_then(real):
+            def wrapper(*args, **kwargs):
+                redirect()
+                return real(*args, **kwargs)
+            return wrapper
+
+        # Redirected while the new permission file is staged: refused before the single save.
+        with mock.patch.object(ar, "compose_developer_settings", side_effect=redirect_then(ar.compose_developer_settings)), \
+                self.assertRaisesRegex(ar.UsageError, "no longer contains the held helper lock"):
+            ar.Controller(env.dir, github=env.gh, workflow_root=env.wf).activate_command(enrollment)
+        self.assertEqual(original_state, (original / "state.json").read_bytes())
+        self.assertEqual(replaced, ((env.dir / "state.json").read_bytes(), sorted(p.name for p in env.dir.iterdir())))
+        # Put the alias back, then redirect it during the save itself: the committed result is reported as such.
+        env.dir.rename(replacement)
+        old_alias.rename(env.dir)
+        real_write = ar.atomic_write_json
+
+        def redirect_at_state_save(path, data, *args, **kwargs):
+            if Path(path).name == "state.json" and Path(path).parent == original.resolve():
+                redirect()
+            return real_write(path, data, *args, **kwargs)
+        with mock.patch.object(ar, "atomic_write_json", side_effect=redirect_at_state_save), \
+                self.assertRaises(ar.ActivationCommitted) as committed:
+            ar.Controller(env.dir, github=env.gh, workflow_root=env.wf).activate_command(enrollment)
+        self.assertIn("held helper lock", str(committed.exception))
+        saved = ar.read_json(original / "state.json")
+        self.assertNotEqual(selected_before, saved["developer_settings_file"])
+        self.assertEqual(saved["developer_settings_sha256"], ar.sha256_file(original / saved["developer_settings_file"]))
+        self.assertEqual(replaced, ((env.dir / "state.json").read_bytes(), sorted(p.name for p in env.dir.iterdir())))
+
+    def test_a_legacy_round_copy_is_retired_and_an_incomplete_one_refused(self):
+        env = self.env
+        env.gh.fail_next = 99  # SIMULATED: the request is rejected, so the round stays requested
+        code, out, _ = self.review_cmd(env)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        env.gh.fail_next = 0
+        state = self.state(env)
+        self.assertEqual("requested", state["rounds"][0]["status"])
+        legacy = {**state, "active_round": dict(state["rounds"][0])}  # how the first controller core stored it
+        prompt = env.wf / "prompts" / "reviewer.md"
+        captured = prompt.read_bytes()
+        prompt.write_bytes(captured + b"\nReviewed new rules (fixture).\n")
+        incomplete = {**legacy, "active_round": {k: v for k, v in state["rounds"][0].items() if k != "round"}}
+        ar.atomic_write_json(env.dir / "state.json", incomplete)
+        saved = self.state_bytes(env)
+        code, result = self.activate_cli()
+        self.assertEqual(ar.EXIT_USAGE, code, result)
+        self.assertIn("without a round number", result["refused"])
+        self.assertEqual(saved, self.state_bytes(env))
+        ar.atomic_write_json(env.dir / "state.json", legacy)
+        code, result = self.activate_cli()
+        self.assertEqual((ar.EXIT_OK, ["round 1 request"]), (code, result.get("invalidated")), result)
+        retired = self.state(env)
+        self.assertEqual(("superseded", None), (retired["rounds"][0]["status"], retired["active_round"]))
+        self.assertEqual("withdrawn", retired["publications"]["r01-request"]["state"])
+        self.assertEqual(ar.EXIT_OK, self.transfer()[0])  # Claude -> Codex without the outgoing session
+
     def test_ordinary_activation_refuses_an_incomplete_reference_and_a_missing_binding(self):
         env = self.env
         state_path = env.dir / "state.json"
@@ -9556,16 +9656,19 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         self.assertEqual(ar.EXIT_PAUSED, code, out)
         uncertain = self.state(env)["publications"]["r01-request"]["parts"][0]
         self.assertEqual((True, None), (bool(uncertain.get("posting_since")), uncertain.get("comment_id")))
+        saved = self.state_bytes(env)
         prompt = env.wf / "prompts" / "reviewer.md"
         prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
-        ctl = env.controller()
-        self.assertEqual(["round 1 request"], ctl.activate()["invalidated"])  # corrected in advance
-        ctl.settle_after_activation()
-        self.assertEqual("withdrawn", self.state(env)["publications"]["r01-request"]["state"])
-        self.assertEqual((1, 1), (posted("r01-request"), posted("r01-request-withdrawn")))
-        hide["on"] = False  # the stored request becomes visible later; nothing obsolete is sent again
+        with self.assertRaisesRegex(ar.UsageError, "review request is uncertain"):
+            env.controller().activate()
+        self.assertEqual(saved, self.state_bytes(env))
+        hide["on"] = False  # the stored comment becomes visible: ordinary reconciliation records it
         env.controller().settle_publications()
-        self.assertEqual((1, 1), (posted("r01-request"), posted("r01-request-withdrawn")))
+        ctl = env.controller()
+        self.assertEqual(["round 1 request"], ctl.activate()["invalidated"])
+        ctl.settle_after_activation()
+        self.assertEqual((1, 1), (posted("r01-request"), posted("r01-request-withdrawn")))  # never sent twice
+        self.assertEqual("posted", self.state(env)["publications"]["r01-request"]["state"])  # archived as delivered
 
     def test_activation_withdraws_a_posted_request_whose_verdict_was_not_published(self):
         env = self.env
@@ -9593,6 +9696,28 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         self.assertFalse(any(k.startswith("final-status-") for k in self.state(env)["publications"]))
         self.assertEqual(["ready result"], self.activate_new_rules(env)["invalidated"])
         self.assertTrue(any("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
+
+    def test_activation_corrects_a_ready_verdict_whose_first_receipt_was_never_delivered(self):
+        env = self.env
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
+        head = self.state(env)["ready_review"]["H"]
+        env.gh.fail_next = 99  # SIMULATED: GitHub definitively rejects the first handoff receipt
+        self.assertNotEqual(ar.EXIT_OK, self.finalize_cmd(env)[0])
+        env.gh.fail_next = 0
+        receipts = [k for k in self.state(env)["publications"] if k.startswith("final-status-")]
+        self.assertTrue(receipts)
+        self.activate_new_rules(env)
+        state = self.state(env)
+        self.assertEqual({"withdrawn"}, {state["publications"][k]["state"] for k in receipts})
+        corrections = [c["body"] for c in env.gh.comments_list if "round 1 ready decision is superseded" in c["body"]]
+        self.assertEqual(1, len(corrections))
+        self.assertIn(ar.short(head), corrections[0])
+        self.assertFalse(any(" key=final-status-" in c["body"] for c in env.gh.comments_list))  # never sent
+        self.assertNotIn("handoff superseded by a workflow activation", env.gh.body or "")
+        env.controller().settle_publications()  # recovery sends nothing twice
+        self.assertEqual(1, sum("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
+        self.assertFalse(any(" key=final-status-" in c["body"] for c in env.gh.comments_list))
 
     def test_incoming_report_reuses_the_required_receipt_for_an_unchanged_candidate(self):
         developer = dict(ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"],
@@ -9717,6 +9842,23 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, out["result"]))
         self.assertFalse(any("review request — round 1" in c["body"] for c in env.gh.comments_list))
         self.assertTrue(any("review request — round 2" in c["body"] for c in env.gh.comments_list))
+
+
+class FixtureIdentityTests(unittest.TestCase):
+    def test_fixtures_isolate_an_enclosing_codex_developer_and_restore_it(self):
+        """The required suite run by an enrolled Codex developer: the simulated Claude caller is the only identity
+        while a fixture enrolls and runs, and the enclosing identity is restored afterwards."""
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID):
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            env = Env("foreground")  # automatic foreground enrollment of the simulated Claude developer
+            try:
+                self.assertEqual((FOREGROUND_SESSION, None),
+                                 (os.environ.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("CODEX_THREAD_ID")))
+                self.assertEqual(FOREGROUND_SESSION, ar.read_json(env.dir / "state.json")["foreground_session"])
+                self.assertEqual([], env.controller().helper_authority_problems())
+            finally:
+                env.cleanup()
+            self.assertEqual((TID, None), (os.environ.get("CODEX_THREAD_ID"), os.environ.get("CLAUDE_CODE_SESSION_ID")))
 
 
 class ForegroundDevelopmentTests(ForegroundFixture, Base):
@@ -12809,7 +12951,7 @@ class ForegroundSprintTests(unittest.TestCase):
             prompt.write_bytes(captured_prompt + b"\nReviewed new rules (fixture).\n")
             try:
                 ar.Controller(first.dir, github=first_gh, reviewer=env.reviewer, workflow_root=env.wf
-                              ).activate_sprint_child(first.state["enrollment_id"], "owner moves the predecessor")
+                              ).activate_command(first.state["enrollment_id"], "owner moves the predecessor")
             except ar.UsageError as exc:
                 overlapping.append(str(exc))
             finally:
@@ -13106,6 +13248,91 @@ class ForegroundSprintTests(unittest.TestCase):
             ar.Controller(b_dir, github=env.gh, workflow_root=env.wf).sprint_record()
         ar.Controller(a_dir, github=env.gh, workflow_root=env.wf).sprint_record()  # the authorized child's record
 
+    def test_a_siblings_restored_role_authorization_does_not_apply(self):
+        env = self.env
+        self.create()
+        first_work, first_branch = env.work, env.branch
+        a = self.enroll()
+        a_dir = env.dir
+        env.work, env.branch = self.second_work, self.second_branch
+        self.enroll("b", pr=8)
+        b_dir = env.dir
+        env.work, env.branch, env.dir = first_work, first_branch, a_dir
+        self.transfer(self.codex_thread(), sprint_reason="owner permits Codex for child a")
+        moved = ar.read_json(a_dir / "state.json")
+        sibling = ar.read_json(b_dir / "state.json")
+        ar.atomic_write_json(b_dir / "state.json", {**sibling, "sprint_developer_policy": moved["sprint_developer_policy"],
+                                                    "foreground_transfers": moved["foreground_transfers"]})
+        with self.assertRaisesRegex(ar.UsageError, "policy changes are not recognized"):
+            ar.Controller(b_dir, github=env.gh, workflow_root=env.wf).sprint_record()
+        own = ar.Controller(a_dir, github=env.gh, workflow_root=env.wf)  # child a still uses its own authorization
+        self.assertIn(self.CODEX_ROLE, ar.sprint_permitted_roles(own.sprint_record(), own.sprint_policy_changes()))
+        self.assertEqual(a["enrollment_id"], moved["sprint_developer_policy"][0]["enrollment"])
+
+    def test_a_runtime_transaction_that_begins_during_activation_refuses_it(self):
+        env = self.env
+        self.create()
+        a = self.enroll()
+        base = env.wf / "settings" / "developer.base.json"
+        permissions = ar.read_json(base)
+        permissions["permissions"]["allow"].append("Bash(git status)")
+        ar.atomic_write_json(base, permissions)
+        runtime = env.root / "runtime.lock"  # the fixture project's shared runtime lock
+        real_compose = ar.compose_developer_settings
+
+        def another_enrollment_starts_a_runtime_transaction(*args, **kwargs):
+            runtime.touch()
+            return real_compose(*args, **kwargs)
+        saved, files = (env.dir / "state.json").read_bytes(), sorted(p.name for p in env.dir.iterdir())
+        with mock.patch.object(ar, "compose_developer_settings", side_effect=another_enrollment_starts_a_runtime_transaction):
+            code, result = self.activate_cli(a["enrollment_id"])
+        self.assertEqual(ar.EXIT_USAGE, code, result)
+        self.assertIn("runtime transaction began during activation", result["refused"])
+        self.assertEqual(saved, (env.dir / "state.json").read_bytes())
+        self.assertEqual(a["developer_settings_file"], ar.read_json(env.dir / "state.json")["developer_settings_file"])
+        self.assertEqual([], env.gh.comments_list)
+        runtime.unlink()
+
+    def test_the_activation_cli_reports_a_committed_transition_when_settlement_fails(self):
+        env = self.env
+        self.create()
+        a = self.enroll()
+        ctl = env.controller()
+        ctl.run_gate("unit")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, self.child_report()))
+        (env.wf / "prompts" / "reviewer.md").write_bytes(b"Reviewed new rules (fixture).\n")
+        env.gh.fail_next = 99  # SIMULATED: the queued correction cannot be posted after the move is saved
+        code, result = self.activate_cli(a["enrollment_id"])
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, result["result"]), result)
+        moved = ar.read_json(env.dir / "state.json")
+        self.assertEqual(result["workflow_fingerprint"], moved["workflow"]["fingerprint"])
+        self.assertEqual(result["activation"]["sprint_workflow_transition"], moved["sprint_workflow_transitions"][-1])
+        env.gh.fail_next = 0
+        env.controller().settle_publications()  # recovery publishes the queued correction once
+        self.assertEqual(1, sum("ready decision is superseded" in c["body"] for c in env.gh.comments_list))
+        code, again = self.activate_cli(a["enrollment_id"])
+        self.assertEqual(ar.EXIT_USAGE, code, again)
+        self.assertIn("already uses this workflow version", again["refused"])
+        self.assertEqual(1, len(ar.read_json(env.dir / "state.json")["sprint_workflow_transitions"]))
+
+    def test_the_activation_cli_reports_a_committed_transition_when_lock_cleanup_fails(self):
+        env = self.env
+        self.create()
+        a = self.enroll()
+        (env.wf / "prompts" / "reviewer.md").write_bytes(b"Reviewed new rules (fixture).\n")
+        real_exit = ar.Lock.__exit__
+
+        def failing_cleanup(lock, *exc):
+            real_exit(lock, *exc)
+            if lock.path.name == "helper.lock" and lock.command == "activate":
+                raise OSError("simulated lock cleanup failure")
+        with mock.patch.object(ar.Lock, "__exit__", failing_cleanup):
+            code, result = self.activate_cli(a["enrollment_id"])
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, result["result"]), result)
+        self.assertIn("simulated lock cleanup failure", result["error"])
+        self.assertEqual(1, len(ar.read_json(env.dir / "state.json")["sprint_workflow_transitions"]))
+
     def test_bare_activate_misdirected_to_an_ordinary_enrollment_is_refused(self):
         env = self.env
         self.create()
@@ -13150,15 +13377,14 @@ class ForegroundSprintTests(unittest.TestCase):
             replacement.rename(env.dir)
             return real_compose(*args, **kwargs)
 
+        original_state = (original / "state.json").read_bytes()
         ctl = ar.Controller(env.dir, github=env.gh, reviewer=env.reviewer, workflow_root=env.wf)
         with mock.patch.object(ar, "compose_developer_settings", side_effect=redirect_then_compose), \
-                self.assertRaisesRegex(ar.Stop, "activation was committed"):
-            ctl.activate_sprint_child(a["enrollment_id"], "owner moves child a")
-        committed = ar.read_json(original / "state.json")
-        selected = original / committed["developer_settings_file"]
-        self.assertEqual(1, len(committed["sprint_workflow_transitions"]))
-        self.assertNotEqual(a["developer_settings_file"], committed["developer_settings_file"])
-        self.assertEqual(committed["developer_settings_sha256"], ar.sha256_file(selected))  # readable where committed
+                self.assertRaisesRegex(ar.UsageError, "no longer contains the held helper lock"):
+            ctl.activate_command(a["enrollment_id"], "owner moves child a")
+        self.assertEqual(original_state, (original / "state.json").read_bytes())  # refused before the single save
+        self.assertEqual(a["developer_settings_file"], ar.read_json(original / "state.json")["developer_settings_file"])
+        self.assertTrue((original / a["developer_settings_file"]).is_file())  # the selected file is still beside it
         self.assertEqual(replaced_state, (env.dir / "state.json").read_bytes())  # the replacement is untouched
         self.assertEqual(replaced_files, sorted(p.name for p in env.dir.iterdir()))  # nothing was staged there
 
@@ -13204,7 +13430,10 @@ class ForegroundSprintTests(unittest.TestCase):
             citation = incoming.transfer_citation()
             self.assertIn(record["id"], citation)
             same = {**rejected, "evidence_refs": list(rejected["evidence_refs"]) + [citation]}
+            self.assertNotIn("repair_diagnoses", rejected)
             self.assertIn("unchanged", incoming.admit_report(same, "resubmitted repair"))
+            # an explicitly empty diagnosis list means the same as an omitted one
+            self.assertIn("unchanged", incoming.admit_report({**same, "repair_diagnoses": []}, "other template"))
             self.assertEqual(2, len(env.reviewer.calls))  # no review was spent on it
             changed = {**same, "dispositions": [{**fixed("R1-F1", head), "evidence": "fixture covers the boundary"}]}
             env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]

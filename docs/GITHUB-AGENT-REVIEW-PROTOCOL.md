@@ -457,8 +457,11 @@ only for state the new version validates. Admitted roles and audit records must 
 active-round reference must be complete. A child with an enrolled dependent is refused. The transition
 preserves the frozen plan, contracts, project, history and shared clock, and retires or invalidates
 work from the previous version, leaving a boundary a replacement developer can take over. Any
-activation retires superseded public requests and ready decisions visibly, correcting a possibly
-stored request in advance, and preserves an existing pause or blocker until an owner resume.
+activation runs under the writer and helper locks on the requested physical enrollment, refuses to
+retire a request whose delivery is uncertain until it is reconciled, retires superseded public
+requests and ready decisions visibly (withdrawing a handoff receipt that never reached the PR), and
+preserves an existing pause or blocker until an owner resume. A failure after the save is reported
+as a committed activation.
 
 For ordinary enrollments, suggested initial limits are five completed review rounds per checkpoint, bounded
 per-process deadlines, and a separately recorded overall mission budget chosen

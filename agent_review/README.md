@@ -1303,13 +1303,23 @@ enrollment has activated. Activation and transfer are separate owner operations:
 3. Check `status` (`workflow_fingerprint_matches`).
 4. Run `transfer-foreground` from the incoming session.
 
-Activation does not change the developer, and it keeps an enrollment in `develop` there. Activation refuses, with
-nothing changed, if the active-round reference does not identify a recognized round record, or if a foreground
-enrollment has no bound session.
+Activation does not change the developer, and it keeps an enrollment in `develop` there. `activate` takes the
+writer and helper locks, so no push or gate runs during it. It acts only on the requested physical enrollment and
+writes the state, the selected permission file and any queued correction there. It refuses, with nothing changed, in
+four cases:
+
+- The active-round reference, including a legacy copied round, does not identify a recognized round record.
+- A foreground enrollment has no bound session.
+- The review request it would retire has a part whose delivery is uncertain. Reconcile it first, for example with an
+  owner `resume --resend-undelivered`, so every delivered part is known and archived.
+- A runtime transaction is active, including one that begins before the save.
 
 Activation retires a requested round, and invalidates a validated round, a ready result or an owner-review handoff.
-A posted request receives a withdrawal correction, and unsent request parts are never sent. A request part whose
-POST response was lost may still be stored, so its correction is queued in advance, as for a verdict. A posted ready decision
+A posted request receives a withdrawal correction, and unsent request parts are never sent. A handoff receipt that
+never reached the PR is withdrawn rather than retired. In that case the posted ready decision itself receives the
+correction. If the activation is saved but publishing a correction or releasing a lock then fails, the command
+prints `result: committed_settlement_failed` with the activation and the new fingerprint (exit 3). The queued
+corrections are then sent by any later settlement. A posted ready decision
 without a final receipt receives a correction; final receipts are retired as before. The enrollment then moves to
 `review` with nothing requested, a boundary transfer accepts. An enrollment that was `PAUSED` or `BLOCKED` keeps that
 status and reason until an owner `resume`. The incoming session submits a fresh report, and the candidate receives a

@@ -177,6 +177,14 @@ class ForegroundTransferCommitted(Exception):
         self.record = record
 
 
+class ActivationCommitted(Exception):
+    """A workflow activation was saved before its settlement or lock cleanup failed."""
+
+    def __init__(self, result, problem):
+        super().__init__(str(getattr(problem, "reason", problem)))
+        self.result = result
+
+
 class NotDelivered(Exception):
     """GitHub definitely did not store the request (rejected with 4xx, or no connection was made)."""
 
@@ -2360,7 +2368,7 @@ class Controller:
         s = self.state
         if isinstance(s.get("active_round"), dict):
             copy = s["active_round"]
-            s["active_round"] = None if copy.get("status") in ("accepted", "historical", "superseded") else copy["round"]
+            s["active_round"] = None if copy.get("status") in ("accepted", "historical", "superseded") else copy.get("round")
         s.setdefault("developer", {}).setdefault("helper_token", uuid.uuid4().hex)
         for key, default in (("archived", {}), ("archived_keys", []), ("archive_pending", None),
                              ("last_report_for", None), ("foreground_session", None)):
@@ -2503,6 +2511,7 @@ class Controller:
                 isinstance(c, dict) and eligible_sprint_role(self.cfg, c.get("role"))
                 and str(c.get("reason") or "").strip()
                 and c.get("sprint") == binding["id"] and c.get("sprint_sha256") == binding["sha256"]
+                and c.get("enrollment") == self.state["enrollment_id"] and c.get("chunk") == binding["chunk"]
                 and isinstance(c.get("transfer"), str)
                 and (transfers.get(c["transfer"]) or {}).get("sprint_developer_policy_change") == c for c in changes):
             raise UsageError("the enrollment's sprint developer policy changes are not recognized for this child's "
@@ -3557,15 +3566,12 @@ class Controller:
         if not request or request["state"] in ("superseded", "withdrawn"):
             return
         delivered = [q for q in request["parts"] if q.get("comment_id")]
-        # a POST whose response was lost may still be stored: corrected in advance, as for a verdict (retire_verdict)
-        uncertain = [q for q in request["parts"] if q.get("posting_since") and not q.get("comment_id")]
-        if delivered or uncertain:
+        if delivered:
             self.queue(f"r{rnd['round']:02d}-request-withdrawn",
                        f"### Workflow — correction — round {rnd['round']} review request is withdrawn\n\nThe review "
-                       f"request posted or possibly posted (in whole or in part: {len(delivered) + len(uncertain)} of "
-                       f"{len(request['parts'])} part(s)) for `{short(rnd['H'])}` will not receive a current verdict: "
-                       f"{why}. It is preserved for the record; any part not yet posted will not be sent.\n\n"
-                       "_Automated workflow status; not a human review._\n")
+                       f"request posted (in whole or in part: {len(delivered)} of {len(request['parts'])} part(s)) for "
+                       f"`{short(rnd['H'])}` will not receive a current verdict: {why}. It is preserved for the record; "
+                       "any part not yet posted will not be sent.\n\n_Automated workflow status; not a human review._\n")
         if len(delivered) < len(request["parts"]):
             request["state"] = "withdrawn"
             request["visible_parts"] = len(delivered)
@@ -3907,6 +3913,8 @@ class Controller:
                 value = rep_.get(key)
                 if key == "evidence_refs" and isinstance(value, list):
                     return [ref for ref in value if not str(ref).startswith(TRANSFER_CITATION_PREFIX)]
+                if key == "repair_diagnoses":
+                    return value or []  # omitted and empty both mean no diagnoses (as diagnosis admission reads them)
                 return value
             if previous and previous["H"] == report["candidate_commit"] and all(
                     substance(previous["report"], k) == substance(report, k) for k in evidence_keys):
@@ -5361,6 +5369,7 @@ class Controller:
                     if not permitted:
                         policy_change = {"role": role, "reason": sprint_reason.strip(),
                                          "captured_developer": sprint["developer"],
+                                         "enrollment": state["enrollment_id"], "chunk": state["sprint"]["chunk"],
                                          "sprint": state["sprint"]["id"], "sprint_sha256": state["sprint"]["sha256"]}
                 elif sprint_reason is not None:
                     raise UsageError("--sprint-developer-reason applies only to a foreground sprint child")
@@ -5484,19 +5493,29 @@ class Controller:
         if problem:
             raise UsageError(f"activation refused; nothing was changed: {problem}")
         with self.txn():  # the new workflow, its permissions and every invalidation persist together
-            if "sprint" in self.state:
-                return self._activate_sprint_child(sprint_reason.strip())
-            return self._activate(refresh_project)
+            result = (self._activate_sprint_child(sprint_reason.strip()) if "sprint" in self.state
+                      else self._activate(refresh_project))
+            guard = getattr(self, "_commit_guard", None)
+            if guard:  # the command's last checks, after any publication observation and before the single save
+                guard()
+            return result
 
     def activation_problem(self):
         """Why this enrollment's state cannot be moved to another workflow version safely, or None: an outstanding
-        review that cannot be identified, or a foreground enrollment without a bound session. (A publication whose
-        delivery is uncertain is retired with its correction queued in advance; see retire_request.)"""
+        review that cannot be identified, a foreground enrollment without a bound session, or a review request to
+        retire whose delivery is uncertain (reconciled first, so every delivered part is known and archived and no
+        obsolete part is sent; an uncertain verdict keeps its correction-in-advance in retire_verdict)."""
         problem = self.incomplete_active_round()
         if problem:
             return problem
         if self.state.get("mode") == "foreground" and not self.state.get("foreground_session"):
             return "the foreground enrollment has no bound developer session"
+        rnd = self.active()
+        request = (self.state.get("publications") or {}).get(f"r{rnd['round']:02d}-request") if rnd else None
+        if request and request.get("state") not in ("superseded", "withdrawn") and any(
+                part.get("posting_since") and not part.get("comment_id") for part in request.get("parts", [])):
+            return (f"delivery of round {rnd['round']}'s review request is uncertain; check the PR and reconcile it "
+                    "(an owner `resume --resend-undelivered`, or a retry once the comment is listed) before activating")
         return None
 
     def incomplete_active_round(self):
@@ -5505,9 +5524,12 @@ class Controller:
         raw, rounds = self.loaded_active_round, self.state.get("rounds")
         if raw is None:
             return None
-        if isinstance(raw, dict):
-            return (None if raw.get("status") in ("accepted", "historical", "superseded")
-                    else "a nonterminal legacy active-round record")
+        if isinstance(raw, dict):  # a legacy copy: identifiable only with a round number naming its backing row
+            if raw.get("status") in ("accepted", "historical", "superseded"):
+                return None
+            if type(raw.get("round")) is not int:
+                return "a nonterminal legacy active-round record without a round number"
+            raw = raw["round"]
         if (type(raw) is not int or not isinstance(rounds, list) or not 1 <= raw <= len(rounds)
                 or not isinstance(rounds[raw - 1], dict) or rounds[raw - 1].get("round") != raw):
             return f"the active-round reference {raw!r} has no matching round record"
@@ -5533,47 +5555,58 @@ class Controller:
                 found.append(chunk)
         return found
 
-    def activate_sprint_child(self, enrollment_id, reason, refresh_project=None):
-        """`activate` for a sprint child: under the writer and helper locks, on the owner-selected physical enrollment
-        only, with no developer or helper command and no runtime transaction active. A refusal changes nothing."""
-        command, alias, committed = "activate", self.dir, False
-        with self.lock(command), self.transfer_state_directory() as path, \
-                Lock(path / "helper.lock", command, self.state_directory_fd) as helper:
-            self.require_current_helper_lock(helper)
-            self.reload()
-            self.require_current_helper_lock(helper)
-            if self.state["status"] not in COMMAND_STATUSES["activate"]:
-                raise UsageError(f"enrollment is {self.state['status']}; activate is not permitted")
-            problem = self.guidance_target_problem(enrollment_id)
-            if problem:
-                raise UsageError(problem)
-            if "sprint" not in self.state:
-                raise UsageError("--sprint-child-reason applies only to a foreground sprint child")
-            self.assert_no_active_developer()
-            if self.runtime_active():
-                raise UsageError("a runtime transaction is active; let it restore first")
-            # Dependent children enroll under their own branch lock (any controller version): holding those locks
-            # while the dependents are checked and the move commits means neither can act on a stale handoff.
-            sprint, _ = load_foreground_sprint(self.state["sprint"]["id"])
-            dependents = [Lock(host_dir() / "locks" / f"{branch_key(self.cfg['repository'], child['branch'])}.lock",
-                               command) for child in sprint["children"].values()
-                          if child.get("after") == self.state["sprint"]["chunk"]]
-            with MultiLock(dependents):
-                self.dir = path  # permission file, outbox and round files are written to the held directory
-                try:
+    def activate_command(self, enrollment_id, sprint_reason=None, refresh_project=None):
+        """`activate`: under the writer and helper locks, on the owner-selected physical enrollment only, with no
+        developer or helper command and no runtime transaction active. Every enrollment-local write uses the held
+        directory, and the last checks run inside the transaction just before its single save, so a refusal changes
+        nothing. A sprint child also holds each dependent branch's enrollment lock. After the save, any settlement or
+        lock-cleanup failure is reported as ActivationCommitted, never as a refusal."""
+        command, alias, committed, result = "activate", self.dir, False, None
+        try:
+            with self.lock(command), self.transfer_state_directory() as path, \
+                    Lock(path / "helper.lock", command, self.state_directory_fd) as helper:
+                self.require_current_helper_lock(helper)
+                self.reload()
+                self.require_current_helper_lock(helper)
+                if self.state["status"] not in COMMAND_STATUSES["activate"]:
+                    raise UsageError(f"enrollment is {self.state['status']}; activate is not permitted")
+                problem = self.guidance_target_problem(enrollment_id)
+                if problem:
+                    raise UsageError(problem)
+                self.assert_no_active_developer()
+                if self.runtime_active():
+                    raise UsageError("a runtime transaction is active; let it restore first")
+                dependents = []
+                if "sprint" in self.state:
+                    # Dependent children enroll under their own branch lock (every installed version): holding those
+                    # locks while dependents are checked and the move commits means neither acts on a stale handoff.
+                    sprint, _ = load_foreground_sprint(self.state["sprint"]["id"])
+                    dependents = [Lock(host_dir() / "locks" / f"{branch_key(self.cfg['repository'], c['branch'])}.lock",
+                                       command) for c in sprint["children"].values()
+                                  if c.get("after") == self.state["sprint"]["chunk"]]
+
+                def before_save():
+                    if self.runtime_active():
+                        raise UsageError("a runtime transaction began during activation; nothing was changed")
                     self.require_current_helper_lock(helper, alias)
-                    result = self.activate(refresh_project, reason)
-                    committed = True
-                    self.require_current_helper_lock(helper, alias)
-                    self.settle_after_activation()
-                except UsageError as exc:
-                    if committed:
-                        raise Stop("PAUSED", f"the sprint child activation was committed, but {exc}; check "
-                                             "status") from exc
-                    raise
-                finally:
-                    self.dir = alias
+                    if self.state_directory_fd is not None and not os.path.samestat(os.stat(path),
+                                                                                    os.fstat(self.state_directory_fd)):
+                        raise UsageError("the held enrollment directory was replaced during activation; nothing was "
+                                         "changed")
+                with MultiLock(dependents):
+                    self.dir, self._commit_guard = path, before_save  # staging and the outbox use the held directory
+                    try:
+                        result = self.activate(refresh_project, sprint_reason)
+                        committed = True
+                        self.require_current_helper_lock(helper, alias)
+                        self.settle_after_activation()
+                    finally:
+                        self.dir, self._commit_guard = alias, None
             return result
+        except Exception as exc:
+            if committed:
+                raise ActivationCommitted(result, exc) from exc
+            raise
 
     def _activate_sprint_child(self, reason):
         """Move one sprint child, whose state this version understands, to this workflow version. The frozen plan
@@ -5651,7 +5684,7 @@ class Controller:
             ready = self.state["ready_review"]
             self.state.setdefault("superseded_ready", []).append({**ready, "why": "workflow activation"})
             receipts = any(k.startswith("final-status-") and VERDICT_KEY_RE.match(k) and p["state"] != "superseded"
-                           for k, p in self.state.get("publications", {}).items())
+                           and reached_pr(p) for k, p in self.state.get("publications", {}).items())
             verdict = self.state.get("publications", {}).get(f"r{ready['round']:02d}-review") \
                 if isinstance(ready.get("round"), int) else None
             if not receipts and verdict and any(part.get("comment_id") for part in verdict.get("parts", [])):
@@ -5671,8 +5704,13 @@ class Controller:
             self.state["ready_review"] = None
             invalidated.append("ready result")
             self.state["phase"] = "review"  # same candidate and report: a fresh review under the new rules
-        if (new != old or project_changed) and any(k.startswith("final-status-") and VERDICT_KEY_RE.match(k) and p["state"] != "superseded"
-                              for k, p in self.state.get("publications", {}).items()):
+        for key, pub in self.state.get("publications", {}).items():
+            if ((new != old or project_changed) and key.startswith("final-status-") and VERDICT_KEY_RE.match(key)
+                    and pub["state"] not in ("superseded", "withdrawn") and not reached_pr(pub)):
+                pub.update(state="withdrawn", visible_parts=0)  # a receipt never sent is never sent for old rules
+        if (new != old or project_changed) and any(k.startswith("final-status-") and VERDICT_KEY_RE.match(k)
+                                                   and p["state"] not in ("superseded", "withdrawn") and reached_pr(p)
+                                                   for k, p in self.state.get("publications", {}).items()):
             # every receipt from the previous version stops being current; these public updates are durable
             self.queue_public_op("retire_receipts", why="A new workflow version was activated; the candidate will "
                                                         "be reviewed again.")
@@ -7206,6 +7244,11 @@ def sprint_remaining(sprint):
 def foreground_sprint_role(cfg, codex):
     developer = codex or cfg["developer"]
     return {"provider": "codex" if codex else "claude", "model": developer["model"], "effort": developer["effort"]}
+
+
+def reached_pr(publication):
+    """Whether any part of a publication is on the PR or may be (a POST whose response was lost)."""
+    return any(part.get("comment_id") or part.get("posting_since") for part in publication.get("parts", []))
 
 
 def is_sprint_role(role):
@@ -8881,14 +8924,14 @@ def dispatch(args, root=HERE):
                 problem = controller.guidance_target_problem(args.enrollment)  # a misdirected lookup is refused
                 if problem:
                     raise UsageError(problem)
-                sprint_child = "sprint" in controller.state
-                if not sprint_child:
-                    result = controller.activate(getattr(args, "refresh_project", None),
-                                                 getattr(args, "sprint_child_reason", None))
-                    controller.settle_after_activation()
-            if sprint_child:  # its own command takes the writer and helper locks and checks the selected directory
-                result = controller.activate_sprint_child(args.enrollment, getattr(args, "sprint_child_reason", None),
-                                                          getattr(args, "refresh_project", None))
+            try:  # the command takes the writer and helper locks again and binds itself to the selected directory
+                result = controller.activate_command(args.enrollment, getattr(args, "sprint_child_reason", None),
+                                                     getattr(args, "refresh_project", None))
+            except ActivationCommitted as exc:
+                print(json.dumps({"result": "committed_settlement_failed", "enrollment": args.enrollment,
+                                  "activation": exc.result, "error": str(exc),
+                                  "workflow_fingerprint": controller.state["workflow"]["fingerprint"]}, indent=2))
+                return EXIT_PAUSED
             print(json.dumps(result, indent=2))
             return EXIT_OK
         if args.command == "resume":
