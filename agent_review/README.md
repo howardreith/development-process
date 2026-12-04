@@ -1,7 +1,7 @@
 # agent-review: Claude or Codex develops, Codex GPT-6.2 Astra reviews
 
 A machine-level development workflow for the GitHub repositories under
-`C:\Dev`. Claude Opus or interactive Codex implements a mission. Codex with GPT-6.2
+`C:\Dev`. Claude Code or interactive Codex implements a mission. Codex with GPT-6.2
 Astra (`gpt-6.2-astra`, max reasoning effort) independently reviews each
 checkpoint; a small local controller runs both, verifies every result and
 keeps the whole exchange on a GitHub **draft PR**. The owner is involved only
@@ -62,7 +62,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
           ┌─────────────────────┼──────────────────────────────┐
           ▼                     ▼                              ▼
   Claude Code -p          Codex exec (read-only)          gh (owner's auth)
-  opus / high             gpt-6.2-astra / max             draft PR comments,
+  project defaults        gpt-6.2-astra / max             draft PR comments,
   developer worktree      detached snapshot of H          PR body status
   push + verify helpers   structured review JSON          (controller only)
 ```
@@ -75,8 +75,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
 - **Developer**: Claude Code by default, or Codex with `--developer codex`.
   In foreground mode the owner's interactive session develops, submits
   reports with `review --report` and receives each accepted review in that
-  command's output; reports are bound to the session's CLI-recorded models,
-  effort and permission mode. *Headless mode* (unattended missions, only on the
+  command's output; reports are bound to the authenticated session. The controller verifies its permission profile. *Headless mode* (unattended missions, only on the
   owner's explicit request): the controller launches
   `claude -p --model opus --effort high --session-id <uuid>` and later
   `--resume <uuid>` (never `--continue`), with `--permission-mode dontAsk`, the
@@ -89,8 +88,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   detached worktree of H. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
-- **Owner model policy** is pinned in code (`POLICY`); a project file cannot
-  select other models.
+- The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.
 
 The host must stay on, signed in and online while a run is active. Nothing
 continues after it sleeps or loses access; `resume` reconciles state and
@@ -106,7 +104,7 @@ GitHub afterwards.
 2. Controller verifies identity (worktree, origin, actor, PR number,
    same-repository head, base, draft), H = pushed head = PR head, the report's
    binding to H, required gate receipts for H, the transcript tree delta, and
-   posts **Claude Opus — review request**.
+   posts **Developer — review request**.
 3. Codex reviews the fixed snapshot.
 4. Controller validates exit status, complete JSON, schema
    `agent-review.review.v1`, echoed identity, decision vs checkpoint type,
@@ -125,7 +123,7 @@ GitHub afterwards.
    round, findings ledger, counters, next phase and any stop are saved in one
    write.
 6. `changes_required` → the developer disposes every pending finding; the
-   controller posts **Claude Opus — finding dispositions** (keyed by the full
+   controller posts **Developer — finding dispositions** (keyed by the full
    body, so replays are idempotent). `checkpoint_passed` (intermediate)
    advances automatically. `ready_for_owner_review` (final) goes to finalize.
 
@@ -237,7 +235,7 @@ Then, from a reviewed checkout (see the install section below):
 ```powershell
 python agent_review/agent_review.py install --dest C:/Dev/agent-review
 python C:/Dev/agent-review/agent_review.py check-project --project <name> --repo C:/Dev/<repo>   # reports the resolved executables, Claude config dir, Codex home and applied profile
-python C:/Dev/agent-review/agent_review.py preflight --project <name>                          # one real Opus and one real Astra call
+python C:/Dev/agent-review/agent_review.py preflight --project <name>                          # one real developer and one real reviewer call
 ```
 
 `check-project` lists missing local tools under `machine_problems`; they do not
@@ -332,7 +330,7 @@ git -C C:/Dev/<repo> worktree add -b claude/<feature> <worktree> origin/<default
 python $ar enroll  --project <name> --worktree <worktree> --plan single --mission <MISSION.md> --mode foreground
 # Interactive Codex: run from the Codex thread that will develop
 python $ar enroll --developer codex --project <name> --worktree <worktree> --plan single --mission <MISSION.md>
-python $ar status  --enrollment <id>      # foreground_session.problems must be [] (model, effort, permission mode)
+python $ar status  --enrollment <id>      # foreground_session.problems must be [] (session identity and permissions)
 # ... develop in the conversation, commit, push, verify, then:
 python $ar review  --enrollment <id> --report <report.json>   # one Codex review; prints the accepted review
 python $ar finalize --enrollment <id>     # after ready_for_owner_review: archive and owner handoff
@@ -410,14 +408,13 @@ launching substantive work. The example carries forward 180 seconds of
 already recorded work:
 
 ```powershell
-python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --hours 12 --prior-active-seconds 180 --developer codex --developer-model gpt-6.2-sol
+python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --hours 12 --prior-active-seconds 180 --developer codex
 python $ar sprint-status --id <sprint-id>
 # From the selected foreground session, after preparing/pushing the chosen child branch:
-python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --mode foreground --sprint <sprint-id> --chunk <child-id> --developer codex --developer-model gpt-6.2-sol
+python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --mode foreground --sprint <sprint-id> --chunk <child-id> --developer codex
 ```
 
-Use the same owner-selected provider and model for preflight, sprint capture
-and enrollment. Omitting the developer arguments selects Claude Opus/high.
+Choose the supported foreground provider for the session enrolling each child. Developer preferences captured at sprint creation are descriptive.
 The controller captures the documents, developer role, project configuration digest, workflow
 fingerprint and launch base. Each review receives the child's contract as its
 governing acceptance scope and the parent document as context. The sprint ID
@@ -456,27 +453,18 @@ approval.
 
 ### Foreground development (the default for interactive work)
 
-For Codex, start the interactive developer thread with the desired model at
-**high** effort. Pass `--developer codex` to `enroll`. The model defaults to
-`gpt-6.2-sol`. To use another available model, such as `gpt-6.1-sol`,
-`gpt-6-sol` or `gpt-5.6-sol`, pass its exact ID with `--developer-model`.
-The controller binds the enrollment to `CODEX_THREAD_ID`, the developer's
-`CODEX_HOME` (default `~/.codex`) and that model. A different model needs a
-fresh thread and enrollment. The reviewer runs separately at `gpt-6.2-astra`
-with max effort in a detached read-only worktree.
-
-To check a session before enrolling, run `preflight --project <name>
---developer codex` with the same model option. Preflight verifies the recorded
-developer model, effort, sandbox and approval settings and runs the reviewer.
-Enrollment, report admission and reviewer retries recheck the developer's
-interactive rollout. Codex uses the same push, gate, report and finalize
+For Codex, pass `--developer codex` to preflight and enrollment. The controller binds to
+`CODEX_THREAD_ID` and the developer's rollout home. Choose and change the model, reasoning effort and
+personality in the same session. Model and effort observations, when supplied by the CLI, are descriptive.
+Preflight, enrollment, report admission and reviewer retries verify the interactive session and its permissions.
+The independent reviewer runs separately at `gpt-6.2-astra` with max effort in a detached read-only worktree.
+Codex uses the same push, gate, report and finalize
 commands as Claude. For owner amendments, display each requested instruction
 part through the shell tool. In Codex code mode, return the complete shell
 result with `text(await tools.exec_command({"cmd":"..."}))` so the controller
 can verify its exit code and the text delivered to the session.
 
-With the default Claude developer the owner's main interactive session (Opus, high
-effort) is the developer. It investigates, edits, tests and corrects in the
+With the default Claude adapter the owner's main interactive session is the developer. It investigates, edits, tests and corrects in the
 conversation the owner is reading; the controller still owns publication,
 review rounds, gate receipts, archives and the handoff. Ordinary review
 iterations need no owner relay.
@@ -486,7 +474,7 @@ iterations need no owner relay.
 1. Enroll from the developing session with `--mode foreground` (the enrollment
    binds to `CLAUDE_CODE_SESSION_ID` for Claude or `CODEX_THREAD_ID` for Codex). Enrollment first verifies the session's
    CLI-recorded transcript (next paragraph) and refuses, creating nothing, if
-   it does not match the owner policy. `status` shows the same check as
+   the session identity or permissions cannot be verified. `status` shows the same check as
    `foreground_session`.
 2. Complete the checkpoint and perform a bounded self-review: inspect the full
    proposed diff on its first submission; on corrections, inspect the repair,
@@ -525,27 +513,17 @@ for the developing session, with no additional reviewer call or approval step.
 The brief `summary` note makes the work visible; the controller does not verify
 that the reasoning occurred or introduce a new report field or acceptance gate.
 
-**Session verification (models, effort, permissions).** A foreground session
-runs under the owner's own Claude Code settings and interactive approvals. The
-enrollment's hash-pinned headless permission profile is **not** applied to it.
-What the controller verifies instead, from the session's CLI-recorded
-transcript, at enrollment, at every `review --report` and in `status`:
-every main-thread turn's model matches `allowed_model_pattern` (Opus), every
-turn's effort is the policy effort (`high`), and the recorded permission mode
-is present and is not `bypassPermissions`. A mismatch refuses enrollment
-(nothing created) or stops a review `BLOCKED` before any reviewer launch. The
-guarded `push` and `verify` helpers enforce their own rules whatever the
-session's settings are, and the developer provenance in each review request
-names the recorded models, effort and permission modes.
+**Session verification.** At enrollment, report admission and status, the controller checks the authenticated
+foreground session and its recorded permission settings. Claude needs a recognized interactive permission mode
+(`default`, `acceptEdits`, `plan`, `auto` or `dontAsk`). Codex needs an identifiable restricted sandbox
+and approval policy. These checks apply when the developer changes model or the CLI omits model metadata.
+The guarded push and verify helpers enforce their existing worktree and candidate checks.
 
-Limits of this check: it reads what the CLI recorded. Every logical main-thread
-turn (records sharing a message id; CLI-generated `<synthetic>` messages are
-not model turns) must carry both a model and an effort, and every recorded
-permission mode must be one of `default`, `acceptEdits`, `plan`, `auto` or
-`dontAsk`; an empty or unknown mode, a turn without either observation, or
-`bypassPermissions` is refused. A permission mode says how the CLI asks for
-approval; it does not show which allowances or denials the owner configured in
-their settings, which remain the owner's responsibility.
+**Recovering an ordinary enrollment stopped by the former developer model or effort check.**
+Install the reviewed controller, then use the existing enrollment ID for `activate` and
+`resume --reason "Developer model and effort are unrestricted"`. From the bound session, submit the
+candidate's report with `review --report` as usual. Its mission amendments, accepted rounds, finding
+history and budget carry forward. The usual candidate, gate and report freshness checks still apply.
 
 **Publication integrity.** A published part is settled only when its recorded
 comment id, the expected actor, its complete marker and its preserved body (apart
@@ -656,7 +634,7 @@ separate:
    chat text, the supervisor saves that text **verbatim** as the enrollment's
    mission file (no rewording, no added scope, no further formal document)
    and enrolls once with it. The controller pins its sha256.
-2. **Claude develops (controller).** Claude Opus/high develops on the draft
+2. **Claude develops (controller).** Claude develops on the draft
    PR and returns a report with its explanation, validation and evidence; the
    controller publishes it and requests the review.
 3. **Codex reviews the actual change (controller).** Codex `gpt-6.2-astra`/max
@@ -971,7 +949,7 @@ either agent.
 | The owner supplies the agreed task as chat text | Save it verbatim as the mission file and enroll once with it; do not reword or expand it. |
 | The approach should change while meeting the same acceptance criteria | In the supported idle state, `resume --reason ... --guidance FILE`; then check `status` (`guidance.selected`) and, as the run continues, the `latest_developer_invocation` and `latest_review_round` bindings. |
 | The owner changes the task's scope or acceptance criteria | Save the exact instruction as pending, `stop`, wait for the stopped state, then `resume --reason ... --amend-mission FILE` (above). Foreground: no `stop`; apply it between the session's own commands, then show the printed effective task before the next report. Same enrollment, branch, PR and counters. |
-| Permissions, models, required gates, budgets or project policy must change | Use the existing explicit operation under the owner's actual authorization (`resume --max-rounds`, re-enrollment, between-run `activate`). Neither guidance nor an amendment applies these changes. |
+| Permissions, reviewer settings, required gates, budgets or project policy must change | Use the existing explicit operation under the owner's actual authorization (`resume --max-rounds`, re-enrollment, between-run `activate`). Neither guidance nor an amendment applies these changes. |
 | An instruction arrives while an agent is working | Save it as pending, `stop`, wait until `status` shows the run stopped (not `ACTIVE`, `developer_running` false, `lock_holder` null), then apply it (`--amend-mission` for a task change, `--guidance` for an approach change in `develop`). Foreground: wait for the running `review`/`finalize`/`verify` command to return (its locks refuse the amendment meanwhile), then apply it. There is no live injection into a running agent. |
 | The background run exits | Inspect its result. At `AWAITING_OWNER_REVIEW`, verify with `status --remote` and notify the owner here (item 6 above); otherwise report the exact stop and the next decision. |
 | A budget is exhausted, or the same approach has repeatedly failed | Report the concrete blocker, the actual counters, and the specific owner decision that can advance the run (below). No automatic resume or cap increase. |
@@ -1244,7 +1222,7 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | GitHub | The existing `gh` login (ADMIN on every onboarded repository) is reused; no new tokens, Actions, webhooks or status writes. The token is not branch-limited, so the controller enforces repository, PR number, same-repository head, head/base, draft state, the actor at every mutation, and the author of every posted comment. Comment bodies are read back over the REST API with the `gh auth token` credential (sent only to the API origin; cross-origin pagination links and redirects are refused), not from `gh api` output, because gh 2.99.0 rewrites the literal text `\u0000` in printed responses to caret notation; 404 on a single comment means deleted, and authentication, rate-limit and other failures raise. |
 | Push | Repository wrapper where configured (Gunslinger, Buff Planner), otherwise the guarded helper: live enrollment in development, open draft PR, enrolled branch matching the project's prefix, clean tree, every effective push URL approved, fast-forward, no credential patterns in the feature diff, never force. |
 | Headless developer | `settings/developer.base.json` + project extras, composed and hash-pinned per enrollment; `--permission-mode dontAsk`. Reads anywhere; edits only inside the worktree; git inspection/add/`commit -m/-F` (no amend/no-verify); the `push` (when no wrapper) and `verify` helpers for its own enrollment; the project's validation commands. Denied: direct push, `gh`, history rewriting, network fetchers, every other controller subcommand, edits to transcripts, `.claude/`, `AGENTS.md`, `CLAUDE.md`, plus per-project deploy/publish/production paths. The prompt lists the allowed prefixes. Running tests and builds the developer writes is inherent to development; the boundary is no blanket shell, no bypass mode and no GitHub writes. |
-| Foreground session | The owner's own Claude Code settings and interactive approvals; the enrollment's headless permission profile is **not** applied. User-level allowances in `~/.claude-personal/settings.json` cover the controller's `status`, `review`, `finalize`, `archive`, `stop` and `push` subcommands (owner-authorized 2026-11-20). `run`, `resume` (including `--amend-mission`), `enroll`, `activate`, `install`, `cancel` and `init-project` stay owner-initiated. The controller verifies the session's recorded model, effort and permission mode (not `bypassPermissions`) at enrollment, at every review and in `status`. |
+| Foreground session | The owner's own Claude Code settings and interactive approvals; the enrollment's headless permission profile is **not** applied. User-level allowances in `~/.claude-personal/settings.json` cover the controller's `status`, `review`, `finalize`, `archive`, `stop` and `push` subcommands (owner-authorized 2026-11-20). `run`, `resume` (including `--amend-mission`), `enroll`, `activate`, `install`, `cancel` and `init-project` stay owner-initiated. The controller verifies the session's identity and recorded permission mode (not `bypassPermissions`) at enrollment, at every review and in `status`. |
 | Reviewer | Read-only filesystem sandbox, restricted network, approvals `never`, user config ignored (no MCP servers, plugins, hooks), connectors/browser/computer-use/image generation disabled; any sub-agent call invalidates the review. `~/.codex/config.toml` is untouched. |
 
 ## Recovery
@@ -1254,7 +1232,7 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | Host restart / crash | OS locks released by the kernel; pending publications reconciled (single same-actor marker, identical body) and sent before advancing; interrupted developer launch reconciled by session-process lookup; interrupted archive completed from its intent | `resume --reason "host restart"` |
 | GitHub outage while publishing | PAUSED with the validated result preserved; resume re-checks binding and freshness, then publishes without rerunning the review | `resume` |
 | Reviewer failure / malformed output | Up to 3 attempts per round, then BLOCKED; attempt files numbered monotonically | `resume` (fresh attempt budget) |
-| Wrong model/effort, usage limit | BLOCKED at once; never downgrades | Restore access, `resume` |
+| Wrong reviewer model/effort, usage limit | BLOCKED at once; never downgrades | Restore access, `resume` |
 | Head or merge base moved | HISTORICAL review or correction comment; new report needed | Reconcile, `resume` |
 | Material change after ready or handoff | Ready result invalidated; superseded handoffs detected and reopened | `resume` |
 | No progress (`no progress: …`) | BLOCKED with a visible status comment | Check `rounds_completed` against `round_limit` (no progress can fall on the last round). With budget left: read the outstanding findings, then either `resume --reason … --guidance <file>` to change the approach or `resume --reason …`. Either restarts the no-progress counting. With no rounds left: handle it as the round-cap row |

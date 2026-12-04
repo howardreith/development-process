@@ -21,9 +21,9 @@ Read `agent_review/README.md` (operating guide) and
   probe) and `live-smoke` (real Opus developer and Astra reviewer on a fixture
   repository, GitHub simulated). The smoke also runs directly with
   `AGENT_REVIEW_LIVE=1 python -m unittest agent_review/test_live_smoke.py -v`.
-- Owner model policy changes only by explicit owner decision. Claude uses
-  `opus`/high. Foreground Codex uses an exact model selected at enrollment
-  (default `gpt-6.2-sol`) at high effort. The independent reviewer uses
+- Developers choose their model, reasoning effort and personality and can change
+  them during a task. Record observations when available. Scope review findings
+  to the candidate and its evidence. The independent reviewer uses
   `gpt-6.2-astra`/max.
 - Never weaken a safeguard to make a test or a review pass; fix the cause.
 
