@@ -5132,9 +5132,17 @@ class Controller:
             pass
         raise UsageError("the enrollment directory no longer contains the held helper lock")
 
-    def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None):
-        """Owner-authorized handoff to the calling Codex thread, between foreground development commands."""
+    def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None, to_provider="codex"):
+        """Owner-authorized handoff to the calling Codex thread or Claude session, between foreground development
+        commands. A Claude session is verified under the project's Claude developer policy and replaces the Codex
+        binding; a Codex thread keeps the existing Codex policy selection."""
         command = "transfer-foreground"
+        if to_provider not in ("codex", "claude"):
+            raise UsageError("--to-provider must be codex or claude")
+        claude = to_provider == "claude"
+        if claude and developer_model is not None:
+            raise UsageError("--developer-model selects an incoming Codex model; an incoming Claude session uses the "
+                             "project's Claude developer policy")
         committed = False
         try:
             with self.lock(command), self.transfer_state_directory() as path, \
@@ -5153,9 +5161,11 @@ class Controller:
                     raise UsageError("--from-session does not match the current foreground binding")
                 if not reason.strip():
                     raise UsageError("an owner transfer reason is required")
-                target = foreground_caller(True)
+                target = foreground_caller(not claude)
                 if not target:
-                    raise UsageError("run the transfer from the incoming Codex thread (CODEX_THREAD_ID is missing)")
+                    raise UsageError("run the transfer from the incoming Claude session (CLAUDE_CODE_SESSION_ID is "
+                                     "missing)" if claude else
+                                     "run the transfer from the incoming Codex thread (CODEX_THREAD_ID is missing)")
                 if target == from_session:
                     raise UsageError("the calling thread is already the foreground session")
                 # Migration can map a nonterminal legacy copy with a null round number to None.
@@ -5173,30 +5183,41 @@ class Controller:
                     raise UsageError("the last developer report declares a runtime restoration still pending")
 
                 previous_codex = state.get("codex_developer")
-                if developer_model is None:
-                    developer_model = previous_codex["model"] if previous_codex else CODEX_DEVELOPER_MODEL
-                codex = codex_foreground_policy(developer_model)
+                if claude:
+                    # The project's own Claude developer policy and config directory, read by the production
+                    # transcript reader: the same admission as a foreground Claude enrollment.
+                    codex, policy, provider = None, self.cfg["developer"], "Claude"
+                    incoming = ClaudeDeveloper(policy, self.settings_path, self.wf / REPORT_SCHEMA_FILE,
+                                               schema_text=self.files[REPORT_SCHEMA_FILE])
+                    incoming.helper_token = state["developer"].get("helper_token")
+                else:
+                    if developer_model is None:
+                        developer_model = previous_codex["model"] if previous_codex else CODEX_DEVELOPER_MODEL
+                    codex = policy = codex_foreground_policy(developer_model)
+                    provider = "Codex"
+                    incoming = CodexForeground(codex)
                 if state.get("sprint") and foreground_sprint_role(self.cfg, codex) != self.sprint_record()["developer"]:
                     raise UsageError("transfer cannot change the pinned foreground sprint developer policy")
-                incoming = CodexForeground(codex)
-                problems = foreground_session_problems(incoming.session_provenance(target), codex)
+                problems = foreground_session_problems(incoming.session_provenance(target), policy)
                 if problems:
-                    raise UsageError("incoming Codex provenance failed: " + "; ".join(problems))
+                    raise UsageError(f"incoming {provider} provenance failed: " + "; ".join(problems))
                 if self.runtime_active():
                     raise UsageError("a runtime transaction is active; let it restore first")
 
                 record = {"id": uuid.uuid4().hex, "at": dt.datetime.now(dt.timezone.utc).isoformat(),
                           "from_session": from_session, "from_provider": self.developer_name,
                           "from_model": self.developer_policy["model"], "from_effort": self.developer_policy["effort"],
-                          "to_session": target, "to_provider": "Codex", "model": codex["model"],
-                          "effort": codex["effort"], "reason": reason.strip()}
+                          "to_session": target, "to_provider": provider, "model": policy["model"],
+                          "effort": policy["effort"], "reason": reason.strip()}
                 audit = {**record, "from_codex_home": previous_codex["home"] if previous_codex else None,
-                         "to_codex_home": codex["home"]}
+                         "to_codex_home": codex["home"] if codex else None}
+                if claude:
+                    audit["to_claude_config_dir"] = str(claude_config_dir(policy))
                 self.require_current_helper_lock(helper)
                 with self.txn():
                     state.setdefault("foreground_transfers", []).append(audit)
                     state.update(foreground_session=target, codex_developer=codex, last_report_for=None)
-                    self.transition("develop", "owner transferred the foreground developer to Codex", save=False)
+                    self.transition("develop", f"owner transferred the foreground developer to {provider}", save=False)
                 committed = True
                 self.require_current_helper_lock(helper)
                 self._developer = incoming
@@ -6361,7 +6382,7 @@ class Controller:
             if s.get("foreground_transfers"):
                 out["last_foreground_transfer"] = {
                     k: v for k, v in s["foreground_transfers"][-1].items()
-                    if k not in ("from_codex_home", "to_codex_home")
+                    if k not in ("from_codex_home", "to_codex_home", "to_claude_config_dir")
                 }
             try:
                 rec = self.guidance_record("amendments")
@@ -8139,7 +8160,8 @@ def transfer_foreground_command(args, root):
     """Distinguish refusals before replacement from a committed transfer whose cleanup failed."""
     try:
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
-        record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason, args.developer_model)
+        record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason, args.developer_model,
+                                                to_provider=args.to_provider)
     except ForegroundTransferCommitted as exc:
         print(json.dumps({"result": "committed_cleanup_failed", "enrollment": args.enrollment,
                           "foreground_transfer": exc.record, "cleanup_error": str(exc)}, indent=2))
@@ -8256,11 +8278,15 @@ def build_parser():
     p.add_argument("--target")
     p.add_argument("--max-rounds", type=int)
     p.add_argument("--state-root")
-    p = sub.add_parser("transfer-foreground", help="owner operation: bind an existing foreground enrollment to this verified Codex thread")
+    p = sub.add_parser("transfer-foreground", help="owner operation: bind an existing foreground enrollment to this verified "
+                                                   "Codex thread or Claude session")
     p.add_argument("--enrollment", required=True)
     p.add_argument("--from-session", required=True, help="exact current developer_session from status")
-    p.add_argument("--developer-model", help=f"exact incoming model ID (default: current Codex model, or "
-                   f"{CODEX_DEVELOPER_MODEL} when transferring from Claude)")
+    p.add_argument("--to-provider", choices=("codex", "claude"), default="codex",
+                   help="the calling incoming session's provider (default: codex). claude verifies the calling "
+                        "CLAUDE_CODE_SESSION_ID under the project's Claude developer policy")
+    p.add_argument("--developer-model", help=f"exact incoming Codex model ID (default: current Codex model, or "
+                   f"{CODEX_DEVELOPER_MODEL} when transferring from Claude); not used for an incoming Claude session")
     p.add_argument("--reason", required=True, help="record the owner's transfer decision")
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),

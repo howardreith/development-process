@@ -525,7 +525,7 @@ for the developing session, with no additional reviewer call or approval step.
 The brief `summary` note makes the work visible; the controller does not verify
 that the reasoning occurred or introduce a new report field or acceptance gate.
 
-### Owner transfer to an interactive Codex thread
+### Owner transfer to an interactive Codex thread or Claude session
 
 Use this after the owner approves a handoff and the outgoing developer has stopped editing. Use an installed,
 reviewed workflow version activated for the existing enrollment. From the incoming Codex thread at high effort,
@@ -539,7 +539,13 @@ python $ar status --enrollment <id>
 
 A transfer from Claude defaults to `gpt-6.2-sol`. A transfer from Codex keeps the model pinned to that enrollment.
 To change the model, start a thread with the owner-selected model and pass its exact ID with `--developer-model`.
-The controller verifies the calling thread's recorded model, effort, sandbox and approvals. Under the writer and
+The controller verifies the calling thread's recorded model, effort, sandbox and approvals.
+
+To hand an enrollment to an interactive Claude Code session instead, run the same command from that session with
+`--to-provider claude`. The controller reads the calling `CLAUDE_CODE_SESSION_ID` and verifies its transcript with
+the project's Claude developer policy and config directory. The checks are the same model, effort, complete-turn and
+permission-mode checks a foreground Claude enrollment receives. The Codex developer binding is replaced in the same
+transaction. `--developer-model` is refused for an incoming Claude session. Under the writer and
 helper locks, it checks that both ownership claims name the same enrollment and that every recorded claim
 directory is absolute and identifies the same physical directory as the held helper lock. It also rechecks the draft PR.
 

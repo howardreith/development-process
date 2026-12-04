@@ -9048,6 +9048,226 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         self.assertEqual([], env.reviewer.calls)
 
 
+INCOMING_CLAUDE = "fixture-incoming-claude-session"
+
+
+class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.TestCase):
+    """Owner transfer of a Codex foreground enrollment to an interactive Claude session. Real enrollment, state,
+    claims, locks and Git; the incoming session is read by the production Claude transcript reader from CLI-shaped
+    records in a temporary config directory. Model, GitHub and reviewer boundaries are the labeled simulations."""
+
+    def setUp(self):
+        self.config = Path(tempfile.gettempdir()) / f"agent-review-claude-{uuid.uuid4().hex[:10]}"
+        (self.config / "projects" / "C--fixture").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, self.config, True)
+        developer = dict(ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"],
+                         config_dir=str(self.config))
+        self.env = self.fg_env(developer=developer)
+        self.codex_rollout(self.env)
+        self.turn("gpt-6.2-sol")
+
+    def transcript(self, session=INCOMING_CLAUDE):
+        return self.config / "projects" / "C--fixture" / f"{session}.jsonl"
+
+    def claude_turn(self, session=INCOMING_CLAUDE, model=OPUS, effort="high", mode="default", message="msg-1"):
+        """SIMULATED CLI-recorded main-thread records: a permission mode and one assistant turn."""
+        with self.transcript(session).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": "permission-mode", "permissionMode": mode, "sessionId": session}) + "\n")
+            stream.write(cli_assistant(message, model=model, effort=effort) + "\n")
+
+    def transfer(self, from_session, provider="claude", reason="owner approved Claude takeover", model=None,
+                 incoming=INCOMING_CLAUDE):
+        env = self.env
+        argv = ["transfer-foreground", "--enrollment", self.state(env)["enrollment_id"],
+                "--from-session", from_session, "--reason", reason]
+        if provider is not None:
+            argv += ["--to-provider", provider]
+        if model is not None:
+            argv += ["--developer-model", model]
+        args = ar.build_parser().parse_args(argv)
+        controller = ar.Controller
+
+        def simulated_boundaries(folder, *, workflow_root):
+            return controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                              sleep=lambda _: None, workflow_root=workflow_root)
+
+        caller = {"CLAUDE_CODE_SESSION_ID": incoming} if provider == "claude" and incoming is not None else {}
+        with mock.patch.object(ar, "Controller", new=simulated_boundaries), mock.patch.dict(os.environ, caller), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            if provider == "claude" and incoming is None:
+                os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            code = ar.dispatch(args, env.wf)
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def to_codex(self):
+        code, result = self.transfer(FOREGROUND_SESSION, provider=None, reason="owner approved Codex takeover")
+        self.assertEqual((ar.EXIT_OK, "transferred"), (code, result["result"]), result)
+        self.assertEqual(TID, self.state(self.env)["foreground_session"])
+
+    def test_codex_enrollment_transfers_to_a_verified_claude_session(self):
+        env = self.env
+        ctl = env.controller()
+        _, update = self.resume(ctl, "owner amendment", amendment=self.doc(env, "amend.md", self.A1))
+        task = update["effective_task"]
+        citation = task["amendments"]["report_citation"]
+        env.developer.show(json.dumps(update))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                               {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.review_cmd(env, cite=citation)[1]["result"])
+        self.to_codex()
+        before = self.state(env)
+        head_before = git(env.work, "rev-parse", "HEAD")
+        posted = list(env.gh.comments_list)
+        self.claude_turn()
+        code, result = self.transfer(TID)
+        self.assertEqual((ar.EXIT_OK, "transferred"), (code, result["result"]), result)
+        audit = result["foreground_transfer"]
+        self.assertEqual((TID, "Codex", INCOMING_CLAUDE, "Claude", "opus", "high", "owner approved Claude takeover"),
+                         (audit["from_session"], audit["from_provider"], audit["to_session"], audit["to_provider"],
+                          audit["model"], audit["effort"], audit["reason"]))
+        after = self.state(env)
+        for key in ("enrollment_id", "repo_root", "branch", "pr", "mission", "workflow", "status", "phase",
+                    "limits", "rounds", "rounds_completed", "findings", "pending_findings", "reports",
+                    "publications", "archived", "last_report", "last_report_provenance", "amendments"):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual(head_before, git(env.work, "rev-parse", "HEAD"))
+        self.assertEqual(posted, env.gh.comments_list)
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertIsNone(after["codex_developer"])
+        self.assertIsNone(after["last_report_for"])
+        self.assertEqual(INCOMING_CLAUDE, after["foreground_session"])
+        self.assertEqual(2, len(after["foreground_transfers"]))
+        self.assertEqual(before["foreground_transfers"][0], after["foreground_transfers"][0])
+        self.assertEqual({**audit, "from_codex_home": os.environ["CODEX_HOME"], "to_codex_home": None,
+                          "to_claude_config_dir": str(self.config)}, after["foreground_transfers"][1])
+
+        env.developer = None  # the live controller now reads the incoming session with the production Claude reader
+        transferred = env.controller()
+        self.assertEqual(audit, transferred.status()["last_foreground_transfer"])
+        self.assertEqual(("Claude", []), (transferred.developer_name,
+                                          transferred.foreground_session_status()["problems"]))
+        # The outgoing Codex thread no longer holds authority; the incoming Claude session does.
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=TID, CLAUDE_CODE_SESSION_ID=""):
+            self.assertTrue(any("not the enrolled foreground Claude" in problem
+                                for problem in transferred.helper_authority_problems()))
+            with self.assertRaisesRegex(ar.UsageError, "enrolled Claude session"):
+                transferred.verify_foreground_developer()
+        with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=INCOMING_CLAUDE):
+            self.assertEqual([], transferred.helper_authority_problems())
+            transferred.verify_foreground_developer()
+            self.assertIsNone(transferred.foreground_delivery(task["amendments"])[0])
+            head = env.commit("feature.txt", "fixed\n", "repair from the incoming Claude session")
+            env.push()
+            with self.assertRaisesRegex(ar.UsageError, "not been verifiably displayed"):
+                self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
+            fresh_task = transferred.effective_task()
+            self.assertIn(audit["id"], fresh_task["amendments"]["delivery_marker"])
+            # A display in the outgoing Codex thread does not reach the Claude session.
+            self.record("response_item", type="function_call", name="exec_command", call_id="old",
+                        arguments=json.dumps({"cmd": "python agent_review.py status --instructions"}))
+            self.record("response_item", type="function_call_output", call_id="old",
+                        output="Chunk ID: fixture\nWall time: 0.1s\nProcess exited with code 0\nOutput:\n" +
+                        json.dumps(fresh_task))
+            self.assertIsNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
+            with self.transcript().open("a", encoding="utf-8") as stream:
+                stream.write(cli_tool_result(json.dumps(fresh_task)) + "\n")
+            self.assertIsNotNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
+            code, result, _ = self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
+        self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, result["result"]))
+        current = self.state(env)
+        self.assertEqual({"final": 2}, current["rounds_completed"])
+        self.assertEqual(before["rounds"][0], current["rounds"][0])
+        self.assertEqual(INCOMING_CLAUDE, current["rounds"][1]["developer_provenance"]["session_id"])
+
+    def test_claude_transfer_refusals_leave_ownership_unchanged(self):
+        env = self.env
+        self.to_codex()
+        state = self.state_bytes(env)
+        claim = ar.registry_path("owner/repo", env.branch)
+        marker = Path(git(env.work, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        claims = (claim.read_bytes(), marker.read_bytes())
+
+        def refused(pattern, **kw):
+            code, result = self.transfer(kw.pop("from_session", TID), **kw)
+            self.assertEqual(ar.EXIT_USAGE, code, result)
+            self.assertRegex(result["refused"], pattern)
+            self.assertEqual(state, self.state_bytes(env))
+            self.assertEqual(claims, (claim.read_bytes(), marker.read_bytes()))
+            self.assertEqual([], env.gh.comments_list)
+
+        refused("incoming Claude provenance failed.*not found")  # no transcript for the calling session
+        self.claude_turn()
+        refused("current foreground binding", from_session=FOREGROUND_SESSION)
+        refused("owner transfer reason", reason=" ")
+        refused("CLAUDE_CODE_SESSION_ID is missing", incoming=None)
+        refused("--developer-model selects an incoming Codex model", model="gpt-6.2-sol")
+        good = self.transcript().read_bytes()
+        for label, turn, pattern in (("model", {"model": "claude-sonnet-5-5"}, "models"),
+                                     ("effort", {"effort": "low"}, "effort"),
+                                     ("missing effort", {"effort": None}, "lack a recorded model or effort"),
+                                     ("permissions", {"mode": "bypassPermissions"}, "skip permission checks")):
+            with self.subTest(label):
+                self.claude_turn(message="msg-" + label.replace(" ", "-"), **turn)
+                refused("incoming Claude provenance failed.*" + pattern)
+                self.transcript().write_bytes(good)
+        with env.controller().helper_lock("verify"):
+            refused("lock")
+        with env.controller().lock("review"):
+            refused("lock")
+        runtime = env.root / "runtime.lock"
+        runtime.touch()
+        refused("runtime transaction is active")
+        runtime.unlink()
+        (env.work / "uncommitted.txt").touch()
+        refused("clean enrolled worktree")
+        (env.work / "uncommitted.txt").unlink()
+        self.assertEqual(TID, self.state(env)["foreground_session"])
+        self.assertEqual(1, len(self.state(env)["foreground_transfers"]))
+        self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_claude_transfer_refuses_pending_restoration_and_preserves_a_pending_stop(self):
+        env = self.env
+        report_path = env.root / "restoration.json"
+        ar.atomic_write_json(report_path, report(env, "final", status="paused", restoration="pending"))
+        code, result, _ = self.review_cmd(env, path=report_path)
+        self.assertEqual((ar.EXIT_PAUSED, "PAUSED"), (code, result["status"]))
+        self.claude_turn()
+        before = self.state_bytes(env)
+        code, result = self.transfer(FOREGROUND_SESSION)
+        self.assertEqual((ar.EXIT_USAGE, "refused"), (code, result["result"]))
+        self.assertIn("runtime restoration still pending", result["refused"])
+        self.assertEqual(before, self.state_bytes(env))
+
+        stopped = self.fg_env(developer=dict(ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"],
+                                             config_dir=str(self.config)))
+        self.env = stopped
+        self.resume(stopped.controller(), "owner chose one review", max_rounds=1)
+        stopped.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual(ar.EXIT_BLOCKED, self.review_cmd(stopped)[0])
+        self.to_codex()
+        stop = stopped.dir / "STOP"
+        ar.write_text(stop, "owner stop still requested")
+        prior = self.state(stopped)
+        code, result = self.transfer(TID)
+        self.assertEqual((ar.EXIT_OK, "BLOCKED"), (code, result["status"]))
+        after = self.state(stopped)
+        for key in ("status", "status_reason", "limits", "rounds", "rounds_completed", "findings"):
+            self.assertEqual(prior[key], after[key], key)
+        self.assertEqual("owner stop still requested", stop.read_text(encoding="utf-8"))
+        stopped.developer = None
+        with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=INCOMING_CLAUDE):
+            self.assertTrue(any("helpers act only during development" in p
+                                for p in stopped.controller().helper_authority_problems()))
+
+    def test_codex_remains_the_default_incoming_provider(self):
+        args = ar.build_parser().parse_args(["transfer-foreground", "--enrollment", "e", "--from-session", "s",
+                                             "--reason", "r"])
+        self.assertEqual("codex", args.to_provider)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            ar.build_parser().parse_args(["transfer-foreground", "--enrollment", "e", "--from-session", "s",
+                                          "--reason", "r", "--to-provider", "gemini"])
+
+
 class ForegroundDevelopmentTests(ForegroundFixture, Base):
     """Foreground (main-conversation) development: the enrolled interactive session develops, `review --report`
     returns the accepted review for it to continue from, reviewer activity and gate output are readable while they
