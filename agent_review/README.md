@@ -1310,7 +1310,9 @@ activation withdraws without sending, and a still-required correction is sent ag
 or verdict and never launches a reviewer, and the status, its reason, any stop request and the counters are
 unchanged. It reports what it recorded, cleared, sent, what remains unresolved and what failed. `result: settled`
 (exit 0) means nothing is outstanding; `result: incomplete` (exit 3) lists what still needs the owner, without a
-traceback.
+traceback. A GitHub failure is reported the same way: an outage while listing comments leaves the part unresolved
+(a failed lookup is never taken as absence, even with `--confirm-absent`), and a rejected PR-description edit leaves
+its operation queued. A later call completes the work without posting anything twice.
 
 Activation removes a retired reviewer snapshot only after its commit. On POSIX that removal is bound to the held
 directory's descriptor, so a directory restored under the same name after the commit keeps its own snapshot. The enrollment then moves to

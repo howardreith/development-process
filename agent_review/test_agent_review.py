@@ -10231,6 +10231,69 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         self.assertIn("handoff superseded by a workflow activation", env.gh.body or "")
         self.assertEqual([], self.state(env).get("public_ops") or [])
 
+    def test_a_github_outage_during_recovery_lookup_is_reported_not_raised(self):
+        """Activation commits and its required correction's POST times out. During recovery GitHub's comment listing
+        fails: the call reports the part unresolved with the failure (exit 3), even with --confirm-absent (a failed
+        lookup is never taken as absence). Once GitHub answers, a retry sends the correction exactly once."""
+        env = self.env
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
+        enrollment = self.state(env)["enrollment_id"]
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        real_post = env.gh.post_comment
+
+        def dropped_before_storage(number, body_file):
+            if " key=r01-ready-superseded-" in Path(body_file).read_text(encoding="utf-8").splitlines()[0]:
+                raise TimeoutError("SIMULATED: the connection dropped before GitHub stored the correction")
+            return real_post(number, body_file)
+
+        with mock.patch.object(env.gh, "post_comment", side_effect=dropped_before_storage):
+            code, committed = run_cli(env, ["activate", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, committed["result"]), committed)
+        outage = ar.CommandError(["gh", "api", "comments"], subprocess.CompletedProcess(
+            ["gh"], 1, "", "SIMULATED: HTTP 503 Service Unavailable"))
+        for extra in ([], ["--confirm-absent"]):
+            with mock.patch.object(env.gh, "comments", side_effect=outage):
+                code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment, *extra])
+            self.assertEqual((ar.EXIT_PAUSED, "incomplete", [], []),
+                             (code, out["result"], out["sent"], out["cleared_absent"]), out)
+            self.assertTrue(any(item.startswith("r01-ready-superseded-") for item in out["unresolved"]), out)
+            self.assertTrue(any("503" in item for item in out["failed"]), out)
+        self.assertEqual(0, sum("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
+        code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment, "--confirm-absent"])
+        self.assertEqual((ar.EXIT_OK, "settled", []), (code, out["result"], out["failed"]), out)
+        self.assertEqual(1, sum("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
+
+    def test_a_rejected_pr_description_edit_during_recovery_is_reported_and_retried(self):
+        """Recovery posts a handoff's retirement correction, then GitHub answers the PR-description edit with a 503.
+        The call reports the queued operation as failed (exit 3) instead of raising; the next call completes it
+        without posting the correction again."""
+        env = self.env
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
+        self.assertEqual(ar.EXIT_OK, self.finalize_cmd(env)[0])
+        enrollment = self.state(env)["enrollment_id"]
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        env.gh.fail_next = 99  # SIMULATED: GitHub rejects the retirement correction after the save
+        code, committed = run_cli(env, ["activate", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, committed["result"]), committed)
+        env.gh.fail_next = 0
+        unavailable = ar.CommandError(["gh", "pr", "edit"], subprocess.CompletedProcess(
+            ["gh"], 1, "", "SIMULATED: HTTP 503 Service Unavailable"))
+        with mock.patch.object(env.gh, "edit_body", side_effect=unavailable):
+            code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_PAUSED, "incomplete"), (code, out["result"]), out)
+        self.assertGreaterEqual(out["public_ops_remaining"], 1)
+        self.assertTrue(any("503" in item for item in out["failed"]), out)
+        code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "settled", 0, []),
+                         (code, out["result"], out["public_ops_remaining"], out["failed"]), out)
+        self.assertEqual(1, sum("the owner-review handoff above is not current" in c["body"]
+                                for c in env.gh.comments_list))
+        self.assertIn("handoff superseded by a workflow activation", env.gh.body or "")
+
     def test_adoption_records_are_recovered_from_the_cli_without_resuming_the_stopped_task(self):
         """R4-F2. A paused enrollment holds a multipart review request whose first part was stored but its response
         lost (and is not yet listed), and whose other parts were never sent; the owner has also requested a stop.

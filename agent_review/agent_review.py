@@ -196,6 +196,14 @@ class CommandError(Exception):
         self.returncode, self.stderr = proc.returncode, proc.stderr or ""
 
 
+# what `settle-publications` reports as incomplete instead of raising: workflow stops and GitHub or local I/O failures
+RECOVERY_FAILURES = (Stop, CommandError, NotDelivered, OSError, subprocess.TimeoutExpired)
+
+
+def failure_text(exc):
+    return exc.reason if isinstance(exc, Stop) else f"{type(exc).__name__}: {exc}"
+
+
 # --------------------------------------------------------------------------- utilities
 
 def now_iso() -> str:
@@ -5872,7 +5880,8 @@ class Controller:
         record is never sent again, an obsolete review request becomes a known-unsent part that activation withdraws,
         and a still-required correction is sent again here. Queued corrections and public operations are then
         completed; a correction whose delivery is still uncertain, or whose sending fails, is reported, not raised.
-        A review request or verdict is never sent from here (the step that owns it re-checks first). Status, stop
+        A GitHub failure (an outage while listing comments, a rejected PR-description edit) is reported the same way:
+        the work stays queued and a later call completes it without duplication. A review request or verdict is never sent from here (the step that owns it re-checks first). Status, stop
         request and counters are unchanged and no reviewer is launched."""
         command = "settle-publications"
         with self.lock(command), self.helper_lock(command):
@@ -5882,13 +5891,18 @@ class Controller:
                 raise UsageError(problem)
             if self.state["status"] == "CANCELLED":
                 raise UsageError("enrollment is CANCELLED")
-            recorded, cleared, unresolved = [], [], []
+            recorded, cleared, unresolved, failed = [], [], [], []
             number = self.state["pr"]["number"]
             for key, pub in sorted(self.state.get("publications", {}).items()):
                 for index, part in enumerate(pub.get("parts", [])):
                     if not (part.get("posting_since") and not part.get("comment_id")):
                         continue
-                    found = self.reconcile(number, part["marker"], self.outbox_body(key, part))
+                    try:
+                        found = self.reconcile(number, part["marker"], self.outbox_body(key, part))
+                    except RECOVERY_FAILURES as exc:  # unknown, not absent: never cleared on a failed lookup
+                        unresolved.append(f"{key} part {index + 1}")
+                        failed.append(f"lookup of {key} part {index + 1}: {failure_text(exc)}")
+                        continue
                     if found:
                         part.update(comment_id=found["id"], url=found.get("url"))
                         part.pop("posting_since", None)
@@ -5903,7 +5917,7 @@ class Controller:
                 if pub["state"] == "pending" and pub.get("parts") and all(q.get("comment_id") for q in pub["parts"]):
                     pub.update(state="posted", posted_at=now_iso())
             self.save()
-            sent, failed = [], []
+            sent = []
             for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
                 if (pub["state"] != "pending" or VERDICT_KEY_RE.match(key) or re.fullmatch(r"r\d+-request", key)
                         or any(q.get("posting_since") and not q.get("comment_id") for q in pub["parts"])):
@@ -5911,14 +5925,15 @@ class Controller:
                 try:
                     self.send(key, pub)
                     sent.append(key)
-                except Stop as exc:
-                    failed.append(f"{key}: {exc.reason}")
+                except RECOVERY_FAILURES as exc:
+                    failed.append(f"{key}: {failure_text(exc)}")
             if self.state.get("public_ops") and not failed:
                 try:
                     self.verify_inputs()
                     self.settle_public_ops()
-                except Stop as exc:
-                    failed.append(f"queued public operation: {exc.reason}")
+                except RECOVERY_FAILURES as exc:  # the operation stays queued for the next call
+                    failed.append(f"queued public operation: {failure_text(exc)}")
+            self.save()
             pending = self.pending_publications()
             return {"result": "settled" if not (failed or unresolved or self.state.get("public_ops")) else "incomplete",
                     "enrollment": self.state["enrollment_id"], "status": self.state["status"],
