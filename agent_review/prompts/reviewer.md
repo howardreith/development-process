@@ -52,6 +52,10 @@ $plan_notes
 
 ## How to review
 
+Evaluate the candidate, its behavior, its evidence and the checkpoint requirements.
+The developer chooses their model, provider, reasoning effort and personality.
+Those choices are outside the review criteria.
+
 1. Read the mission, any owner amendments and guidance, the developer report,
    and the applicable instructions. $review_scope
    You may run read-only commands in the
@@ -99,7 +103,7 @@ $plan_notes
      controller gives `decision_rationale` unchanged to the developer, with a
      pointer to your structured findings, which stay the authoritative record.
      The continuation is subordinate to the owner's mission and amendments,
-     permissions, models, gates and budgets. It cannot change the task, close
+     permissions, reviewer settings, gates and budgets. It cannot change the task, close
      or reclassify a finding, or authorize work the effective task excludes.
    - `checkpoint_passed`: only for an **intermediate** checkpoint whose exit
      conditions are met and whose design can support the remaining mission.

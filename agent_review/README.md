@@ -1,7 +1,7 @@
 # agent-review: Claude or Codex develops, Codex GPT-6.2 Astra reviews
 
 A machine-level development workflow for the GitHub repositories under
-`C:\Dev`. Claude Opus or interactive Codex implements a mission. Codex with GPT-6.2
+`C:\Dev`. Claude Code or interactive Codex implements a mission. Codex with GPT-6.2
 Astra (`gpt-6.2-astra`, max reasoning effort) independently reviews each
 checkpoint; a small local controller runs both, verifies every result and
 keeps the whole exchange on a GitHub **draft PR**. The owner is involved only
@@ -62,7 +62,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
           ┌─────────────────────┼──────────────────────────────┐
           ▼                     ▼                              ▼
   Claude Code -p          Codex exec (read-only)          gh (owner's auth)
-  opus / high             gpt-6.2-astra / max             draft PR comments,
+  project defaults        gpt-6.2-astra / max             draft PR comments,
   developer worktree      detached snapshot of H          PR body status
   push + verify helpers   structured review JSON          (controller only)
 ```
@@ -75,8 +75,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
 - **Developer**: Claude Code by default, or Codex with `--developer codex`.
   In foreground mode the owner's interactive session develops, submits
   reports with `review --report` and receives each accepted review in that
-  command's output; reports are bound to the session's CLI-recorded models,
-  effort and permission mode. *Headless mode* (unattended missions, only on the
+  command's output; reports are bound to the authenticated session. The controller verifies its permission profile. *Headless mode* (unattended missions, only on the
   owner's explicit request): the controller launches
   `claude -p --model opus --effort high --session-id <uuid>` and later
   `--resume <uuid>` (never `--continue`), with `--permission-mode dontAsk`, the
@@ -89,8 +88,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   detached worktree of H. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
-- **Owner model policy** is pinned in code (`POLICY`); a project file cannot
-  select other models.
+- The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.
 
 The host must stay on, signed in and online while a run is active. Nothing
 continues after it sleeps or loses access; `resume` reconciles state and
@@ -106,7 +104,7 @@ GitHub afterwards.
 2. Controller verifies identity (worktree, origin, actor, PR number,
    same-repository head, base, draft), H = pushed head = PR head, the report's
    binding to H, required gate receipts for H, the transcript tree delta, and
-   posts **Claude Opus — review request**.
+   posts **Developer — review request**.
 3. Codex reviews the fixed snapshot.
 4. Controller validates exit status, complete JSON, schema
    `agent-review.review.v1`, echoed identity, decision vs checkpoint type,
@@ -125,7 +123,7 @@ GitHub afterwards.
    round, findings ledger, counters, next phase and any stop are saved in one
    write.
 6. `changes_required` → the developer disposes every pending finding; the
-   controller posts **Claude Opus — finding dispositions** (keyed by the full
+   controller posts **Developer — finding dispositions** (keyed by the full
    body, so replays are idempotent). `checkpoint_passed` (intermediate)
    advances automatically. `ready_for_owner_review` (final) goes to finalize.
 
@@ -237,7 +235,7 @@ Then, from a reviewed checkout (see the install section below):
 ```powershell
 python agent_review/agent_review.py install --dest C:/Dev/agent-review
 python C:/Dev/agent-review/agent_review.py check-project --project <name> --repo C:/Dev/<repo>   # reports the resolved executables, Claude config dir, Codex home and applied profile
-python C:/Dev/agent-review/agent_review.py preflight --project <name>                          # one real Opus and one real Astra call
+python C:/Dev/agent-review/agent_review.py preflight --project <name>                          # one real developer and one real reviewer call
 ```
 
 `check-project` lists missing local tools under `machine_problems`; they do not
@@ -332,7 +330,7 @@ git -C C:/Dev/<repo> worktree add -b claude/<feature> <worktree> origin/<default
 python $ar enroll  --project <name> --worktree <worktree> --plan single --mission <MISSION.md> --mode foreground
 # Interactive Codex: run from the Codex thread that will develop
 python $ar enroll --developer codex --project <name> --worktree <worktree> --plan single --mission <MISSION.md>
-python $ar status  --enrollment <id>      # foreground_session.problems must be [] (model, effort, permission mode)
+python $ar status  --enrollment <id>      # foreground_session.problems must be [] (session identity and permissions)
 # ... develop in the conversation, commit, push, verify, then:
 python $ar review  --enrollment <id> --report <report.json>   # one Codex review; prints the accepted review
 python $ar finalize --enrollment <id>     # after ready_for_owner_review: archive and owner handoff
@@ -410,14 +408,15 @@ launching substantive work. The example carries forward 180 seconds of
 already recorded work:
 
 ```powershell
-python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --hours 12 --prior-active-seconds 180 --developer codex --developer-model gpt-6.2-sol
+python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --hours 12 --prior-active-seconds 180 --developer codex
 python $ar sprint-status --id <sprint-id>
 # From the selected foreground session, after preparing/pushing the chosen child branch:
-python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --mode foreground --sprint <sprint-id> --chunk <child-id> --developer codex --developer-model gpt-6.2-sol
+python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --mode foreground --sprint <sprint-id> --chunk <child-id> --developer codex
 ```
 
-Use the same owner-selected provider and model for preflight, sprint capture
-and enrollment. Omitting the developer arguments selects Claude Opus/high.
+Choose the foreground provider for the session running each child. A child can transfer to another supported
+provider during the sprint. Historical `permitted_developers` records remain available for audit. The frozen
+contract, review budget and shared clock continue to apply across transfers.
 The controller captures the documents, developer role, project configuration digest, workflow
 fingerprint and launch base. Each review receives the child's contract as its
 governing acceptance scope and the parent document as context. The sprint ID
@@ -443,6 +442,42 @@ entry for it. Each entry has `finding_id`, `underlying_blocker`,
 submissions and exact reuse of rejected evidence. The reviewer judges
 whether the new evidence materially addresses the failure.
 
+**Existing sprint children.** A child keeps the workflow its sprint captured. `activate` refuses it unless the owner
+authorizes a move to a reviewed new version:
+
+```powershell
+python $ar activate --enrollment <child-id> --sprint-child-reason "<owner decision>"
+```
+
+The command takes the writer and helper locks and acts only on the requested physical enrollment: the ID, state
+directory and both ownership claims must agree. The move is refused, with nothing changed, under any of these
+conditions:
+
+- The option is missing, or `--refresh-project` is given (the sprint pins the project).
+- A developer helper, a gate or a runtime transaction is active, or the last report declares a runtime restoration
+  pending.
+- Any of the conditions that refuse an ordinary activation applies (above).
+- The child already uses this version.
+- The child's state is not one this version understands. That covers a recorded workflow or sprint binding that does
+  not validate, a role the current owner policy does not admit, or audit records from another sprint or transfer.
+- The active-round reference is incomplete: no matching round record, or a nonterminal legacy record.
+- An enrolled child depends on this child's reviewed source and archive. Moving it would supersede the handoff that
+  dependent compares from. The command holds each dependent branch's enrollment lock while it checks and commits,
+  so a dependent enrolling at the same moment, under any installed controller version, either finishes first and is seen, or
+  is refused.
+
+The state, the selected permission file and any queued correction are written to the held physical directory.
+Each workflow transition names its enrollment and child, so a sibling's restored record is not accepted.
+
+On success, a transition naming the previous and new fingerprints, the reason, the sprint digest and the captured
+workflow is appended to the child's own state. The frozen sprint file, the child's binding and contract, the mission,
+the project, findings, counters and the shared clock are unchanged, and the same child validates under the new
+version. As with any activation, a requested or validated round, a ready result or an owner-review handoff from the
+old rules is invalidated and reviewed again; gate receipts follow their normal candidate and definition rules. Move
+only children the owner selects. New children of an existing sprint still enroll under its captured workflow. Moving
+a child that awaits owner review supersedes its handoff, so a dependent child not yet enrolled waits for the
+predecessor's new handoff. A moved child can then change developer with `transfer-foreground`.
+
 Inspect each child's `status --remote` for the reviewed source, source-bound
 gate receipts and archive/handoff separately. Freeze finalized children while
 working on the others. An independent child can continue within the shared
@@ -456,27 +491,18 @@ approval.
 
 ### Foreground development (the default for interactive work)
 
-For Codex, start the interactive developer thread with the desired model at
-**high** effort. Pass `--developer codex` to `enroll`. The model defaults to
-`gpt-6.2-sol`. To use another available model, such as `gpt-6.1-sol`,
-`gpt-6-sol` or `gpt-5.6-sol`, pass its exact ID with `--developer-model`.
-The controller binds the enrollment to `CODEX_THREAD_ID`, the developer's
-`CODEX_HOME` (default `~/.codex`) and that model. A different model needs a
-fresh thread and enrollment. The reviewer runs separately at `gpt-6.2-astra`
-with max effort in a detached read-only worktree.
-
-To check a session before enrolling, run `preflight --project <name>
---developer codex` with the same model option. Preflight verifies the recorded
-developer model, effort, sandbox and approval settings and runs the reviewer.
-Enrollment, report admission and reviewer retries recheck the developer's
-interactive rollout. Codex uses the same push, gate, report and finalize
+For Codex, pass `--developer codex` to preflight and enrollment. The controller binds to
+`CODEX_THREAD_ID` and the developer's rollout home. Choose and change the model, reasoning effort and
+personality in the same session. Model and effort observations, when supplied by the CLI, are descriptive.
+Preflight, enrollment, report admission and reviewer retries verify the interactive session and its permissions.
+The independent reviewer runs separately at `gpt-6.2-astra` with max effort in a detached read-only worktree.
+Codex uses the same push, gate, report and finalize
 commands as Claude. For owner amendments, display each requested instruction
 part through the shell tool. In Codex code mode, return the complete shell
 result with `text(await tools.exec_command({"cmd":"..."}))` so the controller
 can verify its exit code and the text delivered to the session.
 
-With the default Claude developer the owner's main interactive session (Opus, high
-effort) is the developer. It investigates, edits, tests and corrects in the
+With the default Claude adapter the owner's main interactive session is the developer. It investigates, edits, tests and corrects in the
 conversation the owner is reading; the controller still owns publication,
 review rounds, gate receipts, archives and the handoff. Ordinary review
 iterations need no owner relay.
@@ -486,7 +512,7 @@ iterations need no owner relay.
 1. Enroll from the developing session with `--mode foreground` (the enrollment
    binds to `CLAUDE_CODE_SESSION_ID` for Claude or `CODEX_THREAD_ID` for Codex). Enrollment first verifies the session's
    CLI-recorded transcript (next paragraph) and refuses, creating nothing, if
-   it does not match the owner policy. `status` shows the same check as
+   the session identity or permissions cannot be verified. `status` shows the same check as
    `foreground_session`.
 2. Complete the checkpoint and perform a bounded self-review: inspect the full
    proposed diff on its first submission; on corrections, inspect the repair,
@@ -525,27 +551,97 @@ for the developing session, with no additional reviewer call or approval step.
 The brief `summary` note makes the work visible; the controller does not verify
 that the reasoning occurred or introduce a new report field or acceptance gate.
 
-**Session verification (models, effort, permissions).** A foreground session
-runs under the owner's own Claude Code settings and interactive approvals. The
-enrollment's hash-pinned headless permission profile is **not** applied to it.
-What the controller verifies instead, from the session's CLI-recorded
-transcript, at enrollment, at every `review --report` and in `status`:
-every main-thread turn's model matches `allowed_model_pattern` (Opus), every
-turn's effort is the policy effort (`high`), and the recorded permission mode
-is present and is not `bypassPermissions`. A mismatch refuses enrollment
-(nothing created) or stops a review `BLOCKED` before any reviewer launch. The
-guarded `push` and `verify` helpers enforce their own rules whatever the
-session's settings are, and the developer provenance in each review request
-names the recorded models, effort and permission modes.
+### Owner transfer to an interactive Codex thread or Claude session
 
-Limits of this check: it reads what the CLI recorded. Every logical main-thread
-turn (records sharing a message id; CLI-generated `<synthetic>` messages are
-not model turns) must carry both a model and an effort, and every recorded
-permission mode must be one of `default`, `acceptEdits`, `plan`, `auto` or
-`dontAsk`; an empty or unknown mode, a turn without either observation, or
-`bypassPermissions` is refused. A permission mode says how the CLI asks for
-approval; it does not show which allowances or denials the owner configured in
-their settings, which remain the owner's responsibility.
+The enrollment belongs to the task; its foreground developer assignment can be replaced. An owner instruction to
+another eligible session ("take over enrollment X") authorizes the handoff. That session records it with
+`transfer-foreground` and the owner's words in `--reason`; no second approval is needed. The outgoing conversation
+does not participate and need not be alive. Its thread ID comes from `status`. If it is still open, the owner
+tells it to stop editing first. Reassignment removes its controller authority but not its filesystem access.
+
+Run the command from the incoming session, using a reviewed workflow version activated for the enrollment:
+
+```powershell
+python $ar status --enrollment <id>                                   # read developer_session (and developer_assignment)
+# Codex -> Claude, or a dead Claude session -> a new Claude session (run from the incoming Claude Code session):
+python $ar transfer-foreground --enrollment <id> --from-session <current-session> --developer claude --reason "<owner instruction>"
+# Claude -> Codex, or Codex -> another Codex thread (run from the incoming Codex thread; --developer codex is the default):
+python $ar transfer-foreground --enrollment <id> --from-session <current-session> --reason "<owner instruction>"
+python $ar status --enrollment <id>                                   # confirm the incoming binding
+```
+
+The adapter is chosen by the destination provider, and each is verified as a foreground enrollment of that provider:
+
+- **Claude.** The controller reads the calling `CLAUDE_CODE_SESSION_ID` transcript from its config directory.
+  The transcript must show a recognized permission mode.
+- **Codex.** The controller reads the calling `CODEX_THREAD_ID` rollout. It verifies the interactive CLI or IDE
+  origin, sandbox and approval policy. Model changes within that thread do not require a transfer.
+
+The controller never copies a session ID or relabels a transcript. A Claude session ID must be a literal identifier;
+it names a transcript file and is never used as a pattern. Every foreground command treats a caller whose
+environment names both a Claude session and a Codex thread as unidentifiable. That includes transfer, guarded push,
+verify, report admission and reviewer launch. This happens in a process started from the other provider's session,
+for example a resumed outgoing thread that inherited the incoming identifier. An unsupported client, with neither
+identifier, is also refused, as is a foreground enrollment with no bound session. A Claude session bound by transfer
+keeps the config directory whose transcript was verified at takeover. That directory, configured or inherited, is
+resolved to an absolute path once, so later commands read the same store whatever their own `CLAUDE_CONFIG_DIR` is.
+
+Under the writer and helper locks, transfer verifies these conditions before anything changes:
+
+- `--from-session` is still the current binding. A session can leave and later regain the assignment, and
+  after that its session ID names more than one assignment. The command must then also name the current
+  assignment with `--from-transfer <developer_assignment from status>`, so an earlier takeover replayed or
+  retried from history is refused. `--from-transfer` is optional otherwise and must match whenever it is given.
+- Both ownership claims name this enrollment, and every recorded claim directory is the held directory.
+- The enrollment is foreground and idle (`ACTIVE`, `PAUSED` or `BLOCKED`). It is in `develop`, or in `review`
+  with nothing requested: a report admitted but not yet reviewed, or a review an activation retired.
+- The worktree is clean, and the workflow, mission and draft PR all check out.
+- Review, archive and publication work is settled; a recorded active-round reference refuses even without its record.
+- No developer or helper command is running, and no runtime lock is held.
+- The last report does not declare a runtime restoration pending.
+- The incoming session satisfies its policy.
+
+A refusal (`result: refused`, exit 4) leaves the enrollment unchanged, so a stale request cannot reassign it. If lock
+cleanup fails after the state was replaced, the result is `committed_cleanup_failed` (exit 3); check `status` before
+continuing.
+
+**What survives.** The enrollment, PR, branch, worktree and commits survive unchanged. So do the mission, owner
+amendments and guidance, rounds, findings and dispositions, and historical reports. Gate receipts, review records,
+counters, limits, the sprint clock, and any pending stop and its reason also carry over. Each round keeps the developer
+provenance recorded when it was submitted. The transfer is appended to `foreground_transfers`. That record names the
+outgoing and incoming sessions, providers and models, the observed incoming provenance and the owner's reason. It also
+keeps private rollout homes or the Claude config directory, which `status` does not show. The handoff status lists the
+transfers. Transfer does not change the candidate, the instructions, the gate definitions or the workflow; their
+freshness rules apply unchanged.
+
+**What the incoming developer provides anew.** The previous report can no longer authorize a submission (`review`
+returns `needs_report` for the same candidate). The next report must come from the incoming session, with its own
+verified provenance. It must also carry, in `evidence_refs`, the entry
+`prepared by the developer assigned by foreground transfer <transfer ID>`. The transfer result and `status` print it
+as `report_transfer_citation`. A report file written before the transfer, or for an earlier one, is refused even for
+an unchanged candidate. Valid gate receipts for that candidate still count. In a sprint child, the acknowledgement is
+not new evidence: an otherwise unchanged resubmission of a rejected repair is still refused before review. If amendments are selected, display the complete effective task in that session with
+`status --instructions` and every numbered part it lists. Each display carries the current transfer ID, so a display
+in the old session or before the transfer does not count. Cite the current amendment revision. The outgoing session
+loses guarded push, verify, report admission and reviewer launch. The independent reviewer is still a fresh
+controller-launched Codex thread. A result from any Codex thread that ever developed the enrollment is rejected:
+the current binding, either side of a recorded transfer, or a round's recorded developer. That includes a thread
+that transferred out before submitting anything.
+
+**Sprint children.** The child records each foreground assignment and keeps its sprint contract, history and
+clock. Historical developer preferences in the frozen plan do not restrict future assignments.
+
+**Session verification.** At enrollment, report admission and status, the controller checks the authenticated
+foreground session and its recorded permission settings. Claude needs a recognized interactive permission mode
+(`default`, `acceptEdits`, `plan`, `auto` or `dontAsk`). Codex needs an identifiable restricted sandbox
+and approval policy. These checks apply when the developer changes model or the CLI omits model metadata.
+The guarded push and verify helpers enforce their existing worktree and candidate checks.
+
+**Recovering an ordinary enrollment stopped by the former developer model or effort check.**
+Install the reviewed controller, then use the existing enrollment ID for `activate` and
+`resume --reason "Developer model and effort are unrestricted"`. From the bound session, submit the
+candidate's report with `review --report` as usual. Its mission amendments, accepted rounds, finding
+history and budget carry forward. The usual candidate, gate and report freshness checks still apply.
 
 **Publication integrity.** A published part is settled only when its recorded
 comment id, the expected actor, its complete marker and its preserved body (apart
@@ -656,7 +752,7 @@ separate:
    chat text, the supervisor saves that text **verbatim** as the enrollment's
    mission file (no rewording, no added scope, no further formal document)
    and enrolls once with it. The controller pins its sha256.
-2. **Claude develops (controller).** Claude Opus/high develops on the draft
+2. **Claude develops (controller).** Claude develops on the draft
    PR and returns a report with its explanation, validation and evidence; the
    controller publishes it and requests the review.
 3. **Codex reviews the actual change (controller).** Codex `gpt-6.2-astra`/max
@@ -971,7 +1067,7 @@ either agent.
 | The owner supplies the agreed task as chat text | Save it verbatim as the mission file and enroll once with it; do not reword or expand it. |
 | The approach should change while meeting the same acceptance criteria | In the supported idle state, `resume --reason ... --guidance FILE`; then check `status` (`guidance.selected`) and, as the run continues, the `latest_developer_invocation` and `latest_review_round` bindings. |
 | The owner changes the task's scope or acceptance criteria | Save the exact instruction as pending, `stop`, wait for the stopped state, then `resume --reason ... --amend-mission FILE` (above). Foreground: no `stop`; apply it between the session's own commands, then show the printed effective task before the next report. Same enrollment, branch, PR and counters. |
-| Permissions, models, required gates, budgets or project policy must change | Use the existing explicit operation under the owner's actual authorization (`resume --max-rounds`, re-enrollment, between-run `activate`). Neither guidance nor an amendment applies these changes. |
+| Permissions, reviewer settings, required gates, budgets or project policy must change | Use the existing explicit operation under the owner's actual authorization (`resume --max-rounds`, re-enrollment, between-run `activate`). Neither guidance nor an amendment applies these changes. |
 | An instruction arrives while an agent is working | Save it as pending, `stop`, wait until `status` shows the run stopped (not `ACTIVE`, `developer_running` false, `lock_holder` null), then apply it (`--amend-mission` for a task change, `--guidance` for an approach change in `develop`). Foreground: wait for the running `review`/`finalize`/`verify` command to return (its locks refuse the amendment meanwhile), then apply it. There is no live injection into a running agent. |
 | The background run exits | Inspect its result. At `AWAITING_OWNER_REVIEW`, verify with `status --remote` and notify the owner here (item 6 above); otherwise report the exact stop and the next decision. |
 | A budget is exhausted, or the same approach has repeatedly failed | Report the concrete blocker, the actual counters, and the specific owner decision that can advance the run (below). No automatic resume or cap increase. |
@@ -1166,6 +1262,65 @@ exit code 4 and changes nothing. Remove the temporary source worktree afterwards
 `git -C C:/Dev/development-process worktree remove $src`; the installed
 version is self-contained.
 
+**Adopting developer transfer in an existing enrollment.** Transfer runs only under a workflow version the
+enrollment has activated. Activation and transfer are separate owner operations:
+
+1. Install the reviewed package.
+2. Activate it for an ordinary foreground enrollment with `activate --enrollment <id>` between its commands, while its
+   session is idle. For a sprint child, add `--sprint-child-reason`; see the sprint section.
+3. Check `status` (`workflow_fingerprint_matches`).
+4. Run `transfer-foreground` from the incoming session.
+
+Activation does not change the developer, and it keeps an enrollment in `develop` there. `activate` takes the
+writer and helper locks, so no push or gate runs during it. It acts only on the requested physical enrollment and
+writes the state, the selected permission file and any queued correction there. On POSIX every one of those writes
+goes through the held directory's descriptor, so a directory renamed away or replaced under the same name during the
+command receives nothing. On Windows the held helper lock keeps the directory from being renamed at all. It refuses,
+with nothing changed and a parseable `result: refused` (exit 4) that names the unchanged `workflow_fingerprint`, in
+these cases:
+
+- The active-round reference, including a legacy copied round, does not identify a recognized round record. A legacy
+  copy without its round number is also kept by every ordinary save (for example `resume`) and blocks a new review
+  round, so it is never erased by being normalized away.
+- A foreground enrollment has no bound session, or a sprint child's binding lacks its sprint ID, digest or chunk.
+- The last developer report declares a runtime restoration pending.
+- The review request it would retire has a part whose delivery is uncertain and which an authenticated read still
+  cannot find on the PR. Retry once the comment is listed, or record it with `settle-publications`.
+- A reviewer of the round is still running, including one whose PID was never recorded and which was launched with
+  the snapshot path spelled under the enrollment's junction or symbolic link.
+- A runtime transaction is active, including one that begins before the save, under the original or the refreshed
+  project configuration.
+
+Activation retires a requested round, and invalidates a validated round, a ready result or an owner-review handoff.
+A posted request receives a withdrawal correction, and unsent request parts are never sent. A handoff receipt counts
+as public only when a part is confirmed on the PR (recorded, or found by an authenticated read). A receipt that was
+never sent is withdrawn. A receipt whose POST outcome is unknown is kept, superseded, for reconciliation. Without a
+confirmed receipt the posted ready decision itself receives the correction, which names its round and candidate and,
+when a receipt POST is unknown, says that receipt is not current either if it appears; the PR body is not told of a
+handoff. Confirmed receipts are retired as before, with the PR body update. If the activation is saved but publishing
+a correction or releasing a lock then fails, the command prints `result: committed_settlement_failed` with the
+activation, the new fingerprint and the recovery step (exit 3).
+
+**`settle-publications` (owner recovery).** `python $ar settle-publications --enrollment <id> [--confirm-absent]`
+completes public records without resuming the task. Under the writer and helper locks it records every uncertain
+part an authenticated read finds on the PR, then sends queued corrections and completes queued public operations in
+one pass. With `--confirm-absent` (the owner checked the PR), every part still absent is recorded as never delivered:
+a superseded or withdrawn record is never sent again, an obsolete review request becomes a known-unsent part that
+activation withdraws without sending, and a still-required correction is sent again. It never sends a review request
+or verdict and never launches a reviewer, and the status, its reason, any stop request and the counters are
+unchanged. It reports what it recorded, cleared, sent, what remains unresolved and what failed. `result: settled`
+(exit 0) means nothing is outstanding; `result: incomplete` (exit 3) lists what still needs the owner, without a
+traceback. A GitHub failure is reported the same way: an outage while listing comments leaves the part unresolved
+(a failed lookup is never taken as absence, even with `--confirm-absent`), and a rejected PR-description edit leaves
+its operation queued. A later call completes the work without posting anything twice.
+
+Activation removes a retired reviewer snapshot only after its commit. On POSIX that removal is bound to the held
+directory's descriptor, so a directory restored under the same name after the commit keeps its own snapshot. The enrollment then moves to
+`review` with nothing requested, a boundary transfer accepts. An enrollment that was `PAUSED` or `BLOCKED` keeps that
+status and reason until an owner `resume`. The incoming session submits a fresh report, and the candidate receives a
+fresh independent review. Counters, findings and history are kept. A running review and unsettled publication work
+still refuse transfer.
+
 Activation is a per-enrollment owner decision. It can invalidate a previous
 validated or ready result, which is then reviewed again. Enrollments that are
 not activated stay on their pinned versions. An example guidance document for
@@ -1244,7 +1399,7 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | GitHub | The existing `gh` login (ADMIN on every onboarded repository) is reused; no new tokens, Actions, webhooks or status writes. The token is not branch-limited, so the controller enforces repository, PR number, same-repository head, head/base, draft state, the actor at every mutation, and the author of every posted comment. Comment bodies are read back over the REST API with the `gh auth token` credential (sent only to the API origin; cross-origin pagination links and redirects are refused), not from `gh api` output, because gh 2.99.0 rewrites the literal text `\u0000` in printed responses to caret notation; 404 on a single comment means deleted, and authentication, rate-limit and other failures raise. |
 | Push | Repository wrapper where configured (Gunslinger, Buff Planner), otherwise the guarded helper: live enrollment in development, open draft PR, enrolled branch matching the project's prefix, clean tree, every effective push URL approved, fast-forward, no credential patterns in the feature diff, never force. |
 | Headless developer | `settings/developer.base.json` + project extras, composed and hash-pinned per enrollment; `--permission-mode dontAsk`. Reads anywhere; edits only inside the worktree; git inspection/add/`commit -m/-F` (no amend/no-verify); the `push` (when no wrapper) and `verify` helpers for its own enrollment; the project's validation commands. Denied: direct push, `gh`, history rewriting, network fetchers, every other controller subcommand, edits to transcripts, `.claude/`, `AGENTS.md`, `CLAUDE.md`, plus per-project deploy/publish/production paths. The prompt lists the allowed prefixes. Running tests and builds the developer writes is inherent to development; the boundary is no blanket shell, no bypass mode and no GitHub writes. |
-| Foreground session | The owner's own Claude Code settings and interactive approvals; the enrollment's headless permission profile is **not** applied. User-level allowances in `~/.claude-personal/settings.json` cover the controller's `status`, `review`, `finalize`, `archive`, `stop` and `push` subcommands (owner-authorized 2026-11-20). `run`, `resume` (including `--amend-mission`), `enroll`, `activate`, `install`, `cancel` and `init-project` stay owner-initiated. The controller verifies the session's recorded model, effort and permission mode (not `bypassPermissions`) at enrollment, at every review and in `status`. |
+| Foreground session | The owner's own Claude Code settings and interactive approvals; the enrollment's headless permission profile is **not** applied. User-level allowances in `~/.claude-personal/settings.json` cover the controller's `status`, `review`, `finalize`, `archive`, `stop` and `push` subcommands (owner-authorized 2026-11-20). `run`, `resume` (including `--amend-mission`), `enroll`, `transfer-foreground`, `activate`, `install`, `cancel` and `init-project` stay owner-initiated. The controller verifies the session's identity and recorded permission mode (not `bypassPermissions`) at enrollment, at every review and in `status`. |
 | Reviewer | Read-only filesystem sandbox, restricted network, approvals `never`, user config ignored (no MCP servers, plugins, hooks), connectors/browser/computer-use/image generation disabled; any sub-agent call invalidates the review. `~/.codex/config.toml` is untouched. |
 
 ## Recovery
@@ -1254,7 +1409,7 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | Host restart / crash | OS locks released by the kernel; pending publications reconciled (single same-actor marker, identical body) and sent before advancing; interrupted developer launch reconciled by session-process lookup; interrupted archive completed from its intent | `resume --reason "host restart"` |
 | GitHub outage while publishing | PAUSED with the validated result preserved; resume re-checks binding and freshness, then publishes without rerunning the review | `resume` |
 | Reviewer failure / malformed output | Up to 3 attempts per round, then BLOCKED; attempt files numbered monotonically | `resume` (fresh attempt budget) |
-| Wrong model/effort, usage limit | BLOCKED at once; never downgrades | Restore access, `resume` |
+| Wrong reviewer model/effort, usage limit | BLOCKED at once; never downgrades | Restore access, `resume` |
 | Head or merge base moved | HISTORICAL review or correction comment; new report needed | Reconcile, `resume` |
 | Material change after ready or handoff | Ready result invalidated; superseded handoffs detected and reopened | `resume` |
 | No progress (`no progress: …`) | BLOCKED with a visible status comment | Check `rounds_completed` against `round_limit` (no progress can fall on the last round). With budget left: read the outstanding findings, then either `resume --reason … --guidance <file>` to change the approach or `resume --reason …`. Either restarts the no-progress counting. With no rounds left: handle it as the round-cap row |

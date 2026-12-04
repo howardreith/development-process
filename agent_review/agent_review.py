@@ -47,11 +47,9 @@ HERE = Path(__file__).resolve().parent
 COMMENT_LIMIT = 60000
 EXIT_OK, EXIT_BLOCKED, EXIT_PAUSED, EXIT_USAGE = 0, 2, 3, 4
 
-# Owner-selected models (protocol section 3). Pinned in code so a caller-supplied
-# project file cannot substitute another model; changing them is a reviewed
-# workflow change that must be re-activated.
+# Projects can select their headless developer launch preferences. Only the independent reviewer is pinned.
+DEVELOPER_DEFAULTS = {"model": "opus", "effort": "high"}
 POLICY = {
-    "developer": {"model": "opus", "effort": "high", "allowed_model_pattern": "^claude-opus-"},
     "reviewer": {"model": "gpt-6.2-astra", "effort": "max"},
 }
 CODEX_DEVELOPER_MODEL = "gpt-6.2-sol"
@@ -62,20 +60,40 @@ def codex_developer_selection(args):
     provider = getattr(args, "developer", "claude")
     model = getattr(args, "developer_model", None)
     if provider == "claude":
-        if model is not None:
-            raise UsageError("--developer-model requires --developer codex")
         return None
     if provider != "codex" or getattr(args, "mode", None) == "headless":
         raise UsageError("Codex development requires foreground mode")
-    model = CODEX_DEVELOPER_MODEL if model is None else model
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
-        raise UsageError("--developer-model must be an exact Codex model ID")
+    return codex_foreground_policy(CODEX_DEVELOPER_MODEL if model is None else model)
+
+
+def codex_model_id(model):
+    if not isinstance(model, str) or not model.strip():
+        raise UsageError("--developer-model must name a model")
+    return model
+
+
+def codex_foreground_policy(model):
+    codex_model_id(model)
     home = pin_dir(os.environ.get("CODEX_HOME") or "~/.codex", "CODEX_HOME", "developer Codex home")
     return {"provider": "codex", "model": model, "effort": CODEX_DEVELOPER_EFFORT, "home": str(home)}
 
 
 def foreground_caller(codex):
     return os.environ.get("CODEX_THREAD_ID" if codex else "CLAUDE_CODE_SESSION_ID")
+
+
+TRANSFER_CITATION_PREFIX = "prepared by the developer assigned by foreground transfer "
+ROUND_STATUSES = ("requested", "reviewing", "validated", "accepted", "superseded", "invalidated", "historical")
+AMBIGUOUS_CALLER = ("the calling environment names both a Claude Code session (CLAUDE_CODE_SESSION_ID) and a Codex "
+                    "thread (CODEX_THREAD_ID), so the calling session cannot be identified")
+# Claude Code session IDs are UUIDs; fixtures use plain tokens. Never a pattern: the ID names a transcript file.
+LITERAL_SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def ambiguous_caller():
+    """A process started from another provider's session inherits that session's identifier: with both present,
+    neither identifies the caller."""
+    return bool(os.environ.get("CODEX_THREAD_ID")) and bool(os.environ.get("CLAUDE_CODE_SESSION_ID"))
 
 
 STATUS_START, STATUS_END = "<!-- agent-review:status:start -->", "<!-- agent-review:status:end -->"
@@ -147,6 +165,22 @@ class RefusedUnchanged(UsageError):
     no note for it, so the state file stays byte-identical."""
 
 
+class ForegroundTransferCommitted(Exception):
+    """Transfer state was replaced before lock cleanup failed."""
+
+    def __init__(self, record, problem):
+        super().__init__(str(problem))
+        self.record = record
+
+
+class ActivationCommitted(Exception):
+    """A workflow activation was saved before its settlement or lock cleanup failed."""
+
+    def __init__(self, result, problem):
+        super().__init__(str(getattr(problem, "reason", problem)))
+        self.result = result
+
+
 class NotDelivered(Exception):
     """GitHub definitely did not store the request (rejected with 4xx, or no connection was made)."""
 
@@ -160,6 +194,14 @@ class CommandError(Exception):
         tail = (proc.stderr or proc.stdout or "").strip()[-800:]
         super().__init__(f"{Path(str(argv[0])).name} {' '.join(map(str, argv[1:3]))} exited {proc.returncode}: {tail}")
         self.returncode, self.stderr = proc.returncode, proc.stderr or ""
+
+
+# what `settle-publications` reports as incomplete instead of raising: workflow stops and GitHub or local I/O failures
+RECOVERY_FAILURES = (Stop, CommandError, NotDelivered, OSError, subprocess.TimeoutExpired)
+
+
+def failure_text(exc):
+    return exc.reason if isinstance(exc, Stop) else f"{type(exc).__name__}: {exc}"
 
 
 # --------------------------------------------------------------------------- utilities
@@ -189,8 +231,12 @@ def sha256_file(path) -> str:
     return sha256_bytes(Path(path).read_bytes())
 
 
-def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+def read_json(path, directory_fd=None):
+    if directory_fd is None:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    with open(Path(path).name, encoding="utf-8",
+              opener=lambda name, flags: os.open(name, flags, dir_fd=directory_fd)) as handle:
+        return json.load(handle)
 
 
 def write_text(path, text: str):
@@ -200,16 +246,25 @@ def write_text(path, text: str):
         handle.write(text)
 
 
-def atomic_write_json(path, obj):
+def atomic_write_json(path, obj, directory_fd=None):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    opener = None
+    if directory_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        path = Path(path.name)
+        opener = lambda name, flags: os.open(name, flags, 0o666, dir_fd=directory_fd)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+    options = {"opener": opener} if opener else {}
+    with open(tmp, "w", encoding="utf-8", newline="\n", **options) as handle:
         json.dump(obj, handle, indent=2, sort_keys=True)
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    if directory_fd is None:
+        os.replace(tmp, path)
+    else:
+        os.replace(tmp, path, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
 
 
 def atomic_write_bytes(path, data: bytes):
@@ -704,10 +759,10 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True):
     return None, "".join(chunks["out"]), "".join(chunks["err"]), "timeout"
 
 
-# A foreground session runs under the owner's own Claude Code settings and interactive approvals: the enrollment's
+# A foreground session runs under the owner's interactive CLI settings and approvals: the enrollment's
 # hash-pinned headless permission profile is NOT applied to it. What the controller verifies instead, from the CLI-
-# recorded session transcript, is the model and effort of every main-thread turn and the recorded permission mode; a
-# mode that skips permission checks entirely is refused. The guarded push and verify helpers keep enforcing their own
+# recorded session transcript, is the caller's identity and recorded permissions. Model and effort are descriptive.
+# A mode that skips permission checks entirely is refused. The guarded push and verify helpers keep enforcing their own
 # rules (branch, clean tree, approved remote, gate definitions) whatever the session's settings are.
 FOREGROUND_REFUSED_PERMISSION_MODES = ("bypassPermissions",)
 # the Claude Code permission modes the controller recognizes; an empty or unknown recorded mode is not identifiable.
@@ -716,23 +771,14 @@ FOREGROUND_KNOWN_PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto", "
 
 
 def foreground_session_problems(prov, dev_cfg):
-    """Why a foreground session's CLI-recorded provenance does not match the owner policy ([] when it does)."""
+    """Check the bound interactive session and its permissions. Model and effort never affect admission."""
     problems = list(prov.get("problems", []))
     if not prov.get("found"):
         problems.append(f"the transcript of the developer session {prov.get('session_id')} was not found")
-    models = prov.get("models") or []
     codex = dev_cfg.get("provider") == "codex"
-    pattern = re.escape(dev_cfg["model"]) + r"\Z" if codex else dev_cfg["allowed_model_pattern"]
-    if not models or any(not re.match(pattern, m) for m in models):
-        problems.append(f"foreground session models {models} are not all {dev_cfg['model']}")
-    if prov.get("efforts") != [dev_cfg["effort"]]:
-        problems.append(f"foreground session effort {prov.get('efforts')} != {dev_cfg['effort']}")
     if prov.get("unreadable_records"):  # a completed record that cannot be read could hide a turn
         problems.append(f"{prov['unreadable_records']} completed record(s) of the foreground session's transcript "
                         "could not be read")
-    if prov.get("turns_missing_metadata"):  # every logical main-thread turn must carry both observations
-        problems.append(f"{prov['turns_missing_metadata']} main-thread turn(s) of the foreground session lack a "
-                        f"recorded model or effort (for example {prov.get('incomplete_turns')})")
     modes = prov.get("permission_modes") or []
     if not modes:
         problems.append("the foreground session's permission mode is not recorded in its transcript")
@@ -1884,7 +1930,6 @@ class ClaudeDeveloper:
         env = {k: v for k, v in os.environ.items() if k not in CLAUDE_SESSION_ENV}
         if self.config_dir:
             env["CLAUDE_CONFIG_DIR"] = str(self.config_dir)
-        env["CLAUDE_CODE_SUBAGENT_MODEL"] = self.cfg["model"]
         if getattr(self, "helper_token", None):
             env["AGENT_REVIEW_HELPER_TOKEN"] = self.helper_token  # binds helper calls to this developer process
         return env
@@ -1893,6 +1938,8 @@ class ClaudeDeveloper:
         return run([self.exe, "--version"], env=self.env(), timeout=60).stdout.strip()
 
     def _transcripts(self, session_id):
+        if not isinstance(session_id, str) or not LITERAL_SESSION_RE.fullmatch(session_id):
+            return []  # a nonliteral ID would be a glob pattern matching another session's transcript
         base = claude_config_dir(self.cfg) / "projects"
         return list(base.glob(f"*/{session_id}.jsonl")) if base.exists() else []
 
@@ -2114,14 +2161,19 @@ class Lock:
     """Process-safe exclusive lock (OS byte-range/flock). The kernel releases it when
     the holder exits, so a crashed controller never leaves a stale claim behind."""
 
-    def __init__(self, path: Path, command: str):
+    def __init__(self, path: Path, command: str, directory_fd=None):
         self.path, self.command, self.handle = Path(path), command, None
+        self.directory_fd = directory_fd
         self.holder = self.path.with_name(self.path.name + ".holder.json")
 
     def __enter__(self):
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(self.path, "a+", encoding="utf-8")
+            if self.directory_fd is None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                handle = open(self.path, "a+", encoding="utf-8")
+            else:
+                handle = open(self.path.name, "a+", encoding="utf-8",
+                              opener=lambda name, flags: os.open(name, flags, 0o666, dir_fd=self.directory_fd))
         except OSError as exc:  # e.g. a directory or an inaccessible file where the lock file belongs
             raise LockUnavailable(f"lock file {self.path} cannot be opened ({type(exc).__name__}: {exc})")
         try:
@@ -2129,22 +2181,39 @@ class Lock:
         except OSError:
             handle.close()
             try:
-                who = read_json(self.holder)
+                who = (read_json(self.holder) if self.directory_fd is None
+                       else read_json(self.holder, self.directory_fd))
             except (ValueError, OSError):
                 who = {}
             raise UsageError(f"locked by pid {who.get('pid')} on {who.get('host')} ({who.get('command')}, since "
                              f"{who.get('started')}); one controller writer per branch at a time")
+        try:
+            holder = {"pid": os.getpid(), "host": socket.gethostname(), "started": now_iso(),
+                      "command": self.command}
+            if self.directory_fd is None:
+                atomic_write_json(self.holder, holder)
+            else:
+                atomic_write_json(self.holder, holder, self.directory_fd)
+        except BaseException:
+            handle.close()
+            raise
         self.handle = handle
-        atomic_write_json(self.holder, {"pid": os.getpid(), "host": socket.gethostname(), "started": now_iso(),
-                                        "command": self.command})
         return self
 
     def __exit__(self, *exc):
         if self.handle:
-            self.holder.unlink(missing_ok=True)
-            _os_unlock(self.handle)
-            self.handle.close()
-            self.handle = None
+            handle, self.handle = self.handle, None
+            try:
+                if self.directory_fd is None:
+                    self.holder.unlink(missing_ok=True)
+                else:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(self.holder.name, dir_fd=self.directory_fd)
+            finally:
+                try:
+                    _os_unlock(handle)
+                finally:
+                    handle.close()
 
     def held_elsewhere(self) -> bool:
         try:
@@ -2158,26 +2227,21 @@ class MultiLock:
     """Acquire several locks in order (host branch lock + the worktree's own git-dir lock)."""
 
     def __init__(self, locks):
-        self.locks, self.held = locks, []
+        self.locks = locks
 
     @property
     def holder(self):
         return self.locks[0].holder
 
     def __enter__(self):
-        try:
+        with contextlib.ExitStack() as acquired:
             for lock in self.locks:
-                lock.__enter__()
-                self.held.append(lock)
-        except BaseException:
-            self.__exit__()
-            raise
+                acquired.enter_context(lock)
+            self.acquired = acquired.pop_all()
         return self
 
     def __exit__(self, *exc):
-        for lock in reversed(self.held):
-            lock.__exit__()
-        self.held = []
+        self.acquired.close()
 
 
 def writer_lock(repository, branch, worktree, command):
@@ -2266,6 +2330,7 @@ class Controller:
                  workflow_root: Path = HERE):
         self.dir = Path(enrollment_dir)
         self.state_path = self.dir / "state.json"
+        self.state_directory_fd = None
         if not self.state_path.exists():
             raise UsageError(f"no enrollment at {self.dir}")
         self.wf = workflow_root
@@ -2279,13 +2344,15 @@ class Controller:
         self.reload()
 
     def reload(self):
-        self.state = read_json(self.state_path)
+        self.state = (read_json(self.state_path) if self.state_directory_fd is None
+                      else read_json(self.state_path, self.state_directory_fd))
         if not isinstance(self.state, dict):
             raise UsageError(f"the enrollment state {self.state_path} is not a JSON object; repair it under supervision")
         schema = self.state.get("schema_version")
         if schema not in (STATE_SCHEMA, SPRINT_STATE_SCHEMA) or (
                 ("sprint" in self.state) != (schema == SPRINT_STATE_SCHEMA)):
             raise UsageError("unsupported enrollment state version")
+        self.loaded_active_round = self.state.get("active_round")
         self._migrate()
         self.cfg = self.state["project"]
         self.git = Git(self.state["repo_root"])
@@ -2295,7 +2362,7 @@ class Controller:
         s = self.state
         if isinstance(s.get("active_round"), dict):
             copy = s["active_round"]
-            s["active_round"] = None if copy.get("status") in ("accepted", "historical", "superseded") else copy["round"]
+            s["active_round"] = None if copy.get("status") in ("accepted", "historical", "superseded") else copy.get("round")
         s.setdefault("developer", {}).setdefault("helper_token", uuid.uuid4().hex)
         for key, default in (("archived", {}), ("archived_keys", []), ("archive_pending", None),
                              ("last_report_for", None), ("foreground_session", None)):
@@ -2320,25 +2387,36 @@ class Controller:
             if self.state.get("codex_developer"):
                 self._developer = CodexForeground(self.state["codex_developer"])
                 return self._developer
-            self._developer = ClaudeDeveloper(self.cfg["developer"], self.settings_path,
+            self._developer = ClaudeDeveloper(self.claude_developer_cfg(), self.settings_path,
                                               self.wf / REPORT_SCHEMA_FILE, schema_text=self.files[REPORT_SCHEMA_FILE])
             self._developer.helper_token = self.state["developer"].get("helper_token")
         return self._developer
 
+    def claude_developer_cfg(self):
+        """The project's Claude developer configuration; for a Claude session bound by transfer, with the config
+        directory whose transcript was verified at takeover, so later commands read the same store."""
+        bound = self.state.get("claude_developer")
+        if self.state.get("codex_developer") or not bound:
+            return self.cfg["developer"]
+        if (not isinstance(bound, dict) or not isinstance(bound.get("config_dir"), str)
+                or not Path(bound["config_dir"]).is_absolute()):
+            raise UsageError("the transferred Claude developer binding is not recognized")
+        cfg = {**self.cfg["developer"], "config_dir": bound["config_dir"], PINNED_MARK: True}
+        if "model_preference" in bound:
+            cfg["model"] = bound["model_preference"]
+        return cfg
+
     @property
     def developer_policy(self):
-        return self.state.get("codex_developer") or self.cfg["developer"]
+        return self.state.get("codex_developer") or self.claude_developer_cfg()
 
     @property
     def developer_name(self):
         return "Codex" if self.state.get("codex_developer") else "Claude"
 
-    @property
-    def developer_label(self):
-        return f"Codex {self.developer_policy['model']}" if self.state.get("codex_developer") else "Claude Opus"
-
     def foreground_caller(self):
-        return foreground_caller(self.state.get("codex_developer"))
+        """The calling session under the current assignment's provider, or None when the caller is unidentifiable."""
+        return None if ambiguous_caller() else foreground_caller(self.state.get("codex_developer"))
 
     @property
     def live_path(self):
@@ -2356,7 +2434,21 @@ class Controller:
         if getattr(self, "_txn_depth", 0):
             return  # inside a transaction: persisted once, at its end
         self.state["updated_at"] = now_iso()
-        atomic_write_json(self.state_path, self.state)
+        state = self.state
+        if state.get("active_round") is None and self.unresolved_legacy_round():
+            # migration reads it as no round; the stored reference stays until it can be reconciled
+            state = {**state, "active_round": self.loaded_active_round}
+        if self.state_directory_fd is None:
+            atomic_write_json(self.state_path, state)
+        else:
+            atomic_write_json(self.state_path, state, self.state_directory_fd)
+
+    def unresolved_legacy_round(self):
+        """Whether the stored active round is a nonterminal legacy copy without a round number: unidentifiable, so
+        no command may erase it by saving its migrated (empty) value, and no new round may replace it."""
+        raw = getattr(self, "loaded_active_round", None)
+        return (isinstance(raw, dict) and raw.get("status") not in ("accepted", "historical", "superseded")
+                and type(raw.get("round")) is not int)
 
     @contextlib.contextmanager
     def txn(self):
@@ -2396,13 +2488,50 @@ class Controller:
     def limits(self):
         return self.state["limits"]
 
-    def sprint_record(self):
+    def sprint_workflow(self, sprint):
+        """The workflow this child runs under: the sprint's captured one, or the last audited owner-authorized
+        workflow transition (`activate --sprint-child-reason`). Each transition must continue the previous one."""
+        binding, current = self.state["sprint"], sprint["workflow"]
+        transitions = self.state.get("sprint_workflow_transitions") or []
+        if not isinstance(transitions, list):
+            raise UsageError("the enrollment's sprint workflow transitions are not a recognized chain")
+        for transition in transitions:
+            if (not isinstance(transition, dict) or transition.get("from") != current
+                    or not isinstance(transition.get("to"), str) or not str(transition.get("reason") or "").strip()
+                    or transition.get("sprint") != binding["id"] or transition.get("sprint_sha256") != binding["sha256"]
+                    or transition.get("enrollment") != self.state["enrollment_id"]
+                    or transition.get("chunk") != binding["chunk"]
+                    or transition.get("captured_workflow") != sprint["workflow"]):
+                raise UsageError("the enrollment's sprint workflow transitions are not a recognized chain for this "
+                                 "child's frozen sprint")
+            current = transition["to"]
+        return current
+
+    def sprint_policy_changes(self):
+        """Audited owner-authorized developer roles added for this child by transfers (`--sprint-developer-reason`)."""
+        binding = self.state["sprint"]
+        changes = self.state.get("sprint_developer_policy") or []
+        transfers = {t.get("id"): t for t in self.state.get("foreground_transfers") or [] if isinstance(t, dict)}
+        if not isinstance(changes, list) or not all(
+                isinstance(c, dict) and is_sprint_role(c.get("role"))
+                and str(c.get("reason") or "").strip()
+                and c.get("sprint") == binding["id"] and c.get("sprint_sha256") == binding["sha256"]
+                and c.get("enrollment") == self.state["enrollment_id"] and c.get("chunk") == binding["chunk"]
+                and isinstance(c.get("transfer"), str)
+                and (transfers.get(c["transfer"]) or {}).get("sprint_developer_policy_change") == c for c in changes):
+            raise UsageError("the enrollment's sprint developer policy changes are not recognized for this child's "
+                             "frozen sprint and recorded transfers")
+        return changes
+
+    def sprint_record(self, workflow=None):
+        """The validated frozen sprint plan for this child, under `workflow` (default: this process's version)."""
         binding = self.state["sprint"]
         if not isinstance(binding, dict):
             raise UsageError("invalid foreground sprint binding")
         sprint, digest = load_foreground_sprint(binding["id"])
-        if digest != binding["sha256"] or sprint["workflow"] != self.snapshot_fp:
+        if digest != binding["sha256"] or self.sprint_workflow(sprint) != (workflow or self.snapshot_fp):
             raise UsageError("the pinned foreground sprint plan or workflow changed")
+        self.sprint_policy_changes()  # validate ownership of historical records, independent of current developer
         child = sprint["children"].get(binding["chunk"])
         predecessor = sprint["children"].get(child.get("after")) if child else None
         target = predecessor["branch"] if predecessor else sprint["target"]
@@ -2415,7 +2544,6 @@ class Controller:
                 or child["acceptance_ids"] != binding["acceptance_ids"]
                 or child["contract_sha256"] != binding["contract_sha256"]
                 or sprint["parent_sha256"] != binding["parent_sha256"]
-                or sprint["developer"] != foreground_sprint_role(self.cfg, self.state.get("codex_developer"))
                 or project_digest(self.cfg) != sprint["project_sha256"]):
             raise UsageError("the enrollment does not match its pinned foreground sprint child")
         mission = sprint_child_mission({**sprint, "base": binding["base"]}, child)
@@ -2822,21 +2950,44 @@ class Controller:
                 "report_citation": self.amendment_citation(rec), "text_part": parts[k - 1],
                 "part_marker": self.delivery_marker(rec, k, len(parts))}
 
+    def developer_assignment(self):
+        """The transfer that made the current foreground assignment, or None while the enrolled session holds it."""
+        transfers = self.state.get("foreground_transfers") or []
+        return transfers[-1]["id"] if transfers else None
+
+    def transfer_citation(self):
+        """After a transfer, the `evidence_refs` entry that binds a foreground report to the current assignment, so a
+        report written before the transfer (or for an earlier one) cannot be submitted again under new provenance."""
+        transfers = self.state.get("foreground_transfers") or []
+        return f"{TRANSFER_CITATION_PREFIX}{transfers[-1]['id']}" if transfers else None
+
+    def transfer_citation_problem(self, report):
+        citation = self.transfer_citation()
+        if citation is None or citation in (report.get("evidence_refs") or []):
+            return None
+        return (f"this report is not bound to the current developer assignment: after an owner transfer a report must be "
+                f"prepared by the incoming developer and carry `{citation}` in evidence_refs (a report written before "
+                "the transfer cannot be resubmitted). Gate receipts for the candidate remain valid")
+
     def amendment_citation(self, rec):
         """The exact `evidence_refs` entry a foreground report prepared under these amendments must carry."""
         return f"prepared under owner amendments revision {rec['revision']} sha256 {rec['sha256']}"
 
     def delivery_marker(self, rec, part=None, parts=None):
         what = f"part {part}/{parts} " if part else ""
-        return (f"agent-review effective task {what}delivered: enrollment {self.state['enrollment_id']}, owner "
-                f"amendments revision {rec['revision']}, sha256 {rec['sha256']}")
+        marker = (f"agent-review effective task {what}delivered: enrollment {self.state['enrollment_id']}, owner "
+                  f"amendments revision {rec['revision']}, sha256 {rec['sha256']}")
+        transfers = self.state.get("foreground_transfers")
+        if transfers:
+            marker += f", foreground transfer {transfers[-1]['id']}"
+        return marker
 
     def foreground_delivery(self, rec):
         """(timestamp or None, problem or None): whether the selected amendments reached the enrolled foreground session
         as content. Evidence is CLI-recorded in its transcript, at or after the capture: one successful tool result
         holding the complete captured text (JSON-encoded exactly as `effective_task` prints it) followed by the delivery
-        marker naming this enrollment, revision and digest; or, for a document too long for one tool result, a
-        successful tool result for EVERY numbered part holding that part's text and its part marker (the latest of
+        marker naming this enrollment, revision, digest and any current transfer; or, for a document too long for
+        one tool result, a successful tool result for EVERY numbered part holding its text and marker (the latest of
         those times is returned). A digest alone (for example in `status` or a refusal), a failed command, a truncated
         display or a missing part does not qualify."""
         data = self.read_guidance_snapshot(rec["sha256"], "amendments")
@@ -2849,8 +3000,14 @@ class Controller:
             needle_sets = [(json.dumps(p), json.dumps(self.delivery_marker(rec, k, len(parts))))
                            for k, p in enumerate(parts, 1)]
         try:
-            found = self.developer.session_delivered_parts(self.state["foreground_session"], needle_sets,
-                                                           rec.get("captured_at"))
+            since = rec.get("captured_at")
+            transfers = self.state.get("foreground_transfers")
+            if transfers:
+                transferred_at = transfers[-1]["at"]
+                captured_at = parse_iso(since)
+                if captured_at is None or parse_iso(transferred_at) > captured_at:
+                    since = transferred_at
+            found = self.developer.session_delivered_parts(self.state["foreground_session"], needle_sets, since)
         except (OSError, ValueError, UsageError) as exc:
             return None, f"the foreground session transcript could not be read ({type(exc).__name__}: {exc})"
         if any(stamp is None for stamp in found):
@@ -2961,12 +3118,30 @@ class Controller:
         expected_id = expected_id or s["enrollment_id"]
         if s["enrollment_id"] != expected_id:
             return f"the state at {self.dir} belongs to enrollment {s['enrollment_id']}, not the requested {expected_id}"
+        try:
+            directory_stat = self.dir.stat()
+        except OSError:
+            return f"cannot establish the physical identity of enrollment directory {self.dir}"
+        if not stat.S_ISDIR(directory_stat.st_mode) or not directory_stat.st_ino:
+            return f"cannot establish the physical identity of enrollment directory {self.dir}"
         for claim in (registry_path(self.cfg["repository"], s["branch"]),
                       Path(self.git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"):
             data = read_json(claim) if claim.is_file() else {}  # malformed JSON: ValueError, refused by the caller
-            if not isinstance(data, dict) or data.get("enrollment_id") != expected_id or \
-                    not same_path(data.get("dir") or "", self.dir):
-                return f"the ownership claim {claim} does not name enrollment {expected_id} at {self.dir}"
+            refusal = f"the ownership claim {claim} does not name enrollment {expected_id} at {self.dir}"
+            if not isinstance(data, dict) or data.get("enrollment_id") != expected_id:
+                return refusal
+            directories = [data.get("dir")]
+            if "state_dir" in data:  # older claims carry only dir
+                directories.append(data["state_dir"])
+            for folder in directories:
+                if not isinstance(folder, str) or not Path(folder).is_absolute():
+                    return refusal
+                try:
+                    claimed_stat = Path(folder).stat()
+                except OSError:
+                    return refusal
+                if not stat.S_ISDIR(claimed_stat.st_mode) or not os.path.samestat(directory_stat, claimed_stat):
+                    return refusal
         return None
 
     def admit_guidance(self, guidance, max_rounds=None, resend_undelivered=False, expected_id=None, kind="guidance"):
@@ -3528,7 +3703,7 @@ class Controller:
                 digest = sha256_text(chunk)
                 marker = self.marker(key, index, len(chunks), digest)
                 path = self.dir / "outbox" / f"{key}-part{index}.md"
-                write_text(path, f"{marker}\n{chunk}")
+                self.local_write_bytes(path, f"{marker}\n{chunk}".encode("utf-8"))
                 parts.append({"marker": marker, "body_file": str(path), "sha256": digest, "comment_id": None,
                               "url": None})
             record = {"key": key, "parts": parts, "state": "pending", "redactions": redactions,
@@ -3692,9 +3867,11 @@ class Controller:
 
     # -- developer reports -----------------------------------------------------
     def verify_foreground_developer(self):
-        """Bind a foreground report to the enrolled interactive Claude session's recorded metadata."""
+        """Bind a foreground report to its enrolled interactive session and verify its permissions."""
         expected = self.state.get("foreground_session")
         current = self.foreground_caller()
+        if ambiguous_caller():
+            raise UsageError(f"foreground reports must come from an identifiable session: {AMBIGUOUS_CALLER}")
         if not expected or current != expected:
             raise UsageError(f"foreground reports must come from the enrolled {self.developer_name} session {expected}; "
                              f"this process reports session {current}")
@@ -3739,8 +3916,16 @@ class Controller:
             previous = next((r for r in reversed(self.state["rounds"])
                              if r["status"] == "accepted" and r["decision"] == "changes_required"), None)
             evidence_keys = ("criterion_evidence", "dispositions", "evidence_refs", "repair_diagnoses", "validation")
+
+            def substance(rep_, key):  # the controller-required transfer acknowledgement is provenance, not evidence
+                value = rep_.get(key)
+                if key == "evidence_refs" and isinstance(value, list):
+                    return [ref for ref in value if not str(ref).startswith(TRANSFER_CITATION_PREFIX)]
+                if key == "repair_diagnoses":
+                    return value or []  # omitted and empty both mean no diagnoses (as diagnosis admission reads them)
+                return value
             if previous and previous["H"] == report["candidate_commit"] and all(
-                    previous["report"].get(k) == report.get(k) for k in evidence_keys):
+                    substance(previous["report"], k) == substance(report, k) for k in evidence_keys):
                 return "the candidate and its submitted evidence are unchanged; investigate before asking for another review"
         # headless: the guidance included in the input of the invocation that returned this report (foreground
         # enrollments never carry guidance)
@@ -3752,6 +3937,9 @@ class Controller:
             (self.state["developer"].get("log") or [{}])[-1]
         if self.state["mode"] == "foreground":
             report_amendments, error = self.foreground_amendments_binding(report)
+            if error:
+                return error
+            error = self.transfer_citation_problem(report)
             if error:
                 return error
         # every stored report keeps the instructions its returning invocation was given (history, never freshness)
@@ -3825,15 +4013,14 @@ class Controller:
         if not report["dispositions"]:
             return
         n = self.last_round_no()
-        lines = [f"### {self.developer_label} — finding dispositions — round {n}\n",
+        lines = [f"### {self.developer_name} — finding dispositions — round {n}\n",
                  f"Candidate after corrections: `{report['candidate_commit']}`\n"]
         for d in report["dispositions"]:
             commits = ", ".join(f"`{short(c)}`" for c in d["commits"]) or "—"
             lines.append(f"- **{d['finding_id']}** — `{d['disposition']}` — commits: {commits}\n  {d['evidence']}")
         lines.append(self.validation_md(report))
-        lines.append(f"\n_Model-generated developer response ({self.developer_name} {self.developer_policy['model']} / "
-                     f"{self.developer_policy['effort']}), posted by the agent-review controller through the owner's "
-                     f"GitHub account; not a human review._\n")
+        lines.append(f"\n_Model-generated developer response ({self.developer_name}), posted by the agent-review "
+                     "controller through the owner's GitHub account; not a human review._\n")
         # Keyed by content: replaying the same accepted report is idempotent; a different disposition set
         # for the same round gets its own visible comment.
         body = "\n".join(lines)
@@ -3901,6 +4088,10 @@ class Controller:
                 return "needs_report"
             self.require_guidance(guidance)  # intact before a request is even recorded
             self.require_guidance(amendments, "amendments")
+            if self.unresolved_legacy_round():
+                raise Stop("BLOCKED", "the stored active review is a legacy record without a round number; it cannot "
+                                      "be identified or reconciled automatically, and a new review would replace it. "
+                                      "Repair it under supervision")
             number = len(self.state["rounds"]) + 1
             rnd = {"round": number, "request_id": f"{self.state['enrollment_id']}-r{number:02d}-{uuid.uuid4().hex[:6]}",
                    "checkpoint_id": cp["id"], "checkpoint_type": cp["type"], **candidate,
@@ -3950,10 +4141,12 @@ class Controller:
     def require_foreground_launcher(self):
         """Foreground: a review request or reviewer attempt (a new round, a retry, or the replacement for a preserved
         result that failed authentication, reached through finish_round) is started only by the enrolled session whose
-        recorded provenance matches the owner policy. Publishing an intact preserved result (the owner's recovery
+        identity and permissions can be verified. Publishing an intact preserved result (the owner's recovery
         route) returns before this check. Refused with nothing launched."""
         caller = self.foreground_caller()
-        if caller != self.state.get("foreground_session"):
+        if ambiguous_caller():
+            raise UsageError(f"review refused: {AMBIGUOUS_CALLER}. No reviewer was launched.")
+        if not caller or caller != self.state.get("foreground_session"):
             raise UsageError(f"review refused: only the enrolled foreground session ({self.state.get('foreground_session')}) "
                              f"may start a review request or reviewer attempt; this process reports session {caller}. "
                              "No reviewer was launched. (An intact preserved result is published by any owner "
@@ -4066,16 +4259,62 @@ class Controller:
         if pid_alive(last.get("pid")):
             raise Stop("PAUSED", f"reviewer attempt {last['n']} is still running (pid {last['pid']})")
         snapshot_dir = rnd_dir / f"snapshot-{last['n']}"
-        live = processes_with(str(snapshot_dir)) if not last.get("pid") else []  # launched, PID never recorded
+        live = []
+        if not last.get("pid"):  # launched, PID never recorded: look for the snapshot under every spelling of the
+            for spelling in self.directory_spellings(snapshot_dir):  # enrollment directory the launch may have used
+                live += [pid for pid in processes_with(spelling) if pid not in live]
         if live:
             raise Stop("PAUSED", f"reviewer attempt {last['n']} is still running (pids {live})")
         last.update(ended=now_iso(), ok=False, fatal=False,
                     reasons=["interrupted: the controller exited during this attempt; output without an exit status "
                              "is not trusted"])
         snapshot = rnd_dir / f"snapshot-{last['n']}"
-        if snapshot.exists():
+        if getattr(self, "_deferred_removals", None) is not None:
+            self._deferred_removals.append(snapshot)  # removed only once the enclosing activation has committed
+        elif snapshot.exists():
             self.remove_snapshot(snapshot)
         self.save()
+
+    def directory_spellings(self, path):
+        """The spellings of an enrollment-local path a launched process may carry: as given, under the directory as
+        looked up (a junction or symbolic link to the physical directory) and under the physical directory."""
+        path = Path(path)
+        bases = [self.dir, *getattr(self, "_lookup_dirs", ())]
+        with contextlib.suppress(OSError):
+            bases.append(self.dir.resolve())
+        try:
+            relative = path.relative_to(self.dir)
+        except ValueError:
+            return [str(path)]
+        out = []
+        for base in bases:
+            spelled = str(Path(base) / relative)
+            if spelled not in out:
+                out.append(spelled)
+        return out
+
+    def remove_held_snapshot(self, snapshot: Path):
+        """Remove a retired reviewer snapshot of the directory this command holds. On POSIX the removal is bound to
+        the held directory's descriptor, so a directory restored under the same name after the commit keeps its own
+        snapshot; git's record of a worktree whose directory is gone is then pruned. On Windows the held helper lock
+        keeps the directory from being renamed, so the path names the held directory. Anything that cannot be
+        identified is left in place."""
+        if self.state_directory_fd is None:
+            if snapshot.exists():
+                self.remove_snapshot(snapshot)
+            return
+        try:
+            parent, name, opened = self._held_parent(snapshot, create=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        try:
+            if shutil.rmtree.avoids_symlink_attacks:
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree(name, dir_fd=parent)
+        finally:
+            for fd in opened:
+                os.close(fd)
+        self.git.ok("worktree", "prune")
 
     def remove_snapshot(self, snapshot: Path):
         if not str(snapshot.resolve()).startswith(str(self.dir.resolve())):
@@ -4183,12 +4422,30 @@ class Controller:
                 "amendments": inbox / "owner-amendments.md" if amendments_sha else None,
                 "diff_lines": diff.count("\n") + 1}
 
+    def codex_contributors(self):
+        """Every Codex thread that has developed this enrollment: the current binding, both sides of each recorded
+        transfer and each round's recorded developer provenance. None of them may serve as its reviewer."""
+        threads = {self.state.get("foreground_session")} if self.state.get("codex_developer") else set()
+        for transfer in self.state.get("foreground_transfers") or []:
+            if transfer.get("from_provider") == "Codex":
+                threads.add(transfer.get("from_session"))
+            if transfer.get("to_provider") == "Codex":
+                threads.add(transfer.get("to_session"))
+        for rnd in self.state.get("rounds") or []:
+            prov = (rnd or {}).get("developer_provenance") or {}
+            if "approvals" in prov:  # a Codex foreground session's provenance
+                threads.add(prov.get("session_id"))
+        return {t for t in threads if isinstance(t, str) and t}
+
     def validate_review(self, rnd, result_path, info, prov, stderr_path):
         reasons, fatal = [], False
         requested = self.reviewer.requested
         result, parsed, raw = None, False, b""
         if self.state.get("codex_developer") and info.get("thread_id") == self.state["foreground_session"]:
             reasons.append("the reviewer thread is the enrolled Codex developer thread")
+            fatal = True
+        elif info.get("thread_id") and info.get("thread_id") in self.codex_contributors():
+            reasons.append("the reviewer thread is a Codex developer thread that contributed to this enrollment")
             fatal = True
         if info.get("timed_out"):
             reasons.append("reviewer timed out")
@@ -4469,11 +4726,21 @@ class Controller:
         raise Stop("PAUSED", f"the review of {short(rnd['H'])} is historical ({'; '.join(stale)}); only the "
                              "enrolled writer may push. Reconcile, then submit a report for the current candidate")
 
+    def transfer_summary(self):
+        """Owner developer transfers, for the handoff: earlier rounds keep their own recorded developer provenance."""
+        transfers = self.state.get("foreground_transfers") or []
+        if not transfers:
+            return ""
+        return (f"; {len(transfers)} owner developer transfer(s): "
+                + ", ".join(f"{t['from_provider']} → {t['to_provider']} (`{t['id'][:8]}`)"
+                            for t in transfers)
+                + "; each round's request records the developer that submitted it")
+
     def provenance_line(self, prov):
         if not prov:
             return "not recorded"
         if "models" in prov:
-            if self.state.get("codex_developer"):
+            if "approvals" in prov:
                 return (f"foreground Codex thread `{prov.get('session_id')}`, CLI {prov.get('cli_version') or 'unknown'}, "
                         f"models {prov['models']}, effort {prov['efforts']}, sandbox {prov['permission_modes']}, "
                         f"approvals {prov['approvals']} (CLI-recorded)")
@@ -4490,7 +4757,7 @@ class Controller:
         round_budget = (f"Shared foreground sprint `{sprint['id']}`" if sprint else
                         f"{self.state['rounds_completed'].get(rnd['checkpoint_id'], 0) + 1} of "
                         f"{self.limits['max_review_rounds_per_checkpoint']}")
-        lines = [f"### {self.developer_label} — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
+        lines = [f"### {self.developer_name} — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
                  "| Field | Value |", "|---|---|",
                  f"| Request ID | `{rnd['request_id']}` |",
                  f"| Checkpoint | `{rnd['checkpoint_id']}` ({rnd['checkpoint_type']}) |",
@@ -4521,7 +4788,7 @@ class Controller:
         lines += self.amendments_public_section(rnd, amendments_text)
         lines += self.guidance_public_section(rnd, guidance_text)
         lines += ["", "_Posted by the agent-review controller through the owner's GitHub account on behalf of the "
-                      f"{self.developer_label} developer. Automated request; not a human review._"]
+                      f"{self.developer_name} developer. Automated request; not a human review._"]
         return "\n".join(lines) + "\n"
 
     def review_body(self, rnd, envelope, stale=None):
@@ -4627,7 +4894,7 @@ class Controller:
 
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
-        fields.update(developer_label=self.developer_label, developer_name=self.developer_name)
+        fields.update(developer_label=self.developer_name, developer_name=self.developer_name)
         fields.update({"request_id": rnd["request_id"], "round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
                        "M": rnd["M"], "review_scope": self.review_scope(rnd),
                        "snapshot": str(snapshot), "diff_path": str(inputs["diff"]),
@@ -4823,8 +5090,8 @@ class Controller:
         atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
         return receipt
 
-    def runtime_active(self):
-        return any(Path(expand(p)).exists() for p in self.cfg.get("runtime_lock_paths", []))
+    def runtime_active(self, cfg=None):
+        return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
 
     def develop_step(self, correction=None):
         dev = self.state["developer"]
@@ -4928,18 +5195,11 @@ class Controller:
         if out.get("terminated"):
             raise Stop("PAUSED", f"developer invocation {n} exceeded its deadline and grace period without an active "
                                  "runtime transaction and was terminated; inspect the worktree before resuming")
-        if out["init_model"] is None:
+        if not out.get("session_id"):
             tail = (log_dir / f"stderr-{n:03d}.txt").read_text(encoding="utf-8", errors="replace").strip()[-400:]
             raise Stop("BLOCKED", f"developer invocation {n} did not start a session (exit {out['exit_code']}): {tail}")
         if out["session_id"] != dev["session_id"]:
             raise Stop("BLOCKED", f"developer ran in session {out['session_id']}, not the enrolled {dev['session_id']}")
-        problem = developer_model_problem(self.cfg, out)
-        if problem:
-            raise Stop("BLOCKED", problem)
-        efforts = out["observed_effort"]
-        if efforts != [self.cfg["developer"]["effort"]]:
-            raise Stop("BLOCKED", f"developer effort not affirmatively {self.cfg['developer']['effort']}: the session "
-                                  f"transcript recorded {efforts or 'no effort setting'}")
         if out["exit_code"] != 0 or out["is_error"] or out["subtype"] != "success" or                 not isinstance(out["structured_output"], dict):
             return (f"invocation {n} ended without a valid structured report (exit {out['exit_code']}, "
                     f"{out['subtype']}); return the report")
@@ -4953,7 +5213,11 @@ class Controller:
         PR. Read-only: usable while the owning controller holds the writer lock."""
         s, problems = self.state, []
         if s["mode"] == "foreground":
-            if self.foreground_caller() != s.get("foreground_session"):
+            if ambiguous_caller():
+                problems.append(AMBIGUOUS_CALLER)
+            elif not s.get("foreground_session"):
+                problems.append("the enrollment has no bound foreground session")
+            elif self.foreground_caller() != s.get("foreground_session"):
                 problems.append(f"the caller is not the enrolled foreground {self.developer_name} session")
         elif os.environ.get("AGENT_REVIEW_HELPER_TOKEN") != s["developer"].get("helper_token"):
             problems.append("the caller is not this enrollment's headless developer process")
@@ -4985,18 +5249,19 @@ class Controller:
 
     def bind_developer_settings(self, composed):
         """Write the permission file under a content-addressed name, then select it in one state save: an
-        interruption leaves the previous, intact file selected (never a half-switched binding)."""
+        interruption leaves the previous, intact file selected (never a half-switched binding). While a command
+        holds the state directory by descriptor, the file is read and written through that descriptor."""
         text = json.dumps(composed, indent=2) + "\n"
         expected = sha256_bytes(text.encode("utf-8"))
         name = f"developer-settings-{expected[:16]}.json"
         path = self.dir / name
-        if not path.exists() or sha256_file(path) != expected:
-            if name == self.state.get("developer_settings_file") and path.exists():
+        existing = self.local_read_bytes(path)
+        if existing is None or sha256_bytes(existing) != expected:
+            if name == self.state.get("developer_settings_file") and existing is not None:
                 raise Stop("BLOCKED", "the selected developer permission file was altered")
-            tmp = path.with_suffix(".tmp")
-            tmp.write_bytes(text.encode("utf-8"))  # an unselected, altered copy is replaced, never adopted
-            os.replace(tmp, path)
-        if sha256_file(path) != expected:
+            self.local_write_bytes(path, text.encode("utf-8"))  # an unselected, altered copy is replaced, never adopted
+        staged = self.local_read_bytes(path)
+        if staged is None or sha256_bytes(staged) != expected:
             raise Stop("BLOCKED", "could not stage the intended developer permission file")
         self.state.update(developer_settings_file=name, developer_settings_sha256=expected)
         if getattr(self, "_developer", None) is not None:
@@ -5020,6 +5285,239 @@ class Controller:
 
     def helper_lock(self, command):
         return Lock(self.dir / "helper.lock", command)
+
+    def _held_parent(self, path, create):
+        """(directory descriptor, final name, descriptors to close) for an enrollment-local path, resolved from the
+        descriptor of the held state directory (POSIX only); self.dir is that directory's physical path."""
+        relative = Path(path).relative_to(self.dir)
+        parent, opened = self.state_directory_fd, []
+        try:
+            for name in relative.parts[:-1]:
+                if create:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(name, dir_fd=parent)
+                parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
+                opened.append(parent)
+        except BaseException:
+            for fd in opened:
+                os.close(fd)
+            raise
+        return parent, relative.name, opened
+
+    def local_write_bytes(self, path, data: bytes):
+        """Atomically write an enrollment-local file. While a command holds the physical state directory by
+        descriptor (POSIX transfer and activation), the file is created relative to that descriptor, so a directory
+        renamed away or replaced under the same name during the command never receives it. On Windows the held
+        helper lock keeps the directory from being renamed at all, so the path is the held directory."""
+        if self.state_directory_fd is None:
+            atomic_write_bytes(path, data)
+            return
+        parent, name, opened = self._held_parent(path, create=True)
+        try:
+            tmp = f"{name}.{os.getpid()}.tmp"
+            handle = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666, dir_fd=parent)
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            for fd in opened:
+                os.close(fd)
+
+    def local_read_bytes(self, path):
+        """The bytes of an enrollment-local file (through the held descriptor, as local_write_bytes), or None."""
+        try:
+            if self.state_directory_fd is None:
+                return Path(path).read_bytes()
+            parent, name, opened = self._held_parent(path, create=False)
+            try:
+                handle = os.open(name, os.O_RDONLY, dir_fd=parent)
+                with os.fdopen(handle, "rb") as stream:
+                    return stream.read()
+            finally:
+                for fd in opened:
+                    os.close(fd)
+        except FileNotFoundError:
+            return None
+
+    def pending_publications(self):
+        return sorted(key for key, publication in self.state.get("publications", {}).items()
+                      if publication["state"] not in ("posted", "superseded", "withdrawn")
+                      or any(part.get("posting_since") and not part.get("comment_id")
+                             for part in publication.get("parts", [])))
+
+    @contextlib.contextmanager
+    def transfer_state_directory(self):
+        """Keep state and helper cleanup on the physical directory selected for this transfer."""
+        path = self.dir.resolve(strict=True)
+        fd = None if os.name == "nt" else os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        original = self.state_path
+        self.state_path = path / original.name
+        self.state_directory_fd = fd
+        try:
+            yield path
+        finally:
+            self.state_path = original
+            self.state_directory_fd = None
+            if fd is not None:
+                os.close(fd)
+
+    def require_current_helper_lock(self, helper, alias=None):
+        """Check that normal enrollment lookup (alias: the directory as looked up, when self.dir is temporarily the
+        held physical directory) still reaches the file carrying the transfer lock."""
+        lookup = alias or self.dir
+        try:
+            opened = os.fstat(helper.handle.fileno())
+            named = (lookup / helper.path.name).stat()
+            directory = (helper.path.parent.stat() if helper.directory_fd is None
+                         else os.fstat(helper.directory_fd))
+            if (opened.st_ino and directory.st_ino and os.path.samestat(opened, named)
+                    and os.path.samestat(directory, lookup.stat())):
+                return
+        except OSError:
+            pass
+        raise UsageError("the enrollment directory no longer contains the held helper lock")
+
+    def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None, developer="codex",
+                            sprint_reason=None, from_transfer=None):
+        """Owner-authorized handoff to the calling Codex thread or Claude session, between foreground development
+        commands; the outgoing session need not participate. The incoming session is identified from its CLI
+        transcript. The model and effort it used are optional observations. from_transfer names the transfer that made
+        the current assignment (`developer_assignment` in status); it is required once the outgoing session has held
+        the assignment before, because its session ID then no longer identifies one assignment."""
+        command = "transfer-foreground"
+        if developer not in ("codex", "claude"):
+            raise UsageError("--developer must be codex or claude")
+        claude = developer == "claude"
+        if sprint_reason is not None and not sprint_reason.strip():
+            raise UsageError("--sprint-developer-reason must record the owner's decision")
+        committed = False
+        try:
+            with self.lock(command), self.transfer_state_directory() as path, \
+                    Lock(path / "helper.lock", command, self.state_directory_fd) as helper:
+                self.require_current_helper_lock(helper)
+                self.reload()
+                state = self.state
+                self.require_current_helper_lock(helper)
+                problem = self.guidance_target_problem(enrollment_id)
+                if problem:
+                    raise UsageError(problem)
+                # `review` with nothing requested is the same idle boundary: a report admitted but not yet reviewed,
+                # or a review an activation retired. The incoming developer submits a fresh report either way.
+                if (state["mode"] != "foreground" or state["phase"] not in ("develop", "review")
+                        or state["status"] not in {"ACTIVE", "PAUSED", "BLOCKED"}):
+                    raise UsageError("transfer requires a foreground enrollment at its development boundary")
+                if not from_session or from_session != state.get("foreground_session"):
+                    raise UsageError("--from-session does not match the current foreground binding")
+                assignment = self.developer_assignment()
+                if from_transfer is not None and from_transfer != assignment:
+                    raise UsageError("--from-transfer is not the current assignment: compare developer_assignment in "
+                                     "status (none while the enrolled session still holds it)")
+                if from_transfer is None and any(t.get("from_session") == from_session
+                                                 for t in state.get("foreground_transfers") or []):
+                    raise UsageError("the outgoing session has held the assignment before, so --from-session alone "
+                                     "could be an earlier takeover replayed; name the current assignment with "
+                                     "--from-transfer (developer_assignment in status)")
+                if not reason.strip():
+                    raise UsageError("an owner transfer reason is required")
+                target = foreground_caller(not claude)
+                if not target:
+                    raise UsageError("run the transfer from the incoming Claude session (CLAUDE_CODE_SESSION_ID is "
+                                     "missing)" if claude else
+                                     "run the transfer from the incoming Codex thread (CODEX_THREAD_ID is missing)")
+                if ambiguous_caller():
+                    raise UsageError(f"{AMBIGUOUS_CALLER}; run the transfer from an interactive session whose "
+                                     "environment identifies only the incoming developer")
+                if claude and not LITERAL_SESSION_RE.fullmatch(target):
+                    raise UsageError("the calling CLAUDE_CODE_SESSION_ID is not a literal session identifier")
+                if target == from_session:
+                    raise UsageError("the calling thread is already the foreground session")
+                # Migration can map a nonterminal legacy copy with a null round number to None.
+                raw_round = self.loaded_active_round
+                if isinstance(raw_round, dict) and raw_round.get("status") in ("accepted", "historical", "superseded"):
+                    raw_round = None
+                if (raw_round is not None or state.get("ready_review") or state.get("handoff")
+                        or state.get("archive_pending") or state.get("public_ops") or self.pending_publications()):
+                    raise UsageError("settle the existing review, archive or publication before transferring")
+                if state["phase"] == "review" and state.get("active_round") is not None:
+                    raise UsageError("transfer requires a foreground enrollment at its development boundary")
+                self.assert_no_active_developer()
+                self.verify_inputs(rebind=False)
+                if not self.git.clean():
+                    raise UsageError("transfer requires a clean enrolled worktree")
+                if (state.get("last_report") or {}).get("runtime_restoration") == "pending":
+                    raise UsageError("the last developer report declares a runtime restoration still pending")
+
+                previous_codex = state.get("codex_developer")
+                if claude:
+                    # Resolve the configured or inherited directory once so later checks read the same transcripts.
+                    codex, policy, provider = None, self.cfg["developer"], "Claude"
+                    if developer_model is not None:
+                        policy = {**policy, "model": developer_model}
+                    config_dir = claude_config_dir(policy).resolve()
+                    incoming = ClaudeDeveloper({**policy, "config_dir": str(config_dir), PINNED_MARK: True},
+                                               self.settings_path, self.wf / REPORT_SCHEMA_FILE,
+                                               schema_text=self.files[REPORT_SCHEMA_FILE])
+                    incoming.helper_token = state["developer"].get("helper_token")
+                else:
+                    if developer_model is None:
+                        developer_model = previous_codex["model"] if previous_codex else CODEX_DEVELOPER_MODEL
+                    codex = policy = codex_foreground_policy(developer_model)
+                    provider = "Codex"
+                    incoming = CodexForeground(codex)
+                policy_change = None
+                if state.get("sprint"):
+                    sprint = self.sprint_record()
+                    if sprint_reason is not None:
+                        role = {"provider": provider.lower(), "model": policy["model"], "effort": policy["effort"]}
+                        policy_change = {"role": role, "reason": sprint_reason.strip(),
+                                         "captured_developer": sprint["developer"],
+                                         "enrollment": state["enrollment_id"], "chunk": state["sprint"]["chunk"],
+                                         "sprint": state["sprint"]["id"], "sprint_sha256": state["sprint"]["sha256"]}
+                elif sprint_reason is not None:
+                    raise UsageError("--sprint-developer-reason applies only to a foreground sprint child")
+                observed = incoming.session_provenance(target)
+                problems = foreground_session_problems(observed, policy)
+                if problems:
+                    raise UsageError(f"incoming {provider} provenance failed: " + "; ".join(problems))
+                if self.runtime_active():
+                    raise UsageError("a runtime transaction is active; let it restore first")
+
+                record = {"id": uuid.uuid4().hex, "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                          "from_session": from_session, "from_transfer": assignment,
+                          "from_provider": self.developer_name,
+                          "from_model": self.developer_policy["model"], "from_effort": self.developer_policy["effort"],
+                          "to_session": target, "to_provider": provider, "model": policy["model"],
+                          "effort": policy["effort"], "reason": reason.strip(),
+                          "to_observed": {k: observed.get(k) for k in ("models", "efforts", "permission_modes",
+                                                                        "approvals", "cli_version") if k in observed}}
+                if policy_change:
+                    policy_change.update(transfer=record["id"], at=record["at"])
+                    record["sprint_developer_policy_change"] = policy_change
+                audit = {**record, "from_codex_home": previous_codex["home"] if previous_codex else None,
+                         "to_codex_home": codex["home"] if codex else None}
+                if claude:
+                    audit["to_claude_config_dir"] = str(config_dir)
+                claude_binding = {"config_dir": audit["to_claude_config_dir"]} if claude else None
+                if claude and developer_model is not None:
+                    claude_binding["model_preference"] = developer_model
+                self.require_current_helper_lock(helper)
+                with self.txn():
+                    state.setdefault("foreground_transfers", []).append(audit)
+                    if policy_change:
+                        state.setdefault("sprint_developer_policy", []).append(policy_change)
+                    state.update(foreground_session=target, codex_developer=codex, claude_developer=claude_binding,
+                                 last_report_for=None)
+                    self.transition("develop", f"owner transferred the foreground developer to {provider}", save=False)
+                committed = True
+                self.require_current_helper_lock(helper)
+                self._developer = incoming
+                return record
+        except Exception as exc:
+            if committed:
+                raise ForegroundTransferCommitted(record, exc) from exc
+            raise
 
     def cancel(self, reason):
         try:
@@ -5083,14 +5581,192 @@ class Controller:
             else:
                 raise UsageError(f"unknown phase {phase}")
 
-    def activate(self, refresh_project=None):
-        if "sprint" in self.state:
-            raise UsageError("foreground sprint children keep the captured workflow and project for their full run")
+    def activate(self, refresh_project=None, sprint_reason=None):
         """Accept a reviewed workflow version. Results validated under the previous rules are not reused.
         With refresh_project, the enrollment's pinned project configuration is replaced by the reviewed one from
-        this package (identity fields must not change); the replaced snapshot's digest is kept in history."""
+        this package (identity fields must not change); the replaced snapshot's digest is kept in history.
+        A foreground sprint child keeps its captured workflow unless the owner authorizes a transition for it
+        (sprint_reason); its project, frozen plan, contracts and shared clock never change."""
+        if "sprint" in self.state:
+            if not (sprint_reason or "").strip():
+                raise UsageError("foreground sprint children keep the captured workflow and project for their full run; "
+                                 "an owner-authorized workflow transition for this child needs --sprint-child-reason")
+            if refresh_project:
+                raise UsageError("a sprint child keeps the project configuration its sprint captured; activate it "
+                                 "without --refresh-project")
+        elif sprint_reason is not None:
+            raise UsageError("--sprint-child-reason applies only to a foreground sprint child")
+        problem = self.activation_problem()
+        if problem:
+            raise UsageError(f"activation refused; nothing was changed: {problem}")
         with self.txn():  # the new workflow, its permissions and every invalidation persist together
-            return self._activate(refresh_project)
+            result = (self._activate_sprint_child(sprint_reason.strip()) if "sprint" in self.state
+                      else self._activate(refresh_project))
+            guard = getattr(self, "_commit_guard", None)
+            if guard:  # the command's last checks, after any publication observation and before the single save
+                guard()
+            return result
+
+    def activation_problem(self):
+        """Why this enrollment's state cannot be moved to another workflow version safely, or None: an outstanding
+        review that cannot be identified, a foreground enrollment without a bound session, or a review request to
+        retire whose delivery is uncertain (reconciled first, so every delivered part is known and archived and no
+        obsolete part is sent; an uncertain verdict keeps its correction-in-advance in retire_verdict)."""
+        problem = self.incomplete_active_round()
+        if problem:
+            return problem
+        if self.state.get("mode") == "foreground" and not self.state.get("foreground_session"):
+            return "the foreground enrollment has no bound developer session"
+        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+            return ("the last developer report declares a runtime restoration still pending; the enrollment keeps its "
+                    "pinned workflow until it is complete")
+        rnd = self.active()
+        request = (self.state.get("publications") or {}).get(f"r{rnd['round']:02d}-request") if rnd else None
+        if request and request.get("state") not in ("superseded", "withdrawn") and any(
+                part.get("posting_since") and not part.get("comment_id") for part in request.get("parts", [])):
+            key = f"r{rnd['round']:02d}-request"
+            self.visible_parts(key, request)  # an authenticated read: a part that has appeared is recorded as delivered
+            for part in request["parts"]:
+                if part.get("comment_id"):
+                    part.pop("posting_since", None)
+            if any(part.get("posting_since") and not part.get("comment_id") for part in request["parts"]):
+                return (f"delivery of round {rnd['round']}'s review request is uncertain; check the PR and retry once "
+                        "the comment is listed (or reconcile it with `settle-publications`) before activating")
+        return None
+
+    def incomplete_active_round(self):
+        """Why the raw active-round reference (as read, before in-memory migration) is not an identifiable round
+        record, or None. An unresolved review must not be erased by normalizing it away."""
+        raw, rounds = self.loaded_active_round, self.state.get("rounds")
+        if raw is None:
+            return None
+        if isinstance(raw, dict):  # a legacy copy: identifiable only with a round number naming its backing row
+            if raw.get("status") in ("accepted", "historical", "superseded"):
+                return None
+            if type(raw.get("round")) is not int:
+                return "a nonterminal legacy active-round record without a round number"
+            raw = raw["round"]
+        if (type(raw) is not int or not isinstance(rounds, list) or not 1 <= raw <= len(rounds)
+                or not isinstance(rounds[raw - 1], dict) or rounds[raw - 1].get("round") != raw):
+            return f"the active-round reference {raw!r} has no matching round record"
+        if rounds[raw - 1].get("status") not in ROUND_STATUSES:
+            return f"active round {raw} has an unrecognized status {rounds[raw - 1].get('status')!r}"
+        return None
+
+    def enrolled_sprint_dependents(self, sprint):
+        """Enrolled children whose binding depends on this child's reviewed source and archive (fail closed)."""
+        binding, found = self.state["sprint"], []
+        for chunk, child in sprint["children"].items():
+            if child.get("after") != binding["chunk"]:
+                continue
+            claim = registry_path(self.cfg["repository"], child["branch"])
+            if not claim.exists() and not claim.is_symlink():
+                continue
+            try:
+                dependent = prior_claim_state(claim)
+            except UsageError:
+                found.append(chunk)  # ownership that cannot be verified is treated as enrolled
+                continue
+            if dependent.get("status") != "CANCELLED" and (dependent.get("sprint") or {}).get("sha256") == binding["sha256"]:
+                found.append(chunk)
+        return found
+
+    def activate_command(self, enrollment_id, sprint_reason=None, refresh_project=None):
+        """`activate`: under the writer and helper locks, on the owner-selected physical enrollment only, with no
+        developer or helper command and no runtime transaction active. Every enrollment-local write uses the held
+        directory, and the last checks run inside the transaction just before its single save, so a refusal changes
+        nothing. A sprint child also holds each dependent branch's enrollment lock. After the save, any settlement or
+        lock-cleanup failure is reported as ActivationCommitted, never as a refusal."""
+        command, alias, committed, result = "activate", self.dir, False, None
+        try:
+            with self.lock(command), self.transfer_state_directory() as path, \
+                    Lock(path / "helper.lock", command, self.state_directory_fd) as helper:
+                self.require_current_helper_lock(helper)
+                self.reload()
+                self.require_current_helper_lock(helper)
+                if self.state["status"] not in COMMAND_STATUSES["activate"]:
+                    raise UsageError(f"enrollment is {self.state['status']}; activate is not permitted")
+                problem = self.guidance_target_problem(enrollment_id)
+                if problem:
+                    raise UsageError(problem)
+                self.assert_no_active_developer()
+                if self.runtime_active():
+                    raise UsageError("a runtime transaction is active; let it restore first")
+                original_cfg = self.cfg  # its runtime locks guard restoration even if --refresh-project replaces it
+                dependents = []
+                if "sprint" in self.state:
+                    binding = self.state["sprint"]
+                    if not (isinstance(binding, dict) and all(isinstance(binding.get(k), str) and binding.get(k)
+                                                              for k in ("id", "sha256", "chunk"))):
+                        raise UsageError("this sprint child's binding is incomplete (sprint id, digest and chunk are "
+                                         "required); it is not state this version can transition. Nothing was changed")
+                    # Dependent children enroll under their own branch lock (every installed version): holding those
+                    # locks while dependents are checked and the move commits means neither acts on a stale handoff.
+                    sprint, _ = load_foreground_sprint(self.state["sprint"]["id"])
+                    dependents = [Lock(host_dir() / "locks" / f"{branch_key(self.cfg['repository'], c['branch'])}.lock",
+                                       command) for c in sprint["children"].values()
+                                  if c.get("after") == self.state["sprint"]["chunk"]]
+
+                def before_save():
+                    if self.runtime_active(original_cfg) or self.runtime_active():
+                        raise UsageError("a runtime transaction began during activation; nothing was changed")
+                    self.require_current_helper_lock(helper, alias)
+                    if self.state_directory_fd is not None and not os.path.samestat(os.stat(path),
+                                                                                    os.fstat(self.state_directory_fd)):
+                        raise UsageError("the held enrollment directory was replaced during activation; nothing was "
+                                         "changed")
+                with MultiLock(dependents):
+                    # staging and the outbox use the held directory (through its descriptor on POSIX); process lookups
+                    # also try the spelling the enrollment was reached by
+                    self.dir, self._commit_guard, self._lookup_dirs = path, before_save, (alias,)
+                    self._deferred_removals = []
+                    try:
+                        result = self.activate(refresh_project, sprint_reason)
+                        committed = True
+                        for snapshot in self._deferred_removals:
+                            self.remove_held_snapshot(snapshot)
+                        self.require_current_helper_lock(helper, alias)
+                        self.settle_after_activation()
+                    finally:
+                        self.dir, self._commit_guard, self._lookup_dirs = alias, None, ()
+                        self._deferred_removals = None
+            return result
+        except Exception as exc:
+            if committed:
+                raise ActivationCommitted(result, exc) from exc
+            raise
+
+    def _activate_sprint_child(self, reason):
+        """Move one sprint child, whose state this version understands, to this workflow version. The frozen plan
+        file and the child's binding are unchanged: the transition is appended to the child's own state, and the
+        ordinary activation invalidates results validated under the previous version."""
+        previous = self.state["workflow"]["fingerprint"]
+        if previous == self.snapshot_fp:
+            raise UsageError("this sprint child already uses this workflow version; nothing was changed")
+        problem = self.incomplete_active_round()
+        if problem:
+            raise UsageError(f"this sprint child's state is not one this version can transition ({problem}); "
+                             "nothing was changed")
+        try:
+            sprint = self.sprint_record(workflow=previous)  # the recorded child still matches its accepted version
+        except UsageError as exc:
+            raise UsageError(f"this sprint child's state is not one this version can transition ({exc}); nothing "
+                             "was changed") from exc
+        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+            raise UsageError("the last developer report declares a runtime restoration still pending; the child keeps "
+                             "its pinned workflow until it is complete. Nothing was changed")
+        dependents = self.enrolled_sprint_dependents(sprint)
+        if dependents:
+            raise UsageError(f"enrolled sprint child(ren) {', '.join(dependents)} depend on this child's reviewed "
+                             "source and archive; moving it would supersede that handoff. Nothing was changed")
+        transition = {"at": now_iso(), "from": previous, "to": self.snapshot_fp, "reason": reason,
+                      "enrollment": self.state["enrollment_id"], "chunk": self.state["sprint"]["chunk"],
+                      "sprint": self.state["sprint"]["id"], "sprint_sha256": self.state["sprint"]["sha256"],
+                      "captured_workflow": sprint["workflow"]}
+        self.state.setdefault("sprint_workflow_transitions", []).append(transition)
+        result = self._activate(None)
+        self.sprint_record()  # the same frozen child validates under the new version, or nothing is saved
+        return {**result, "sprint_workflow_transition": transition}
 
     def _activate(self, refresh_project):
         if refresh_project:
@@ -5121,6 +5797,7 @@ class Controller:
         if active and active["status"] in ("requested", "reviewing") and (new != old or project_changed):
             self.reconcile_reviewer_attempt(active, self.dir / "rounds" / f"r{active['round']:02d}")
             active["status"] = "superseded"  # an outstanding request under the old contract is never reused
+            self.retire_request(active, "a new workflow version was activated before it was reviewed")
             self.state["active_round"] = None
             invalidated.append(f"round {active['round']} request")
             active = None
@@ -5129,19 +5806,43 @@ class Controller:
             self.state["active_round"] = None
             invalidated.append(f"round {active['round']} result")
             self.retire_verdict(active, "a new workflow version was activated before it was accepted")
+            self.retire_request(active, "a new workflow version was activated before its result was accepted")
         check_policy(self.cfg)
-        if self.state.get("ready_review") and (new != old or project_changed):
-            self.state.setdefault("superseded_ready", []).append({**self.state["ready_review"], "why": "workflow activation"})
+        changed = new != old or project_changed
+        confirmed, uncertain = self.classify_receipts() if changed else ([], [])
+        if self.state.get("ready_review") and changed:
+            ready = self.state["ready_review"]
+            self.state.setdefault("superseded_ready", []).append({**ready, "why": "workflow activation"})
+            verdict = self.state.get("publications", {}).get(f"r{ready['round']:02d}-review") \
+                if isinstance(ready.get("round"), int) else None
+            if not confirmed and verdict and any(part.get("comment_id") for part in verdict.get("parts", [])):
+                # no confirmed receipt to retire: the posted ready decision itself gets the public correction, which
+                # also covers a receipt whose POST outcome is unknown (it may appear later, or never)
+                maybe = (f" A handoff receipt for `{short(ready['H'])}` was being posted when this happened and has not "
+                         "appeared on the PR; if it appears, it is not current either." if uncertain else "")
+                self.queue(f"r{ready['round']:02d}-ready-superseded-{short(new)}",
+                           f"### Workflow — correction — round {ready['round']} ready decision is superseded\n\nThe "
+                           f"`ready_for_owner_review` decision posted for `{short(ready['H'])}` is no longer current: a "
+                           "new workflow version was activated, and the candidate will be reviewed again. It is "
+                           f"preserved for the record.{maybe}\n\n_Automated workflow status; not a human review._\n")
             if self.state.get("status") == "AWAITING_OWNER_REVIEW" or self.state.get("handoff"):
                 self.state.setdefault("superseded_handoffs", []).append({**(self.state.get("handoff") or {}),
                                                                          "why": "workflow activation"})
-                self.state.update(handoff=None, status="ACTIVE", status_reason="handoff superseded by workflow activation")
+                self.state["handoff"] = None
+                if self.state.get("status") not in ("PAUSED", "BLOCKED"):  # a recorded stop needs an owner resume
+                    self.state.update(status="ACTIVE", status_reason="handoff superseded by workflow activation")
                 invalidated.append("owner-review handoff")
             self.state["ready_review"] = None
             invalidated.append("ready result")
             self.state["phase"] = "review"  # same candidate and report: a fresh review under the new rules
-        if (new != old or project_changed) and any(k.startswith("final-status-") and VERDICT_KEY_RE.match(k) and p["state"] != "superseded"
-                              for k, p in self.state.get("publications", {}).items()):
+        for key, pub in self.state.get("publications", {}).items():
+            if (changed and key.startswith("final-status-") and VERDICT_KEY_RE.match(key)
+                    and pub["state"] not in ("superseded", "withdrawn") and key not in confirmed):
+                if key in uncertain:  # kept for reconciliation (settle-publications); never sent again
+                    pub.update(state="superseded", visible_parts=0)
+                else:
+                    pub.update(state="withdrawn", visible_parts=0)  # a receipt never sent is never sent for old rules
+        if changed and confirmed:
             # every receipt from the previous version stops being current; these public updates are durable
             self.queue_public_op("retire_receipts", why="A new workflow version was activated; the candidate will "
                                                         "be reviewed again.")
@@ -5150,6 +5851,95 @@ class Controller:
                         + (f"; invalidated {', '.join(invalidated)}" if invalidated else ""))
         self.seed_records_ledger()
         return {"activated": new, "previous": old, "invalidated": invalidated}
+
+    def classify_receipts(self):
+        """(confirmed, uncertain) unsuperseded handoff receipt keys. Confirmed: a part is recorded on the PR, or an
+        authenticated read finds a part whose POST outcome was unknown. Uncertain: a POST may have been stored but no
+        part is visible. A receipt with neither was never sent."""
+        confirmed, uncertain = [], []
+        for key, pub in self.state.get("publications", {}).items():
+            if not (key.startswith("final-status-") and VERDICT_KEY_RE.match(key)) or \
+                    pub["state"] in ("superseded", "withdrawn"):
+                continue
+            pending = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
+            if pending:
+                self.visible_parts(key, pub)
+                for part in pub["parts"]:
+                    if part.get("comment_id"):
+                        part.pop("posting_since", None)
+            if any(part.get("comment_id") for part in pub["parts"]):
+                confirmed.append(key)
+            elif any(part.get("posting_since") for part in pub["parts"]):
+                uncertain.append(key)
+        return confirmed, uncertain
+
+    def settle_recovery(self, enrollment_id, confirm_absent=False):
+        """`settle-publications`: the owner's recovery of public records without resuming the task. Under the writer
+        and helper locks: an authenticated read records every uncertain part that has appeared. With confirm_absent
+        (the owner checked the PR) every part still absent is recorded as never delivered: a superseded or withdrawn
+        record is never sent again, an obsolete review request becomes a known-unsent part that activation withdraws,
+        and a still-required correction is sent again here. Queued corrections and public operations are then
+        completed; a correction whose delivery is still uncertain, or whose sending fails, is reported, not raised.
+        A GitHub failure (an outage while listing comments, a rejected PR-description edit) is reported the same way:
+        the work stays queued and a later call completes it without duplication. A review request or verdict is never sent from here (the step that owns it re-checks first). Status, stop
+        request and counters are unchanged and no reviewer is launched."""
+        command = "settle-publications"
+        with self.lock(command), self.helper_lock(command):
+            self.reload()
+            problem = self.guidance_target_problem(enrollment_id)
+            if problem:
+                raise UsageError(problem)
+            if self.state["status"] == "CANCELLED":
+                raise UsageError("enrollment is CANCELLED")
+            recorded, cleared, unresolved, failed = [], [], [], []
+            number = self.state["pr"]["number"]
+            for key, pub in sorted(self.state.get("publications", {}).items()):
+                for index, part in enumerate(pub.get("parts", [])):
+                    if not (part.get("posting_since") and not part.get("comment_id")):
+                        continue
+                    try:
+                        found = self.reconcile(number, part["marker"], self.outbox_body(key, part))
+                    except RECOVERY_FAILURES as exc:  # unknown, not absent: never cleared on a failed lookup
+                        unresolved.append(f"{key} part {index + 1}")
+                        failed.append(f"lookup of {key} part {index + 1}: {failure_text(exc)}")
+                        continue
+                    if found:
+                        part.update(comment_id=found["id"], url=found.get("url"))
+                        part.pop("posting_since", None)
+                        recorded.append(f"{key} part {index + 1}")
+                    elif confirm_absent:
+                        part.pop("posting_since", None)
+                        self.state.setdefault("notes", []).append(
+                            f"{now_iso()} owner confirmed {key} part {index + 1} absent from the PR")
+                        cleared.append(f"{key} part {index + 1}")
+                    else:
+                        unresolved.append(f"{key} part {index + 1}")
+                if pub["state"] == "pending" and pub.get("parts") and all(q.get("comment_id") for q in pub["parts"]):
+                    pub.update(state="posted", posted_at=now_iso())
+            self.save()
+            sent = []
+            for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
+                if (pub["state"] != "pending" or VERDICT_KEY_RE.match(key) or re.fullmatch(r"r\d+-request", key)
+                        or any(q.get("posting_since") and not q.get("comment_id") for q in pub["parts"])):
+                    continue  # owned by another step, or still uncertain (listed as unresolved above)
+                try:
+                    self.send(key, pub)
+                    sent.append(key)
+                except RECOVERY_FAILURES as exc:
+                    failed.append(f"{key}: {failure_text(exc)}")
+            if self.state.get("public_ops") and not failed:
+                try:
+                    self.verify_inputs()
+                    self.settle_public_ops()
+                except RECOVERY_FAILURES as exc:  # the operation stays queued for the next call
+                    failed.append(f"queued public operation: {failure_text(exc)}")
+            self.save()
+            pending = self.pending_publications()
+            return {"result": "settled" if not (failed or unresolved or self.state.get("public_ops")) else "incomplete",
+                    "enrollment": self.state["enrollment_id"], "status": self.state["status"],
+                    "status_reason": self.state.get("status_reason"), "recorded": recorded, "cleared_absent": cleared,
+                    "sent": sent, "unresolved": unresolved, "failed": failed,
+                    "public_ops_remaining": len(self.state.get("public_ops") or []), "pending_publications": pending}
 
     def settle_after_activation(self):
         if self.state.get("public_ops") or any(p["state"] == "pending" for p in self.state.get("publications", {}).values()):
@@ -5803,14 +6593,25 @@ class Controller:
         self.state.setdefault("public_ops", []).append({"op": op, "at": now_iso(), **fields})
 
     def settle_public_ops(self):
-        while self.state.get("public_ops"):
-            item = self.state["public_ops"][0]
-            if item["op"] == "retire_receipts":
-                self.retire_receipts(item["why"])
-            elif item["op"] == "pr_body":
-                self.update_pr_body(item["text"])
-            self.state["public_ops"].pop(0)
-            self.save()
+        """Complete queued public operations in order. Re-entrant: an operation whose own settlement reaches this
+        method (retire_receipts settles publications) does not start a second pass, and an item is removed only if it
+        is still at the head of the queue, so one call finishes the queue without popping from an empty list."""
+        if getattr(self, "_settling_ops", False):
+            return
+        self._settling_ops = True
+        try:
+            while self.state.get("public_ops"):
+                item = self.state["public_ops"][0]
+                if item["op"] == "retire_receipts":
+                    self.retire_receipts(item["why"])
+                elif item["op"] == "pr_body":
+                    self.update_pr_body(item["text"])
+                ops = self.state.get("public_ops") or []
+                if ops and ops[0] == item:
+                    ops.pop(0)
+                self.save()
+        finally:
+            self._settling_ops = False
 
     def invalidate_ready(self, why):
         self.retire_receipts(f"Ready result invalidated: {why}")
@@ -5869,8 +6670,8 @@ class Controller:
                     f"`{self.transcript_folder()}/` (path-, mode-, inventory- and hash-checked)."),
                  f"- Merge base M: `{ready['M']}`; reviewed target tip B: `{ready['B']}`"
                  + (f"; target observed at acceptance: `{ready['B_at_acceptance']}`" if ready.get("B_at_acceptance") else ""),
-                 f"- Developer: {self.developer_name} `{self.developer_policy['model']}` / `{self.developer_policy['effort']}`; "
-                 f"observed {self.provenance_line(self.state.get('last_report_provenance'))}",
+                 f"- Developer: {self.developer_name}; observed {self.provenance_line(self.state.get('last_report_provenance'))}"
+                 + self.transfer_summary(),
                  "- Review rounds: " + ", ".join(f"{k}: {v}" for k, v in self.state["rounds_completed"].items()),
                  "", f"**Delivered behavior (reviewer summary):** {summary['delivered_behavior']}", "",
                  "**Remaining owner review:**", *([f"- {x}" for x in summary["remaining_owner_review"]] or ["- none listed"]),
@@ -5984,12 +6785,8 @@ class Controller:
         for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
             if pub["state"] == "pending" and not VERDICT_KEY_RE.match(key):
                 self.send(key, pub)
-        if self.state.get("public_ops") and not getattr(self, "_settling_ops", False):
-            self._settling_ops = True
-            try:
-                self.settle_public_ops()
-            finally:
-                self._settling_ops = False
+        if self.state.get("public_ops"):
+            self.settle_public_ops()
 
     def handoff_superseded(self):
         """None if the handoff is still current; otherwise what changed. Observation failures propagate."""
@@ -6103,7 +6900,7 @@ class Controller:
         return {"selected": selected, "latest_developer_invocation": developer, "latest_review_round": review}
 
     def foreground_session_status(self):
-        """The enrolled interactive session's CLI-recorded provenance against the owner policy (read-only)."""
+        """Read the bound session's observed metadata and permission checks."""
         try:
             prov = self.developer.session_provenance(self.state["foreground_session"])
         except (OSError, ValueError, UsageError) as exc:  # status always returns; admission stays closed elsewhere
@@ -6115,6 +6912,8 @@ class Controller:
                 "efforts": prov.get("efforts"), "permission_modes": prov.get("permission_modes"),
                 "provider": self.developer_name, "requested_model": self.developer_policy["model"],
                 "requested_effort": self.developer_policy["effort"],
+                "model_selection": "The developer controls the interactive model and effort. Requested and observed "
+                                   "settings are informational.",
                 "problems": foreground_session_problems(prov, self.developer_policy),
                 "permissions": f"the owner's interactive {self.developer_name} settings and approvals; the enrollment's headless "
                                "permission profile is not applied to a foreground session",
@@ -6162,10 +6961,7 @@ class Controller:
             "lock_holder": holder, "stop_requested": self.stop_path.exists(),
             # the same settled/unsettled rule guidance admission uses: superseded and withdrawn records are terminal
             # (never sent again), but any part whose POST outcome is still unknown keeps its record listed
-            "pending_publications": sorted(k for k, p in s.get("publications", {}).items()
-                                           if p["state"] not in ("posted", "superseded", "withdrawn")
-                                           or any(q.get("posting_since") and not q.get("comment_id")
-                                                  for q in p.get("parts", []))),
+            "pending_publications": self.pending_publications(),
             "archive_pending": bool(s.get("archive_pending")),
             "workflow_fingerprint_matches": fp_ok, "updated_at": s.get("updated_at"),
         }
@@ -6176,6 +6972,13 @@ class Controller:
         if s["mode"] == "foreground":
             out["foreground_session"] = self.foreground_session_status()
             out["developer_self_review"] = DEVELOPER_SELF_REVIEW
+            if s.get("foreground_transfers"):
+                out["last_foreground_transfer"] = {
+                    k: v for k, v in s["foreground_transfers"][-1].items()
+                    if k not in ("from_codex_home", "to_codex_home", "to_claude_config_dir")
+                }
+                out["report_transfer_citation"] = self.transfer_citation()
+            out["developer_assignment"] = self.developer_assignment()
             try:
                 rec = self.guidance_record("amendments")
             except Stop:
@@ -6197,9 +7000,13 @@ class Controller:
         if "sprint" in s:
             out["round_limit"] = None
             out["sprint"] = {**s["sprint"], "repair_diagnoses_required": sorted(self.required_repair_diagnoses())}
+            out["sprint"]["workflow_transitions"] = s.get("sprint_workflow_transitions") or []
+            out["sprint"]["developer_preferences_enforced"] = False
+            out["sprint"]["developer_policy_changes"] = s.get("sprint_developer_policy") or []
             try:
                 sprint = self.sprint_record()
                 out["sprint"]["remaining_seconds"] = sprint_remaining(sprint)
+                out["sprint"]["permitted_developers"] = sprint_permitted_roles(sprint, self.sprint_policy_changes())
             except UsageError as exc:
                 out["sprint"]["problem"] = str(exc)
             review = s.get("ready_review") or {}
@@ -6382,16 +7189,6 @@ def pr_identity_problems(pr, repository, number, branch, target):
     if pr.get("headRefName") != branch or pr.get("baseRefName") != target:
         problems.append("PR head/base do not match the enrollment")
     return problems
-
-
-def developer_model_problem(cfg, out):
-    """The developer model check shared by report admission and preflight: the stream's init and main-thread models
-    and the models recorded in this invocation's transcript must all match the allowed pattern."""
-    allowed = re.compile(cfg["developer"]["allowed_model_pattern"])
-    models = [out.get("init_model"), *out.get("main_models", []), *out.get("transcript_models", [])]
-    if not out.get("init_model") or any(not m or not allowed.match(m) for m in models):
-        return f"developer ran on {models}, not an allowed {cfg['developer']['model']} model"
-    return None
 
 
 def project_required_gates(cfg):
@@ -6588,6 +7385,7 @@ def load_project_effective(name_or_path, root=HERE):
     cfg = read_json(path)
     if cfg.get("schema_version") != "agent-review.project.v1":
         raise UsageError(f"{path} is not an agent-review project config")
+    cfg["developer"] = {**DEVELOPER_DEFAULTS, **cfg["developer"]}
     profile = load_machine_profile()
     cfg = pin_machine_values(apply_machine_profile(cfg, profile))
     check_policy(cfg)
@@ -6643,6 +7441,10 @@ def load_foreground_sprint(sprint_id):
         sprint = json.loads(data, object_pairs_hook=_no_duplicate_keys)
         if sprint["schema_version"] != SPRINT_PLAN_SCHEMA or sprint["id"] != sprint_id:
             raise ValueError("unexpected sprint identity")
+        permitted = sprint.get("permitted_developers", [sprint["developer"]])
+        if (not is_sprint_role(sprint["developer"]) or not isinstance(permitted, list)
+                or not all(is_sprint_role(role) for role in permitted) or sprint["developer"] not in permitted):
+            raise ValueError("unrecognized developer policy")
         sprint_remaining(sprint)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise UsageError(f"foreground sprint {sprint_id} cannot be read: {exc}") from exc
@@ -6666,6 +7468,34 @@ def foreground_sprint_role(cfg, codex):
     return {"provider": "codex" if codex else "claude", "model": developer["model"], "effort": developer["effort"]}
 
 
+def is_sprint_role(role):
+    return (isinstance(role, dict) and set(role) == {"provider", "model", "effort"}
+            and role["provider"] in ("claude", "codex") and isinstance(role["model"], str) and role["model"]
+            and isinstance(role["effort"], str) and role["effort"])
+
+
+def sprint_permitted_roles(sprint, policy_changes=()):
+    """Historical developer preferences from sprint capture and earlier transfers."""
+    return list(sprint.get("permitted_developers") or [sprint["developer"]]) + [c["role"] for c in policy_changes]
+
+
+def sprint_permitted_selection(cfg, primary, values):
+    """`sprint-create --permit-developer`: claude, codex (the default Codex model) or codex:<exact model ID>."""
+    roles = [primary]
+    for value in values or ():
+        provider, separator, model = value.partition(":")
+        if provider == "claude" and not separator:
+            role = foreground_sprint_role(cfg, None)
+        elif provider == "codex" and not (separator and not model):
+            role = {"provider": "codex", "model": codex_model_id(model if separator else CODEX_DEVELOPER_MODEL),
+                    "effort": CODEX_DEVELOPER_EFFORT}
+        else:
+            raise UsageError("--permit-developer takes claude, codex or codex:<exact model ID> (a nonempty model)")
+        if role not in roles:
+            roles.append(role)
+    return roles if len(roles) > 1 else None
+
+
 def sprint_child_mission(sprint, child):
     return (
         f"# Governing child contract — {sprint['id']} / {child['id']}\n\n"
@@ -6686,6 +7516,9 @@ def create_foreground_sprint(args, root=HERE):
         raise UsageError("the allowance must be positive and prior active seconds must fit inside it")
     cfg = load_project(args.project, root)
     developer = foreground_sprint_role(cfg, codex_developer_selection(args))
+    if developer["provider"] == "claude" and getattr(args, "developer_model", None):
+        developer["model"] = args.developer_model
+    permitted = sprint_permitted_selection(cfg, developer, getattr(args, "permit_developer", None))
     git = Git(args.repo)
     if cfg.get("enrollment_allowed") is False or git.remote_url() not in cfg["allowed_remote_urls"]:
         raise UsageError("the repository is not eligible under the selected sprint project")
@@ -6726,7 +7559,7 @@ def create_foreground_sprint(args, root=HERE):
         raise UsageError(f"invalid sprint contracts {source}: {exc}") from exc
 
     sprint = {"schema_version": SPRINT_PLAN_SCHEMA, "id": args.id, "repository": cfg["repository"],
-              "developer": developer,
+              "developer": developer, **({"permitted_developers": permitted} if permitted else {}),
               "project_sha256": project_digest(cfg), "workflow": workflow_fingerprint(root),
               "target": target, "base": base, "parent": parent["text"], "parent_sha256": parent["sha256"],
               "children": children, "started_at": started, "allowance_seconds": args.hours * 3600,
@@ -6762,11 +7595,12 @@ def foreground_sprint_status(sprint_id):
         children.append(row)
     return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at", "developer",
                                    "allowance_seconds", "prior_active_seconds")} | {
-        "sprint_sha256": digest, "elapsed_seconds": sprint_elapsed(sprint),
-        "remaining_seconds": sprint_remaining(sprint), "children": children}
+        "permitted_developers": sprint_permitted_roles(sprint), "developer_preferences_enforced": False,
+        "sprint_sha256": digest,
+        "elapsed_seconds": sprint_elapsed(sprint), "remaining_seconds": sprint_remaining(sprint), "children": children}
 
 
-def bind_foreground_sprint(args, cfg, git, root, gh, codex):
+def bind_foreground_sprint(args, cfg, git, root, gh):
     sprint_id, chunk = getattr(args, "sprint", None), getattr(args, "chunk", None)
     if not sprint_id and not chunk:
         return None, None
@@ -6776,8 +7610,6 @@ def bind_foreground_sprint(args, cfg, git, root, gh, codex):
     sprint, digest = load_foreground_sprint(sprint_id)
     if project_digest(cfg) != sprint["project_sha256"] or workflow_fingerprint(root) != sprint["workflow"]:
         raise UsageError("the sprint was captured for a different project configuration or workflow")
-    if foreground_sprint_role(cfg, codex) != sprint["developer"]:
-        raise UsageError("the developer provider, model and effort must match the captured sprint")
     if sprint_remaining(sprint) <= 0:
         raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
     child = sprint["children"].get(chunk)
@@ -6862,6 +7694,8 @@ def enroll(args, github=None, root=HERE, developer=None):
     codex = codex_developer_selection(args)
     args.mode = resolve_enroll_mode(getattr(args, "mode", None), codex)
     cfg, machine = load_project_effective(args.project, root)
+    if args.mode == "headless" and getattr(args, "developer_model", None):
+        cfg["developer"]["model"] = args.developer_model
     unstable = machine_value_problems(cfg)
     if unstable:  # refused before anything is created: a pinned value must keep its meaning
         raise UsageError("enrollment refused; nothing was created: " + "; ".join(unstable))
@@ -6880,19 +7714,20 @@ def enroll(args, github=None, root=HERE, developer=None):
         raise UsageError("GitHub actor does not match the project's expected actor")
     foreground_session = None
     if args.mode == "foreground":
+        if ambiguous_caller():
+            raise UsageError(f"foreground enrollment refused; nothing was created: {AMBIGUOUS_CALLER}")
         foreground_session = foreground_caller(codex)
         if not foreground_session:
             variable = "CODEX_THREAD_ID" if codex else "CLAUDE_CODE_SESSION_ID"
             raise UsageError(f"run foreground enrollment from the developer session ({variable} is not set)")
-        # the interactive session is the developer: its recorded model, effort and permission mode must match the
-        # owner policy before anything is created (the headless permission profile does not apply to it)
+        # Verify the interactive developer's identity and permission mode before creating the enrollment.
         developer = developer or (CodexForeground(codex) if codex else
                                   ClaudeDeveloper(cfg["developer"], None, root / REPORT_SCHEMA_FILE))
         problems = foreground_session_problems(developer.session_provenance(foreground_session), codex or cfg["developer"])
         if problems:
             raise UsageError("foreground enrollment refused; nothing was created: " + "; ".join(problems))
     with writer_lock(cfg["repository"], branch, top, "enroll"):
-        sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh, codex)
+        sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh)
         mission = Path(args.mission).resolve() if args.mission else None
         if sprint is None and (mission is None or not mission.is_file()):
             raise UsageError(f"mission not found: {mission}; pass --mission or enroll a declared sprint child")
@@ -6950,11 +7785,10 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         if git.remote_head(branch) != git.head() or not git.clean():
             raise UsageError("push a clean branch head through the guarded wrapper before creating the PR")
         body = folder / "outbox" / "pr-create.md"
-        policy = codex or cfg["developer"]
         provider = "Codex" if codex else "Claude"
         write_text(body, sanitize(
             f"Draft PR for mission `{plan['mission_id']}` under the agent-review workflow "
-            f"({provider} {policy['model']} / {policy['effort']} developer, Codex "
+            f"({provider} developer, Codex "
             f"{cfg['reviewer']['model']} / {cfg['reviewer']['effort']} independent reviewer).\n\n"
             "Review requests, model-generated reviews, developer dispositions and status are posted as PR comments "
             "by the controller through the owner's account; none is a human review. Records are archived under "
@@ -6975,11 +7809,15 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     limits = dict(cfg["limits"])
     if args.max_rounds:
         limits["max_review_rounds_per_checkpoint"] = int(args.max_rounds)
+    claude_binding = None
+    if foreground_session and not codex and getattr(args, "developer_model", None):
+        claude_binding = {"config_dir": str(claude_config_dir(cfg["developer"]).resolve()),
+                         "model_preference": args.developer_model}
     state = {
         "schema_version": STATE_SCHEMA, "protocol": PROTOCOL, "enrollment_id": enrollment_id,
         "project_id": cfg["project_id"], "project": cfg, "machine_profile": machine, "plan": plan, "mode": args.mode,
         "foreground_session": foreground_session,
-        "codex_developer": codex,
+        "codex_developer": codex, "claude_developer": claude_binding,
         "repo_root": top, "branch": branch, "target": target,
         "pr": {"number": number, "url": pr["url"]},
         "mission": {"path": str(mission), "sha256": digest, "snapshot": str(snapshot)},
@@ -7152,9 +7990,7 @@ def preflight_claude(cfg, root, work):
                         "observed_effort_transcript": dev_out["observed_effort"],
                         "api_key_source": dev_out["api_key_source"], "model_usage": dev_out["model_usage"],
                         "structured_output_ok": isinstance(dev_out["structured_output"], dict),
-                        "ok": developer_model_problem(cfg, dev_out) is None
-                        and dev_out["observed_effort"] == [cfg["developer"]["effort"]]
-                        and dev_out["exit_code"] == 0 and not dev_out["is_error"] and dev_out["subtype"] == "success"
+                        "ok": dev_out["exit_code"] == 0 and not dev_out["is_error"] and dev_out["subtype"] == "success"
                         and dev_out["session_id"] == sid and isinstance(dev_out["structured_output"], dict)
                         and not validate_schema(dev_out["structured_output"], read_json(root / REPORT_SCHEMA_FILE))
                         and dev_out["structured_output"].get("status") == "paused"}
@@ -7403,7 +8239,7 @@ def init_project(args, root=HERE, github_factory=GitHub):
         "default_target_branch": default_branch, "branch_pattern": f"^{re.escape(prefix)}[a-z0-9][a-z0-9._/-]*$",
         "expected_actor": actor, "transcript_dir": "docs/agent-reviews", "instructions": instructions,
         "developer": {"executable": executable, "config_dir": config_dir,
-                      **POLICY["developer"], "soft_deadline_minutes": 480, "grace_minutes": 60,
+                      **DEVELOPER_DEFAULTS, "soft_deadline_minutes": 480, "grace_minutes": 60,
                       "permissions": {"allow": [r for cmd in args.allow for r in (f"Bash({cmd}*)", f"PowerShell({cmd}*)")],
                                       "deny": []}},
         "reviewer": {**shipped["reviewer"], **(machine.get("reviewer") or {}), **POLICY["reviewer"]},
@@ -7948,6 +8784,32 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
         controller.release_guidance_admission()  # never left held, whatever happened before capture
 
 
+def transfer_foreground_command(args, root):
+    """Distinguish refusals before replacement from a committed transfer whose cleanup failed."""
+    try:
+        controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
+        record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason, args.developer_model,
+                                                developer=args.developer, sprint_reason=args.sprint_developer_reason,
+                                                from_transfer=args.from_transfer)
+    except ForegroundTransferCommitted as exc:
+        print(json.dumps({"result": "committed_cleanup_failed", "enrollment": args.enrollment,
+                          "foreground_transfer": exc.record, "cleanup_error": str(exc)}, indent=2))
+        return EXIT_PAUSED
+    except (KeyError, TypeError, AttributeError) as exc:
+        problem = f"incomplete or invalid enrollment state ({type(exc).__name__}: {exc})"
+    except (Stop, UsageError, CommandError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        problem = getattr(exc, "reason", exc)
+    else:
+        print(json.dumps({"result": "transferred", "enrollment": args.enrollment, "foreground_transfer": record,
+                          "status": controller.state["status"], "phase": controller.state["phase"],
+                          "report_transfer_citation": controller.transfer_citation()}, indent=2))
+        return EXIT_OK
+    print(json.dumps({"result": "refused", "enrollment": args.enrollment,
+                      "refused": f"transfer-foreground refused: {problem}; enrollment unchanged"}, indent=2),
+          file=sys.stderr)
+    return EXIT_USAGE
+
+
 def review_command(controller, report_path):
     """Foreground `review --report FILE`: admit the interactive developer's report and run one review round under the
     writer lock. The accepted result (verdict, the reviewer's continuation, the review reference, the candidate,
@@ -7986,7 +8848,8 @@ def main(argv=None, root=HERE):
 def developer_arguments(parser):
     parser.add_argument("--developer", choices=("claude", "codex"), default="claude",
                         help="developer provider (default: claude). Codex uses the calling interactive thread")
-    parser.add_argument("--developer-model", help=f"exact foreground Codex model ID (default: {CODEX_DEVELOPER_MODEL})")
+    parser.add_argument("--developer-model", help="model preference for a headless Claude launch or a foreground "
+                        "session label; interactive sessions select their own model and effort")
 
 
 def build_parser():
@@ -8027,6 +8890,9 @@ def build_parser():
     p.add_argument("--contracts", required=True)
     p.add_argument("--hours", required=True, type=int)
     p.add_argument("--prior-active-seconds", default=0, type=int)
+    p.add_argument("--permit-developer", action="append",
+                   help="record an optional historical developer preference (claude, codex or codex:<model>); "
+                        "all supported developers may take a sprint child regardless of these entries")
     p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
     p.add_argument("--id", required=True)
     sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
@@ -8046,10 +8912,24 @@ def build_parser():
     p.add_argument("--target")
     p.add_argument("--max-rounds", type=int)
     p.add_argument("--state-root")
+    p = sub.add_parser("transfer-foreground", help="owner operation: bind an existing foreground enrollment to this verified "
+                                                   "Codex thread or Claude session")
+    p.add_argument("--enrollment", required=True)
+    p.add_argument("--from-session", required=True, help="exact current developer_session from status")
+    p.add_argument("--from-transfer", help="developer_assignment from status: the transfer that made the current "
+                                           "assignment; required once the outgoing session has held it before")
+    p.add_argument("--developer", choices=("codex", "claude"), default="codex",
+                   help="the incoming session's provider (default: codex)")
+    p.add_argument("--developer-model", help="optional model label; the incoming session chooses its model and effort")
+    p.add_argument("--reason", required=True, help="record the owner's transfer decision")
+    p.add_argument("--sprint-developer-reason",
+                   help="sprint child only: optional note for the transfer history")
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),
                             ("status", "show enrollment status"), ("stop", "request a safe stop at the next boundary"),
                             ("activate", "accept a reviewed new workflow version for this enrollment"),
+                            ("settle-publications", "owner recovery: authenticate uncertain PR comments and complete "
+                                                    "queued corrections without resuming the task or its stop"),
                             ("review", "foreground: submit a developer report and run one review round"),
                             ("finalize", "archive records, check readiness, post owner handoff"),
                             ("archive", "commit pending transcript records (transcript-only commit)"),
@@ -8062,6 +8942,13 @@ def build_parser():
             p.add_argument("--report", required=True)
         if name == "activate":
             p.add_argument("--refresh-project", help="also replace the pinned project config with this reviewed one")
+            p.add_argument("--sprint-child-reason",
+                           help="foreground sprint child only: record the owner's decision to move this child to "
+                                "this workflow version (its frozen plan, project, contracts and clock are kept)")
+        if name == "settle-publications":
+            p.add_argument("--confirm-absent", action="store_true",
+                           help="the owner checked the PR: an uncertain part still absent from a superseded or "
+                                "withdrawn record is cleared (such records are never sent again)")
         if name == "stop":
             p.add_argument("--reason", default="owner request")
         if name == "cancel":
@@ -8134,6 +9021,8 @@ def dispatch(args, root=HERE):
             return EXIT_OK if result["ok"] else EXIT_BLOCKED
         if args.command == "preflight":
             cfg, machine = load_project_effective(args.project)
+            if args.developer == "claude" and args.developer_model:
+                cfg["developer"]["model"] = args.developer_model
             try:
                 unstable = machine_value_problems(cfg)
                 if unstable:  # the values enrollment refuses are never launched with
@@ -8215,6 +9104,8 @@ def dispatch(args, root=HERE):
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
                                   enrollment_id=args.enrollment,
                                   **({"guidance": document} if kind == "guidance" else {"amendment": document}))
+        if args.command == "transfer-foreground":
+            return transfer_foreground_command(args, root)
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
         if args.command == "status":
             if getattr(args, "instructions", False):  # read-only; prints the amendments text with its digest
@@ -8239,15 +9130,44 @@ def dispatch(args, root=HERE):
                               "active developer invocation finishes its own transaction first"}, indent=2))
             return EXIT_OK
         if args.command == "activate":
-            with controller.lock("activate"):
-                controller.reload()
-                if controller.state["status"] not in COMMAND_STATUSES["activate"]:
-                    raise UsageError(f"enrollment is {controller.state['status']}; activate is not permitted")
-                controller.assert_claims()
-                result = controller.activate(getattr(args, "refresh_project", None))
-                controller.settle_after_activation()
-            print(json.dumps(result, indent=2))
-            return EXIT_OK
+            before = (controller.state.get("workflow") or {}).get("fingerprint")
+            try:  # the command takes the writer and helper locks again and binds itself to the selected directory
+                with controller.lock("activate"):
+                    controller.reload()
+                    if controller.state["status"] not in COMMAND_STATUSES["activate"]:
+                        raise UsageError(f"enrollment is {controller.state['status']}; activate is not permitted")
+                    controller.assert_claims()
+                    problem = controller.guidance_target_problem(args.enrollment)  # a misdirected lookup is refused
+                    if problem:
+                        raise UsageError(problem)
+                result = controller.activate_command(args.enrollment, getattr(args, "sprint_child_reason", None),
+                                                     getattr(args, "refresh_project", None))
+            except ActivationCommitted as exc:
+                print(json.dumps({"result": "committed_settlement_failed", "enrollment": args.enrollment,
+                                  "activation": exc.result, "error": str(exc),
+                                  "workflow_fingerprint": controller.state["workflow"]["fingerprint"],
+                                  "recovery": "the activation is saved; complete its public corrections with "
+                                              "`settle-publications` (status and stop are unchanged)"}, indent=2))
+                return EXIT_PAUSED
+            except UsageError as exc:
+                print(json.dumps({"result": "refused", "enrollment": args.enrollment, "refused": str(exc),
+                                  "workflow_fingerprint": before}, indent=2), file=sys.stderr)
+                return EXIT_USAGE
+            except (Stop, CommandError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                problem = getattr(exc, "reason", None) or str(exc)
+            except (KeyError, TypeError, AttributeError, IndexError) as exc:
+                problem = f"incomplete or invalid enrollment state ({type(exc).__name__}: {exc})"
+            else:
+                print(json.dumps(result, indent=2))
+                return EXIT_OK
+            print(json.dumps({"result": "refused", "enrollment": args.enrollment,
+                              "refused": f"activation refused; nothing was changed: {problem}",
+                              "workflow_fingerprint": before}, indent=2), file=sys.stderr)
+            return EXIT_USAGE
+        if args.command == "settle-publications":
+            outcome = controller.settle_recovery(args.enrollment, args.confirm_absent)
+            print(json.dumps(outcome, indent=2))
+            return EXIT_OK if outcome["result"] == "settled" else EXIT_PAUSED
         if args.command == "resume":
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered)
         if controller.state["status"] in ("BLOCKED", "PAUSED", "AWAITING_OWNER_REVIEW") and \
