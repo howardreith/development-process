@@ -9170,7 +9170,9 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
                         json.dumps(fresh_task))
             self.assertIsNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
             with self.transcript().open("a", encoding="utf-8") as stream:
-                stream.write(cli_tool_result(json.dumps(fresh_task)) + "\n")
+                # The CLI records milliseconds; a whole-second stamp could precede the transfer itself.
+                stream.write(cli_tool_result(json.dumps(fresh_task),
+                                             stamp=ar.dt.datetime.now(ar.dt.timezone.utc).isoformat()) + "\n")
             self.assertIsNotNone(transferred.foreground_delivery(fresh_task["amendments"])[0])
             code, result, _ = self.review_cmd(env, cite=citation, dispositions=[fixed("R1-F1", head)])
         self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, result["result"]))
