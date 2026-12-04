@@ -63,7 +63,7 @@ workflow version.
 For foreground Codex the owner selects an exact model at enrollment with
 `--developer codex --developer-model <id>`. The default is `gpt-6.2-sol`.
 High effort and the selected model must be observed on every recorded turn.
-The session, model and rollout home stay pinned until an explicit owner transfer to a verified incoming Codex thread. The
+The session, model and rollout home stay pinned until an explicit owner transfer to a verified incoming session. The
 controller launches the independent reviewer in a different thread.
 
 Use explicit launch settings for the Claude developer, including resumed
@@ -402,20 +402,29 @@ only when the owner explicitly asks for unattended work. In foreground:
   writer lock. Codex receives the amendments document
   byte-exact, and the existing freshness rules make older reports, reviews,
   ready results and handoffs ineligible.
-- An owner may transfer an existing foreground enrollment to the calling interactive Codex thread
-  with `transfer-foreground`. The supplied current session must still own the binding after the
-  controller takes both locks. Both ownership claims and all their recorded directories must agree
-  with the locked state directory. Check the workflow, mission and open draft PR, then verify the
-  incoming thread under the enrollment's existing provenance policy. An omitted incoming model keeps
-  an existing pinned Codex model or selects `gpt-6.2-sol` on a transfer from Claude. Require a
-  clean worktree in the development phase, settled review, archive and
-  publication work, and completed runtime restoration according to both the locks and the last report.
-  Retain the status, stop request, review counters, findings, immutable records and evidence in the
-  same enrollment. Clear the prior report's eligibility for future review and atomically record both
-  session bindings, their applicable Codex rollout homes and the owner reason. The new session must
-  see the currently selected owner amendments with the current transfer ID and meet the normal
-  report admission checks. The command distinguishes an unchanged refusal from a committed transfer
-  followed by a lock cleanup failure.
+- The enrollment belongs to the task; its foreground developer assignment is replaceable. An owner
+  instruction to another eligible session authorizes the handoff. That session records it with
+  `transfer-foreground` and the owner's reason, and the outgoing session need not participate or be alive.
+  `--developer claude|codex` (default `codex`) selects the destination provider and its provenance adapter.
+  A Claude session is verified from its `CLAUDE_CODE_SESSION_ID` transcript under the project's Opus/high
+  policy and permitted permission modes. A Codex thread is verified from its `CODEX_THREAD_ID` rollout at
+  the exact model and high effort under the restricted-profile rules. An omitted Codex model keeps an
+  existing pinned Codex model or selects `gpt-6.2-sol`; another exact model is an explicit owner selection.
+  Refuse a caller whose environment names both providers' identifiers, and a caller with neither.
+- Under both locks, the supplied current session must still own the binding. Both ownership claims and all
+  their recorded directories must agree with the locked state directory. Check the workflow, mission and
+  open draft PR. Require a clean worktree in the development phase, settled review, archive and
+  publication work, no running developer command, and completed runtime restoration according to both the
+  locks and the last report. A refusal changes nothing.
+- Retain the status, stop request, review counters, findings, immutable records, gate evidence and each
+  round's original developer provenance in the same enrollment. Clear the prior report's eligibility, so
+  the incoming session submits a fresh report. Atomically record both bindings, the observed incoming
+  provenance, any applicable private rollout home or config directory and the owner reason. The new
+  session must see the currently selected owner amendments with the current transfer ID and meet the
+  normal report admission checks. The outgoing session loses push, verify, report and reviewer-launch
+  authority; controller reassignment does not revoke its filesystem access, so it stops editing first.
+  The command distinguishes an unchanged refusal from a committed transfer followed by a lock cleanup
+  failure.
 - Section 9's verification of the session (model and effort on every logical
   main-thread turn, an identifiable permission mode) replaces the headless
   permission profile, which is not applied to an interactive session.
@@ -433,6 +442,13 @@ submission receives an admission error rather than another paid review.
 Dependent children compare from the predecessor's reviewed source and
 verify the predecessor's pinned draft archive independently. The operating
 guide specifies the supported commands and combined-tree handoff.
+The owner may permit further developer roles at capture. Each role keeps its model, high effort and
+verification, and each child's actual assignment is recorded separately. A child of a sprint captured
+with one role changes role only by a transfer that records a separate owner policy decision in the
+child's own state; the frozen sprint record is never edited. A child keeps its captured workflow
+unless the owner authorizes an audited workflow transition for it. That transition is accepted only
+for state the new version validates, preserves the frozen plan, contracts, project, history and
+shared clock, and invalidates results validated under the previous version.
 
 For ordinary enrollments, suggested initial limits are five completed review rounds per checkpoint, bounded
 per-process deadlines, and a separately recorded overall mission budget chosen

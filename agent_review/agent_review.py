@@ -70,9 +70,14 @@ def codex_developer_selection(args):
     return codex_foreground_policy(CODEX_DEVELOPER_MODEL if model is None else model)
 
 
-def codex_foreground_policy(model):
+def codex_model_id(model):
     if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
         raise UsageError("--developer-model must be an exact Codex model ID")
+    return model
+
+
+def codex_foreground_policy(model):
+    codex_model_id(model)
     home = pin_dir(os.environ.get("CODEX_HOME") or "~/.codex", "CODEX_HOME", "developer Codex home")
     return {"provider": "codex", "model": model, "effort": CODEX_DEVELOPER_EFFORT, "home": str(home)}
 
@@ -2443,12 +2448,33 @@ class Controller:
     def limits(self):
         return self.state["limits"]
 
-    def sprint_record(self):
+    def sprint_workflow(self, sprint):
+        """The workflow this child runs under: the sprint's captured one, or the last audited owner-authorized
+        workflow transition (`activate --sprint-child-reason`). Each transition must continue the previous one."""
+        current = sprint["workflow"]
+        for transition in self.state.get("sprint_workflow_transitions") or []:
+            if (not isinstance(transition, dict) or transition.get("from") != current
+                    or not isinstance(transition.get("to"), str) or not str(transition.get("reason") or "").strip()):
+                raise UsageError("the enrollment's sprint workflow transitions are not a recognized chain")
+            current = transition["to"]
+        return current
+
+    def sprint_policy_changes(self):
+        """Audited owner-authorized developer roles added for this child by transfers (`--sprint-developer-reason`)."""
+        changes = self.state.get("sprint_developer_policy") or []
+        if not isinstance(changes, list) or not all(
+                isinstance(c, dict) and is_sprint_role(c.get("role")) and str(c.get("reason") or "").strip()
+                and isinstance(c.get("transfer"), str) for c in changes):
+            raise UsageError("the enrollment's sprint developer policy changes are not recognized")
+        return changes
+
+    def sprint_record(self, workflow=None):
+        """The validated frozen sprint plan for this child, under `workflow` (default: this process's version)."""
         binding = self.state["sprint"]
         if not isinstance(binding, dict):
             raise UsageError("invalid foreground sprint binding")
         sprint, digest = load_foreground_sprint(binding["id"])
-        if digest != binding["sha256"] or sprint["workflow"] != self.snapshot_fp:
+        if digest != binding["sha256"] or self.sprint_workflow(sprint) != (workflow or self.snapshot_fp):
             raise UsageError("the pinned foreground sprint plan or workflow changed")
         child = sprint["children"].get(binding["chunk"])
         predecessor = sprint["children"].get(child.get("after")) if child else None
@@ -2462,7 +2488,8 @@ class Controller:
                 or child["acceptance_ids"] != binding["acceptance_ids"]
                 or child["contract_sha256"] != binding["contract_sha256"]
                 or sprint["parent_sha256"] != binding["parent_sha256"]
-                or sprint["developer"] != foreground_sprint_role(self.cfg, self.state.get("codex_developer"))
+                or foreground_sprint_role(self.cfg, self.state.get("codex_developer"))
+                not in sprint_permitted_roles(sprint, self.sprint_policy_changes())
                 or project_digest(self.cfg) != sprint["project_sha256"]):
             raise UsageError("the enrollment does not match its pinned foreground sprint child")
         mission = sprint_child_mission({**sprint, "base": binding["base"]}, child)
@@ -4544,6 +4571,16 @@ class Controller:
         raise Stop("PAUSED", f"the review of {short(rnd['H'])} is historical ({'; '.join(stale)}); only the "
                              "enrolled writer may push. Reconcile, then submit a report for the current candidate")
 
+    def transfer_summary(self):
+        """Owner developer transfers, for the handoff: earlier rounds keep their own recorded developer provenance."""
+        transfers = self.state.get("foreground_transfers") or []
+        if not transfers:
+            return ""
+        return (f"; {len(transfers)} owner developer transfer(s): "
+                + ", ".join(f"{t['from_provider']} → {t['to_provider']} `{t['model']}` (`{t['id'][:8]}`)"
+                            for t in transfers)
+                + "; each round's request records the developer that submitted it")
+
     def provenance_line(self, prov):
         if not prov:
             return "not recorded"
@@ -5132,17 +5169,22 @@ class Controller:
             pass
         raise UsageError("the enrollment directory no longer contains the held helper lock")
 
-    def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None, to_provider="codex"):
+    def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None, developer="codex",
+                            sprint_reason=None):
         """Owner-authorized handoff to the calling Codex thread or Claude session, between foreground development
-        commands. A Claude session is verified under the project's Claude developer policy and replaces the Codex
-        binding; a Codex thread keeps the existing Codex policy selection."""
+        commands; the outgoing session need not participate. A Claude session is verified under the project's Claude
+        developer policy and replaces any Codex binding; a Codex thread is verified under the selected or preserved
+        exact Codex model. For a sprint child whose permitted roles exclude the incoming one, sprint_reason records
+        the owner's separate authorization to add that role for this child."""
         command = "transfer-foreground"
-        if to_provider not in ("codex", "claude"):
-            raise UsageError("--to-provider must be codex or claude")
-        claude = to_provider == "claude"
+        if developer not in ("codex", "claude"):
+            raise UsageError("--developer must be codex or claude")
+        claude = developer == "claude"
         if claude and developer_model is not None:
             raise UsageError("--developer-model selects an incoming Codex model; an incoming Claude session uses the "
                              "project's Claude developer policy")
+        if sprint_reason is not None and not sprint_reason.strip():
+            raise UsageError("--sprint-developer-reason must record the owner's decision")
         committed = False
         try:
             with self.lock(command), self.transfer_state_directory() as path, \
@@ -5166,6 +5208,12 @@ class Controller:
                     raise UsageError("run the transfer from the incoming Claude session (CLAUDE_CODE_SESSION_ID is "
                                      "missing)" if claude else
                                      "run the transfer from the incoming Codex thread (CODEX_THREAD_ID is missing)")
+                if foreground_caller(claude):
+                    # A process started from another provider's session inherits that session's identifier; with
+                    # both present the calling session cannot be identified, so neither binding is attempted.
+                    raise UsageError("the calling environment names both a Claude Code session (CLAUDE_CODE_SESSION_ID) "
+                                     "and a Codex thread (CODEX_THREAD_ID); run the transfer from an interactive "
+                                     "session whose environment identifies only the incoming developer")
                 if target == from_session:
                     raise UsageError("the calling thread is already the foreground session")
                 # Migration can map a nonterminal legacy copy with a null round number to None.
@@ -5196,9 +5244,26 @@ class Controller:
                     codex = policy = codex_foreground_policy(developer_model)
                     provider = "Codex"
                     incoming = CodexForeground(codex)
-                if state.get("sprint") and foreground_sprint_role(self.cfg, codex) != self.sprint_record()["developer"]:
-                    raise UsageError("transfer cannot change the pinned foreground sprint developer policy")
-                problems = foreground_session_problems(incoming.session_provenance(target), policy)
+                policy_change = None
+                if state.get("sprint"):
+                    sprint = self.sprint_record()
+                    role = foreground_sprint_role(self.cfg, codex)
+                    permitted = role in sprint_permitted_roles(sprint, self.sprint_policy_changes())
+                    if not permitted and sprint_reason is None:
+                        raise UsageError("transfer cannot change the pinned foreground sprint developer policy: "
+                                         f"{role} is not a role this child permits. An owner-authorized change of "
+                                         "this child's developer role needs --sprint-developer-reason")
+                    if permitted and sprint_reason is not None:
+                        raise UsageError("this sprint child already permits the incoming developer role; "
+                                         "--sprint-developer-reason records only a change. Nothing was changed")
+                    if not permitted:
+                        policy_change = {"role": role, "reason": sprint_reason.strip(),
+                                         "captured_developer": sprint["developer"],
+                                         "sprint": state["sprint"]["id"], "sprint_sha256": state["sprint"]["sha256"]}
+                elif sprint_reason is not None:
+                    raise UsageError("--sprint-developer-reason applies only to a foreground sprint child")
+                observed = incoming.session_provenance(target)
+                problems = foreground_session_problems(observed, policy)
                 if problems:
                     raise UsageError(f"incoming {provider} provenance failed: " + "; ".join(problems))
                 if self.runtime_active():
@@ -5208,7 +5273,12 @@ class Controller:
                           "from_session": from_session, "from_provider": self.developer_name,
                           "from_model": self.developer_policy["model"], "from_effort": self.developer_policy["effort"],
                           "to_session": target, "to_provider": provider, "model": policy["model"],
-                          "effort": policy["effort"], "reason": reason.strip()}
+                          "effort": policy["effort"], "reason": reason.strip(),
+                          "to_observed": {k: observed.get(k) for k in ("models", "efforts", "permission_modes",
+                                                                        "approvals", "cli_version") if k in observed}}
+                if policy_change:
+                    policy_change.update(transfer=record["id"], at=record["at"])
+                    record["sprint_developer_policy_change"] = policy_change
                 audit = {**record, "from_codex_home": previous_codex["home"] if previous_codex else None,
                          "to_codex_home": codex["home"] if codex else None}
                 if claude:
@@ -5216,6 +5286,8 @@ class Controller:
                 self.require_current_helper_lock(helper)
                 with self.txn():
                     state.setdefault("foreground_transfers", []).append(audit)
+                    if policy_change:
+                        state.setdefault("sprint_developer_policy", []).append(policy_change)
                     state.update(foreground_session=target, codex_developer=codex, last_report_for=None)
                     self.transition("develop", f"owner transferred the foreground developer to {provider}", save=False)
                 committed = True
@@ -5289,14 +5361,45 @@ class Controller:
             else:
                 raise UsageError(f"unknown phase {phase}")
 
-    def activate(self, refresh_project=None):
-        if "sprint" in self.state:
-            raise UsageError("foreground sprint children keep the captured workflow and project for their full run")
+    def activate(self, refresh_project=None, sprint_reason=None):
         """Accept a reviewed workflow version. Results validated under the previous rules are not reused.
         With refresh_project, the enrollment's pinned project configuration is replaced by the reviewed one from
-        this package (identity fields must not change); the replaced snapshot's digest is kept in history."""
+        this package (identity fields must not change); the replaced snapshot's digest is kept in history.
+        A foreground sprint child keeps its captured workflow unless the owner authorizes a transition for it
+        (sprint_reason); its project, frozen plan, contracts and shared clock never change."""
+        if "sprint" in self.state:
+            if not (sprint_reason or "").strip():
+                raise UsageError("foreground sprint children keep the captured workflow and project for their full run; "
+                                 "an owner-authorized workflow transition for this child needs --sprint-child-reason")
+            if refresh_project:
+                raise UsageError("a sprint child keeps the project configuration its sprint captured; activate it "
+                                 "without --refresh-project")
+        elif sprint_reason is not None:
+            raise UsageError("--sprint-child-reason applies only to a foreground sprint child")
         with self.txn():  # the new workflow, its permissions and every invalidation persist together
+            if "sprint" in self.state:
+                return self._activate_sprint_child(sprint_reason.strip())
             return self._activate(refresh_project)
+
+    def _activate_sprint_child(self, reason):
+        """Move one sprint child, whose state this version understands, to this workflow version. The frozen plan
+        file and the child's binding are unchanged: the transition is appended to the child's own state, and the
+        ordinary activation invalidates results validated under the previous version."""
+        previous = self.state["workflow"]["fingerprint"]
+        if previous == self.snapshot_fp:
+            raise UsageError("this sprint child already uses this workflow version; nothing was changed")
+        try:
+            sprint = self.sprint_record(workflow=previous)  # the recorded child still matches its accepted version
+        except UsageError as exc:
+            raise UsageError(f"this sprint child's state is not one this version can transition ({exc}); nothing "
+                             "was changed") from exc
+        transition = {"at": now_iso(), "from": previous, "to": self.snapshot_fp, "reason": reason,
+                      "sprint": self.state["sprint"]["id"], "sprint_sha256": self.state["sprint"]["sha256"],
+                      "captured_workflow": sprint["workflow"]}
+        self.state.setdefault("sprint_workflow_transitions", []).append(transition)
+        result = self._activate(None)
+        self.sprint_record()  # the same frozen child validates under the new version, or nothing is saved
+        return {**result, "sprint_workflow_transition": transition}
 
     def _activate(self, refresh_project):
         if refresh_project:
@@ -6076,7 +6179,8 @@ class Controller:
                  f"- Merge base M: `{ready['M']}`; reviewed target tip B: `{ready['B']}`"
                  + (f"; target observed at acceptance: `{ready['B_at_acceptance']}`" if ready.get("B_at_acceptance") else ""),
                  f"- Developer: {self.developer_name} `{self.developer_policy['model']}` / `{self.developer_policy['effort']}`; "
-                 f"observed {self.provenance_line(self.state.get('last_report_provenance'))}",
+                 f"observed {self.provenance_line(self.state.get('last_report_provenance'))}"
+                 + self.transfer_summary(),
                  "- Review rounds: " + ", ".join(f"{k}: {v}" for k, v in self.state["rounds_completed"].items()),
                  "", f"**Delivered behavior (reviewer summary):** {summary['delivered_behavior']}", "",
                  "**Remaining owner review:**", *([f"- {x}" for x in summary["remaining_owner_review"]] or ["- none listed"]),
@@ -6405,9 +6509,12 @@ class Controller:
         if "sprint" in s:
             out["round_limit"] = None
             out["sprint"] = {**s["sprint"], "repair_diagnoses_required": sorted(self.required_repair_diagnoses())}
+            out["sprint"]["workflow_transitions"] = s.get("sprint_workflow_transitions") or []
+            out["sprint"]["developer_policy_changes"] = s.get("sprint_developer_policy") or []
             try:
                 sprint = self.sprint_record()
                 out["sprint"]["remaining_seconds"] = sprint_remaining(sprint)
+                out["sprint"]["permitted_developers"] = sprint_permitted_roles(sprint, self.sprint_policy_changes())
             except UsageError as exc:
                 out["sprint"]["problem"] = str(exc)
             review = s.get("ready_review") or {}
@@ -6851,6 +6958,10 @@ def load_foreground_sprint(sprint_id):
         sprint = json.loads(data, object_pairs_hook=_no_duplicate_keys)
         if sprint["schema_version"] != SPRINT_PLAN_SCHEMA or sprint["id"] != sprint_id:
             raise ValueError("unexpected sprint identity")
+        permitted = sprint.get("permitted_developers", [sprint["developer"]])
+        if (not is_sprint_role(sprint["developer"]) or not isinstance(permitted, list)
+                or not all(is_sprint_role(role) for role in permitted) or sprint["developer"] not in permitted):
+            raise ValueError("unrecognized developer policy")
         sprint_remaining(sprint)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise UsageError(f"foreground sprint {sprint_id} cannot be read: {exc}") from exc
@@ -6874,6 +6985,35 @@ def foreground_sprint_role(cfg, codex):
     return {"provider": "codex" if codex else "claude", "model": developer["model"], "effort": developer["effort"]}
 
 
+def is_sprint_role(role):
+    return (isinstance(role, dict) and set(role) == {"provider", "model", "effort"}
+            and role["provider"] in ("claude", "codex") and isinstance(role["model"], str) and role["model"]
+            and isinstance(role["effort"], str) and role["effort"])
+
+
+def sprint_permitted_roles(sprint, policy_changes=()):
+    """The developer roles a sprint child may be assigned: the captured role, any further roles the owner permitted
+    at capture (`permitted_developers`), then roles added for this child by audited owner-authorized transfers."""
+    return list(sprint.get("permitted_developers") or [sprint["developer"]]) + [c["role"] for c in policy_changes]
+
+
+def sprint_permitted_selection(cfg, primary, values):
+    """`sprint-create --permit-developer`: claude, codex (the default Codex model) or codex:<exact model ID>."""
+    roles = [primary]
+    for value in values or ():
+        provider, _, model = value.partition(":")
+        if provider == "claude" and not model:
+            role = foreground_sprint_role(cfg, None)
+        elif provider == "codex":
+            role = {"provider": "codex", "model": codex_model_id(model or CODEX_DEVELOPER_MODEL),
+                    "effort": CODEX_DEVELOPER_EFFORT}
+        else:
+            raise UsageError("--permit-developer takes claude, codex or codex:<exact model ID>")
+        if role not in roles:
+            roles.append(role)
+    return roles if len(roles) > 1 else None
+
+
 def sprint_child_mission(sprint, child):
     return (
         f"# Governing child contract — {sprint['id']} / {child['id']}\n\n"
@@ -6894,6 +7034,7 @@ def create_foreground_sprint(args, root=HERE):
         raise UsageError("the allowance must be positive and prior active seconds must fit inside it")
     cfg = load_project(args.project, root)
     developer = foreground_sprint_role(cfg, codex_developer_selection(args))
+    permitted = sprint_permitted_selection(cfg, developer, getattr(args, "permit_developer", None))
     git = Git(args.repo)
     if cfg.get("enrollment_allowed") is False or git.remote_url() not in cfg["allowed_remote_urls"]:
         raise UsageError("the repository is not eligible under the selected sprint project")
@@ -6934,7 +7075,7 @@ def create_foreground_sprint(args, root=HERE):
         raise UsageError(f"invalid sprint contracts {source}: {exc}") from exc
 
     sprint = {"schema_version": SPRINT_PLAN_SCHEMA, "id": args.id, "repository": cfg["repository"],
-              "developer": developer,
+              "developer": developer, **({"permitted_developers": permitted} if permitted else {}),
               "project_sha256": project_digest(cfg), "workflow": workflow_fingerprint(root),
               "target": target, "base": base, "parent": parent["text"], "parent_sha256": parent["sha256"],
               "children": children, "started_at": started, "allowance_seconds": args.hours * 3600,
@@ -6970,8 +7111,8 @@ def foreground_sprint_status(sprint_id):
         children.append(row)
     return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at", "developer",
                                    "allowance_seconds", "prior_active_seconds")} | {
-        "sprint_sha256": digest, "elapsed_seconds": sprint_elapsed(sprint),
-        "remaining_seconds": sprint_remaining(sprint), "children": children}
+        "permitted_developers": sprint_permitted_roles(sprint), "sprint_sha256": digest,
+        "elapsed_seconds": sprint_elapsed(sprint), "remaining_seconds": sprint_remaining(sprint), "children": children}
 
 
 def bind_foreground_sprint(args, cfg, git, root, gh, codex):
@@ -6984,8 +7125,8 @@ def bind_foreground_sprint(args, cfg, git, root, gh, codex):
     sprint, digest = load_foreground_sprint(sprint_id)
     if project_digest(cfg) != sprint["project_sha256"] or workflow_fingerprint(root) != sprint["workflow"]:
         raise UsageError("the sprint was captured for a different project configuration or workflow")
-    if foreground_sprint_role(cfg, codex) != sprint["developer"]:
-        raise UsageError("the developer provider, model and effort must match the captured sprint")
+    if foreground_sprint_role(cfg, codex) not in sprint_permitted_roles(sprint):
+        raise UsageError("the developer provider, model and effort must match the captured sprint (or a role it permits)")
     if sprint_remaining(sprint) <= 0:
         raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
     child = sprint["children"].get(chunk)
@@ -8161,7 +8302,7 @@ def transfer_foreground_command(args, root):
     try:
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
         record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason, args.developer_model,
-                                                to_provider=args.to_provider)
+                                                developer=args.developer, sprint_reason=args.sprint_developer_reason)
     except ForegroundTransferCommitted as exc:
         print(json.dumps({"result": "committed_cleanup_failed", "enrollment": args.enrollment,
                           "foreground_transfer": exc.record, "cleanup_error": str(exc)}, indent=2))
@@ -8259,6 +8400,9 @@ def build_parser():
     p.add_argument("--contracts", required=True)
     p.add_argument("--hours", required=True, type=int)
     p.add_argument("--prior-active-seconds", default=0, type=int)
+    p.add_argument("--permit-developer", action="append",
+                   help="owner selection: a further developer role children may be enrolled with or transferred to "
+                        "(claude, codex or codex:<exact model ID>; high effort); repeatable")
     p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
     p.add_argument("--id", required=True)
     sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
@@ -8282,12 +8426,15 @@ def build_parser():
                                                    "Codex thread or Claude session")
     p.add_argument("--enrollment", required=True)
     p.add_argument("--from-session", required=True, help="exact current developer_session from status")
-    p.add_argument("--to-provider", choices=("codex", "claude"), default="codex",
-                   help="the calling incoming session's provider (default: codex). claude verifies the calling "
-                        "CLAUDE_CODE_SESSION_ID under the project's Claude developer policy")
+    p.add_argument("--developer", choices=("codex", "claude"), default="codex",
+                   help="the calling incoming session's provider (default: codex, as before this option). claude "
+                        "verifies the calling CLAUDE_CODE_SESSION_ID under the project's Claude developer policy")
     p.add_argument("--developer-model", help=f"exact incoming Codex model ID (default: current Codex model, or "
                    f"{CODEX_DEVELOPER_MODEL} when transferring from Claude); not used for an incoming Claude session")
     p.add_argument("--reason", required=True, help="record the owner's transfer decision")
+    p.add_argument("--sprint-developer-reason",
+                   help="sprint child only: record the owner's decision to permit the incoming developer role for "
+                        "this child when its frozen sprint policy does not already permit it")
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),
                             ("status", "show enrollment status"), ("stop", "request a safe stop at the next boundary"),
@@ -8304,6 +8451,9 @@ def build_parser():
             p.add_argument("--report", required=True)
         if name == "activate":
             p.add_argument("--refresh-project", help="also replace the pinned project config with this reviewed one")
+            p.add_argument("--sprint-child-reason",
+                           help="foreground sprint child only: record the owner's decision to move this child to "
+                                "this workflow version (its frozen plan, project, contracts and clock are kept)")
         if name == "stop":
             p.add_argument("--reason", default="owner request")
         if name == "cancel":
@@ -8488,7 +8638,8 @@ def dispatch(args, root=HERE):
                 if controller.state["status"] not in COMMAND_STATUSES["activate"]:
                     raise UsageError(f"enrollment is {controller.state['status']}; activate is not permitted")
                 controller.assert_claims()
-                result = controller.activate(getattr(args, "refresh_project", None))
+                result = controller.activate(getattr(args, "refresh_project", None),
+                                             getattr(args, "sprint_child_reason", None))
                 controller.settle_after_activation()
             print(json.dumps(result, indent=2))
             return EXIT_OK
