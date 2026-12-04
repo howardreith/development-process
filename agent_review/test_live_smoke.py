@@ -1,4 +1,4 @@
-"""Live headless smoke: REAL Claude Opus developer and REAL Codex GPT-6.2 Astra reviewer.
+"""Live headless smoke: REAL Claude developer and REAL Codex GPT-6.2 Astra reviewer.
 
 Skipped unless AGENT_REVIEW_LIVE=1. It exercises the exact `run` continuation
 path used for feature missions (headless Claude launch with explicit session,
@@ -146,7 +146,6 @@ class LiveHeadlessSmoke(unittest.TestCase):
                         "the headless developer's verify helper produced a passing receipt for the reviewed candidate")
         self.assertIn("agent_review.py push --enrollment", summary["developer_tool_transcript"])
         self.assertFalse([d for e in summary["developer_log"] for d in e["permission_denials"]])
-        self.assertTrue(all(m.startswith("claude-opus-") for e in summary["developer_log"] for m in e["main_models"]))
         self.assertIn("calc.py", summary["files_on_branch"])
 
 

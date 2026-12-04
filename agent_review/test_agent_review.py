@@ -427,9 +427,9 @@ class HeadlessCycleTests(Base):
         self.assertIn("R2-F1", env.developer.calls[2]["prompt"])
         self.assertTrue(all(r["status"] == "accepted" for r in s["rounds"]))
         headings = env.gh.headings()
-        expected = ["Claude Opus — review request — round 1", "Codex GPT-6.2 Astra — review — round 1",
-                    "Claude Opus — review request — round 2", "Codex GPT-6.2 Astra — review — round 2",
-                    "Claude Opus — finding dispositions — round 2", "Claude Opus — review request — round 3",
+        expected = ["Claude — review request — round 1", "Codex GPT-6.2 Astra — review — round 1",
+                    "Claude — review request — round 2", "Codex GPT-6.2 Astra — review — round 2",
+                    "Claude — finding dispositions — round 2", "Claude — review request — round 3",
                     "Codex GPT-6.2 Astra — review — round 3", "Workflow — awaiting owner review"]
         self.assertEqual(len(expected), len(headings))
         for want, got in zip(expected, headings):
@@ -479,15 +479,13 @@ class HeadlessCycleTests(Base):
         restarted.develop_step()
         self.assertIn("interrupted", env.developer.calls[-1]["prompt"])
 
-    def test_wrong_developer_model_blocks(self):
+    def test_headless_report_with_a_different_model_is_accepted(self):
         def sonnet(e):
             return report(e, "phase-1")
         sonnet.model = "claude-sonnet-5-5"
         self.env.developer.script = [sonnet]
-        with self.assertRaises(ar.Stop) as stop:
-            self.env.controller().develop_step()
-        self.assertEqual("BLOCKED", stop.exception.status)
-        self.assertIn("claude-sonnet-5-5", stop.exception.reason)
+        self.assertIsNone(self.env.controller().develop_step())
+        self.assertEqual("review", self.env.controller().state["phase"])
 
 
 class ArchiveCheckTests(Base):
@@ -1050,14 +1048,8 @@ class TargetValidationTests(Base):
         with self.assertRaises(ar.UsageError):
             ctl.accept_report(report(env, "phase-1"))
         os.environ["CLAUDE_CODE_SESSION_ID"] = FOREGROUND_SESSION
-        env.developer.foreground = {"models": [OPUS, "claude-sonnet-5-5"], "efforts": ["high"]}
-        with self.assertRaises(ar.Stop) as stop:
-            ctl.accept_report(report(env, "phase-1"))
-        self.assertIn("sonnet", stop.exception.reason)
-        env.developer.foreground = {"models": [OPUS], "efforts": ["high", "low"]}
-        with self.assertRaises(ar.Stop):
-            ctl.accept_report(report(env, "phase-1"))
-        env.developer.foreground = {"models": [OPUS], "efforts": ["high"], "permission_modes": ["default"]}
+        env.developer.foreground = {"models": [OPUS, "claude-sonnet-5-5"], "efforts": ["high", "low"],
+                                    "permission_modes": ["default"]}
         self.assertIsNone(ctl.accept_report(report(env, "phase-1")))
         self.assertEqual(FOREGROUND_SESSION, ctl.state["last_report_provenance"]["session_id"])
 
@@ -3976,8 +3968,7 @@ class DevProcRoundFiveTests(CrashFixture, Base):
         self.assertNotIn(first[0], current)  # the PAUSED status was archived, so the handoff moved to a new A
         self.assertEqual("posted", resumed.state["publications"][first[0] + "-retired"]["state"])
 
-    def test_headless_effort_must_be_observed(self):
-        """R5-F4."""
+    def test_headless_report_can_omit_model_and_effort(self):
         env = Env("headless")
         self.addCleanup(env.cleanup)
 
@@ -3985,12 +3976,10 @@ class DevProcRoundFiveTests(CrashFixture, Base):
             e.commit("a.txt", "a\n", "work")
             e.push()
             return report(e, "phase-1")
-        work.efforts = []
+        work.model, work.efforts = None, []
         env.developer.script = [work]
-        ctl = env.controller()
-        with self.assertRaises(ar.Stop) as stop:
-            ctl.develop_step()
-        self.assertIn("effort not affirmatively", stop.exception.reason)
+        self.assertIsNone(env.controller().develop_step())
+        self.assertEqual("review", env.controller().state["phase"])
 
     def test_activation_can_refresh_the_pinned_project_config(self):
         """A reviewed project change (e.g. a new gate) reaches a running enrollment only through activate."""
@@ -5270,16 +5259,24 @@ class FirstReleaseTests(Base):
         self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
         self.assertGreater(calls["n"], 3)
 
-    def test_preflight_uses_the_same_developer_model_check(self):
-        """R11-F2."""
-        cfg = {"developer": {"allowed_model_pattern": "^claude-opus-", "model": "opus"}}
-        good = {"init_model": OPUS, "main_models": [OPUS], "transcript_models": [OPUS]}
-        self.assertIsNone(ar.developer_model_problem(cfg, good))
-        self.assertTrue(ar.developer_model_problem(cfg, dict(good, transcript_models=[OPUS, "claude-sonnet-x"])))
-        self.assertTrue(ar.developer_model_problem(cfg, dict(good, init_model=None)))
+    def test_preflight_accepts_a_valid_report_from_another_developer_model(self):
+        env = self.env
+        cfg = env.controller().cfg
+        cfg["developer"]["config_dir"] = str(env.root / "fresh-claude-home")
+        paused = dict(report(env, "preflight", status="paused"), candidate_commit=None)
 
-    def test_conflicting_transcript_model_is_refused(self):
-        """R10-F1."""
+        def run(developer, prompt, sid, *args):
+            return {"session_id": sid, "init_model": None, "main_models": ["another-model"],
+                    "transcript_models": ["another-model"], "observed_effort": ["low", "high"],
+                    "api_key_source": "none", "model_usage": {}, "structured_output": paused,
+                    "exit_code": 0, "is_error": False, "subtype": "success"}
+
+        with mock.patch.object(ar.ClaudeDeveloper, "run", run), \
+                mock.patch.object(ar.ClaudeDeveloper, "version", return_value="simulated"):
+            outcome = ar.preflight_claude(cfg, env.wf, env.root)
+        self.assertTrue(outcome["ok"], outcome)
+
+    def test_headless_model_changes_in_one_invocation_do_not_interrupt_review(self):
         env = Env("headless")
         self.addCleanup(env.cleanup)
 
@@ -5288,10 +5285,10 @@ class FirstReleaseTests(Base):
             e.push()
             return report(e, "phase-1")
         work.transcript_models = [OPUS, "claude-sonnet-other"]
+        work.efforts = ["high", "low"]
         env.developer.script = [work]
-        with self.assertRaises(ar.Stop) as stop:
-            env.controller().develop_step()
-        self.assertIn("not an allowed", stop.exception.reason)
+        self.assertIsNone(env.controller().develop_step())
+        self.assertEqual("review", env.controller().state["phase"])
 
 
 def tree_snapshot(root):
@@ -8189,10 +8186,11 @@ class UnitTests(unittest.TestCase):
     def test_project_and_plans_load_under_owner_policy(self):
         cfg = ar.load_project("kingmaker-gunslinger")
         self.assertEqual(("gpt-6.2-astra", "max"), (cfg["reviewer"]["model"], cfg["reviewer"]["effort"]))
-        self.assertEqual(("opus", "high"), (cfg["developer"]["model"], cfg["developer"]["effort"]))
+        cfg["developer"].update(model="another-model", effort="low", allowed_model_pattern="^obsolete$")
+        ar.check_policy(cfg)
         for path in sorted((ar.HERE / "projects").glob("*.json")):  # every shipped profile meets the policy
             shipped = ar.load_project(path.stem)
-            self.assertEqual(("max", "high"), (shipped["reviewer"]["effort"], shipped["developer"]["effort"]), path.name)
+            self.assertEqual("max", shipped["reviewer"]["effort"], path.name)
         stale = json.loads(json.dumps(cfg))
         stale["reviewer"]["effort"] = "high"  # a snapshot pinned before the policy change is refused, not run
         with self.assertRaisesRegex(ar.UsageError, "reviewer.effort"):
@@ -8319,6 +8317,57 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         self.env.dir, _ = ar.enroll(args, github=self.env.gh, root=self.env.wf)
         return self.env.controller()
 
+    def test_existing_effort_block_recovers_by_activation_and_resume_in_the_same_thread(self):
+        env = self.env
+        self.turn("gpt-6.2-sol")
+        ctl = self.enroll()
+        amendment = self.doc(env, "migrate.md", self.A1)
+        code, amended = self.resume(ctl, "owner amends the task", amendment=amendment)
+        self.assertEqual(ar.EXIT_OK, code, amended)
+        task = amended["effective_task"]
+        self.record("response_item", type="function_call", name="exec_command", call_id="instructions",
+                    arguments=json.dumps({"cmd": "python agent_review.py status --instructions"}))
+        self.record("response_item", type="function_call_output", call_id="instructions",
+                    output="Chunk ID: fixture\nWall time: 0.1s\nProcess exited with code 0\nOutput:\n" + json.dumps(task))
+        self.turn("gpt-6.2-sol", effort="xhigh", turn_id="second-turn")
+
+        # Recreate the saved result of the retired admission rule at the provenance boundary. The ordinary
+        # review command persists the stop and posts its notice without opening a round.
+        legacy_reason = "foreground session effort ['high', 'xhigh'] != high"
+        observed = ctl.developer.session_provenance(TID)
+        self.assertEqual(["high", "xhigh"], observed["efforts"])
+        with mock.patch.object(ctl.developer, "session_provenance", return_value={**observed, "problems": [legacy_reason]}):
+            code, stopped, _ = self.review_cmd(env, ctl=ctl, cite=task["amendments"]["report_citation"])
+        self.assertEqual(ar.EXIT_BLOCKED, code, stopped)
+        original_report = self.last_report_path
+        before = self.state(env)
+        self.assertIn(legacy_reason, before["status_reason"])
+        self.assertEqual(0, len(before["rounds"]))
+        self.assertTrue(any(legacy_reason in c["body"] for c in env.gh.comments_list))
+        self.assertFalse(env.reviewer.calls)
+
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed workflow version (fixture).\n")
+        enrollment = before["enrollment_id"]
+        with mock.patch.object(ar, "GitHub", return_value=env.gh), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = ar.main(["activate", "--enrollment", enrollment], root=env.wf)
+        self.assertEqual(ar.EXIT_OK, code, out.getvalue())
+        activated = self.state(env)
+        self.assertNotEqual(before["workflow"]["fingerprint"], activated["workflow"]["fingerprint"])
+        self.assertEqual("BLOCKED", activated["status"])
+        for field in ("enrollment_id", "foreground_session", "pr", "amendments", "limits", "rounds_completed"):
+            self.assertEqual(before[field], activated[field], field)
+        code, resumed = self.resume(env.controller(), "owner resumes under the revised developer policy")
+        self.assertEqual(ar.EXIT_OK, code, resumed)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, reviewed, _ = self.review_cmd(env, path=original_report)
+        self.assertEqual((ar.EXIT_OK, "ready_for_owner_review"), (code, reviewed.get("result")), reviewed)
+        final = self.state(env)
+        self.assertEqual((enrollment, TID, {"final": 1}), (final["enrollment_id"], final["foreground_session"],
+                                                           final["rounds_completed"]))
+        self.assertEqual(task["amendments"]["sha256"], final["rounds"][0]["amendment_sha256"])
+        self.assertEqual(1, len(env.reviewer.calls))
+
     def test_default_developer_completes_review_repair_and_archive(self):
         self.turn("gpt-6.2-sol")
         ctl = self.enroll(mode=None)
@@ -8345,13 +8394,11 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         self.assertIn("0.172.0-fixture", request)
         self.assertIn("on-request", request)
         self.assertIn("Continuation for Codex", self.env.reviewer.calls[0]["prompt"])
-        self.assertTrue(any("Codex gpt-6.2-sol — finding dispositions" in h for h in self.env.gh.headings()))
+        self.assertTrue(any("Codex — finding dispositions" in h for h in self.env.gh.headings()))
 
-    def test_explicit_model_and_thread_binding_survive_a_new_process_and_changed_environment(self):
-        self.turn("provider/gpt-oss:20b")
-        with self.assertRaisesRegex(ar.UsageError, "gpt-6.2-sol"):
-            self.enroll()
-        self.enroll(developer_model="provider/gpt-oss:20b")
+    def test_bound_thread_can_change_model_and_effort_and_submit_for_independent_review(self):
+        self.turn("provider/gpt-oss:20b", "high")
+        self.enroll()
         with mock.patch.dict(os.environ, CODEX_HOME=str(self.env.root / "other"), CODEX_THREAD_ID=TID2):
             ctl = self.env.controller()
             self.assertEqual([], ctl.foreground_session_status()["problems"])
@@ -8360,12 +8407,19 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
                 ctl.verify_foreground_developer()
             with self.assertRaises(ar.UsageError):
                 ctl.require_foreground_launcher()
-        self.turn("gpt-6.1-sol", turn_id="second-turn")
-        with self.assertRaisesRegex(ar.Stop, "models"):
-            self.env.controller().require_foreground_launcher()
-        self.assertFalse(self.env.reviewer.calls)
+        self.turn("gpt-6.1-sol", effort="xhigh", turn_id="second-turn", personality="pragmatic")
+        ctl = self.env.controller()
+        self.assertEqual([], ctl.helper_authority_problems())
+        self.assertEqual([], ctl.foreground_session_status()["problems"])
+        self.env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, result, _ = self.review_cmd(self.env)
+        self.assertEqual(ar.EXIT_OK, code, result)
+        self.assertEqual("ready_for_owner_review", result["result"])
+        state = self.state(self.env)
+        self.assertEqual((TID, {"final": 1}), (state["foreground_session"], state["rounds_completed"]))
+        self.assertEqual(1, len(self.env.reviewer.calls))
 
-    def test_rerouted_model_and_turn_without_a_context_block_review_admission(self):
+    def test_turns_require_security_context_and_may_use_rerouted_models(self):
         self.turn("gpt-6.2-sol")
         ctl = self.enroll()
         self.record("event_msg", type="item_completed", turn_id="other", item={"type": "AgentMessage"})
@@ -8381,8 +8435,7 @@ class CodexForegroundTests(ForegroundFixture, unittest.TestCase):
         self.turn("gpt-6.2-sol", turn_id="response-only")
         ctl.verify_foreground_developer()
         self.record("event_msg", type="model_reroute", from_model="gpt-6.2-sol", to_model="gpt-6-sol")
-        with self.assertRaisesRegex(ar.Stop, "models"):
-            ctl.accept_report(report(self.env, "final"))
+        self.assertIsNone(ctl.accept_report(report(self.env, "final")))
 
     def test_granular_approval_and_per_turn_filesystem_are_verified(self):
         flags = {"sandbox_approval": True, "rules": True, "mcp_elicitations": False}
@@ -8605,8 +8658,8 @@ class ForegroundDevelopmentTests(ForegroundFixture, Base):
         code, out = self.finalize_cmd(env)
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["status"]))
         self.assertEqual({"final": 2}, self.state(env)["rounds_completed"])
-        expected = ["Claude Opus — review request — round 1", "Codex GPT-6.2 Astra — review — round 1",
-                    "Claude Opus — finding dispositions — round 1", "Claude Opus — review request — round 2",
+        expected = ["Claude — review request — round 1", "Codex GPT-6.2 Astra — review — round 1",
+                    "Claude — finding dispositions — round 1", "Claude — review request — round 2",
                     "Codex GPT-6.2 Astra — review — round 2", "Workflow — awaiting owner review"]
         headings = env.gh.headings()
         self.assertEqual(len(expected), len(headings), headings)
@@ -8733,7 +8786,7 @@ class ForegroundDevelopmentTests(ForegroundFixture, Base):
         self.assertEqual(2, len(self.headings_with(env, "Workflow — awaiting owner review")))
         self.assertTrue(env.controller().status(remote=True)["handoff_current"])
 
-    def test_the_sessions_recorded_model_effort_and_permission_mode_are_verified(self):
+    def test_foreground_enrollment_and_reports_require_recorded_safe_permissions(self):
         env = self.fg_env()
         states = sorted(p.name for p in (env.root / "state").iterdir())
         comments = len(env.gh.comments_list)
@@ -8741,9 +8794,7 @@ class ForegroundDevelopmentTests(ForegroundFixture, Base):
         for label, prov, expect in (
                 ("permissions skipped", {**good, "permission_modes": ["default", "bypassPermissions"]},
                  "skip permission checks"),
-                ("permission mode not recorded", {**good, "permission_modes": []}, "permission mode is not recorded"),
-                ("another model", {**good, "models": [OPUS, "claude-sonnet-5-5"]}, "sonnet"),
-                ("another effort", {**good, "efforts": ["high", "low"]}, "effort")):
+                ("permission mode not recorded", {**good, "permission_modes": []}, "permission mode is not recorded")):
             with self.subTest(label):
                 env.developer.foreground = prov
                 with self.assertRaises(ar.UsageError) as refused:  # before any claim, state or PR is touched
@@ -9049,9 +9100,9 @@ class ForegroundCorrectionTests(ForegroundFixture, Base):
         cases = (("valid multi-record turns", [cli_assistant("m1"), cli_assistant("m1"), cli_assistant("m2"),
                                                cli_assistant("s1", model="<synthetic>", effort=None), mode("auto")], None),
                  ("a turn without effort", [cli_assistant("m1"), cli_assistant("m2", effort=None), mode("default")],
-                  "lack a recorded model or effort"),
+                  None),
                  ("a turn without model", [cli_assistant("m1"), cli_assistant("m2", model=None), mode("default")],
-                  "lack a recorded model or effort"),
+                  None),
                  ("an empty mode", [cli_assistant("m1"), mode("")], "unidentifiable permission mode"),
                  ("bypass", [cli_assistant("m1"), mode("bypassPermissions")], "skip permission checks"))
         for label, records, expect in cases:
@@ -9306,7 +9357,7 @@ class ForegroundRoundTwoTests(ForegroundFixture, Base):
         hidden = cli_assistant("m2", effort=None).replace('"simulated"', '"text with a ' + " " + ' separator"')
         hidden = hidden.replace("\\u2028", " ")  # the record holds a literal U+2028 inside a JSON string
         self.assertIn(" ", hidden)
-        cases = (("a separator-bearing turn without effort", [cli_assistant("m1"), hidden], "lack a recorded model"),
+        cases = (("a separator-bearing turn without effort", [cli_assistant("m1"), hidden], None),
                  ("an unreadable completed record", [cli_assistant("m1"), '{"type": "assistant", "message": {'],
                   "could not be read"),
                  ("a synthetic message with another effort", [cli_assistant("m1"),
@@ -9518,21 +9569,31 @@ class ForegroundRoundThreeTests(ForegroundFixture, Base):
                 self.assertEqual((0, None), (state["developer"]["invocations"], state["developer"].get("launch")))
                 self.assertEqual([], env.developer.calls)
 
-    def test_provenance_is_checked_again_before_an_automatic_reviewer_retry(self):
-        env = self.fg_env()
-        env.commit("feature.txt", "v2\n", "feature v2")
-        env.push()
+    def test_reviewer_retry_allows_changed_developer_effort_and_rechecks_permissions(self):
+        for change, allowed in (({"efforts": ["high", "xhigh"]}, True),
+                                ({"permission_modes": ["bypassPermissions"]}, False)):
+            with self.subTest(change=change):
+                env = self.fg_env()
+                env.commit("feature.txt", "v2\n", "feature v2")
+                env.push()
 
-        def turns_ineligible():  # SIMULATED: the session records a turn at another effort while Codex runs
-            env.developer.foreground = dict(env.developer.foreground, efforts=["high", "low"])
-        env.reviewer.during_run = turns_ineligible
-        env.reviewer.script = [{"raw": "not json (SIMULATED retryable failure)"}, {"decision": "ready_for_owner_review"}]
-        code, out, _ = self.review_cmd(env)
-        self.assertEqual(ar.EXIT_BLOCKED, code, out)
-        self.assertIn("recorded provenance does not match", out["reason"])
-        self.assertEqual(1, len(env.reviewer.calls))  # the retry never started
-        state = self.state(env)
-        self.assertEqual(({}, "BLOCKED"), (state["rounds_completed"], state["status"]))
+                def change_session():
+                    env.developer.foreground.update(change)  # SIMULATED CLI observation during the first attempt
+
+                env.reviewer.during_run = change_session
+                env.reviewer.script = [{"raw": "not json (SIMULATED retryable failure)"},
+                                       {"decision": "ready_for_owner_review"}]
+                code, out, _ = self.review_cmd(env)
+                if allowed:
+                    self.assertEqual(ar.EXIT_OK, code, out)
+                    self.assertEqual("ready_for_owner_review", out["result"])
+                    self.assertEqual(2, len(env.reviewer.calls))
+                    self.assertEqual({"final": 1}, self.state(env)["rounds_completed"])
+                else:
+                    self.assertEqual(ar.EXIT_BLOCKED, code, out)
+                    self.assertIn("bypassPermissions", out["reason"])
+                    self.assertEqual(1, len(env.reviewer.calls))
+                    self.assertEqual({}, self.state(env)["rounds_completed"])
 
     def test_instruction_display_never_reads_another_enrollments_amendment(self):
         other = self.fg_env()
@@ -11679,7 +11740,7 @@ class ForegroundSprintTests(unittest.TestCase):
         self.assertTrue(ctl.status(remote=True)["handoff_current"])
         self.assertEqual(1, len(self.env.reviewer.calls))
 
-    def test_codex_sprint_pins_the_foreground_provider_and_uses_independent_review(self):
+    def test_codex_sprint_accepts_a_claude_child_and_keeps_its_independent_reviewer(self):
         env = self.env
         home = env.root / "codex"
         rollout = home / "sessions" / f"rollout-simulated-{TID}.jsonl"
@@ -11692,20 +11753,21 @@ class ForegroundSprintTests(unittest.TestCase):
         ]
         ar.write_text(rollout, "".join(json.dumps(record) + "\n" for record in records))
         with mock.patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=TID):
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)  # a real Codex thread carries only its own identifier
             status = self.create(developer="codex", developer_model="gpt-6.2-sol")
             self.assertEqual({"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}, status["developer"])
-            with self.assertRaisesRegex(ar.UsageError, "must match the captured sprint"):
-                self.enroll()  # simulated Claude provenance alone does not authorize a role change
-            env.developer = None  # exercise the production Codex rollout parser
-            self.enroll(developer="codex", developer_model="gpt-6.2-sol")
-            ctl = env.controller()
-            self.assertEqual([], ctl.foreground_session_status()["problems"])
-            ctl.run_gate("unit")
-            env.reviewer = FakeReviewer(effort="max")
-            env.reviewer.script = [{"decision": "ready_for_owner_review"}]
-            self.assertEqual("ready_for_owner_review", self.submit(env.controller(), self.child_report()))
-            self.assertIn("Continuation for Codex", env.reviewer.calls[0]["prompt"])
-            self.assertEqual("max", env.reviewer.requested["effort"])
+            with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=FOREGROUND_SESSION):
+                os.environ.pop("CODEX_THREAD_ID")
+                state = self.enroll()
+                self.assertEqual(FOREGROUND_SESSION, state["foreground_session"])
+                ctl = env.controller()
+                self.assertEqual([], ctl.foreground_session_status()["problems"])
+                ctl.run_gate("unit")
+                env.reviewer = FakeReviewer(effort="max")
+                env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+                self.assertEqual("ready_for_owner_review", self.submit(env.controller(), self.child_report()))
+                self.assertIn("Continuation for Claude", env.reviewer.calls[0]["prompt"])
+                self.assertEqual("max", env.reviewer.requested["effort"])
 
 
 if __name__ == "__main__":

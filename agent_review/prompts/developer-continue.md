@@ -4,7 +4,7 @@ $situation
 
 $correction
 
-You remain the Claude Opus developer for draft PR #$pr_number in `$worktree`
+You remain the developer for draft PR #$pr_number in `$worktree`
 (branch `$branch`). The working rules from the start of this session still
 apply: guarded push only (`$push_command`), focused validation with honest
 limits, no edits to workflow, transcript, instruction or policy files, no
