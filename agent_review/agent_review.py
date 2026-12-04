@@ -4285,6 +4285,29 @@ class Controller:
                 out.append(spelled)
         return out
 
+    def remove_held_snapshot(self, snapshot: Path):
+        """Remove a retired reviewer snapshot of the directory this command holds. On POSIX the removal is bound to
+        the held directory's descriptor, so a directory restored under the same name after the commit keeps its own
+        snapshot; git's record of a worktree whose directory is gone is then pruned. On Windows the held helper lock
+        keeps the directory from being renamed, so the path names the held directory. Anything that cannot be
+        identified is left in place."""
+        if self.state_directory_fd is None:
+            if snapshot.exists():
+                self.remove_snapshot(snapshot)
+            return
+        try:
+            parent, name, opened = self._held_parent(snapshot, create=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        try:
+            if shutil.rmtree.avoids_symlink_attacks:
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree(name, dir_fd=parent)
+        finally:
+            for fd in opened:
+                os.close(fd)
+        self.git.ok("worktree", "prune")
+
     def remove_snapshot(self, snapshot: Path):
         if not str(snapshot.resolve()).startswith(str(self.dir.resolve())):
             raise UsageError("refusing to remove a path outside the enrollment directory")
@@ -5693,8 +5716,7 @@ class Controller:
                         result = self.activate(refresh_project, sprint_reason)
                         committed = True
                         for snapshot in self._deferred_removals:
-                            if snapshot.exists():
-                                self.remove_snapshot(snapshot)
+                            self.remove_held_snapshot(snapshot)
                         self.require_current_helper_lock(helper, alias)
                         self.settle_after_activation()
                     finally:
@@ -5845,11 +5867,13 @@ class Controller:
 
     def settle_recovery(self, enrollment_id, confirm_absent=False):
         """`settle-publications`: the owner's recovery of public records without resuming the task. Under the writer
-        and helper locks: an authenticated read records every uncertain part that has appeared; with confirm_absent
-        (the owner checked the PR) a part still absent from a superseded or withdrawn record is cleared, since such a
-        record is never sent again. Queued corrections and public operations are then completed. A pending review
-        request is never sent from here (activation withdraws its unsent parts). Status, stop request and counters
-        are unchanged and no reviewer is launched."""
+        and helper locks: an authenticated read records every uncertain part that has appeared. With confirm_absent
+        (the owner checked the PR) every part still absent is recorded as never delivered: a superseded or withdrawn
+        record is never sent again, an obsolete review request becomes a known-unsent part that activation withdraws,
+        and a still-required correction is sent again here. Queued corrections and public operations are then
+        completed; a correction whose delivery is still uncertain, or whose sending fails, is reported, not raised.
+        A review request or verdict is never sent from here (the step that owns it re-checks first). Status, stop
+        request and counters are unchanged and no reviewer is launched."""
         command = "settle-publications"
         with self.lock(command), self.helper_lock(command):
             self.reload()
@@ -5869,27 +5893,38 @@ class Controller:
                         part.update(comment_id=found["id"], url=found.get("url"))
                         part.pop("posting_since", None)
                         recorded.append(f"{key} part {index + 1}")
-                    elif confirm_absent and pub["state"] in ("superseded", "withdrawn"):
+                    elif confirm_absent:
                         part.pop("posting_since", None)
                         self.state.setdefault("notes", []).append(
-                            f"{now_iso()} owner confirmed {key} part {index + 1} absent from the PR (never sent again)")
+                            f"{now_iso()} owner confirmed {key} part {index + 1} absent from the PR")
                         cleared.append(f"{key} part {index + 1}")
                     else:
                         unresolved.append(f"{key} part {index + 1}")
                 if pub["state"] == "pending" and pub.get("parts") and all(q.get("comment_id") for q in pub["parts"]):
                     pub.update(state="posted", posted_at=now_iso())
             self.save()
-            sent = []
+            sent, failed = [], []
             for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
-                if pub["state"] == "pending" and not VERDICT_KEY_RE.match(key) and not re.fullmatch(r"r\d+-request", key):
+                if (pub["state"] != "pending" or VERDICT_KEY_RE.match(key) or re.fullmatch(r"r\d+-request", key)
+                        or any(q.get("posting_since") and not q.get("comment_id") for q in pub["parts"])):
+                    continue  # owned by another step, or still uncertain (listed as unresolved above)
+                try:
                     self.send(key, pub)
                     sent.append(key)
-            if self.state.get("public_ops"):
-                self.verify_inputs()
-                self.settle_public_ops()
-            return {"result": "settled", "enrollment": self.state["enrollment_id"], "status": self.state["status"],
+                except Stop as exc:
+                    failed.append(f"{key}: {exc.reason}")
+            if self.state.get("public_ops") and not failed:
+                try:
+                    self.verify_inputs()
+                    self.settle_public_ops()
+                except Stop as exc:
+                    failed.append(f"queued public operation: {exc.reason}")
+            pending = self.pending_publications()
+            return {"result": "settled" if not (failed or unresolved or self.state.get("public_ops")) else "incomplete",
+                    "enrollment": self.state["enrollment_id"], "status": self.state["status"],
                     "status_reason": self.state.get("status_reason"), "recorded": recorded, "cleared_absent": cleared,
-                    "sent": sent, "unresolved": unresolved, "pending_publications": self.pending_publications()}
+                    "sent": sent, "unresolved": unresolved, "failed": failed,
+                    "public_ops_remaining": len(self.state.get("public_ops") or []), "pending_publications": pending}
 
     def settle_after_activation(self):
         if self.state.get("public_ops") or any(p["state"] == "pending" for p in self.state.get("publications", {}).values()):
@@ -6543,14 +6578,25 @@ class Controller:
         self.state.setdefault("public_ops", []).append({"op": op, "at": now_iso(), **fields})
 
     def settle_public_ops(self):
-        while self.state.get("public_ops"):
-            item = self.state["public_ops"][0]
-            if item["op"] == "retire_receipts":
-                self.retire_receipts(item["why"])
-            elif item["op"] == "pr_body":
-                self.update_pr_body(item["text"])
-            self.state["public_ops"].pop(0)
-            self.save()
+        """Complete queued public operations in order. Re-entrant: an operation whose own settlement reaches this
+        method (retire_receipts settles publications) does not start a second pass, and an item is removed only if it
+        is still at the head of the queue, so one call finishes the queue without popping from an empty list."""
+        if getattr(self, "_settling_ops", False):
+            return
+        self._settling_ops = True
+        try:
+            while self.state.get("public_ops"):
+                item = self.state["public_ops"][0]
+                if item["op"] == "retire_receipts":
+                    self.retire_receipts(item["why"])
+                elif item["op"] == "pr_body":
+                    self.update_pr_body(item["text"])
+                ops = self.state.get("public_ops") or []
+                if ops and ops[0] == item:
+                    ops.pop(0)
+                self.save()
+        finally:
+            self._settling_ops = False
 
     def invalidate_ready(self, why):
         self.retire_receipts(f"Ready result invalidated: {why}")
@@ -6724,12 +6770,8 @@ class Controller:
         for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
             if pub["state"] == "pending" and not VERDICT_KEY_RE.match(key):
                 self.send(key, pub)
-        if self.state.get("public_ops") and not getattr(self, "_settling_ops", False):
-            self._settling_ops = True
-            try:
-                self.settle_public_ops()
-            finally:
-                self._settling_ops = False
+        if self.state.get("public_ops"):
+            self.settle_public_ops()
 
     def handoff_superseded(self):
         """None if the handoff is still current; otherwise what changed. Observation failures propagate."""
@@ -9108,8 +9150,9 @@ def dispatch(args, root=HERE):
                               "workflow_fingerprint": before}, indent=2), file=sys.stderr)
             return EXIT_USAGE
         if args.command == "settle-publications":
-            print(json.dumps(controller.settle_recovery(args.enrollment, args.confirm_absent), indent=2))
-            return EXIT_OK
+            outcome = controller.settle_recovery(args.enrollment, args.confirm_absent)
+            print(json.dumps(outcome, indent=2))
+            return EXIT_OK if outcome["result"] == "settled" else EXIT_PAUSED
         if args.command == "resume":
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered)
         if controller.state["status"] in ("BLOCKED", "PAUSED", "AWAITING_OWNER_REVIEW") and \

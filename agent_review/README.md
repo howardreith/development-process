@@ -1303,11 +1303,17 @@ activation, the new fingerprint and the recovery step (exit 3).
 
 **`settle-publications` (owner recovery).** `python $ar settle-publications --enrollment <id> [--confirm-absent]`
 completes public records without resuming the task. Under the writer and helper locks it records every uncertain
-part an authenticated read finds on the PR, then sends queued corrections and public operations. With
-`--confirm-absent` (the owner checked the PR), a part still absent from a superseded or withdrawn record is cleared;
-such records are never sent again. It never sends a pending review request and never launches a reviewer, and the
-status, its reason, any stop request and the counters are unchanged. It reports what it recorded, cleared, sent and
-what remains unresolved. The enrollment then moves to
+part an authenticated read finds on the PR, then sends queued corrections and completes queued public operations in
+one pass. With `--confirm-absent` (the owner checked the PR), every part still absent is recorded as never delivered:
+a superseded or withdrawn record is never sent again, an obsolete review request becomes a known-unsent part that
+activation withdraws without sending, and a still-required correction is sent again. It never sends a review request
+or verdict and never launches a reviewer, and the status, its reason, any stop request and the counters are
+unchanged. It reports what it recorded, cleared, sent, what remains unresolved and what failed. `result: settled`
+(exit 0) means nothing is outstanding; `result: incomplete` (exit 3) lists what still needs the owner, without a
+traceback.
+
+Activation removes a retired reviewer snapshot only after its commit. On POSIX that removal is bound to the held
+directory's descriptor, so a directory restored under the same name after the commit keeps its own snapshot. The enrollment then moves to
 `review` with nothing requested, a boundary transfer accepts. An enrollment that was `PAUSED` or `BLOCKED` keeps that
 status and reason until an owner `resume`. The incoming session submits a fresh report, and the candidate receives a
 fresh independent review. Counters, findings and history are kept. A running review and unsettled publication work

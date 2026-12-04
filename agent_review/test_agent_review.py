@@ -9070,6 +9070,55 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         self.assertTrue(any(name not in observed["replacement"] for name in staged))  # staged in the held directory
         self.assertFalse(any("ready decision is superseded" in c["body"] for c in env.gh.comments_list))
 
+    def test_post_commit_snapshot_cleanup_never_touches_a_restored_directory(self):
+        """Activation retires an interrupted reviewer attempt and removes its snapshot only after the commit. If the
+        physical enrollment directory is replaced by a restored copy right after that save, the removal on POSIX is
+        bound to the held directory, so the copy keeps its own snapshot byte for byte. On Windows the held helper
+        lock keeps the directory from being renamed."""
+        env = self.env
+        env.gh.fail_next = 99  # SIMULATED: the request is rejected, so the round stays requested
+        self.assertNotEqual(ar.EXIT_OK, self.review_cmd(env)[0])
+        env.gh.fail_next = 0
+        state = self.state(env)
+        state["rounds"][0].update(status="reviewing", attempts=[{"n": 1, "started": ar.now_iso()}], attempt_seq=1)
+        ar.atomic_write_json(env.dir / "state.json", state)
+        snapshot = env.dir / "rounds" / "r01" / "snapshot-1"
+        snapshot.mkdir(parents=True)
+        (snapshot / "reviewed.txt").write_text("the held enrollment's snapshot\n", encoding="utf-8")
+        self.new_permission_version()
+        old = state["workflow"]["fingerprint"]
+        physical = env.dir.resolve()
+        moved = physical.with_name(physical.name + "-moved")
+        observed = {}
+        real_write = ar.atomic_write_json
+
+        def replace_after_the_commit(path, data, *args, **kwargs):
+            result = real_write(path, data, *args, **kwargs)
+            if (Path(path).name == "state.json" and isinstance(data, dict) and "moved" not in observed
+                    and (data.get("workflow") or {}).get("fingerprint") not in (None, old)):
+                observed["moved"] = True
+                try:
+                    physical.rename(moved)
+                except OSError as exc:  # Windows: a directory holding an open file cannot be renamed
+                    observed["rename_refused"] = exc
+                    return result
+                shutil.copytree(moved, physical)
+                observed["replacement"] = tree_bytes(physical)
+            return result
+
+        with mock.patch.object(ar, "atomic_write_json", side_effect=replace_after_the_commit):
+            code, result = self.activate_cli()
+        self.assertTrue(observed.get("moved"))
+        if "rename_refused" in observed:
+            self.assertEqual("nt", os.name)
+            self.assertEqual(ar.EXIT_OK, code, result)
+            self.assertFalse(snapshot.exists())
+            return
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, result["result"]), result)
+        self.assertEqual(observed["replacement"], tree_bytes(physical))  # the restored copy, snapshot included
+        self.assertTrue((physical / "rounds" / "r01" / "snapshot-1" / "reviewed.txt").is_file())
+        self.assertFalse((moved / "rounds" / "r01" / "snapshot-1").exists())  # the held directory's own snapshot
+
     def test_an_ordinary_resume_keeps_an_unidentifiable_legacy_round(self):
         """R4-F1. A restored legacy active-round copy without its round number cannot be identified. An ordinary owner
         resume saves the state but keeps that stored reference, takeover stays refused, and no new review round is
@@ -10078,7 +10127,7 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         self.assertEqual((paused["status"], paused["status_reason"]), (state["status"], state["status_reason"]))
         self.assertTrue(set(receipts) <= set(env.controller().pending_publications()))  # reconciliation remains
         code, out = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"]])
-        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual((ar.EXIT_PAUSED, "incomplete"), (code, out["result"]), out)
         self.assertTrue(out["unresolved"])  # still absent and not yet confirmed by the owner
         code, out = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"], "--confirm-absent"])
         self.assertEqual((ar.EXIT_OK, [], []), (code, out["unresolved"], out["pending_publications"]), out)
@@ -10090,6 +10139,97 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         recovered = self.state(env)
         self.assertEqual((paused["status"], paused["status_reason"]), (recovered["status"], recovered["status_reason"]))
         self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_confirming_an_absent_request_lets_activation_withdraw_it(self):
+        """The review request's POST times out before GitHub stores it. Activation refuses while its delivery is
+        unknown; recovery without the owner's confirmation reports it unresolved (exit 3). With --confirm-absent it is
+        recorded as never delivered, and activation then withdraws it without ever sending it."""
+        env = self.env
+        real_post = env.gh.post_comment
+
+        def dropped_before_storage(number, body_file):
+            if " key=r01-request " in Path(body_file).read_text(encoding="utf-8").splitlines()[0]:
+                raise TimeoutError("SIMULATED: the connection dropped before GitHub stored the request")
+            return real_post(number, body_file)
+
+        with mock.patch.object(env.gh, "post_comment", side_effect=dropped_before_storage):
+            self.assertNotEqual(ar.EXIT_OK, self.review_cmd(env)[0])
+        self.assertTrue(self.state(env)["publications"]["r01-request"]["parts"][0].get("posting_since"))
+        paused = self.state(env)
+        enrollment = paused["enrollment_id"]
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        code, refused = run_cli(env, ["activate", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, refused)
+        self.assertIn("uncertain", refused["refused"])
+        code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_PAUSED, "incomplete", ["r01-request part 1"]),
+                         (code, out["result"], out["unresolved"]), out)
+        code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment, "--confirm-absent"])
+        self.assertEqual((ar.EXIT_OK, "settled", ["r01-request part 1"], []),
+                         (code, out["result"], out["cleared_absent"], out["sent"]), out)
+        code, activated = run_cli(env, ["activate", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_OK, code, activated)
+        self.assertIn("round 1 request", activated["invalidated"])
+        state = self.state(env)
+        self.assertEqual("withdrawn", state["publications"]["r01-request"]["state"])
+        self.assertFalse(any(" key=r01-request" in c["body"] for c in env.gh.comments_list))  # never sent
+        self.assertEqual((paused["status"], paused["status_reason"]), (state["status"], state["status_reason"]))
+        self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_confirming_an_absent_correction_lets_recovery_send_it_once(self):
+        """Activation commits, and its required correction's POST times out before GitHub stores it. Recovery without
+        confirmation reports the correction unresolved instead of raising; with --confirm-absent it sends the
+        correction once, and a repeated recovery sends nothing."""
+        env = self.env
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
+        enrollment = self.state(env)["enrollment_id"]
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        real_post = env.gh.post_comment
+
+        def dropped_before_storage(number, body_file):
+            if " key=r01-ready-superseded-" in Path(body_file).read_text(encoding="utf-8").splitlines()[0]:
+                raise TimeoutError("SIMULATED: the connection dropped before GitHub stored the correction")
+            return real_post(number, body_file)
+
+        with mock.patch.object(env.gh, "post_comment", side_effect=dropped_before_storage):
+            code, committed = run_cli(env, ["activate", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, committed["result"]), committed)
+        code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_PAUSED, "incomplete", []), (code, out["result"], out["sent"]), out)
+        self.assertTrue(any(item.startswith("r01-ready-superseded-") for item in out["unresolved"]))
+        code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment, "--confirm-absent"])
+        self.assertEqual((ar.EXIT_OK, "settled", []), (code, out["result"], out["pending_publications"]), out)
+        self.assertTrue(any(key.startswith("r01-ready-superseded-") for key in out["sent"]))
+        code, again = run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "settled", []), (code, again["result"], again["sent"]), again)
+        self.assertEqual(1, sum("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
+
+    def test_one_recovery_call_completes_a_handoff_retirement(self):
+        """A handoff was posted; activation retires it, and the retirement correction fails to post after the save.
+        One `settle-publications` call posts the correction once, completes both queued operations (receipt
+        retirement and the PR body) and reports success."""
+        env = self.env
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
+        self.assertEqual(ar.EXIT_OK, self.finalize_cmd(env)[0])
+        self.assertEqual("AWAITING_OWNER_REVIEW", self.state(env)["status"])
+        enrollment = self.state(env)["enrollment_id"]
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        env.gh.fail_next = 99  # SIMULATED: GitHub rejects the retirement correction after the save
+        code, committed = run_cli(env, ["activate", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, committed["result"]), committed)
+        env.gh.fail_next = 0
+        code, out = run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "settled", 0, []),
+                         (code, out["result"], out["public_ops_remaining"], out["failed"]), out)
+        self.assertEqual(1, sum("the owner-review handoff above is not current" in c["body"]
+                                for c in env.gh.comments_list))
+        self.assertIn("handoff superseded by a workflow activation", env.gh.body or "")
+        self.assertEqual([], self.state(env).get("public_ops") or [])
 
     def test_adoption_records_are_recovered_from_the_cli_without_resuming_the_stopped_task(self):
         """R4-F2. A paused enrollment holds a multipart review request whose first part was stored but its response
