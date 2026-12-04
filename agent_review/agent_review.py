@@ -47,11 +47,9 @@ HERE = Path(__file__).resolve().parent
 COMMENT_LIMIT = 60000
 EXIT_OK, EXIT_BLOCKED, EXIT_PAUSED, EXIT_USAGE = 0, 2, 3, 4
 
-# Owner-selected models (protocol section 3). Pinned in code so a caller-supplied
-# project file cannot substitute another model; changing them is a reviewed
-# workflow change that must be re-activated.
+# Projects can select their headless developer launch preferences. Only the independent reviewer is pinned.
+DEVELOPER_DEFAULTS = {"model": "opus", "effort": "high"}
 POLICY = {
-    "developer": {"model": "opus", "effort": "high", "allowed_model_pattern": "^claude-opus-"},
     "reviewer": {"model": "gpt-6.2-astra", "effort": "max"},
 }
 CODEX_DEVELOPER_MODEL = "gpt-6.2-sol"
@@ -62,8 +60,6 @@ def codex_developer_selection(args):
     provider = getattr(args, "developer", "claude")
     model = getattr(args, "developer_model", None)
     if provider == "claude":
-        if model is not None:
-            raise UsageError("--developer-model requires --developer codex")
         return None
     if provider != "codex" or getattr(args, "mode", None) == "headless":
         raise UsageError("Codex development requires foreground mode")
@@ -71,8 +67,8 @@ def codex_developer_selection(args):
 
 
 def codex_model_id(model):
-    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*", model):
-        raise UsageError("--developer-model must be an exact Codex model ID")
+    if not isinstance(model, str) or not model.strip():
+        raise UsageError("--developer-model must name a model")
     return model
 
 
@@ -755,10 +751,10 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True):
     return None, "".join(chunks["out"]), "".join(chunks["err"]), "timeout"
 
 
-# A foreground session runs under the owner's own Claude Code settings and interactive approvals: the enrollment's
+# A foreground session runs under the owner's interactive CLI settings and approvals: the enrollment's
 # hash-pinned headless permission profile is NOT applied to it. What the controller verifies instead, from the CLI-
-# recorded session transcript, is the model and effort of every main-thread turn and the recorded permission mode; a
-# mode that skips permission checks entirely is refused. The guarded push and verify helpers keep enforcing their own
+# recorded session transcript, is the caller's identity and recorded permissions. Model and effort are descriptive.
+# A mode that skips permission checks entirely is refused. The guarded push and verify helpers keep enforcing their own
 # rules (branch, clean tree, approved remote, gate definitions) whatever the session's settings are.
 FOREGROUND_REFUSED_PERMISSION_MODES = ("bypassPermissions",)
 # the Claude Code permission modes the controller recognizes; an empty or unknown recorded mode is not identifiable.
@@ -767,23 +763,14 @@ FOREGROUND_KNOWN_PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto", "
 
 
 def foreground_session_problems(prov, dev_cfg):
-    """Why a foreground session's CLI-recorded provenance does not match the owner policy ([] when it does)."""
+    """Check the bound interactive session and its permissions. Model and effort never affect admission."""
     problems = list(prov.get("problems", []))
     if not prov.get("found"):
         problems.append(f"the transcript of the developer session {prov.get('session_id')} was not found")
-    models = prov.get("models") or []
     codex = dev_cfg.get("provider") == "codex"
-    pattern = re.escape(dev_cfg["model"]) + r"\Z" if codex else dev_cfg["allowed_model_pattern"]
-    if not models or any(not re.match(pattern, m) for m in models):
-        problems.append(f"foreground session models {models} are not all {dev_cfg['model']}")
-    if prov.get("efforts") != [dev_cfg["effort"]]:
-        problems.append(f"foreground session effort {prov.get('efforts')} != {dev_cfg['effort']}")
     if prov.get("unreadable_records"):  # a completed record that cannot be read could hide a turn
         problems.append(f"{prov['unreadable_records']} completed record(s) of the foreground session's transcript "
                         "could not be read")
-    if prov.get("turns_missing_metadata"):  # every logical main-thread turn must carry both observations
-        problems.append(f"{prov['turns_missing_metadata']} main-thread turn(s) of the foreground session lack a "
-                        f"recorded model or effort (for example {prov.get('incomplete_turns')})")
     modes = prov.get("permission_modes") or []
     if not modes:
         problems.append("the foreground session's permission mode is not recorded in its transcript")
@@ -1935,7 +1922,6 @@ class ClaudeDeveloper:
         env = {k: v for k, v in os.environ.items() if k not in CLAUDE_SESSION_ENV}
         if self.config_dir:
             env["CLAUDE_CONFIG_DIR"] = str(self.config_dir)
-        env["CLAUDE_CODE_SUBAGENT_MODEL"] = self.cfg["model"]
         if getattr(self, "helper_token", None):
             env["AGENT_REVIEW_HELPER_TOKEN"] = self.helper_token  # binds helper calls to this developer process
         return env
@@ -2404,21 +2390,21 @@ class Controller:
         bound = self.state.get("claude_developer")
         if self.state.get("codex_developer") or not bound:
             return self.cfg["developer"]
-        if not isinstance(bound, dict) or not isinstance(bound.get("config_dir"), str)                 or not Path(bound["config_dir"]).is_absolute():
+        if (not isinstance(bound, dict) or not isinstance(bound.get("config_dir"), str)
+                or not Path(bound["config_dir"]).is_absolute()):
             raise UsageError("the transferred Claude developer binding is not recognized")
-        return {**self.cfg["developer"], "config_dir": bound["config_dir"], PINNED_MARK: True}
+        cfg = {**self.cfg["developer"], "config_dir": bound["config_dir"], PINNED_MARK: True}
+        if "model_preference" in bound:
+            cfg["model"] = bound["model_preference"]
+        return cfg
 
     @property
     def developer_policy(self):
-        return self.state.get("codex_developer") or self.cfg["developer"]
+        return self.state.get("codex_developer") or self.claude_developer_cfg()
 
     @property
     def developer_name(self):
         return "Codex" if self.state.get("codex_developer") else "Claude"
-
-    @property
-    def developer_label(self):
-        return f"Codex {self.developer_policy['model']}" if self.state.get("codex_developer") else "Claude Opus"
 
     def foreground_caller(self):
         """The calling session under the current assignment's provider, or None when the caller is unidentifiable."""
@@ -2508,7 +2494,7 @@ class Controller:
         changes = self.state.get("sprint_developer_policy") or []
         transfers = {t.get("id"): t for t in self.state.get("foreground_transfers") or [] if isinstance(t, dict)}
         if not isinstance(changes, list) or not all(
-                isinstance(c, dict) and eligible_sprint_role(self.cfg, c.get("role"))
+                isinstance(c, dict) and is_sprint_role(c.get("role"))
                 and str(c.get("reason") or "").strip()
                 and c.get("sprint") == binding["id"] and c.get("sprint_sha256") == binding["sha256"]
                 and c.get("enrollment") == self.state["enrollment_id"] and c.get("chunk") == binding["chunk"]
@@ -2526,6 +2512,7 @@ class Controller:
         sprint, digest = load_foreground_sprint(binding["id"])
         if digest != binding["sha256"] or self.sprint_workflow(sprint) != (workflow or self.snapshot_fp):
             raise UsageError("the pinned foreground sprint plan or workflow changed")
+        self.sprint_policy_changes()  # validate ownership of historical records, independent of current developer
         child = sprint["children"].get(binding["chunk"])
         predecessor = sprint["children"].get(child.get("after")) if child else None
         target = predecessor["branch"] if predecessor else sprint["target"]
@@ -2538,9 +2525,6 @@ class Controller:
                 or child["acceptance_ids"] != binding["acceptance_ids"]
                 or child["contract_sha256"] != binding["contract_sha256"]
                 or sprint["parent_sha256"] != binding["parent_sha256"]
-                or foreground_sprint_role(self.cfg, self.state.get("codex_developer"))
-                not in sprint_permitted_roles(sprint, self.sprint_policy_changes())
-                or not all(eligible_sprint_role(self.cfg, role) for role in sprint_permitted_roles(sprint))
                 or project_digest(self.cfg) != sprint["project_sha256"]):
             raise UsageError("the enrollment does not match its pinned foreground sprint child")
         mission = sprint_child_mission({**sprint, "base": binding["base"]}, child)
@@ -3864,7 +3848,7 @@ class Controller:
 
     # -- developer reports -----------------------------------------------------
     def verify_foreground_developer(self):
-        """Bind a foreground report to the enrolled interactive Claude session's recorded metadata."""
+        """Bind a foreground report to its enrolled interactive session and verify its permissions."""
         expected = self.state.get("foreground_session")
         current = self.foreground_caller()
         if ambiguous_caller():
@@ -4010,15 +3994,14 @@ class Controller:
         if not report["dispositions"]:
             return
         n = self.last_round_no()
-        lines = [f"### {self.developer_label} — finding dispositions — round {n}\n",
+        lines = [f"### {self.developer_name} — finding dispositions — round {n}\n",
                  f"Candidate after corrections: `{report['candidate_commit']}`\n"]
         for d in report["dispositions"]:
             commits = ", ".join(f"`{short(c)}`" for c in d["commits"]) or "—"
             lines.append(f"- **{d['finding_id']}** — `{d['disposition']}` — commits: {commits}\n  {d['evidence']}")
         lines.append(self.validation_md(report))
-        lines.append(f"\n_Model-generated developer response ({self.developer_name} {self.developer_policy['model']} / "
-                     f"{self.developer_policy['effort']}), posted by the agent-review controller through the owner's "
-                     f"GitHub account; not a human review._\n")
+        lines.append(f"\n_Model-generated developer response ({self.developer_name}), posted by the agent-review "
+                     "controller through the owner's GitHub account; not a human review._\n")
         # Keyed by content: replaying the same accepted report is idempotent; a different disposition set
         # for the same round gets its own visible comment.
         body = "\n".join(lines)
@@ -4135,7 +4118,7 @@ class Controller:
     def require_foreground_launcher(self):
         """Foreground: a review request or reviewer attempt (a new round, a retry, or the replacement for a preserved
         result that failed authentication, reached through finish_round) is started only by the enrolled session whose
-        recorded provenance matches the owner policy. Publishing an intact preserved result (the owner's recovery
+        identity and permissions can be verified. Publishing an intact preserved result (the owner's recovery
         route) returns before this check. Refused with nothing launched."""
         caller = self.foreground_caller()
         if ambiguous_caller():
@@ -4680,7 +4663,7 @@ class Controller:
         if not transfers:
             return ""
         return (f"; {len(transfers)} owner developer transfer(s): "
-                + ", ".join(f"{t['from_provider']} → {t['to_provider']} `{t['model']}` (`{t['id'][:8]}`)"
+                + ", ".join(f"{t['from_provider']} → {t['to_provider']} (`{t['id'][:8]}`)"
                             for t in transfers)
                 + "; each round's request records the developer that submitted it")
 
@@ -4705,7 +4688,7 @@ class Controller:
         round_budget = (f"Shared foreground sprint `{sprint['id']}`" if sprint else
                         f"{self.state['rounds_completed'].get(rnd['checkpoint_id'], 0) + 1} of "
                         f"{self.limits['max_review_rounds_per_checkpoint']}")
-        lines = [f"### {self.developer_label} — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
+        lines = [f"### {self.developer_name} — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
                  "| Field | Value |", "|---|---|",
                  f"| Request ID | `{rnd['request_id']}` |",
                  f"| Checkpoint | `{rnd['checkpoint_id']}` ({rnd['checkpoint_type']}) |",
@@ -4736,7 +4719,7 @@ class Controller:
         lines += self.amendments_public_section(rnd, amendments_text)
         lines += self.guidance_public_section(rnd, guidance_text)
         lines += ["", "_Posted by the agent-review controller through the owner's GitHub account on behalf of the "
-                      f"{self.developer_label} developer. Automated request; not a human review._"]
+                      f"{self.developer_name} developer. Automated request; not a human review._"]
         return "\n".join(lines) + "\n"
 
     def review_body(self, rnd, envelope, stale=None):
@@ -4842,7 +4825,7 @@ class Controller:
 
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
-        fields.update(developer_label=self.developer_label, developer_name=self.developer_name)
+        fields.update(developer_label=self.developer_name, developer_name=self.developer_name)
         fields.update({"request_id": rnd["request_id"], "round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
                        "M": rnd["M"], "review_scope": self.review_scope(rnd),
                        "snapshot": str(snapshot), "diff_path": str(inputs["diff"]),
@@ -5143,18 +5126,11 @@ class Controller:
         if out.get("terminated"):
             raise Stop("PAUSED", f"developer invocation {n} exceeded its deadline and grace period without an active "
                                  "runtime transaction and was terminated; inspect the worktree before resuming")
-        if out["init_model"] is None:
+        if not out.get("session_id"):
             tail = (log_dir / f"stderr-{n:03d}.txt").read_text(encoding="utf-8", errors="replace").strip()[-400:]
             raise Stop("BLOCKED", f"developer invocation {n} did not start a session (exit {out['exit_code']}): {tail}")
         if out["session_id"] != dev["session_id"]:
             raise Stop("BLOCKED", f"developer ran in session {out['session_id']}, not the enrolled {dev['session_id']}")
-        problem = developer_model_problem(self.cfg, out)
-        if problem:
-            raise Stop("BLOCKED", problem)
-        efforts = out["observed_effort"]
-        if efforts != [self.cfg["developer"]["effort"]]:
-            raise Stop("BLOCKED", f"developer effort not affirmatively {self.cfg['developer']['effort']}: the session "
-                                  f"transcript recorded {efforts or 'no effort setting'}")
         if out["exit_code"] != 0 or out["is_error"] or out["subtype"] != "success" or                 not isinstance(out["structured_output"], dict):
             return (f"invocation {n} ended without a valid structured report (exit {out['exit_code']}, "
                     f"{out['subtype']}); return the report")
@@ -5281,19 +5257,14 @@ class Controller:
     def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None, developer="codex",
                             sprint_reason=None, from_transfer=None):
         """Owner-authorized handoff to the calling Codex thread or Claude session, between foreground development
-        commands; the outgoing session need not participate. A Claude session is verified under the project's Claude
-        developer policy and replaces any Codex binding; a Codex thread is verified under the selected or preserved
-        exact Codex model. For a sprint child whose permitted roles exclude the incoming one, sprint_reason records
-        the owner's separate authorization to add that role for this child. from_transfer names the transfer that made
+        commands; the outgoing session need not participate. The incoming session is identified from its CLI
+        transcript. The model and effort it used are optional observations. from_transfer names the transfer that made
         the current assignment (`developer_assignment` in status); it is required once the outgoing session has held
         the assignment before, because its session ID then no longer identifies one assignment."""
         command = "transfer-foreground"
         if developer not in ("codex", "claude"):
             raise UsageError("--developer must be codex or claude")
         claude = developer == "claude"
-        if claude and developer_model is not None:
-            raise UsageError("--developer-model selects an incoming Codex model; an incoming Claude session uses the "
-                             "project's Claude developer policy")
         if sprint_reason is not None and not sprint_reason.strip():
             raise UsageError("--sprint-developer-reason must record the owner's decision")
         committed = False
@@ -5355,10 +5326,10 @@ class Controller:
 
                 previous_codex = state.get("codex_developer")
                 if claude:
-                    # The project's own Claude developer policy, read by the production transcript reader: the same
-                    # admission as a foreground Claude enrollment. The config directory (configured or inherited) is
-                    # resolved once, so the location verified here is the one persisted and read later.
+                    # Resolve the configured or inherited directory once so later checks read the same transcripts.
                     codex, policy, provider = None, self.cfg["developer"], "Claude"
+                    if developer_model is not None:
+                        policy = {**policy, "model": developer_model}
                     config_dir = claude_config_dir(policy).resolve()
                     incoming = ClaudeDeveloper({**policy, "config_dir": str(config_dir), PINNED_MARK: True},
                                                self.settings_path, self.wf / REPORT_SCHEMA_FILE,
@@ -5373,16 +5344,8 @@ class Controller:
                 policy_change = None
                 if state.get("sprint"):
                     sprint = self.sprint_record()
-                    role = foreground_sprint_role(self.cfg, codex)
-                    permitted = role in sprint_permitted_roles(sprint, self.sprint_policy_changes())
-                    if not permitted and sprint_reason is None:
-                        raise UsageError("transfer cannot change the pinned foreground sprint developer policy: "
-                                         f"{role} is not a role this child permits. An owner-authorized change of "
-                                         "this child's developer role needs --sprint-developer-reason")
-                    if permitted and sprint_reason is not None:
-                        raise UsageError("this sprint child already permits the incoming developer role; "
-                                         "--sprint-developer-reason records only a change. Nothing was changed")
-                    if not permitted:
+                    if sprint_reason is not None:
+                        role = {"provider": provider.lower(), "model": policy["model"], "effort": policy["effort"]}
                         policy_change = {"role": role, "reason": sprint_reason.strip(),
                                          "captured_developer": sprint["developer"],
                                          "enrollment": state["enrollment_id"], "chunk": state["sprint"]["chunk"],
@@ -5412,6 +5375,8 @@ class Controller:
                 if claude:
                     audit["to_claude_config_dir"] = str(config_dir)
                 claude_binding = {"config_dir": audit["to_claude_config_dir"]} if claude else None
+                if claude and developer_model is not None:
+                    claude_binding["model_preference"] = developer_model
                 self.require_current_helper_lock(helper)
                 with self.txn():
                     state.setdefault("foreground_transfers", []).append(audit)
@@ -6455,8 +6420,7 @@ class Controller:
                     f"`{self.transcript_folder()}/` (path-, mode-, inventory- and hash-checked)."),
                  f"- Merge base M: `{ready['M']}`; reviewed target tip B: `{ready['B']}`"
                  + (f"; target observed at acceptance: `{ready['B_at_acceptance']}`" if ready.get("B_at_acceptance") else ""),
-                 f"- Developer: {self.developer_name} `{self.developer_policy['model']}` / `{self.developer_policy['effort']}`; "
-                 f"observed {self.provenance_line(self.state.get('last_report_provenance'))}"
+                 f"- Developer: {self.developer_name}; observed {self.provenance_line(self.state.get('last_report_provenance'))}"
                  + self.transfer_summary(),
                  "- Review rounds: " + ", ".join(f"{k}: {v}" for k, v in self.state["rounds_completed"].items()),
                  "", f"**Delivered behavior (reviewer summary):** {summary['delivered_behavior']}", "",
@@ -6690,7 +6654,7 @@ class Controller:
         return {"selected": selected, "latest_developer_invocation": developer, "latest_review_round": review}
 
     def foreground_session_status(self):
-        """The enrolled interactive session's CLI-recorded provenance against the owner policy (read-only)."""
+        """Read the bound session's observed metadata and permission checks."""
         try:
             prov = self.developer.session_provenance(self.state["foreground_session"])
         except (OSError, ValueError, UsageError) as exc:  # status always returns; admission stays closed elsewhere
@@ -6702,6 +6666,8 @@ class Controller:
                 "efforts": prov.get("efforts"), "permission_modes": prov.get("permission_modes"),
                 "provider": self.developer_name, "requested_model": self.developer_policy["model"],
                 "requested_effort": self.developer_policy["effort"],
+                "model_selection": "The developer controls the interactive model and effort. Requested and observed "
+                                   "settings are informational.",
                 "problems": foreground_session_problems(prov, self.developer_policy),
                 "permissions": f"the owner's interactive {self.developer_name} settings and approvals; the enrollment's headless "
                                "permission profile is not applied to a foreground session",
@@ -6789,6 +6755,7 @@ class Controller:
             out["round_limit"] = None
             out["sprint"] = {**s["sprint"], "repair_diagnoses_required": sorted(self.required_repair_diagnoses())}
             out["sprint"]["workflow_transitions"] = s.get("sprint_workflow_transitions") or []
+            out["sprint"]["developer_preferences_enforced"] = False
             out["sprint"]["developer_policy_changes"] = s.get("sprint_developer_policy") or []
             try:
                 sprint = self.sprint_record()
@@ -6976,16 +6943,6 @@ def pr_identity_problems(pr, repository, number, branch, target):
     if pr.get("headRefName") != branch or pr.get("baseRefName") != target:
         problems.append("PR head/base do not match the enrollment")
     return problems
-
-
-def developer_model_problem(cfg, out):
-    """The developer model check shared by report admission and preflight: the stream's init and main-thread models
-    and the models recorded in this invocation's transcript must all match the allowed pattern."""
-    allowed = re.compile(cfg["developer"]["allowed_model_pattern"])
-    models = [out.get("init_model"), *out.get("main_models", []), *out.get("transcript_models", [])]
-    if not out.get("init_model") or any(not m or not allowed.match(m) for m in models):
-        return f"developer ran on {models}, not an allowed {cfg['developer']['model']} model"
-    return None
 
 
 def project_required_gates(cfg):
@@ -7182,6 +7139,7 @@ def load_project_effective(name_or_path, root=HERE):
     cfg = read_json(path)
     if cfg.get("schema_version") != "agent-review.project.v1":
         raise UsageError(f"{path} is not an agent-review project config")
+    cfg["developer"] = {**DEVELOPER_DEFAULTS, **cfg["developer"]}
     profile = load_machine_profile()
     cfg = pin_machine_values(apply_machine_profile(cfg, profile))
     check_policy(cfg)
@@ -7276,21 +7234,8 @@ def is_sprint_role(role):
 
 
 def sprint_permitted_roles(sprint, policy_changes=()):
-    """The developer roles a sprint child may be assigned: the captured role, any further roles the owner permitted
-    at capture (`permitted_developers`), then roles added for this child by audited owner-authorized transfers."""
+    """Historical developer preferences from sprint capture and earlier transfers."""
     return list(sprint.get("permitted_developers") or [sprint["developer"]]) + [c["role"] for c in policy_changes]
-
-
-def eligible_sprint_role(cfg, role):
-    """A role the current owner policy admits: the project's Claude developer role, or an exact Codex model at the
-    Codex developer effort. A recorded role from another policy version is not admitted."""
-    if not is_sprint_role(role):
-        return False
-    if role["provider"] == "claude":  # the owner-pinned Claude policy, as the stored project must also carry it
-        return role == foreground_sprint_role(cfg, None) and (role["model"], role["effort"]) == (
-            POLICY["developer"]["model"], POLICY["developer"]["effort"])
-    return role["effort"] == CODEX_DEVELOPER_EFFORT and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]*",
-                                                                          role["model"]))
 
 
 def sprint_permitted_selection(cfg, primary, values):
@@ -7330,6 +7275,8 @@ def create_foreground_sprint(args, root=HERE):
         raise UsageError("the allowance must be positive and prior active seconds must fit inside it")
     cfg = load_project(args.project, root)
     developer = foreground_sprint_role(cfg, codex_developer_selection(args))
+    if developer["provider"] == "claude" and getattr(args, "developer_model", None):
+        developer["model"] = args.developer_model
     permitted = sprint_permitted_selection(cfg, developer, getattr(args, "permit_developer", None))
     git = Git(args.repo)
     if cfg.get("enrollment_allowed") is False or git.remote_url() not in cfg["allowed_remote_urls"]:
@@ -7407,11 +7354,12 @@ def foreground_sprint_status(sprint_id):
         children.append(row)
     return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at", "developer",
                                    "allowance_seconds", "prior_active_seconds")} | {
-        "permitted_developers": sprint_permitted_roles(sprint), "sprint_sha256": digest,
+        "permitted_developers": sprint_permitted_roles(sprint), "developer_preferences_enforced": False,
+        "sprint_sha256": digest,
         "elapsed_seconds": sprint_elapsed(sprint), "remaining_seconds": sprint_remaining(sprint), "children": children}
 
 
-def bind_foreground_sprint(args, cfg, git, root, gh, codex):
+def bind_foreground_sprint(args, cfg, git, root, gh):
     sprint_id, chunk = getattr(args, "sprint", None), getattr(args, "chunk", None)
     if not sprint_id and not chunk:
         return None, None
@@ -7421,10 +7369,6 @@ def bind_foreground_sprint(args, cfg, git, root, gh, codex):
     sprint, digest = load_foreground_sprint(sprint_id)
     if project_digest(cfg) != sprint["project_sha256"] or workflow_fingerprint(root) != sprint["workflow"]:
         raise UsageError("the sprint was captured for a different project configuration or workflow")
-    if foreground_sprint_role(cfg, codex) not in sprint_permitted_roles(sprint):
-        raise UsageError("the developer provider, model and effort must match the captured sprint (or a role it permits)")
-    if not all(eligible_sprint_role(cfg, role) for role in sprint_permitted_roles(sprint)):
-        raise UsageError("the captured sprint permits a developer role the current owner policy does not admit")
     if sprint_remaining(sprint) <= 0:
         raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
     child = sprint["children"].get(chunk)
@@ -7509,6 +7453,8 @@ def enroll(args, github=None, root=HERE, developer=None):
     codex = codex_developer_selection(args)
     args.mode = resolve_enroll_mode(getattr(args, "mode", None), codex)
     cfg, machine = load_project_effective(args.project, root)
+    if args.mode == "headless" and getattr(args, "developer_model", None):
+        cfg["developer"]["model"] = args.developer_model
     unstable = machine_value_problems(cfg)
     if unstable:  # refused before anything is created: a pinned value must keep its meaning
         raise UsageError("enrollment refused; nothing was created: " + "; ".join(unstable))
@@ -7533,15 +7479,14 @@ def enroll(args, github=None, root=HERE, developer=None):
         if not foreground_session:
             variable = "CODEX_THREAD_ID" if codex else "CLAUDE_CODE_SESSION_ID"
             raise UsageError(f"run foreground enrollment from the developer session ({variable} is not set)")
-        # the interactive session is the developer: its recorded model, effort and permission mode must match the
-        # owner policy before anything is created (the headless permission profile does not apply to it)
+        # Verify the interactive developer's identity and permission mode before creating the enrollment.
         developer = developer or (CodexForeground(codex) if codex else
                                   ClaudeDeveloper(cfg["developer"], None, root / REPORT_SCHEMA_FILE))
         problems = foreground_session_problems(developer.session_provenance(foreground_session), codex or cfg["developer"])
         if problems:
             raise UsageError("foreground enrollment refused; nothing was created: " + "; ".join(problems))
     with writer_lock(cfg["repository"], branch, top, "enroll"):
-        sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh, codex)
+        sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh)
         mission = Path(args.mission).resolve() if args.mission else None
         if sprint is None and (mission is None or not mission.is_file()):
             raise UsageError(f"mission not found: {mission}; pass --mission or enroll a declared sprint child")
@@ -7599,11 +7544,10 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         if git.remote_head(branch) != git.head() or not git.clean():
             raise UsageError("push a clean branch head through the guarded wrapper before creating the PR")
         body = folder / "outbox" / "pr-create.md"
-        policy = codex or cfg["developer"]
         provider = "Codex" if codex else "Claude"
         write_text(body, sanitize(
             f"Draft PR for mission `{plan['mission_id']}` under the agent-review workflow "
-            f"({provider} {policy['model']} / {policy['effort']} developer, Codex "
+            f"({provider} developer, Codex "
             f"{cfg['reviewer']['model']} / {cfg['reviewer']['effort']} independent reviewer).\n\n"
             "Review requests, model-generated reviews, developer dispositions and status are posted as PR comments "
             "by the controller through the owner's account; none is a human review. Records are archived under "
@@ -7624,11 +7568,15 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     limits = dict(cfg["limits"])
     if args.max_rounds:
         limits["max_review_rounds_per_checkpoint"] = int(args.max_rounds)
+    claude_binding = None
+    if foreground_session and not codex and getattr(args, "developer_model", None):
+        claude_binding = {"config_dir": str(claude_config_dir(cfg["developer"]).resolve()),
+                         "model_preference": args.developer_model}
     state = {
         "schema_version": STATE_SCHEMA, "protocol": PROTOCOL, "enrollment_id": enrollment_id,
         "project_id": cfg["project_id"], "project": cfg, "machine_profile": machine, "plan": plan, "mode": args.mode,
         "foreground_session": foreground_session,
-        "codex_developer": codex,
+        "codex_developer": codex, "claude_developer": claude_binding,
         "repo_root": top, "branch": branch, "target": target,
         "pr": {"number": number, "url": pr["url"]},
         "mission": {"path": str(mission), "sha256": digest, "snapshot": str(snapshot)},
@@ -7801,9 +7749,7 @@ def preflight_claude(cfg, root, work):
                         "observed_effort_transcript": dev_out["observed_effort"],
                         "api_key_source": dev_out["api_key_source"], "model_usage": dev_out["model_usage"],
                         "structured_output_ok": isinstance(dev_out["structured_output"], dict),
-                        "ok": developer_model_problem(cfg, dev_out) is None
-                        and dev_out["observed_effort"] == [cfg["developer"]["effort"]]
-                        and dev_out["exit_code"] == 0 and not dev_out["is_error"] and dev_out["subtype"] == "success"
+                        "ok": dev_out["exit_code"] == 0 and not dev_out["is_error"] and dev_out["subtype"] == "success"
                         and dev_out["session_id"] == sid and isinstance(dev_out["structured_output"], dict)
                         and not validate_schema(dev_out["structured_output"], read_json(root / REPORT_SCHEMA_FILE))
                         and dev_out["structured_output"].get("status") == "paused"}
@@ -8052,7 +7998,7 @@ def init_project(args, root=HERE, github_factory=GitHub):
         "default_target_branch": default_branch, "branch_pattern": f"^{re.escape(prefix)}[a-z0-9][a-z0-9._/-]*$",
         "expected_actor": actor, "transcript_dir": "docs/agent-reviews", "instructions": instructions,
         "developer": {"executable": executable, "config_dir": config_dir,
-                      **POLICY["developer"], "soft_deadline_minutes": 480, "grace_minutes": 60,
+                      **DEVELOPER_DEFAULTS, "soft_deadline_minutes": 480, "grace_minutes": 60,
                       "permissions": {"allow": [r for cmd in args.allow for r in (f"Bash({cmd}*)", f"PowerShell({cmd}*)")],
                                       "deny": []}},
         "reviewer": {**shipped["reviewer"], **(machine.get("reviewer") or {}), **POLICY["reviewer"]},
@@ -8661,7 +8607,8 @@ def main(argv=None, root=HERE):
 def developer_arguments(parser):
     parser.add_argument("--developer", choices=("claude", "codex"), default="claude",
                         help="developer provider (default: claude). Codex uses the calling interactive thread")
-    parser.add_argument("--developer-model", help=f"exact foreground Codex model ID (default: {CODEX_DEVELOPER_MODEL})")
+    parser.add_argument("--developer-model", help="model preference for a headless Claude launch or a foreground "
+                        "session label; interactive sessions select their own model and effort")
 
 
 def build_parser():
@@ -8703,8 +8650,8 @@ def build_parser():
     p.add_argument("--hours", required=True, type=int)
     p.add_argument("--prior-active-seconds", default=0, type=int)
     p.add_argument("--permit-developer", action="append",
-                   help="owner selection: a further developer role children may be enrolled with or transferred to "
-                        "(claude, codex or codex:<exact model ID>; high effort); repeatable")
+                   help="record an optional historical developer preference (claude, codex or codex:<model>); "
+                        "all supported developers may take a sprint child regardless of these entries")
     p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
     p.add_argument("--id", required=True)
     sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
@@ -8731,14 +8678,11 @@ def build_parser():
     p.add_argument("--from-transfer", help="developer_assignment from status: the transfer that made the current "
                                            "assignment; required once the outgoing session has held it before")
     p.add_argument("--developer", choices=("codex", "claude"), default="codex",
-                   help="the calling incoming session's provider (default: codex, as before this option). claude "
-                        "verifies the calling CLAUDE_CODE_SESSION_ID under the project's Claude developer policy")
-    p.add_argument("--developer-model", help=f"exact incoming Codex model ID (default: current Codex model, or "
-                   f"{CODEX_DEVELOPER_MODEL} when transferring from Claude); not used for an incoming Claude session")
+                   help="the incoming session's provider (default: codex)")
+    p.add_argument("--developer-model", help="optional model label; the incoming session chooses its model and effort")
     p.add_argument("--reason", required=True, help="record the owner's transfer decision")
     p.add_argument("--sprint-developer-reason",
-                   help="sprint child only: record the owner's decision to permit the incoming developer role for "
-                        "this child when its frozen sprint policy does not already permit it")
+                   help="sprint child only: optional note for the transfer history")
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),
                             ("status", "show enrollment status"), ("stop", "request a safe stop at the next boundary"),
@@ -8830,6 +8774,8 @@ def dispatch(args, root=HERE):
             return EXIT_OK if result["ok"] else EXIT_BLOCKED
         if args.command == "preflight":
             cfg, machine = load_project_effective(args.project)
+            if args.developer == "claude" and args.developer_model:
+                cfg["developer"]["model"] = args.developer_model
             try:
                 unstable = machine_value_problems(cfg)
                 if unstable:  # the values enrollment refuses are never launched with

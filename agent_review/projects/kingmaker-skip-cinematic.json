@@ -19,7 +19,6 @@
     "config_dir": "%USERPROFILE%/.claude-personal",
     "model": "opus",
     "effort": "high",
-    "allowed_model_pattern": "^claude-opus-",
     "soft_deadline_minutes": 480,
     "grace_minutes": 60,
     "permissions": {

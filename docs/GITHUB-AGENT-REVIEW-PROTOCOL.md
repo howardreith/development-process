@@ -7,7 +7,7 @@ Version 1 · November 20, 2026 · Owner: Howie Reith
 > text; wording is unchanged. The implementation and its operating guide are in
 > [AGENT-REVIEW-WORKFLOW.md](AGENT-REVIEW-WORKFLOW.md).
 
-**Purpose:** Let Claude Opus or interactive Codex implement a mission and GPT-6.2 Astra
+**Purpose:** Let Claude Code or interactive Codex implement a mission and GPT-6.2 Astra
 independently review it, with the full substantive exchange preserved on a
 GitHub draft PR and in committed review records. The owner reviews the
 completed candidate or receives a precise blocker. This is a specification for
@@ -17,7 +17,7 @@ the setup agent, not installed automation.
 
 | Role | Required behavior |
 |---|---|
-| Developer | Claude Opus or an explicitly enrolled foreground Codex thread owns implementation, focused validation, evidence collection, and finding dispositions. Both use high effort. |
+| Developer | The assigned developer owns implementation, focused validation, evidence collection, and finding dispositions. Developers choose their model, reasoning effort and personality. |
 | Reviewer | Codex with explicit model ID `gpt-6.2-astra` independently evaluates the candidate against the mission and evidence. Max reasoning effort is the owner-selected setting (raised from the initial high default on 2026-11-21). |
 | Controller | A small deterministic program owns request IDs, candidate snapshots, subprocesses, model settings, schema validation, locks, publication, retries, and readiness checks. |
 | Owner | Howie performs final product/visual review and separately controls merging and release. |
@@ -60,16 +60,11 @@ workflow version.
 
 ## 3. Model selection and provenance
 
-For foreground Codex the owner selects an exact model at enrollment with
-`--developer codex --developer-model <id>`. The default is `gpt-6.2-sol`.
-High effort and the selected model must be observed on every recorded turn.
-The session, model and rollout home stay pinned until an explicit owner transfer to a verified incoming session. The
-controller launches the independent reviewer in a different thread.
-
-Use explicit launch settings for the Claude developer, including resumed
-invocations: Opus and high effort. Record the resolved Opus version when the
-provider exposes it. The user selected an Opus family, so an invented version
-pin is unnecessary; Sonnet execution does not satisfy the choice.
+The foreground controller binds the session and its transcript location. The developer chooses the model,
+reasoning effort and personality and can change those choices during a task. A supported session may have
+mixed or absent model metadata. The controller records available observations for attribution. Admission,
+gates and review eligibility depend on the session, permissions, candidate and required evidence.
+Project model and effort settings for headless development are preferences for launching the CLI.
 
 Use the exact supported `gpt-6.2-astra` identifier for the independent
 reviewer. Record requested and observed values separately. Capture relevant
@@ -216,9 +211,9 @@ heading identifying the role, model, round, and reviewed commit. Example
 headings:
 
 ```text
-Claude Opus — review request — round 2 — candidate <H>
+Claude — review request — round 2 — candidate <H>
 Codex GPT-6.2 Astra — review — round 2 — candidate <H>
-Claude Opus — finding dispositions — round 2
+Claude — finding dispositions — round 2
 Workflow — awaiting owner review — source <H>, archive <A>
 ```
 
@@ -321,8 +316,7 @@ A foreground Claude developer session runs under the owner's own Claude
 Code settings and approvals; the hash-pinned headless permission profile is not
 applied to it, and the controller does not claim otherwise. It verifies instead,
 from the session's CLI-recorded transcript, at enrollment, at every review and
-in status: Opus on every main-thread turn, the policy effort on every turn, and
-a recorded permission mode other than `bypassPermissions`. The guarded push and
+in status, the bound session and a recorded permission mode other than `bypassPermissions`. The guarded push and
 verify helpers keep enforcing their own rules regardless of session settings.
 
 The reviewer uses a read-only source sandbox, narrowly scoped tools, and no
@@ -406,10 +400,8 @@ only when the owner explicitly asks for unattended work. In foreground:
   instruction to another eligible session authorizes the handoff. That session records it with
   `transfer-foreground` and the owner's reason, and the outgoing session need not participate or be alive.
   `--developer claude|codex` (default `codex`) selects the destination provider and its provenance adapter.
-  A Claude session is verified from its `CLAUDE_CODE_SESSION_ID` transcript under the project's Opus/high
-  policy and permitted permission modes. A Codex thread is verified from its `CODEX_THREAD_ID` rollout at
-  the exact model and high effort under the restricted-profile rules. An omitted Codex model keeps an
-  existing pinned Codex model or selects `gpt-6.2-sol`; another exact model is an explicit owner selection.
+  A Claude session is verified from its `CLAUDE_CODE_SESSION_ID` transcript and permitted permission modes.
+  A Codex thread is verified from its `CODEX_THREAD_ID` rollout under the restricted-profile rules.
   Every foreground command (transfer, push, verify, report admission, reviewer launch) treats a caller whose
   environment names both providers' identifiers as unidentifiable, and refuses a caller with neither. A
   Claude session ID must be literal, and a transferred Claude assignment keeps reading the config directory
@@ -433,9 +425,7 @@ only when the owner explicitly asks for unattended work. In foreground:
   authority; controller reassignment does not revoke its filesystem access, so it stops editing first.
   The command distinguishes an unchanged refusal from a committed transfer followed by a lock cleanup
   failure.
-- Section 9's verification of the session (model and effort on every logical
-  main-thread turn, an identifiable permission mode) replaces the headless
-  permission profile, which is not applied to an interactive session.
+- Section 9's verification of the session identity and permissions applies to each interactive developer.
 - An omitted `--mode` selects foreground only inside an interactive session
   of the selected provider. Elsewhere enrollment is refused, and unattended Claude runs pass
   `--mode headless` explicitly.
@@ -450,13 +440,11 @@ submission receives an admission error rather than another paid review.
 Dependent children compare from the predecessor's reviewed source and
 verify the predecessor's pinned draft archive independently. The operating
 guide specifies the supported commands and combined-tree handoff.
-The owner may permit further developer roles at capture. Each role keeps its model, high effort and
-verification, and each child's actual assignment is recorded separately. A child of a sprint captured
-with one role changes role only by a transfer that records a separate owner policy decision in the
-child's own state; the frozen sprint record is never edited. A child keeps its captured workflow
+The child records its actual developer assignment and transfer history. The frozen sprint's captured
+developer preferences do not restrict incoming assignments. A child keeps its captured workflow
 unless the owner authorizes an audited workflow transition for it. That transition runs under the writer
 and helper locks on the requested physical enrollment only, serialized with dependent enrollment, and
-only for state the new version validates. Admitted roles and audit records must belong to this child's sprint and transfers, and the
+only for state the new version validates. Historical role-change records must belong to this child's sprint and transfers, and the
 active-round reference must be complete. A child with an enrolled dependent is refused. The transition
 preserves the frozen plan, contracts, project, history and shared clock, and retires or invalidates
 work from the previous version, leaving a boundary a replacement developer can take over. Any
@@ -610,11 +598,11 @@ realistic scenario covers several.
 
 | ID | Required demonstration |
 |---|---|
-| WF01 | Actual supported CLI/auth routes invoke Opus high and Astra max; requested/observed metadata and limitations are recorded. |
+| WF01 | Actual supported CLI/auth routes invoke the configured developer and the independent Astra max reviewer. Available metadata and limitations are recorded. |
 | WF02 | A real draft setup PR receives a review request and an independent Astra result for its fixed candidate. |
 | WF03 | Claude receives findings, posts dispositions, preserves a new corrective commit, and requests rereview; distinguish a real finding cycle from a clearly labeled fixture simulation. |
 | WF04 | A moved material head or changed comparison input cannot reuse a stale ready result. |
-| WF05 | Wrong model, malformed/truncated output, failed process, and missing required fields cannot produce readiness. |
+| WF05 | Wrong reviewer model, malformed/truncated output, failed process, and missing required fields cannot produce readiness. |
 | WF06 | A lost publication response or duplicate event is reconciled without duplicate review requests/comments. |
 | WF07 | Stop/resume preserves the session, round budget, completed publications, and single-writer lock. |
 | WF08 | Unresolved findings, missing required evidence, and exhausted limits yield visible blocked/paused status. |
