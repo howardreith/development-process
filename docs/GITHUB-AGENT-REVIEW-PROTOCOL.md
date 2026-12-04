@@ -448,11 +448,16 @@ only for state the new version validates. Historical role-change records must be
 active-round reference must be complete. A child with an enrolled dependent is refused. The transition
 preserves the frozen plan, contracts, project, history and shared clock, and retires or invalidates
 work from the previous version, leaving a boundary a replacement developer can take over. Any
-activation runs under the writer and helper locks on the requested physical enrollment, refuses to
-retire a request whose delivery is uncertain until it is reconciled, retires superseded public
-requests and ready decisions visibly (withdrawing a handoff receipt that never reached the PR), and
-preserves an existing pause or blocker until an owner resume. A failure after the save is reported
-as a committed activation.
+activation runs under the writer and helper locks on the requested physical enrollment and writes only
+into that directory (through its descriptor on POSIX). It refuses, unchanged and with a parseable result,
+while a request it would retire has a part that an authenticated read cannot confirm, a reviewer of the
+round is alive under any spelling of the enrollment path, restoration is pending, or a runtime lock of the
+original or refreshed project appears. It retires superseded public requests and ready decisions visibly;
+only a receipt confirmed on the PR counts as a public handoff, and a receipt whose POST outcome is unknown
+is kept for reconciliation while the ready decision is corrected. It preserves an existing pause or blocker
+until an owner resume, and an unidentifiable legacy round survives every ordinary save. A failure after the
+save is reported as a committed activation; `settle-publications` completes its corrections and
+reconciles uncertain comments without resuming the task.
 
 For ordinary enrollments, suggested initial limits are five completed review rounds per checkpoint, bounded
 per-process deadlines, and a separately recorded overall mission budget chosen

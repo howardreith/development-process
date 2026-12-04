@@ -1273,22 +1273,41 @@ enrollment has activated. Activation and transfer are separate owner operations:
 
 Activation does not change the developer, and it keeps an enrollment in `develop` there. `activate` takes the
 writer and helper locks, so no push or gate runs during it. It acts only on the requested physical enrollment and
-writes the state, the selected permission file and any queued correction there. It refuses, with nothing changed, in
-four cases:
+writes the state, the selected permission file and any queued correction there. On POSIX every one of those writes
+goes through the held directory's descriptor, so a directory renamed away or replaced under the same name during the
+command receives nothing. On Windows the held helper lock keeps the directory from being renamed at all. It refuses,
+with nothing changed and a parseable `result: refused` (exit 4) that names the unchanged `workflow_fingerprint`, in
+these cases:
 
-- The active-round reference, including a legacy copied round, does not identify a recognized round record.
-- A foreground enrollment has no bound session.
-- The review request it would retire has a part whose delivery is uncertain. Reconcile it first, for example with an
-  owner `resume --resend-undelivered`, so every delivered part is known and archived.
-- A runtime transaction is active, including one that begins before the save.
+- The active-round reference, including a legacy copied round, does not identify a recognized round record. A legacy
+  copy without its round number is also kept by every ordinary save (for example `resume`) and blocks a new review
+  round, so it is never erased by being normalized away.
+- A foreground enrollment has no bound session, or a sprint child's binding lacks its sprint ID, digest or chunk.
+- The last developer report declares a runtime restoration pending.
+- The review request it would retire has a part whose delivery is uncertain and which an authenticated read still
+  cannot find on the PR. Retry once the comment is listed, or record it with `settle-publications`.
+- A reviewer of the round is still running, including one whose PID was never recorded and which was launched with
+  the snapshot path spelled under the enrollment's junction or symbolic link.
+- A runtime transaction is active, including one that begins before the save, under the original or the refreshed
+  project configuration.
 
 Activation retires a requested round, and invalidates a validated round, a ready result or an owner-review handoff.
-A posted request receives a withdrawal correction, and unsent request parts are never sent. A handoff receipt that
-never reached the PR is withdrawn rather than retired. In that case the posted ready decision itself receives the
-correction. If the activation is saved but publishing a correction or releasing a lock then fails, the command
-prints `result: committed_settlement_failed` with the activation and the new fingerprint (exit 3). The queued
-corrections are then sent by any later settlement. A posted ready decision
-without a final receipt receives a correction; final receipts are retired as before. The enrollment then moves to
+A posted request receives a withdrawal correction, and unsent request parts are never sent. A handoff receipt counts
+as public only when a part is confirmed on the PR (recorded, or found by an authenticated read). A receipt that was
+never sent is withdrawn. A receipt whose POST outcome is unknown is kept, superseded, for reconciliation. Without a
+confirmed receipt the posted ready decision itself receives the correction, which names its round and candidate and,
+when a receipt POST is unknown, says that receipt is not current either if it appears; the PR body is not told of a
+handoff. Confirmed receipts are retired as before, with the PR body update. If the activation is saved but publishing
+a correction or releasing a lock then fails, the command prints `result: committed_settlement_failed` with the
+activation, the new fingerprint and the recovery step (exit 3).
+
+**`settle-publications` (owner recovery).** `python $ar settle-publications --enrollment <id> [--confirm-absent]`
+completes public records without resuming the task. Under the writer and helper locks it records every uncertain
+part an authenticated read finds on the PR, then sends queued corrections and public operations. With
+`--confirm-absent` (the owner checked the PR), a part still absent from a superseded or withdrawn record is cleared;
+such records are never sent again. It never sends a pending review request and never launches a reviewer, and the
+status, its reason, any stop request and the counters are unchanged. It reports what it recorded, cleared, sent and
+what remains unresolved. The enrollment then moves to
 `review` with nothing requested, a boundary transfer accepts. An enrollment that was `PAUSED` or `BLOCKED` keeps that
 status and reason until an owner `resume`. The incoming session submits a fresh report, and the candidate receives a
 fresh independent review. Counters, findings and history are kept. A running review and unsettled publication work
