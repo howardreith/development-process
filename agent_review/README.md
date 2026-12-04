@@ -579,7 +579,7 @@ tells it to stop editing first. Reassignment removes its controller authority bu
 Run the command from the incoming session, using a reviewed workflow version activated for the enrollment:
 
 ```powershell
-python $ar status --enrollment <id>                                   # read developer_session
+python $ar status --enrollment <id>                                   # read developer_session (and developer_assignment)
 # Codex -> Claude, or a dead Claude session -> a new Claude session (run from the incoming Claude Code session):
 python $ar transfer-foreground --enrollment <id> --from-session <current-session> --developer claude --reason "<owner instruction>"
 # Claude -> Codex, or Codex -> another Codex thread (run from the incoming Codex thread; --developer codex is the default):
@@ -610,7 +610,10 @@ resolved to an absolute path once, so later commands read the same store whateve
 
 Under the writer and helper locks, transfer verifies these conditions before anything changes:
 
-- `--from-session` is still the current binding.
+- `--from-session` is still the current binding. A session can leave and later regain the assignment, and
+  after that its session ID names more than one assignment. The command must then also name the current
+  assignment with `--from-transfer <developer_assignment from status>`, so an earlier takeover replayed or
+  retried from history is refused. `--from-transfer` is optional otherwise and must match whenever it is given.
 - Both ownership claims name this enrollment, and every recorded claim directory is the held directory.
 - The enrollment is foreground and idle (`ACTIVE`, `PAUSED` or `BLOCKED`). It is in `develop`, or in `review`
   with nothing requested: a report admitted but not yet reviewed, or a review an activation retired.

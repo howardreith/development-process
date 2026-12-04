@@ -2947,6 +2947,11 @@ class Controller:
                 "report_citation": self.amendment_citation(rec), "text_part": parts[k - 1],
                 "part_marker": self.delivery_marker(rec, k, len(parts))}
 
+    def developer_assignment(self):
+        """The transfer that made the current foreground assignment, or None while the enrolled session holds it."""
+        transfers = self.state.get("foreground_transfers") or []
+        return transfers[-1]["id"] if transfers else None
+
     def transfer_citation(self):
         """After a transfer, the `evidence_refs` entry that binds a foreground report to the current assignment, so a
         report written before the transfer (or for an earlier one) cannot be submitted again under new provenance."""
@@ -5274,12 +5279,14 @@ class Controller:
         raise UsageError("the enrollment directory no longer contains the held helper lock")
 
     def transfer_foreground(self, enrollment_id, from_session, reason, developer_model=None, developer="codex",
-                            sprint_reason=None):
+                            sprint_reason=None, from_transfer=None):
         """Owner-authorized handoff to the calling Codex thread or Claude session, between foreground development
         commands; the outgoing session need not participate. A Claude session is verified under the project's Claude
         developer policy and replaces any Codex binding; a Codex thread is verified under the selected or preserved
         exact Codex model. For a sprint child whose permitted roles exclude the incoming one, sprint_reason records
-        the owner's separate authorization to add that role for this child."""
+        the owner's separate authorization to add that role for this child. from_transfer names the transfer that made
+        the current assignment (`developer_assignment` in status); it is required once the outgoing session has held
+        the assignment before, because its session ID then no longer identifies one assignment."""
         command = "transfer-foreground"
         if developer not in ("codex", "claude"):
             raise UsageError("--developer must be codex or claude")
@@ -5307,6 +5314,15 @@ class Controller:
                     raise UsageError("transfer requires a foreground enrollment at its development boundary")
                 if not from_session or from_session != state.get("foreground_session"):
                     raise UsageError("--from-session does not match the current foreground binding")
+                assignment = self.developer_assignment()
+                if from_transfer is not None and from_transfer != assignment:
+                    raise UsageError("--from-transfer is not the current assignment: compare developer_assignment in "
+                                     "status (none while the enrolled session still holds it)")
+                if from_transfer is None and any(t.get("from_session") == from_session
+                                                 for t in state.get("foreground_transfers") or []):
+                    raise UsageError("the outgoing session has held the assignment before, so --from-session alone "
+                                     "could be an earlier takeover replayed; name the current assignment with "
+                                     "--from-transfer (developer_assignment in status)")
                 if not reason.strip():
                     raise UsageError("an owner transfer reason is required")
                 target = foreground_caller(not claude)
@@ -5381,7 +5397,8 @@ class Controller:
                     raise UsageError("a runtime transaction is active; let it restore first")
 
                 record = {"id": uuid.uuid4().hex, "at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                          "from_session": from_session, "from_provider": self.developer_name,
+                          "from_session": from_session, "from_transfer": assignment,
+                          "from_provider": self.developer_name,
                           "from_model": self.developer_policy["model"], "from_effort": self.developer_policy["effort"],
                           "to_session": target, "to_provider": provider, "model": policy["model"],
                           "effort": policy["effort"], "reason": reason.strip(),
@@ -6749,6 +6766,7 @@ class Controller:
                     if k not in ("from_codex_home", "to_codex_home", "to_claude_config_dir")
                 }
                 out["report_transfer_citation"] = self.transfer_citation()
+            out["developer_assignment"] = self.developer_assignment()
             try:
                 rec = self.guidance_record("amendments")
             except Stop:
@@ -8584,7 +8602,8 @@ def transfer_foreground_command(args, root):
     try:
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
         record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason, args.developer_model,
-                                                developer=args.developer, sprint_reason=args.sprint_developer_reason)
+                                                developer=args.developer, sprint_reason=args.sprint_developer_reason,
+                                                from_transfer=args.from_transfer)
     except ForegroundTransferCommitted as exc:
         print(json.dumps({"result": "committed_cleanup_failed", "enrollment": args.enrollment,
                           "foreground_transfer": exc.record, "cleanup_error": str(exc)}, indent=2))
@@ -8709,6 +8728,8 @@ def build_parser():
                                                    "Codex thread or Claude session")
     p.add_argument("--enrollment", required=True)
     p.add_argument("--from-session", required=True, help="exact current developer_session from status")
+    p.add_argument("--from-transfer", help="developer_assignment from status: the transfer that made the current "
+                                           "assignment; required once the outgoing session has held it before")
     p.add_argument("--developer", choices=("codex", "claude"), default="codex",
                    help="the calling incoming session's provider (default: codex, as before this option). claude "
                         "verifies the calling CLAUDE_CODE_SESSION_ID under the project's Claude developer policy")

@@ -414,7 +414,10 @@ only when the owner explicitly asks for unattended work. In foreground:
   environment names both providers' identifiers as unidentifiable, and refuses a caller with neither. A
   Claude session ID must be literal, and a transferred Claude assignment keeps reading the config directory
   verified at takeover.
-- Under both locks, the supplied current session must still own the binding. Both ownership claims and all
+- Under both locks, the supplied current session must still own the binding. Once that session has held
+  the assignment before, its ID is not unique, so the caller must also name the transfer that made the
+  current assignment (`--from-transfer`, shown as `developer_assignment`). Otherwise a replayed earlier
+  takeover could pass. Both ownership claims and all
   their recorded directories must agree with the locked state directory. Check the workflow, mission and
   open draft PR. Require a clean worktree in `develop`, or in `review` with nothing requested. Also require
   settled review, archive and publication work, no running developer command, and completed runtime

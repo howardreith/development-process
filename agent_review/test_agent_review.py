@@ -9283,12 +9283,14 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
             stream.write(cli_assistant(message, model=model, effort=effort) + "\n")
 
     def transfer(self, from_session, provider="claude", reason="owner approved Claude takeover", model=None,
-                 incoming=INCOMING_CLAUDE, inherited=None, sprint_reason=None):
+                 incoming=INCOMING_CLAUDE, inherited=None, sprint_reason=None, from_transfer=None):
         """The CLI run from the incoming session. provider None omits --developer (the Codex default). The incoming
         session's environment names only its own provider's identifier; inherited simulates more."""
         env = self.env
         argv = ["transfer-foreground", "--enrollment", self.state(env)["enrollment_id"],
                 "--from-session", from_session, "--reason", reason]
+        if from_transfer is not None:
+            argv += ["--from-transfer", from_transfer]
         if provider is not None:
             argv += ["--developer", provider]
         if model is not None:
@@ -9414,6 +9416,41 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         self.assertEqual(INCOMING_CLAUDE, current["rounds"][1]["developer_provenance"]["session_id"])
         self.assertEqual(2, len(env.reviewer.calls))
         self.assertIn("Continuation for Claude", env.reviewer.calls[-1]["prompt"])
+
+    def test_a_regained_assignment_is_not_taken_by_a_stale_transfer_command(self):
+        """A leaves for B and later regains the assignment. The outgoing session ID then names two assignments, so an
+        earlier takeover command naming only that session (B's, replayed or retried from its history) is refused
+        unchanged; a takeover must name the current assignment's transfer."""
+        env = self.env
+        self.to_codex()  # A (the enrolled Claude session) -> B (Codex)
+        first = self.state(env)["foreground_transfers"][-1]["id"]
+        self.claude_turn(session=FOREGROUND_SESSION)
+        code, result = self.transfer(TID, incoming=FOREGROUND_SESSION, reason="owner returns the task to A")
+        self.assertEqual((ar.EXIT_OK, "transferred"), (code, result["result"]), result)
+        regained = result["foreground_transfer"]["id"]
+        self.assertEqual(first, result["foreground_transfer"]["from_transfer"])
+        env.developer = None  # the production Claude reader for the regained session
+        self.assertEqual(regained, env.controller().status()["developer_assignment"])
+        state = self.state_bytes(env)
+
+        def refused(pattern, **kw):
+            code, result = self.transfer(FOREGROUND_SESSION, provider=None, reason="owner approved Codex takeover",
+                                         **kw)
+            self.assertEqual(ar.EXIT_USAGE, code, result)
+            self.assertRegex(result["refused"], pattern)
+            self.assertEqual(state, self.state_bytes(env))
+            self.assertEqual(FOREGROUND_SESSION, self.state(env)["foreground_session"])
+
+        refused("held the assignment before.*--from-transfer")  # B's original command, replayed
+        refused("not the current assignment", from_transfer=first)
+        refused("not the current assignment", from_transfer="")
+        code, result = self.transfer(FOREGROUND_SESSION, provider=None, reason="owner sends the task back to B",
+                                     from_transfer=regained)
+        self.assertEqual((ar.EXIT_OK, "transferred"), (code, result["result"]), result)
+        self.assertEqual((regained, TID), (result["foreground_transfer"]["from_transfer"],
+                                           self.state(env)["foreground_session"]))
+        self.assertEqual(3, len(self.state(env)["foreground_transfers"]))
+        self.assertEqual(0, len(env.reviewer.calls))
 
     def test_claude_transfer_refusals_leave_ownership_unchanged(self):
         env = self.env
