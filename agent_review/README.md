@@ -1304,12 +1304,12 @@ enrollment has activated. Activation and transfer are separate owner operations:
 4. Run `transfer-foreground` from the incoming session.
 
 Activation does not change the developer, and it keeps an enrollment in `develop` there. Activation refuses, with
-nothing changed, in three cases. A publication's delivery may be uncertain; check the PR and reconcile it first,
-for example with an owner `resume --resend-undelivered`. The active-round reference may not identify a recognized
-round record. Or a foreground enrollment may have no bound session.
+nothing changed, if the active-round reference does not identify a recognized round record, or if a foreground
+enrollment has no bound session.
 
 Activation retires a requested round, and invalidates a validated round, a ready result or an owner-review handoff.
-A posted request receives a withdrawal correction, and unsent request parts are never sent. A posted ready decision
+A posted request receives a withdrawal correction, and unsent request parts are never sent. A request part whose
+POST response was lost may still be stored, so its correction is queued in advance, as for a verdict. A posted ready decision
 without a final receipt receives a correction; final receipts are retired as before. The enrollment then moves to
 `review` with nothing requested, a boundary transfer accepts. An enrollment that was `PAUSED` or `BLOCKED` keeps that
 status and reason until an owner `resume`. The incoming session submits a fresh report, and the candidate receives a

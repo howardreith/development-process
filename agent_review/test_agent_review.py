@@ -9554,19 +9554,18 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         env.gh.lose_next_response = 1
         code, out, _ = self.review_cmd(env)
         self.assertEqual(ar.EXIT_PAUSED, code, out)
-        saved = self.state_bytes(env)
+        uncertain = self.state(env)["publications"]["r01-request"]["parts"][0]
+        self.assertEqual((True, None), (bool(uncertain.get("posting_since")), uncertain.get("comment_id")))
         prompt = env.wf / "prompts" / "reviewer.md"
         prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
-        with self.assertRaisesRegex(ar.UsageError, "delivery of r01-request is uncertain"):
-            env.controller().activate()
-        self.assertEqual(saved, self.state_bytes(env))
-        hide["on"] = False  # the stored comment becomes visible: ordinary reconciliation records it
-        env.controller().settle_publications()
         ctl = env.controller()
-        self.assertEqual(["round 1 request"], ctl.activate()["invalidated"])
+        self.assertEqual(["round 1 request"], ctl.activate()["invalidated"])  # corrected in advance
         ctl.settle_after_activation()
-        self.assertEqual((1, 1), (posted("r01-request"), posted("r01-request-withdrawn")))  # never sent twice
-        self.assertEqual("posted", self.state(env)["publications"]["r01-request"]["state"])
+        self.assertEqual("withdrawn", self.state(env)["publications"]["r01-request"]["state"])
+        self.assertEqual((1, 1), (posted("r01-request"), posted("r01-request-withdrawn")))
+        hide["on"] = False  # the stored request becomes visible later; nothing obsolete is sent again
+        env.controller().settle_publications()
+        self.assertEqual((1, 1), (posted("r01-request"), posted("r01-request-withdrawn")))
 
     def test_activation_withdraws_a_posted_request_whose_verdict_was_not_published(self):
         env = self.env

@@ -3557,12 +3557,15 @@ class Controller:
         if not request or request["state"] in ("superseded", "withdrawn"):
             return
         delivered = [q for q in request["parts"] if q.get("comment_id")]
-        if delivered:
+        # a POST whose response was lost may still be stored: corrected in advance, as for a verdict (retire_verdict)
+        uncertain = [q for q in request["parts"] if q.get("posting_since") and not q.get("comment_id")]
+        if delivered or uncertain:
             self.queue(f"r{rnd['round']:02d}-request-withdrawn",
                        f"### Workflow — correction — round {rnd['round']} review request is withdrawn\n\nThe review "
-                       f"request posted (in whole or in part: {len(delivered)} of {len(request['parts'])} part(s)) for "
-                       f"`{short(rnd['H'])}` will not receive a current verdict: {why}. It is preserved for the record; "
-                       "any part not yet posted will not be sent.\n\n_Automated workflow status; not a human review._\n")
+                       f"request posted or possibly posted (in whole or in part: {len(delivered) + len(uncertain)} of "
+                       f"{len(request['parts'])} part(s)) for `{short(rnd['H'])}` will not receive a current verdict: "
+                       f"{why}. It is preserved for the record; any part not yet posted will not be sent.\n\n"
+                       "_Automated workflow status; not a human review._\n")
         if len(delivered) < len(request["parts"]):
             request["state"] = "withdrawn"
             request["visible_parts"] = len(delivered)
@@ -5487,19 +5490,13 @@ class Controller:
 
     def activation_problem(self):
         """Why this enrollment's state cannot be moved to another workflow version safely, or None: an outstanding
-        review that cannot be identified, a foreground enrollment without a bound session, or a publication whose
-        delivery is uncertain (reconcile it first, so no retired message is sent or left looking current)."""
+        review that cannot be identified, or a foreground enrollment without a bound session. (A publication whose
+        delivery is uncertain is retired with its correction queued in advance; see retire_request.)"""
         problem = self.incomplete_active_round()
         if problem:
             return problem
         if self.state.get("mode") == "foreground" and not self.state.get("foreground_session"):
             return "the foreground enrollment has no bound developer session"
-        uncertain = sorted(key for key, pub in (self.state.get("publications") or {}).items()
-                           if any(part.get("posting_since") and not part.get("comment_id")
-                                  for part in pub.get("parts", [])))
-        if uncertain:
-            return (f"delivery of {', '.join(uncertain)} is uncertain; check the PR and reconcile it (an owner `resume "
-                    "--resend-undelivered`) before activating")
         return None
 
     def incomplete_active_round(self):
