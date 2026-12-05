@@ -38,6 +38,9 @@ if getattr(sys.modules.get("agent_review"), "__file__", None) is None:
 import agent_review as ar
 
 HERE = Path(__file__).resolve().parent
+# The controller records resolved paths. Some hosts give TEMP in a short or linked form (a Windows 8.3 name such as
+# RUNNER~1 on CI runners, /tmp behind a symlink): resolve it once so fixture paths compare equal to recorded ones.
+tempfile.tempdir = str(Path(tempfile.gettempdir()).resolve())
 OPUS = "claude-opus-5-5"
 FOREGROUND_SESSION = "fixture-foreground-session"
 
@@ -278,7 +281,12 @@ class Env:
         root.mkdir()
         self.root = root
         self._saved_env = {k: os.environ.get(k) for k in ("AGENT_REVIEW_HOME", "AGENT_REVIEW_HOST_DIR",
-                                                          "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}
+                                                          "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
+                                                          "USERPROFILE")}
+        # The bundled project configs name Windows variables (%USERPROFILE%); a POSIX host has none, so the fixture
+        # supplies a stand-in profile folder there (the machine's real profile is never used either way).
+        if not os.environ.get("USERPROFILE"):
+            os.environ["USERPROFILE"] = str(root / "userprofile")
         os.environ["AGENT_REVIEW_HOME"] = str(root / "home")
         os.environ["AGENT_REVIEW_HOST_DIR"] = str(root / "host")  # explicit test isolation of host-wide claims
         # The simulated Claude developer is the caller, whichever real session (Claude or Codex) runs the suite.
