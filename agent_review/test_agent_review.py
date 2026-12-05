@@ -41,6 +41,19 @@ HERE = Path(__file__).resolve().parent
 # The controller records resolved paths. Some hosts give TEMP in a short or linked form (a Windows 8.3 name such as
 # RUNNER~1 on CI runners, /tmp behind a symlink): resolve it once so fixture paths compare equal to recorded ones.
 tempfile.tempdir = str(Path(tempfile.gettempdir()).resolve())
+
+
+def python_launcher(folder, name, script):
+    """A simulated CLI named `name` that runs `script` with this Python: `name.cmd` on Windows, an executable
+    shell script elsewhere. Returns its path."""
+    if os.name == "nt":
+        shim = Path(folder) / f"{name}.cmd"
+        shim.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+    else:
+        shim = Path(folder) / name
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+    return shim
 OPUS = "claude-opus-5-5"
 FOREGROUND_SESSION = "fixture-foreground-session"
 
@@ -313,6 +326,11 @@ class Env:
                    push_command=["git", "-C", "{repo_root}", "push", "--quiet", "origin", "HEAD:refs/heads/{branch}"],
                    state_root=str(root / "state"), runtime_lock_paths=[str(root / "runtime.lock")])
         cfg["limits"].update(retry_backoff_seconds=[0, 0], uncertain_send_window_seconds=0)
+        if os.name != "nt":  # the bundled config spells Windows variables; POSIX expands only the $NAME spelling
+            for role in ("developer", "reviewer"):
+                for key in ("executable", "config_dir", "codex_home"):
+                    if isinstance(cfg[role].get(key), str):
+                        cfg[role][key] = cfg[role][key].replace("%USERPROFILE%", "$USERPROFILE")
         cfg["required_gates"] = []  # fixtures opt into gates through their plan (or override this explicitly)
         for key, value in (cfg_overrides or {}).items():
             cfg[key] = value
@@ -1247,9 +1265,7 @@ class MachinePortabilityTests(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         script = folder / f"{name}.py"
         script.write_text("\n".join(script_lines + [""]), encoding="utf-8")
-        shim = folder / f"{name}.cmd"
-        shim.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
-        return shim
+        return python_launcher(folder, name, script)
 
     def test_reviewer_processes_run_in_the_configured_codex_home(self):
         env = self.env
@@ -4714,8 +4730,7 @@ class DevProcRoundNineTests(CrashFixture, Base):
             "    for row in [('ci', 'success'), ('ci', 'failure'), ('lint', 'success')]:  # newest first",
             "        print(json.dumps({'name': row[0], 'status': 'completed', 'conclusion': row[1], 'app_id': None}))",
             ""]), encoding="utf-8")
-        shim = shim_dir / "gh.cmd"
-        shim.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+        shim = python_launcher(shim_dir, "gh", script)
         checks = ar.GitHub("owner/repo", gh=str(shim)).commit_checks("a" * 40)
         calls = [json.loads(line) for line in (shim_dir / "calls.jsonl").read_text().splitlines()]
         status_call = next(c for c in calls if any(a.endswith("/statuses") for a in c))
@@ -4793,8 +4808,7 @@ class GitHubCommentTransportTests(unittest.TestCase):
             "text = (here / 'record.json').read_text(encoding='utf-8')",
             "sys.stdout.write(text.replace(B + B + 'u0000', B + B + '^@') + chr(10))  # gh 2.99.0's printed output",
             ""]), encoding="utf-8")
-        shim = shim_dir / "gh.cmd"
-        shim.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+        shim = python_launcher(shim_dir, "gh", script)
         self.calls = shim_dir / "calls.txt"
         return shim
 
