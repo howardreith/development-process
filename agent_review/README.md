@@ -1093,7 +1093,9 @@ in its `state.json`; default 30). The stop reason names whichever cap was hit.
   remain on an unchanged candidate. A repair attempt is a fix commit the report
   cites for that finding for the first time, on a changed candidate, that the
   reviewer assessed (`fix_rejected`); resubmitting an earlier fix beside
-  unrelated commits is not one. A developer still working on a hard finding is
+  unrelated commits is not one. Citations are resolved to full commit IDs
+  when the report is accepted (`HEAD` then names that candidate), so an
+  abbreviation of an earlier fix is the same fix. A developer still working on a hard finding is
   bounded by the round cap, not stopped. The no-progress check runs before the
   round-cap check, so this reason can also be recorded on the last permitted
   round, with no budget left. An owner `resume` restarts the no-progress

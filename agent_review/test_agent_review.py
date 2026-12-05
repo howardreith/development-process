@@ -1031,6 +1031,48 @@ class LimitTests(Base):
             self.submit(ctl, "phase-1", [fixed("R1-F1", fix)])
         self.assertIn("no progress: R1-F1 open without a new repair attempt", stop.exception.reason)
 
+    def test_the_same_fix_cited_under_other_spellings_is_not_a_new_attempt(self):
+        """Repair attempts are compared by commit, not by how the revision is written: the one rejected fix cited by
+        its full SHA, then by three different abbreviations, is one attempt, and the enrollment stops at the limit."""
+        env = self.env
+        rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
+                    "assessments": [("R1-F1", "fix_rejected")]}
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}] + [rejected] * 4
+        ctl = env.controller()
+        ctl.state["limits"].update(no_progress_rounds=3, max_review_rounds_per_checkpoint=10)
+        self.submit(ctl, "phase-1")
+        fix = env.commit("feature.txt", "the one repair" + chr(10), "repair R1-F1")
+        env.push()
+        self.submit(ctl, "phase-1", [fixed("R1-F1", fix)])
+        for n, spelling in enumerate((fix[:10], fix[:8])):
+            env.commit("other.txt", f"unrelated {n}" + chr(10), f"unrelated {n}")
+            env.push()
+            self.submit(ctl, "phase-1", [fixed("R1-F1", spelling)])
+        env.commit("other.txt", "unrelated 2" + chr(10), "unrelated 2")
+        env.push()
+        with self.assertRaises(ar.Stop) as stop:
+            self.submit(ctl, "phase-1", [fixed("R1-F1", fix[:12])])
+        self.assertIn("no progress: R1-F1", stop.exception.reason)
+
+    def test_new_repairs_each_cited_as_head_are_new_attempts(self):
+        """Four genuine repair commits, each cited as HEAD: HEAD is resolved to the candidate's commit when the report
+        is accepted, so each is a new attempt and the enrollment stays ACTIVE past the no-progress limit."""
+        env = self.env
+        rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
+                    "assessments": [("R1-F1", "fix_rejected")]}
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}] + [rejected] * 4
+        ctl = env.controller()
+        ctl.state["limits"].update(no_progress_rounds=3, max_review_rounds_per_checkpoint=10)
+        self.submit(ctl, "phase-1")
+        for n in range(4):
+            env.commit("feature.txt", f"repair {n}" + chr(10), f"repair {n}")
+            env.push()
+            self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", "HEAD")]))
+        self.assertEqual(("ACTIVE", 0), (ctl.state["status"], ctl.state["findings"]["R1-F1"]["stalled_rounds"]))
+        cited = [r["fix_commits"]["R1-F1"] for r in ctl.state["rounds"][1:]]
+        self.assertEqual(4, len({c[0] for c in cited}))  # four distinct full commit IDs
+        self.assertTrue(all(len(c[0]) == 40 for c in cited))
+
     def test_a_finding_left_unattempted_across_new_candidates_still_stops(self):
         """New candidates that leave a blocking finding untouched (assessed still_open) are not progress on it: at the
         no-progress limit the enrollment stops BLOCKED with a reason naming the finding."""

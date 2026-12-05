@@ -3952,6 +3952,7 @@ class Controller:
         if report["status"] != "checkpoint_ready" or report["runtime_restoration"] == "pending":
             self.state["last_report"] = report  # stops are remembered; ready reports only once accepted
             self.state["last_report_for"] = None
+            self.state["last_report_fix_commits"] = None  # resolved only for an accepted report
             self.state["last_report_instructions"] = bindings  # always the bindings of the report last_report names
         self.save()
         if report["runtime_restoration"] == "pending":
@@ -3997,10 +3998,16 @@ class Controller:
                 for commit in item["commits"]:
                     if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.git.is_ancestor(commit, head):
                         return f"{item['finding_id']} cites {commit}, which is not in the candidate history"
+        # each cited fix as the full commit ID it names now, while HEAD and abbreviations still identify this candidate:
+        # repair attempts are compared by commit, never by how the developer spelled the revision
+        fix_commits = {item["finding_id"]: sorted({self.git("rev-parse", "--verify", f"{c}^{{commit}}")
+                                                   for c in item["commits"]})
+                       for item in report["dispositions"] if item["disposition"] == "fixed"}
         for item in report["dispositions"]:
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
+                          last_report_fix_commits=fix_commits,
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
                                                 "guidance_sha256": report_binding[1]},
@@ -4100,6 +4107,7 @@ class Controller:
                    "checkpoint_id": cp["id"], "checkpoint_type": cp["type"], **candidate,
                    "pending_findings": list(self.state.get("pending_findings", [])),
                    "report": self.state["last_report"], "developer_provenance": self.state.get("last_report_provenance"),
+                   "fix_commits": self.state.get("last_report_fix_commits"),
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
                    "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments")}
@@ -4670,8 +4678,17 @@ class Controller:
         candidate_changed = bool(previous) and previous[-1]["H"] != rnd["H"]
 
         def cited_fixes(rounds, fid):
-            return {c for r in rounds for d in (r.get("report") or {}).get("dispositions", [])
-                    if d.get("finding_id") == fid and d.get("disposition") == "fixed" for c in d.get("commits") or []}
+            """Full commit IDs of the fixes each round's report cited for fid (resolved at report acceptance; a
+            round recorded before that keeps its citations as written)."""
+            out = set()
+            for r in rounds:
+                if isinstance(r.get("fix_commits"), dict):
+                    out.update(r["fix_commits"].get(fid, []))
+                else:
+                    out.update(c for d in (r.get("report") or {}).get("dispositions", [])
+                               if d.get("finding_id") == fid and d.get("disposition") == "fixed"
+                               for c in d.get("commits") or [])
+            return out
         earlier = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd]
         # a new repair attempt: the candidate changed, this report cites a fix commit for the finding that no earlier
         # report cited, and the reviewer assessed that fix (fix_rejected). Resubmitting an old fix beside unrelated
