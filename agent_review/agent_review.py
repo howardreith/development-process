@@ -699,7 +699,7 @@ class StreamRedactor:
         return sanitize(row, strict=False)[0]
 
 
-def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True):
+def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None):
     """Run argv with stdout and stderr read concurrently; on_line(text) receives each line as it arrives, redacted per
     stream (StreamRedactor). Returns (exit code, stdout text, stderr text, problem): the same separate, unredacted
     streams `run` captures, so a receipt built from them is unchanged, and problem None, "timeout" or "capture failed:
@@ -712,6 +712,9 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True):
     deadline = time.monotonic() + timeout_s
     proc = subprocess.Popen([str(a) for a in argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+    if on_start:  # for example to record the child's PID next to its run marker
+        with contextlib.suppress(Exception):
+            on_start(proc.pid)
     chunks, eof, failures = {"out": [], "err": []}, {"out": False, "err": False}, []
 
     def pump(stream, key):
@@ -5065,15 +5068,21 @@ class Controller:
         pending = self.dir / "evidence" / (f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}"
                                            f"-{start_stamp}.pending")
         pending.parent.mkdir(parents=True, exist_ok=True)
-        write_text(pending, json.dumps({"gate": gate_id, "argv": argv, "candidate": head, "started": started,
-                                        "pid": os.getpid()}) + "\n")  # visible to every readiness check until done
+        run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
+        marker = {"gate": gate_id, "argv": argv, "candidate": head, "started": started, "run_id": run_id,
+                  "pid": os.getpid()}
+        write_text(pending, json.dumps(marker) + "\n")  # visible to every readiness check until done
+
+        def record_gate_process(pid):  # the gate can outlive this helper: its own PID shows whether it still runs
+            write_text(pending, json.dumps({**marker, "gate_pid": pid}) + "\n")
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
         code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
-                                                 may_terminate=lambda: not self.runtime_active())
+                                                 may_terminate=lambda: not self.runtime_active(),
+                                                 on_start=record_gate_process)
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
         else:
@@ -5086,7 +5095,7 @@ class Controller:
         text, _ = sanitize(output, strict=False)
         write_text(base.with_suffix(".log"), text)
         receipt = {"schema": "agent-review.gate-receipt.v1", "gate": gate_id, "argv": argv, "candidate": head,
-                   "started": started, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
+                   "started": started, "run_id": run_id, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
                    "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
@@ -5543,25 +5552,33 @@ class Controller:
         return max(times) if times else None
 
     def unfinished_gate_runs(self):
-        """This enrollment's gate runs that started (a run marker exists) but have no completed receipt. The marker's
-        PID is the verify helper's: the gate it started can outlive it, so an unfinished run is never assumed over."""
+        """This enrollment's gate runs that started (a run marker exists) but have no completed receipt, as
+        (marker name, live): live when the verify helper or the gate process it started is still running (a PID can
+        be reused, so live is conservative). A marker is answered only by the receipt of the same invocation (its run
+        id; markers and receipts written before run ids by gate, candidate and start time). An unreadable marker is
+        unfinished and treated as live: it cannot be shown to be over."""
         evidence = self.dir / "evidence"
         if not evidence.is_dir():
             return []
-        receipts = set()
+        run_ids, legacy = set(), set()
         for path in evidence.glob("gate-*.json"):
             with contextlib.suppress(OSError, ValueError, AttributeError):
                 r = read_json(path)
-                receipts.add((r.get("gate"), r.get("candidate"), r.get("started")))
+                if r.get("run_id"):
+                    run_ids.add(r["run_id"])
+                else:
+                    legacy.add((r.get("gate"), r.get("candidate"), r.get("started")))
         unfinished = []
         for path in sorted(evidence.glob("gate-*.pending")):
             try:
                 g = read_json(path)
-                key = (g.get("gate"), g.get("candidate"), g.get("started"))
-            except (OSError, ValueError, AttributeError):
-                key = None  # an unreadable marker cannot be shown to be answered
-            if key is None or key not in receipts:
-                unfinished.append(path.name)
+                answered = (g["run_id"] in run_ids) if g.get("run_id") else \
+                    (g.get("gate"), g.get("candidate"), g.get("started")) in legacy
+                live = pid_alive(g.get("pid")) or pid_alive(g.get("gate_pid"))
+            except (OSError, ValueError, AttributeError, TypeError):
+                answered, live = False, True
+            if not answered:
+                unfinished.append((path.name, live))
         return unfinished
 
     def own_runtime_lock_problem(self):
@@ -5573,13 +5590,17 @@ class Controller:
         refuse."""
         if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
             return "the last developer report declares a runtime restoration still pending; let it restore first"
+        unfinished = self.unfinished_gate_runs()
+        running = [name for name, live in unfinished if live]
+        if running:  # it may not hold its runtime lock yet (still starting) but can take it at any moment
+            return (f"gate run(s) {running} of this enrollment have no completed receipt and their helper or gate "
+                    "process is still running; let them finish first")
         locks = [Path(expand(p)) for p in self.cfg.get("runtime_lock_paths", []) if Path(expand(p)).exists()]
         if not locks:
             return None
-        unfinished = self.unfinished_gate_runs()
         if unfinished:
-            return (f"runtime lock(s) {[str(p) for p in locks]} exist while gate run(s) {unfinished} of this enrollment "
-                    "have no completed receipt, so a lock may be that gate's; let it finish and restore first")
+            return (f"runtime lock(s) {[str(p) for p in locks]} exist while gate run(s) {[n for n, _ in unfinished]} of "
+                    "this enrollment have no completed receipt, so a lock may be that gate's; let it restore first")
         since = self.last_local_activity()
         own = []
         for lock in locks:
@@ -8497,16 +8518,17 @@ def watch_enrollment(folder, emit=print, once=False, interval=2.0, stall_minutes
         current = actions.get(latest) if latest else None
         gate = None
         evidence = folder / "evidence"
-        receipts = set()
+        receipts = set()  # a receipt answers the marker of the same invocation (run id; older ones by gate/start)
         for path in sorted(evidence.glob("gate-*.json")) if evidence.exists() else []:
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
                 r = read_json(path)
-                receipts.add((r.get("gate"), r.get("candidate"), r.get("started")))
+                receipts.add(r.get("run_id") or (r.get("gate"), r.get("candidate"), r.get("started")))
         for path in sorted(evidence.glob("gate-*.pending")) if evidence.exists() else []:
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
                 g = read_json(path)
-                if (g.get("gate"), g.get("candidate"), g.get("started")) not in receipts:
-                    alive = pid_alive(g.get("pid"))  # a PID can be reused: liveness alone is not identity
+                if (g.get("run_id") or (g.get("gate"), g.get("candidate"), g.get("started"))) not in receipts:
+                    # a PID can be reused: liveness alone is not identity
+                    alive = pid_alive(g.get("pid")) or pid_alive(g.get("gate_pid"))
                     if alive or gate is None or not gate[1]:
                         gate = (g, alive)
         head = "?"

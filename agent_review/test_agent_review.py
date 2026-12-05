@@ -3209,6 +3209,69 @@ class DevProcRoundTwoTests(CrashFixture, Base):
         code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
         self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
 
+    def write_gate_marker(self, env, stamp, **fields):
+        head = git(env.work, "rev-parse", "HEAD")
+        evidence = env.dir / "evidence"
+        evidence.mkdir(parents=True, exist_ok=True)
+        marker = evidence / f"gate-native-{head[:12]}-d0-a0-{stamp}.pending"
+        marker.write_text(json.dumps({"gate": "native", "argv": ["gate"], "candidate": head, "started": "2026-12-05T00:00:00Z",
+                                      "pid": 999999, **fields}) + "\n", encoding="utf-8")
+        return head, marker
+
+    def test_a_gate_still_starting_refuses_cancel_before_it_takes_its_runtime_lock(self):
+        """The verify helper was interrupted after starting the gate, and the gate has not taken its runtime lock
+        yet. Its process is still running, so cancel refuses (it could take the lock at any moment); once that
+        process has ended, cancel proceeds."""
+        env = self.env
+        ctl = env.controller()
+        gate = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: gate.poll() is None and gate.kill())
+        self.write_gate_marker(env, "20261205T000000000000Z", run_id="r-live", gate_pid=gate.pid)  # helper is dead
+        self.assertFalse((env.root / "runtime.lock").exists())
+        before = (env.dir / "state.json").read_bytes()
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("still running", out["refused"])
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        gate.kill()
+        gate.wait()
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+
+    def test_two_runs_started_in_the_same_second_need_their_own_receipts(self):
+        """The same gate ran twice on one commit within one second: the first finished, the second was interrupted
+        with its runtime lock held. Each invocation has its own run id, so the first run's receipt does not answer
+        the second marker and cancel refuses."""
+        env = self.env
+        ctl = env.controller()
+        head, _ = self.write_gate_marker(env, "20261205T000000000000Z", run_id="r-first")
+        self.write_gate_marker(env, "20261205T000000500000Z", run_id="r-second")
+        ar.atomic_write_json(env.dir / "evidence" / f"gate-native-{head[:12]}-d0-a0-20261205T000000900000Z.json",
+                             {"schema": "agent-review.gate-receipt.v1", "gate": "native", "candidate": head,
+                              "started": "2026-12-05T00:00:00Z", "run_id": "r-first", "argv": ["gate"]})
+        self.assertEqual([(f"gate-native-{head[:12]}-d0-a0-20261205T000000500000Z.pending", False)],
+                         ctl.unfinished_gate_runs())
+        lock = env.root / "runtime.lock"
+        lock.write_text("the second run's transaction\n", encoding="utf-8")
+        self.addCleanup(lambda: lock.exists() and lock.unlink())
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("have no completed receipt", out["refused"])
+
+    def test_a_gate_run_records_its_run_id_and_process_in_marker_and_receipt(self):
+        """Each `verify` invocation writes one run id into both its marker and its receipt, and records the gate's
+        own process next to the helper's."""
+        env = Env("foreground", cfg_overrides={"gates": {"unit": {"argv": [sys.executable, "-c", "print('ok')"],
+                                                                  "timeout_minutes": 5}}})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        first, second = ctl.run_gate("unit"), ctl.run_gate("unit")
+        self.assertNotEqual(first["run_id"], second["run_id"])
+        markers = [ar.read_json(p) for p in sorted((env.dir / "evidence").glob("gate-unit-*.pending"))]
+        self.assertEqual({first["run_id"], second["run_id"]}, {m["run_id"] for m in markers})
+        self.assertTrue(all(isinstance(m.get("gate_pid"), int) and m["gate_pid"] != m["pid"] for m in markers))
+        self.assertEqual([], ctl.unfinished_gate_runs())
+
     def test_helpers_are_bound_to_the_calling_developer(self):
         """F5."""
         env = self.env
