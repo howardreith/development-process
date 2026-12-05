@@ -2359,6 +2359,11 @@ class Controller:
         self._migrate()
         self.cfg = self.state["project"]
         self.git = Git(self.state["repo_root"])
+        if not self.state.get("worktree_git_dir") and Path(self.state["repo_root"]).exists():
+            # older enrollments: where the worktree's own marker lives (kept by the next save), so a cancel after the
+            # worktree folder moved or disappeared can still find and release it
+            with contextlib.suppress(CommandError, OSError):
+                self.state["worktree_git_dir"] = str(Path(self.git("rev-parse", "--absolute-git-dir")))
 
     def _migrate(self):
         """Upgrade state written by the first controller-core candidate (active_round was a copy)."""
@@ -2636,6 +2641,12 @@ class Controller:
             return MultiLock([Lock(host_dir() / "locks" / f"{branch_key(self.cfg['repository'], self.state['branch'])}"
                                    ".lock", command)])
         return writer_lock(self.cfg["repository"], self.state["branch"], self.state["repo_root"], command)
+
+    def refuse_without_worktree(self, command):
+        """Refuse (exit 4, nothing changed) a command that needs the enrolled worktree when its folder is gone."""
+        if self.worktree_missing() and command not in WORKTREELESS_COMMANDS:
+            raise UsageError(f"the enrolled worktree {self.state['repo_root']} no longer exists; only "
+                             f"{' and '.join(sorted(WORKTREELESS_COMMANDS))} work for this enrollment")
 
     def worktree_claim(self):
         """The worktree's own enrollment marker, or None when the worktree is gone."""
@@ -5636,10 +5647,27 @@ class Controller:
         except Exception as exc:  # the cancellation itself stands; publication is best effort
             self.state.setdefault("notes", []).append(f"{now_iso()} cancellation status not published: {exc}")
             self.save()
-        for claim in (registry_path(self.cfg["repository"], self.state["branch"]), self.worktree_claim()):
+        marker = self.worktree_claim() or self.recorded_worktree_marker()
+        for claim in (registry_path(self.cfg["repository"], self.state["branch"]), marker):
             if claim and claim.exists() and read_json(claim).get("enrollment_id") == self.state["enrollment_id"]:
                 claim.unlink()
+        if marker is None:
+            self.cleanup_incomplete = (
+                "the worktree's enrollment marker could not be located (the worktree folder is gone and no marker "
+                "location was recorded); if the worktree still exists elsewhere, remove agent-review-enrollment.json "
+                "from its Git directory before enrolling it again")
+            self.state.setdefault("notes", []).append(f"{now_iso()} cancel: {self.cleanup_incomplete}")
+            self.save()
         return "CANCELLED"
+
+    def recorded_worktree_marker(self):
+        """The worktree marker at its recorded Git directory when the worktree folder is gone: Git keeps a linked
+        worktree's metadata folder when the worktree is moved, so the marker is still found there. None when no
+        location was recorded; a recorded location that no longer exists has nothing left to release."""
+        recorded = self.state.get("worktree_git_dir")
+        if not recorded:
+            return None
+        return Path(recorded) / "agent-review-enrollment.json"
 
     def budget_exhausted(self, limit=None):  # noqa: D401
         if "sprint" in self.state:
@@ -7913,7 +7941,8 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         "project_id": cfg["project_id"], "project": cfg, "machine_profile": machine, "plan": plan, "mode": args.mode,
         "foreground_session": foreground_session,
         "codex_developer": codex, "claude_developer": claude_binding,
-        "repo_root": top, "branch": branch, "target": target,
+        "repo_root": top, "worktree_git_dir": str(Path(git("rev-parse", "--absolute-git-dir"))),
+        "branch": branch, "target": target,
         "pr": {"number": number, "url": pr["url"]},
         "mission": {"path": str(mission), "sha256": digest, "snapshot": str(snapshot)},
         "workflow": {"fingerprint": workflow_fingerprint(root), "root": str(root), "activated_at": now_iso()},
@@ -8735,10 +8764,12 @@ def _list_row(entry):
         row["status"] = status
     else:
         row["error"] = f"state file has no valid status: {state_path}"
+    gh = (state.get("project") or {}).get("gh") if isinstance(state.get("project"), dict) else None
+    row["_gh"] = gh if isinstance(gh, str) and gh.strip() else "gh"  # internal: --check-prs uses this client
     return row
 
 
-def list_enrollments():
+def list_enrollments(private=False):
     """Every enrollment claim in the host registry with its state summary, sorted by enrollment ID. Strictly
     read-only: no locks, no writes (not even creating the registry folder), no network or GitHub calls, and no
     access to paths on network storage or behind links. A damaged claim or state file is reported (status
@@ -8762,19 +8793,25 @@ def list_enrollments():
         except Exception as exc:  # last resort: one damaged enrollment never hides the others
             rows.append({**LIST_ROW, "error": f"claim {entry.name} could not be inspected: "
                                               f"{type(exc).__name__}: {exc}"})
-    return sorted(rows, key=lambda r: (r["enrollment"] is None, r["enrollment"] or ""))
+    rows = sorted(rows, key=lambda r: (r["enrollment"] is None, r["enrollment"] or ""))
+    if not private:  # internal fields (prefixed "_") never reach the listing
+        rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
+    return rows
 
 
 def check_pr_states(rows, github=None):
     """`list --check-prs`: add each enrollment's PR state read from GitHub. An enrollment that is not CANCELLED
     while its PR is MERGED or CLOSED is marked stale, with the command that ends it. Read-only: nothing is written
-    locally or to GitHub. A failed read is reported on its row and never hides the others."""
-    github = github or (lambda repository: GitHub(repository))
+    locally or to GitHub. Each PR is read with the GitHub CLI its enrollment is configured with (rows from
+    list_enrollments(private=True) carry it), never one found elsewhere. A failed read is reported on its row and
+    never hides the others."""
+    github = github or (lambda repository, gh: GitHub(repository, gh))
     for row in rows:
+        gh = row.pop("_gh", "gh")
         if row.get("error") or not row.get("repository") or not isinstance(row.get("pr"), int):
             continue
         try:
-            state = github(row["repository"]).pr(row["pr"]).get("state")
+            state = github(row["repository"], gh).pr(row["pr"]).get("state")
         except Exception as exc:  # one unreadable PR never hides the others
             row["pr_state_error"] = f"{type(exc).__name__}: {exc}"
             continue
@@ -8905,6 +8942,7 @@ def transfer_foreground_command(args, root):
     """Distinguish refusals before replacement from a committed transfer whose cleanup failed."""
     try:
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
+        controller.refuse_without_worktree("transfer-foreground")
         record = controller.transfer_foreground(args.enrollment, args.from_session, args.reason, args.developer_model,
                                                 developer=args.developer, sprint_reason=args.sprint_developer_reason,
                                                 from_transfer=args.from_transfer)
@@ -9167,6 +9205,7 @@ def dispatch(args, root=HERE):
             return EXIT_OK
         if args.command == "push":
             controller = Controller(find_enrollment(args.enrollment))
+            controller.refuse_without_worktree("push")
             with controller.helper_lock("push"):  # coordinated with cancellation
                 controller.reload()  # current state, never authority cached before the lock
                 problems = controller.helper_authority_problems()  # works while the owning controller holds its lock
@@ -9181,6 +9220,7 @@ def dispatch(args, root=HERE):
             return EXIT_OK
         if args.command == "verify":
             controller = Controller(find_enrollment(args.enrollment))
+            controller.refuse_without_worktree("verify")
             with controller.helper_lock("verify"):
                 controller.reload()
                 problems = controller.helper_authority_problems()
@@ -9201,8 +9241,9 @@ def dispatch(args, root=HERE):
             print(json.dumps(result, indent=2))
             return EXIT_OK
         if args.command == "list":
-            rows = list_enrollments()
-            print(json.dumps(check_pr_states(rows) if getattr(args, "check_prs", False) else rows, indent=2))
+            check = getattr(args, "check_prs", False)
+            rows = list_enrollments(private=check)
+            print(json.dumps(check_pr_states(rows) if check else rows, indent=2))
             return EXIT_OK
         if args.command == "enroll":
             folder, state = enroll(args, root=root)
@@ -9221,12 +9262,14 @@ def dispatch(args, root=HERE):
             except (Stop, OSError, ValueError) as exc:  # e.g. a manifest or claim that fails or does not parse
                 raise UsageError(f"{INSTRUCTION_KINDS[kind]['option']} refused before any change: "
                                  f"{getattr(exc, 'reason', exc)}")
+            controller.refuse_without_worktree("resume")
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
                                   enrollment_id=args.enrollment,
                                   **({"guidance": document} if kind == "guidance" else {"amendment": document}))
         if args.command == "transfer-foreground":
             return transfer_foreground_command(args, root)
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
+        controller.refuse_without_worktree(args.command)  # before stop writes a request or any command reaches Git
         if args.command == "status":
             if getattr(args, "instructions", False):  # read-only; prints the amendments text with its digest
                 if controller.state.get("enrollment_id") != args.enrollment:
@@ -9307,7 +9350,9 @@ def dispatch(args, root=HERE):
         if args.command == "archive":
             return guarded(controller, "archive", lambda: controller.archive("manual"))
         if args.command == "cancel":
-            return guarded(controller, "cancel", lambda: controller.cancel(args.reason), mutate=False)
+            return guarded(controller, "cancel", lambda: controller.cancel(args.reason), mutate=False,
+                           extra=lambda _: ({"cleanup_incomplete": controller.cleanup_incomplete}
+                                            if getattr(controller, "cleanup_incomplete", None) else {}))
     except UsageError as exc:
         print(json.dumps({"refused": str(exc)}, indent=2), file=sys.stderr)
         return EXIT_USAGE

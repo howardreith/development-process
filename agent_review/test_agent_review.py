@@ -5505,20 +5505,29 @@ class ListCommandTests(Base):
         offline and unchanged."""
         env = self.env
         ctl = env.controller()
+        ctl.state["project"]["gh"] = "configured-gh-client"  # the enrollment's own GitHub CLI
         ctl.save()
-        rows = ar.list_enrollments()
+        self.assertNotIn("_gh", ar.list_enrollments()[0])  # the plain listing never shows internal fields
+        rows = ar.list_enrollments(private=True)
         self.assertNotIn("pr_state", rows[0])
+        used = []
+
+        def configured(repository, gh):
+            used.append(gh)
+            return env.gh
         env.gh.pr_overrides = {"state": "OPEN"}
-        open_row = ar.check_pr_states([dict(r) for r in rows], github=lambda repository: env.gh)[0]
+        open_row = ar.check_pr_states([dict(r) for r in rows], github=configured)[0]
+        self.assertEqual(["configured-gh-client"], used)  # never a gh found on PATH
+        self.assertNotIn("_gh", open_row)
         self.assertEqual(("OPEN", False), (open_row["pr_state"], open_row["stale"]))
         self.assertNotIn("end_with", open_row)
         env.gh.pr_overrides = {"state": "MERGED"}
-        merged = ar.check_pr_states([dict(r) for r in rows], github=lambda repository: env.gh)[0]
+        merged = ar.check_pr_states([dict(r) for r in rows], github=configured)[0]
         self.assertEqual(("MERGED", True), (merged["pr_state"], merged["stale"]))
         self.assertEqual(f'cancel --enrollment {ctl.state["enrollment_id"]} --reason "PR #7 is merged"',
                          merged["end_with"])
 
-        def unreachable(repository):
+        def unreachable(repository, gh):
             raise ar.CommandError(["gh", "pr", "view"], subprocess.CompletedProcess(["gh"], 1, "", "SIMULATED: 503"))
         failed = ar.check_pr_states([dict(r) for r in rows], github=unreachable)[0]
         self.assertIn("503", failed["pr_state_error"])
@@ -5538,12 +5547,58 @@ class ListCommandTests(Base):
         shutil.rmtree(env.work, onexc=writable)
         code, out = run_cli(env, ["status", "--enrollment", enrollment])
         self.assertEqual((ar.EXIT_OK, "ACTIVE"), (code, out["status"]), out)
-        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "x"])
-        self.assertEqual(ar.EXIT_USAGE, code, out)
-        self.assertIn("no longer exists; only cancel and status work", out["refused"])
+        before = (env.dir / "state.json").read_bytes()
+        for argv in (["resume", "--enrollment", enrollment, "--reason", "x"],
+                     ["stop", "--enrollment", enrollment, "--reason", "x"],
+                     ["push", "--enrollment", enrollment],
+                     ["verify", "--enrollment", enrollment, "--gate", "unit"]):
+            with self.subTest(argv[0]):
+                code, out = run_cli(env, argv)
+                self.assertEqual(ar.EXIT_USAGE, code, out)
+                self.assertIn("no longer exists; only cancel and status work", out["refused"])
+                self.assertEqual(before, (env.dir / "state.json").read_bytes())
+                self.assertFalse((env.dir / "STOP").exists())
         code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree removed after merge"])
         self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
         self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
+
+    def test_cancel_after_a_linked_worktree_moved_releases_its_marker(self):
+        """`git worktree move` leaves the enrollment's marker in Git's metadata for that worktree while the
+        recorded folder is gone. Cancel finds the marker at the recorded Git directory and releases it, so the moved
+        worktree can be enrolled again without manual cleanup."""
+        env = Env("foreground", auto_enroll=False)
+        self.addCleanup(env.cleanup)
+        git(env.work, "checkout", "--quiet", "master")
+        linked = env.root / "linked"
+        git(env.work, "worktree", "add", "--quiet", str(linked), env.branch)
+        env.dir, _ = ar.enroll(env.args(worktree=str(linked)), github=env.gh, root=env.wf, developer=env.developer)
+        enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
+        marker = Path(git(linked, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        self.assertTrue(marker.is_file())
+        moved = env.root / "linked-moved"
+        git(env.work, "worktree", "move", str(linked), str(moved))
+        self.assertTrue(marker.is_file())  # the metadata (and the marker) stay where Git keeps them
+        code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree moved"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertNotIn("cleanup_incomplete", out)
+        self.assertFalse(marker.exists())
+        self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
+
+    def test_cancel_reports_incomplete_cleanup_when_the_marker_cannot_be_located(self):
+        """An older enrollment that never recorded its marker location, whose worktree folder is gone: cancel still
+        ends it and releases the host claim, and says that the worktree marker was not released."""
+        env = self.env
+        ctl = env.controller()
+        ctl.state.pop("worktree_git_dir", None)
+        state = ar.read_json(env.dir / "state.json")
+        state.pop("worktree_git_dir", None)
+        ar.atomic_write_json(env.dir / "state.json", state)
+        hidden = env.root / "work-elsewhere"
+        env.work.rename(hidden)  # the folder is gone from its recorded path
+        self.addCleanup(lambda: hidden.exists() and not env.work.exists() and hidden.rename(env.work))
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "gone"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertIn("could not be located", out["cleanup_incomplete"])
 
     def test_empty_registry_prints_an_empty_array(self):
         env = self.env
@@ -8791,9 +8846,9 @@ def run_cli(env, argv):
     args = ar.build_parser().parse_args(argv)
     controller = ar.Controller
 
-    def simulated_boundaries(folder, *, workflow_root):
+    def simulated_boundaries(folder, *, workflow_root=None):  # the helper commands (push, verify) pass no root
         return controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
-                          sleep=lambda _: None, workflow_root=workflow_root)
+                          sleep=lambda _: None, workflow_root=workflow_root or env.wf)
 
     with mock.patch.object(ar, "Controller", new=simulated_boundaries), \
             contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:

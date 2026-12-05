@@ -379,15 +379,21 @@ enrollments release their claim and are not listed. Use `status --enrollment
 <id>` for the full detail of one enrollment.
 
 `list --check-prs` also reads each listed PR's state from GitHub (still
-read-only: nothing is written locally or to GitHub). Each row gains
+read-only: nothing is written locally or to GitHub), with the GitHub CLI each
+enrollment is configured with (its project's `gh`). Each row gains
 `pr_state`; a row that is not cancelled while its PR is `MERGED` or `CLOSED`
 gets `stale: true` and `end_with`, the `cancel` command that ends it. A PR that
 cannot be read gets `pr_state_error` on its own row.
 
 An enrollment whose worktree folder was deleted (for example after its PR
 merged) still answers `status` and `cancel`, which work from its state file and
-host claim; every other command refuses (exit 4) and names the missing
-worktree.
+host claim; every other command (including `stop`, `push` and `verify`)
+refuses (exit 4, nothing changed) and names the missing worktree. Each
+enrollment records its worktree's Git directory, where its enrollment marker
+lives; Git keeps that directory when a linked worktree is moved, so `cancel`
+releases the marker there too. An older enrollment whose marker location was
+never recorded is still cancelled, and the result's `cleanup_incomplete` says
+the marker must be removed by hand before that worktree is enrolled again.
 
 ### Foreground sprints with complete child contracts
 
