@@ -1,0 +1,26 @@
+name: unit
+
+on:
+  push:
+    branches: ["claude/**"]
+  pull_request:  # every base branch, so PRs stacked on a feature branch get both platform checks too
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Unit tests (parallel)
+        run: python agent_review/run_tests.py
