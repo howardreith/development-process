@@ -391,9 +391,13 @@ host claim; every other command (including `stop`, `push` and `verify`)
 refuses (exit 4, nothing changed) and names the missing worktree. Each
 enrollment records its worktree's Git directory, where its enrollment marker
 lives; Git keeps that directory when a linked worktree is moved, so `cancel`
-releases the marker there too. An older enrollment whose marker location was
-never recorded is still cancelled, and the result's `cleanup_incomplete` says
-the marker must be removed by hand before that worktree is enrolled again.
+releases the marker there too. Claim cleanup never undoes a saved
+cancellation: when a marker's removal cannot be verified (no location was
+ever recorded, or the recorded Git directory is gone, as when an ordinary
+clone is renamed and takes its `.git` along) or a claim cannot be read or
+removed, the enrollment is still `CANCELLED`, the unreadable claim is left in
+place, and the result's `cleanup_incomplete` says what to remove by hand
+before that worktree is enrolled again.
 
 ### Foreground sprints with complete child contracts
 

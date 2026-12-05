@@ -5668,18 +5668,44 @@ class Controller:
         except Exception as exc:  # the cancellation itself stands; publication is best effort
             self.state.setdefault("notes", []).append(f"{now_iso()} cancellation status not published: {exc}")
             self.save()
-        marker = self.worktree_claim() or self.recorded_worktree_marker()
-        for claim in (registry_path(self.cfg["repository"], self.state["branch"]), marker):
-            if claim and claim.exists() and read_json(claim).get("enrollment_id") == self.state["enrollment_id"]:
-                claim.unlink()
-        if marker is None:
-            self.cleanup_incomplete = (
-                "the worktree's enrollment marker could not be located (the worktree folder is gone and no marker "
-                "location was recorded); if the worktree still exists elsewhere, remove agent-review-enrollment.json "
-                "from its Git directory before enrolling it again")
+        problems = self.release_claims()
+        if problems:  # the cancellation is saved: an unfinished cleanup is reported, never raised
+            self.cleanup_incomplete = "; ".join(problems)
             self.state.setdefault("notes", []).append(f"{now_iso()} cancel: {self.cleanup_incomplete}")
             self.save()
         return "CANCELLED"
+
+    def release_claims(self):
+        """Release this enrollment's two ownership claims after its cancellation was saved. Each is released on its
+        own and nothing here raises: a claim that cannot be read or removed is left in place and described, and so is
+        a worktree marker whose removal cannot be verified (no location recorded, or its recorded Git directory gone,
+        as when an ordinary clone was renamed and took its .git with it). Returns those descriptions."""
+        problems, hint = [], ("if that worktree still exists elsewhere, remove agent-review-enrollment.json from its "
+                              "Git directory before enrolling it again")
+        try:
+            marker = self.worktree_claim() or self.recorded_worktree_marker()
+        except (CommandError, OSError) as exc:
+            marker = None
+            problems.append(f"the worktree's Git directory could not be read ({type(exc).__name__}: {exc}); {hint}")
+        if marker is None and not problems:
+            problems.append("the worktree's enrollment marker could not be located (the worktree folder is gone and no "
+                            f"marker location was recorded); {hint}")
+        elif marker is not None and not marker.parent.is_dir():
+            problems.append(f"the recorded Git directory {marker.parent} no longer exists, so removal of the worktree's "
+                            f"enrollment marker could not be verified; {hint}")
+            marker = None
+        for claim in (marker, registry_path(self.cfg["repository"], self.state["branch"])):
+            if claim is None:
+                continue
+            try:
+                if claim.exists():
+                    data = read_json(claim)
+                    if isinstance(data, dict) and data.get("enrollment_id") == self.state["enrollment_id"]:
+                        claim.unlink()
+            except (OSError, ValueError, RecursionError) as exc:
+                problems.append(f"the claim {claim} could not be read or removed ({type(exc).__name__}); it was left "
+                                "in place: inspect and remove it by hand")
+        return problems
 
     def recorded_worktree_marker(self):
         """The worktree marker at its recorded Git directory when the worktree folder is gone: Git keeps a linked

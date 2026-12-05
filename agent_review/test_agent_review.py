@@ -5696,6 +5696,43 @@ class ListCommandTests(Base):
         self.assertFalse(marker.exists())
         self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
 
+    def linked_enrollment(self):
+        env = Env("foreground", auto_enroll=False)
+        self.addCleanup(env.cleanup)
+        git(env.work, "checkout", "--quiet", "master")
+        linked = env.root / "linked"
+        git(env.work, "worktree", "add", "--quiet", str(linked), env.branch)
+        env.dir, _ = ar.enroll(env.args(worktree=str(linked)), github=env.gh, root=env.wf, developer=env.developer)
+        marker = Path(git(linked, "rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
+        return env, linked, marker
+
+    def test_an_unreadable_marker_never_leaves_a_cancelled_enrollment_paused(self):
+        """A moved linked worktree whose marker JSON is damaged: the cancellation still completes (CANCELLED, the
+        host claim released), the unreadable marker is left in place, and cleanup_incomplete names it."""
+        env, linked, marker = self.linked_enrollment()
+        enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
+        git(env.work, "worktree", "move", str(linked), str(env.root / "linked-moved"))
+        marker.write_text("{ damaged", encoding="utf-8")
+        code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree moved"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertIn(str(marker), out["cleanup_incomplete"])
+        self.assertTrue(marker.exists())  # left in place for inspection
+        self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
+        self.assertEqual("CANCELLED", ar.read_json(env.dir / "state.json")["status"])
+
+    def test_renaming_an_ordinary_clone_reports_that_marker_removal_was_not_verified(self):
+        """An ordinary clone takes its .git (and the marker in it) along when renamed. The recorded Git directory is
+        gone, so cancel cannot verify the marker's removal and says so; the moved clone's marker is untouched."""
+        env = self.env
+        enrollment = env.controller().state["enrollment_id"]
+        moved = env.root / "work-renamed"
+        env.work.rename(moved)
+        self.addCleanup(lambda: moved.exists() and not env.work.exists() and moved.rename(env.work))
+        code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "clone renamed"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertIn("could not be verified", out["cleanup_incomplete"])
+        self.assertTrue((moved / ".git" / "agent-review-enrollment.json").exists())
+
     def test_cancel_reports_incomplete_cleanup_when_the_marker_cannot_be_located(self):
         """An older enrollment that never recorded its marker location, whose worktree folder is gone: cancel still
         ends it and releases the host claim, and says that the worktree marker was not released."""
