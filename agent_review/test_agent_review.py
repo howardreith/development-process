@@ -42,6 +42,10 @@ HERE = Path(__file__).resolve().parent
 # RUNNER~1 on CI runners, /tmp behind a symlink): resolve it once so fixture paths compare equal to recorded ones.
 tempfile.tempdir = str(Path(tempfile.gettempdir()).resolve())
 
+# Tests of Windows path handling (%VAR% templates, PATHEXT, .cmd/.bat launchers, drive letters, backslash separators,
+# where.exe): their inputs have no POSIX meaning, so they run on Windows only.
+WINDOWS_PATH_SEMANTICS = unittest.skipUnless(os.name == "nt", "Windows path semantics")
+
 
 def python_launcher(folder, name, script):
     """A simulated CLI named `name` that runs `script` with this Python: `name.cmd` on Windows, an executable
@@ -326,14 +330,14 @@ class Env:
                    push_command=["git", "-C", "{repo_root}", "push", "--quiet", "origin", "HEAD:refs/heads/{branch}"],
                    state_root=str(root / "state"), runtime_lock_paths=[str(root / "runtime.lock")])
         cfg["limits"].update(retry_backoff_seconds=[0, 0], uncertain_send_window_seconds=0)
+        cfg["required_gates"] = []  # fixtures opt into gates through their plan (or override this explicitly)
+        for key, value in (cfg_overrides or {}).items():
+            cfg[key] = value
         if os.name != "nt":  # the bundled config spells Windows variables; POSIX expands only the $NAME spelling
             for role in ("developer", "reviewer"):
                 for key in ("executable", "config_dir", "codex_home"):
                     if isinstance(cfg[role].get(key), str):
                         cfg[role][key] = cfg[role][key].replace("%USERPROFILE%", "$USERPROFILE")
-        cfg["required_gates"] = []  # fixtures opt into gates through their plan (or override this explicitly)
-        for key, value in (cfg_overrides or {}).items():
-            cfg[key] = value
         for rel, data in (extra_wf_files or {}).items():
             ar.atomic_write_json(self.wf / rel, data)
         ar.atomic_write_json(self.wf / "projects" / "test.json", cfg)
@@ -1301,6 +1305,7 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(["-a", "never", "exec"], argv[1:4])
         self.assertEqual("read-only", argv[argv.index("--sandbox") + 1])
 
+    @WINDOWS_PATH_SEMANTICS
     def test_configured_directories_never_follow_the_calling_shell(self):
         """R1-F3: a home defined through the variable it sets, or a relative one, is refused; home forms work."""
         env = self.env
@@ -1328,6 +1333,7 @@ class MachinePortabilityTests(unittest.TestCase):
             with self.assertRaises(ar.UsageError, msg=bad):
                 ar.load_project(self.project, env.wf)
 
+    @WINDOWS_PATH_SEMANTICS
     def test_bare_commands_resolve_from_path_never_the_working_directory(self):
         """R1-F2: a same-named file in the worktree is not selected; the PATH directory's is."""
         env = self.env
@@ -1344,6 +1350,7 @@ class MachinePortabilityTests(unittest.TestCase):
             # R2-F2: an explicit relative path still names that file, resolved to an unambiguous absolute path
             self.assertEqual(str(planted), ar.resolve_exe(".\\claude-sim.cmd"))
 
+    @WINDOWS_PATH_SEMANTICS
     def test_machine_profile_replaces_only_machine_facts(self):
         start = self.command_shim(self.env.root / "start-bin", "claude-start", ["print('start')"])
         cfg = ar.read_json(self.project)
@@ -1466,6 +1473,7 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(str(env.root / "absent-home"), facts["codex_home"]["path"])
         self.assertIsNone(ar.machine_facts(ar.load_project(self.project, env.wf), None)["machine_profile"])
 
+    @WINDOWS_PATH_SEMANTICS
     def test_live_smoke_fixture_receives_the_owners_machine_facts(self):
         """R1-F8: read before the fixture switches to its isolated agent home."""
         import test_live_smoke
@@ -1485,6 +1493,7 @@ class MachinePortabilityTests(unittest.TestCase):
             os.environ.pop("CLAUDE_CONFIG_DIR", None)
             self.assertEqual(Path.home() / ".claude", ar.claude_config_dir({}))
 
+    @WINDOWS_PATH_SEMANTICS
     def test_init_project_uses_flags_then_the_machine_profile_then_portable_defaults(self):
         env = self.env
         git(env.work, "remote", "set-url", "origin", "https://github.com/owner/another-repo.git")
@@ -1509,6 +1518,7 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(str(Path("D:/claude-config")),
                          ar.load_project("another-repo", env.wf)["developer"]["config_dir"])
 
+    @WINDOWS_PATH_SEMANTICS
     def test_directory_templates_are_pinned_when_the_configuration_is_loaded(self):
         """R1-F3: a home derived from an environment variable keeps the value it had at enrollment."""
         first, second = self.env.root / "first", self.env.root / "second"
@@ -1583,6 +1593,7 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertIn("does not exist", out["machine"]["developer_executable"]["problem"])
         self.assertEqual(out, ar.read_json(target))
 
+    @WINDOWS_PATH_SEMANTICS
     def test_explicit_relative_tool_paths_still_work_without_a_profile(self):
         """R2-F2: a simulated gh named by a relative path, from the same invocation directory as before."""
         env = self.env
@@ -1641,6 +1652,7 @@ class MachinePortabilityTests(unittest.TestCase):
                 __import__("test_live_smoke").smoke_machine_config(
                     ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json"))
 
+    @WINDOWS_PATH_SEMANTICS
     def test_an_executable_template_naming_a_command_is_pinned(self):
         """R3-F1: a later shell naming another command on the same PATH does not change the enrollment's."""
         env = self.env
@@ -1724,6 +1736,7 @@ class MachinePortabilityTests(unittest.TestCase):
             self.assertEqual(slot, rev.env()["CODEX_HOME"])
             self.assertEqual(Path(slot), ar.claude_config_dir({"config_dir": slot, **pinned}))
 
+    @WINDOWS_PATH_SEMANTICS
     def test_relative_role_executables_are_anchored_at_enrollment(self):
         """R4-F1: a fresh controller in another directory still selects the original file."""
         env = self.env
@@ -1787,6 +1800,7 @@ class MachinePortabilityTests(unittest.TestCase):
         change(cfg)
         ar.atomic_write_json(path, cfg)
 
+    @WINDOWS_PATH_SEMANTICS
     def test_current_drive_rooted_executables_keep_their_drive(self):
         """R4-F1. Native path functions, run from the fixture's directory (whose drive the spelling refers to).
         Whatever this interpreter's os.path.isabs says about \\tools\\x (True before Python 3.13), the drive is
@@ -1841,6 +1855,7 @@ class MachinePortabilityTests(unittest.TestCase):
                 self.assertEqual(out, ar.read_json(target))
             self.assertFalse(calls.exists(), key)  # neither shim was invoked
 
+    @WINDOWS_PATH_SEMANTICS
     def test_github_executable_templates_still_expand(self):
         """R5-F2: the GitHub client's configured path is expanded at its boundary, as before."""
         env = self.env
@@ -1853,6 +1868,7 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(ar.EXIT_OK, code, out["problems"])
         self.assertEqual("owner", out["actor"])
 
+    @WINDOWS_PATH_SEMANTICS
     def test_bare_activation_keeps_a_legacy_enrollments_expansion(self):
         """R5-F3: raw settings of a state written before pinning keep their established meaning."""
         env = self.env
@@ -1876,6 +1892,7 @@ class MachinePortabilityTests(unittest.TestCase):
             self.assertEqual(str(env.root / "legacy-home"), rev.env()["CODEX_HOME"])  # child home
         self.assertNotEqual(self.review_home, fresh.cfg["reviewer"]["codex_home"])  # the profile was not applied
 
+    @WINDOWS_PATH_SEMANTICS
     def test_a_relative_tool_installed_after_enrollment_is_found_with_its_extension(self):
         """R5-F4."""
         env = self.env
@@ -1902,6 +1919,7 @@ class MachinePortabilityTests(unittest.TestCase):
                 self.assertEqual(os.path.normcase(str(installed)), os.path.normcase(rev.exe), occupant)
                 self.assertEqual("codex-cli first", rev.version(), occupant)
 
+    @WINDOWS_PATH_SEMANTICS
     def test_an_explicit_executable_extension_is_exact(self):
         """R6-F1: a missing codex.exe is reported missing, never replaced by codex.exe.cmd."""
         env = self.env
@@ -1921,6 +1939,7 @@ class MachinePortabilityTests(unittest.TestCase):
         self.command_shim(env.root / "exe-dir", "codex", ["print('right')"])
         self.assertEqual(os.path.normcase(stem + ".cmd"), os.path.normcase(ar.resolve_exe(stem)))
 
+    @WINDOWS_PATH_SEMANTICS
     def test_explicit_executable_names_are_exact_whatever_pathext_lists(self):
         """R6-F1: absolute, relative and bare `.exe` names never select a double-suffixed `.exe.cmd` wrapper."""
         env = self.env
@@ -1955,6 +1974,7 @@ class MachinePortabilityTests(unittest.TestCase):
             self.assertEqual(str(late / "codex-exact.exe"), ar.resolve_exe("codex-exact.exe"))
         self.assertFalse(calls.exists())  # no double-suffixed wrapper was ever invoked
 
+    @WINDOWS_PATH_SEMANTICS
     def test_an_installed_relative_executable_keeps_the_file_selected_at_enrollment(self):
         """R8-F1: reversing PATHEXT later does not switch a resumed enrollment to another wrapper at the same stem."""
         env = self.env
@@ -1974,6 +1994,7 @@ class MachinePortabilityTests(unittest.TestCase):
             rev = ar.CodexReviewer(env.controller().cfg["reviewer"])
             self.assertEqual("codex-cli cmd", rev.version())  # the .bat now comes first in PATHEXT, unused
 
+    @WINDOWS_PATH_SEMANTICS
     def test_a_selected_custom_suffix_executable_survives_a_pathext_change(self):
         """R9-F1: codex.bin, selected at enrollment while .BIN was in PATHEXT, is still launched after .BIN is
         removed; a codex.bin.cmd beside it is never used."""
@@ -2003,6 +2024,7 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertIn("cmd.exe", ran.stdout.lower())  # the native file answered
         self.assertFalse(calls.exists())  # the double-suffixed wrapper was never invoked
 
+    @WINDOWS_PATH_SEMANTICS
     def test_selection_is_recorded_when_the_match_is_made(self):
         """R9-F1: a renamed native file matched through the existing-file fallback (.EXE only at enrollment) and a
         stem matched through a .TOOL.BIN entry keep their saved filenames when reloaded under .EXE;.CMD."""
@@ -2038,6 +2060,7 @@ class MachinePortabilityTests(unittest.TestCase):
             self.assertIn("cmd.exe", ran.stdout.lower(), filename)  # the native file answered
         self.assertFalse(calls.exists())  # no sibling wrapper was ever invoked
 
+    @WINDOWS_PATH_SEMANTICS
     def test_a_text_launcher_at_enrollment_leaves_the_stem_open(self):
         """R11-F1: an extensionless shell launcher present at enrollment does not hide a wrapper installed later."""
         env = self.env
@@ -2061,6 +2084,7 @@ class MachinePortabilityTests(unittest.TestCase):
             self.assertEqual(os.path.normcase(str(wrapper)), os.path.normcase(reported))
             self.assertEqual("codex-cli wrapper", ar.CodexReviewer(fresh.cfg["reviewer"]).version())
 
+    @WINDOWS_PATH_SEMANTICS
     def test_a_compound_pathext_filename_is_exact(self):
         """R11-F2: codex.tool.bin, configured in full while .TOOL.BIN is listed, never becomes codex.tool.bin.cmd."""
         env = self.env
@@ -2094,6 +2118,7 @@ class MachinePortabilityTests(unittest.TestCase):
             self.assertEqual(str(native), ar.resolve_exe("codex.tool.bin"))  # the same filename through PATH
         self.assertFalse(calls.exists())  # the sibling wrapper was never invoked
 
+    @WINDOWS_PATH_SEMANTICS
     def test_bare_commands_ignore_drive_less_path_entries(self):
         """R6-F2: a PATH entry without a drive follows the current drive and is skipped."""
         env = self.env
@@ -2136,6 +2161,7 @@ class MachinePortabilityTests(unittest.TestCase):
         ar.atomic_write_json(self.project, cfg)
         self.assertEqual(str(Path.home() / ".codex"), ar.load_project(self.project, env.wf)["reviewer"]["codex_home"])
 
+    @WINDOWS_PATH_SEMANTICS
     def test_nima_rule_matches_path_components(self):
         """R1-F6: a descendant of C:\\Dev\\nima, not a similarly named sibling."""
         self.assertTrue(ar.in_nima("C:/Dev/nima"))
@@ -2635,6 +2661,7 @@ class CrashFixture:
         hook = env.work / ".git" / "hooks" / hook_name
         hook.write_text(f'#!/bin/sh\n"{Path(sys.executable).as_posix()}" "{hook_py.as_posix()}" "{pidfile.as_posix()}"\n',
                         encoding="utf-8")
+        hook.chmod(0o755)  # git runs only executable hooks on POSIX (Windows ignores the mode)
         driver = env.root / "driver.py"
         driver.write_text(CRASH_DRIVER, encoding="utf-8")
         proc = subprocess.run([sys.executable, str(driver), str(env.wf), str(env.dir), str(pidfile)],
