@@ -4668,12 +4668,21 @@ class Controller:
         previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
                     and r["checkpoint_id"] == rnd["checkpoint_id"]]
         candidate_changed = bool(previous) and previous[-1]["H"] != rnd["H"]
+
+        def cited_fixes(rounds, fid):
+            return {c for r in rounds for d in (r.get("report") or {}).get("dispositions", [])
+                    if d.get("finding_id") == fid and d.get("disposition") == "fixed" for c in d.get("commits") or []}
+        earlier = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd]
+        # a new repair attempt: the candidate changed, this report cites a fix commit for the finding that no earlier
+        # report cited, and the reviewer assessed that fix (fix_rejected). Resubmitting an old fix beside unrelated
+        # commits is not an attempt.
         repaired = {a["finding_id"] for a in result["prior_finding_assessments"]
-                    if candidate_changed and a["assessment"] == "fix_rejected"}
+                    if candidate_changed and a["assessment"] == "fix_rejected"
+                    and cited_fixes([rnd], a["finding_id"]) - cited_fixes(earlier, a["finding_id"])}
         for fid, entry in ledger.items():
             entry["rounds_open"] = entry.get("rounds_open", 0) + 1 if entry["status"] == "open" else 0
-            # a review counts toward "no progress" only when the finding saw no new repair attempt: a fix that the
-            # reviewer rejected on a changed candidate is progress (the round cap still bounds the work)
+            # a review counts toward "no progress" only when the finding saw no new repair attempt: a newly cited fix
+            # that the reviewer rejected on a changed candidate is progress (the round cap still bounds the work)
             stalled = entry["status"] == "open" and fid not in repaired
             entry["stalled_rounds"] = entry.get("stalled_rounds", 0) + 1 if stalled else 0
         open_ids = sorted(fid for fid, e in ledger.items() if e["status"] == "open")
@@ -4900,9 +4909,12 @@ class Controller:
                     "the behavior affected by the repair. An empty diff can accompany new evidence. "
                     "Use the full feature diff when a specific risk requires wider inspection. "
                     f"Code unchanged since round {previous['round']} was already reviewed: raise a new blocking "
-                    "finding on it only for a material defect in required behavior (category `defect`), or when "
-                    "the repair or the new evidence creates the problem. Record other observations on unchanged "
-                    "code, including new evidence requests and polish, in the summary, not as blocking findings.")
+                    "finding on it only for a material defect in required behavior (category `defect`), for "
+                    "evidence that the owner's mission, amendments or this checkpoint's contract explicitly require "
+                    "and that is still missing (an `evidence_gap` or `required_gap` naming that requirement), or "
+                    "when the repair or the new evidence creates the problem. Record other observations on "
+                    "unchanged code, including newly requested evidence the owner did not require and polish, in "
+                    "the summary, not as blocking findings.")
         return ("Review the full feature diff against this checkpoint's effective contract, including "
                 "important failure paths and any pending findings.")
 

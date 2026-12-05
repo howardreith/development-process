@@ -975,6 +975,32 @@ class LimitTests(Base):
         self.assertEqual((5, 0), (ctl.state["findings"]["R1-F1"]["rounds_open"],
                                   ctl.state["findings"]["R1-F1"]["stalled_rounds"]))
 
+    def test_resubmitting_an_old_rejected_fix_beside_unrelated_commits_is_not_progress(self):
+        """Round 2 cites a new fix for R1-F1, which the reviewer rejects. Rounds 3-5 change only another file and
+        resubmit the same rejected fix commit: the candidate changes, but there is no new repair attempt for R1-F1,
+        so at the no-progress limit the enrollment stops."""
+        env = self.env
+        rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
+                    "assessments": [("R1-F1", "fix_rejected")]}
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}] + [rejected] * 4
+        ctl = env.controller()
+        ctl.state["limits"].update(no_progress_rounds=3, max_review_rounds_per_checkpoint=10)
+        self.submit(ctl, "phase-1")
+        fix = env.commit("feature.txt", "the one repair attempt" + chr(10), "repair R1-F1")
+        env.push()
+        self.submit(ctl, "phase-1", [fixed("R1-F1", fix)])
+        self.assertEqual(0, ctl.state["findings"]["R1-F1"]["stalled_rounds"])  # a new attempt resets the count
+        for n in range(2):
+            env.commit("other.txt", f"unrelated {n}" + chr(10), f"unrelated {n}")
+            env.push()
+            self.submit(ctl, "phase-1", [fixed("R1-F1", fix)])  # the same rejected fix again
+        self.assertEqual(2, ctl.state["findings"]["R1-F1"]["stalled_rounds"])
+        env.commit("other.txt", "unrelated 2" + chr(10), "unrelated 2")
+        env.push()
+        with self.assertRaises(ar.Stop) as stop:
+            self.submit(ctl, "phase-1", [fixed("R1-F1", fix)])
+        self.assertIn("no progress: R1-F1 open without a new repair attempt", stop.exception.reason)
+
     def test_a_finding_left_unattempted_across_new_candidates_still_stops(self):
         """New candidates that leave a blocking finding untouched (assessed still_open) are not progress on it: at the
         no-progress limit the enrollment stops BLOCKED with a reason naming the finding."""
@@ -7135,6 +7161,8 @@ class ReviewerContinuationTests(OwnerFlowFixture, Base):
         self.assertNotIn(comparison, final["prompt"])
         settled = "Code unchanged since round 1 was already reviewed"  # correction scope: earlier-reviewed code
         self.assertIn(settled, correction["prompt"])
+        self.assertIn("evidence that the owner's mission, amendments or this checkpoint's contract explicitly require "
+                      "and that is still missing", correction["prompt"])  # owner-required evidence can still block
         self.assertNotIn(settled, first["prompt"])
         self.assertIn("A first review\n   must be complete", first["prompt"])
         self.assertEqual("feature.txt", git(env.work, "diff", "--name-only", r1["H"], fix["sha"]))

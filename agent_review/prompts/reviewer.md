@@ -73,8 +73,10 @@ Those choices are outside the review criteria.
    must be complete, so that later rounds only check repairs. In a
    correction round, follow the scope in step 1: a new blocking finding on
    code an earlier round already reviewed and the repair left unchanged must
-   be a material defect in required behavior. If a redesign or serious risk
-   requires wider inspection, explain why.
+   be a material defect in required behavior, or evidence the owner's
+   mission, amendments or checkpoint contract explicitly require that is
+   still missing. Evidence the owner did not require goes in the summary. If
+   a redesign or serious risk requires wider inspection, explain why.
    Keep optional polish (`optional_polish`,
    `blocks_readiness: false`) separate from defects and required work.
    Readiness depends on correctness and required acceptance, not on priority:
