@@ -1387,6 +1387,26 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(str(len(prompt.encode("utf-8"))), received.read_text())
         self.assertTrue(info["completed"])
 
+    def test_an_interrupted_controller_ends_the_reviewer_it_started(self):
+        """Ctrl-C reaches the controller while a review runs. The reviewer has its own process group, so the
+        terminal's interrupt does not reach it: the controller ends it and every process it started before the
+        interrupt propagates, and no reviewer work continues afterwards."""
+        marker = self.env.root / "child-after-interrupt.txt"
+        shim = self.reviewer_shim("interrupted", [self.turn_context(approval_policy="never")], 120, False,
+                                  child_marker=marker)
+        calls = []
+
+        def interrupt_on_second_poll(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt  # what the terminal's Ctrl-C raises in the controller
+            return None
+        with mock.patch.object(ar, "reviewer_launch_problem", side_effect=interrupt_on_second_poll), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_shim(shim, "interrupted")
+        time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
+        self.assertFalse(marker.exists())
+
     def test_stopping_a_reviewer_also_stops_the_processes_it_started(self):
         """A reviewer launcher that starts a child process: the early stop ends the child as well (the Windows
         process tree; the POSIX process group), so no work continues after the controller reports the stop."""

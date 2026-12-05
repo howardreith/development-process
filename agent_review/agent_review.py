@@ -1478,18 +1478,27 @@ class CodexReviewer:
                 on_start(proc.pid)
             timed_out, stopped_early, seen = False, None, {}
             requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
-            while True:
-                remaining = timeout_s - (time.monotonic() - started)
-                try:
-                    proc.wait(timeout=max(0.1, min(REVIEWER_LAUNCH_POLL_S, remaining)))
-                    break
-                except subprocess.TimeoutExpired:
-                    stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
-                    if stopped_early or time.monotonic() - started >= timeout_s:
-                        timed_out = not stopped_early
-                        kill_tree(proc)  # reviewer is read-only: safe to terminate, with every process it started
-                        proc.wait()
+            try:
+                while True:
+                    remaining = timeout_s - (time.monotonic() - started)
+                    try:
+                        proc.wait(timeout=max(0.1, min(REVIEWER_LAUNCH_POLL_S, remaining)))
                         break
+                    except subprocess.TimeoutExpired:
+                        stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
+                        if stopped_early or time.monotonic() - started >= timeout_s:
+                            timed_out = not stopped_early
+                            kill_tree(proc)  # reviewer is read-only: safe to terminate, with every process it started
+                            proc.wait()
+                            break
+            except BaseException:
+                # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it would
+                # not receive the terminal's signal; end it and every process it started before propagating
+                with contextlib.suppress(Exception):
+                    kill_tree(proc)  # also when the launcher itself already exited and left children in the group
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=30)
+                raise
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
                 **({"stopped_early": stopped_early} if stopped_early else {}),
                 "duration_s": round(time.monotonic() - started, 1)}
