@@ -2788,12 +2788,15 @@ class DevProcRoundOneTests(CrashFixture, Base):
         env = self.env
         ctl = env.controller()
         ctl.state["developer"]["active_pid"] = os.getpid()
-        with self.assertRaises(ar.Stop):
+        with self.assertRaises(ar.RefusedUnchanged):
             ctl.cancel("x")
         ctl.state["developer"]["active_pid"] = None
-        (env.root / "runtime.lock").write_text("run\n", encoding="utf-8")
-        with self.assertRaises(ar.Stop):
+        (env.root / "runtime.lock").write_text("run\n", encoding="utf-8")  # created before the state's next save,
+        time.sleep(0.05)
+        ctl.save()  # so it may be this enrollment's own unfinished transaction
+        with self.assertRaises(ar.RefusedUnchanged) as refused:
             ctl.cancel("x")
+        self.assertIn("may be its own unfinished transaction", str(refused.exception))
         (env.root / "runtime.lock").unlink()
         env.gh.fail_next = 99
         self.assertEqual("CANCELLED", ctl.cancel("owner decision"))
@@ -3068,9 +3071,44 @@ class DevProcRoundTwoTests(CrashFixture, Base):
         """F4."""
         ctl = self.env.controller()
         with ctl.helper_lock("verify"):
-            with self.assertRaises(ar.Stop) as stop:
+            with self.assertRaises(ar.RefusedUnchanged) as stop:
                 self.env.controller().cancel("x")
-        self.assertIn("helper is running", stop.exception.reason)
+        self.assertIn("helper is running", str(stop.exception))
+
+    def test_a_refused_cancel_through_the_cli_changes_nothing(self):
+        """A cancel refused because a developer is still running exits 4 and leaves the state file byte for byte:
+        the status stays what it was (no PAUSED transition, no note, no public notice)."""
+        env = self.env
+        ctl = env.controller()
+        ctl.state["developer"]["active_pid"] = os.getpid()
+        ctl.save()
+        before = (env.dir / "state.json").read_bytes()
+        comments = len(env.gh.comments_list)
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("nothing was changed", out["refused"])
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        self.assertEqual(comments, len(env.gh.comments_list))
+
+    def test_another_tasks_runtime_lock_does_not_block_cancel(self):
+        """Runtime lock paths are often shared by several projects. A lock created after this enrollment last
+        recorded anything, with no developer or helper of its own running, belongs to another task: cancel proceeds
+        and notes the lock. A lock this enrollment may own still refuses, as does a declared pending restoration."""
+        env = self.env
+        ctl = env.controller()
+        ctl.save()
+        time.sleep(0.05)
+        lock = env.root / "runtime.lock"
+        lock.write_text("another task's transaction\n", encoding="utf-8")
+        self.addCleanup(lambda: lock.exists() and lock.unlink())
+        ctl.state["last_report"] = {**(ctl.state.get("last_report") or {}), "runtime_restoration": "pending"}
+        with self.assertRaises(ar.RefusedUnchanged) as refused:
+            ctl.cancel("x")
+        self.assertIn("restoration still pending", str(refused.exception))
+        ctl.state["last_report"]["runtime_restoration"] = "complete"
+        self.assertEqual("CANCELLED", ctl.cancel("owner decision"))
+        self.assertTrue(lock.exists())  # never touched
+        self.assertTrue(any("belong to another task" in n for n in ar.read_json(env.dir / "state.json")["notes"]))
 
     def test_helpers_are_bound_to_the_calling_developer(self):
         """F5."""

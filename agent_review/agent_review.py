@@ -5523,16 +5523,61 @@ class Controller:
             raise
 
     def cancel(self, reason):
-        try:
-            with self.helper_lock("cancel"):  # no push/verify helper may be running
-                return self._cancel(reason)
-        except UsageError as exc:
-            raise Stop("PAUSED", f"cannot cancel while a developer helper is running: {exc}")
+        """End the enrollment. A refusal (live developer, running helper, or a runtime lock that may be this
+        enrollment's own transaction) changes nothing: the status, its reason and the state file stay as they were."""
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(self.helper_lock("cancel"))  # no push/verify helper may be running
+            except UsageError as exc:
+                raise RefusedUnchanged(f"cancel refused; nothing was changed: a developer helper is running ({exc})")
+            return self._cancel(reason)
+
+    def last_local_activity(self):
+        """When this enrollment last recorded anything: its state file or its newest gate evidence (a gate run,
+        including an interrupted one, leaves a marker there). None when it cannot be read."""
+        times = []
+        for path in [self.dir / "state.json", *((self.dir / "evidence").glob("gate-*")
+                                                if (self.dir / "evidence").is_dir() else [])]:
+            with contextlib.suppress(OSError):
+                times.append(path.stat().st_mtime)
+        return max(times) if times else None
+
+    def own_runtime_lock_problem(self):
+        """Why a runtime lock may belong to this enrollment's own unfinished transaction, or None. The lock paths are
+        often shared by several projects: a lock created after this enrollment last recorded anything, with no
+        developer or helper of its own running, belongs to another task and is noted, not a reason to refuse."""
+        locks = [Path(expand(p)) for p in self.cfg.get("runtime_lock_paths", []) if Path(expand(p)).exists()]
+        if not locks:
+            return None
+        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+            return ("the last developer report declares a runtime restoration still pending and a runtime lock exists; "
+                    "let it restore first")
+        since = self.last_local_activity()
+        own = []
+        for lock in locks:
+            try:
+                st = lock.stat()
+                created = getattr(st, "st_birthtime", st.st_mtime)
+            except OSError:
+                created = None
+            if since is None or created is None or created <= since:
+                own.append(lock)
+        if own:
+            return (f"runtime lock(s) {[str(p) for p in own]} existed before this enrollment last recorded activity, "
+                    "so they may be its own unfinished transaction; let it restore first")
+        self.state.setdefault("notes", []).append(
+            f"{now_iso()} cancel: runtime lock(s) {[str(p) for p in locks]} were created after this enrollment's last "
+            "recorded activity and belong to another task")
+        return None
 
     def _cancel(self, reason):
-        self.assert_no_active_developer()  # never release ownership under a live developer
-        if self.runtime_active():
-            raise Stop("PAUSED", "cannot cancel while a runtime transaction lock exists; let it restore first")
+        try:
+            self.assert_no_active_developer()  # never release ownership under a live developer
+        except Stop as stop:
+            raise RefusedUnchanged(f"cancel refused; nothing was changed: {stop.reason}") from stop
+        problem = self.own_runtime_lock_problem()
+        if problem:
+            raise RefusedUnchanged(f"cancel refused; nothing was changed: {problem}")
         self.seed_records_ledger()
         self.state.update(status="CANCELLED", status_reason=f"cancelled: {reason}")
         self.transition("cancelled", f"owner cancelled: {reason}")  # distinct from a completed handoff
