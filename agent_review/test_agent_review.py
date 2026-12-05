@@ -6601,8 +6601,8 @@ class ResumeGuidanceTests(Base):
             away = env.work.with_name("work-unavailable")
             env.work.rename(away)
             try:
-                self.assertIn("cannot be used", cli(["resume", "--enrollment", original["enrollment_id"], *guided],
-                                                    root=env.wf))
+                self.assertIn("no longer exists; only cancel and status work",  # refused before any change
+                              cli(["resume", "--enrollment", original["enrollment_id"], *guided], root=env.wf))
             finally:
                 away.rename(env.work)
         with self.subTest("writer lock held"):
