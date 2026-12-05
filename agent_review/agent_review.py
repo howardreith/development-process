@@ -21,11 +21,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import stat
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -502,9 +504,18 @@ def session_processes(session_id):
 
 
 def kill_tree(proc):
+    """Terminate a process and the processes it started: the whole tree on Windows; on POSIX, the process group when
+    the process leads its own (launched with start_new_session), otherwise the process itself."""
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-    else:
+        return
+    try:
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    with contextlib.suppress(ProcessLookupError):
         proc.kill()
 
 
@@ -1452,26 +1463,31 @@ class CodexReviewer:
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
             on_start=None):
         started = time.monotonic()
-        with open(events_path, "w", encoding="utf-8") as out, open(stderr_path, "w", encoding="utf-8") as err:
+        # The prompt is written in full before launch and handed over as the child's stdin file, so how fast the
+        # reviewer reads it never depends on this loop's polling.
+        with open(events_path, "w", encoding="utf-8") as out, open(stderr_path, "w", encoding="utf-8") as err, \
+                tempfile.TemporaryFile() as stdin:
+            stdin.write(prompt.encode("utf-8"))
+            stdin.flush()
+            stdin.seek(0)
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=subprocess.PIPE,
-                                    stdout=out, stderr=err, text=True, encoding="utf-8", env=self.env(),
-                                    creationflags=flags)
+            proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=stdin,
+                                    stdout=out, stderr=err, env=self.env(), creationflags=flags,
+                                    start_new_session=os.name != "nt")  # POSIX: its own group, killed as a whole
             if on_start:
                 on_start(proc.pid)
-            timed_out, stopped_early, seen, first = False, None, {}, True
+            timed_out, stopped_early, seen = False, None, {}
             requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
             while True:
                 remaining = timeout_s - (time.monotonic() - started)
-                try:  # retrying communicate loses no output; the prompt is written once
-                    proc.communicate(prompt if first else None, timeout=max(0.1, min(REVIEWER_LAUNCH_POLL_S, remaining)))
+                try:
+                    proc.wait(timeout=max(0.1, min(REVIEWER_LAUNCH_POLL_S, remaining)))
                     break
                 except subprocess.TimeoutExpired:
-                    first = False
                     stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
                     if stopped_early or time.monotonic() - started >= timeout_s:
                         timed_out = not stopped_early
-                        kill_tree(proc)  # reviewer is read-only: safe to terminate
+                        kill_tree(proc)  # reviewer is read-only: safe to terminate, with every process it started
                         proc.wait()
                         break
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
@@ -1851,13 +1867,12 @@ REVIEWER_LAUNCH_POLL_S = 3  # how often a running reviewer's first recorded sett
 
 
 def reviewer_launch_problem(home, events_path, requested, seen):
-    """While a reviewer runs: why its first recorded turn already disqualifies it, or None (not yet known, or
-    acceptable). The thread comes from the event stream and its verified rollout from the configured Codex home; the
-    first turn_context records the effective approval policy, sandbox, model and effort. A mismatch there makes the
-    result inadmissible whatever the review says, so the run can stop at once instead of spending a full review.
-    `seen` caches progress between calls; once a first turn has been checked nothing more is read."""
-    if seen.get("checked"):
-        return None
+    """While a reviewer runs: an explicit setting in its rollout that the final admission check would reject as fatal,
+    or None. The thread comes from the event stream and its verified rollout from the configured Codex home; new
+    complete records are read on each call (`seen` keeps the position). Only an explicit conflict stops the run: an
+    approval policy other than `never`, permissions outside the restricted read-only profile, or a model or effort
+    other than requested, in a turn context, applied thread settings or a model reroute. A field a record leaves
+    out is not a conflict: the final check decides from all the evidence, exactly as before."""
     if not seen.get("thread"):
         try:
             text = Path(events_path).read_text(encoding="utf-8", errors="replace")
@@ -1878,35 +1893,46 @@ def reviewer_launch_problem(home, events_path, requested, seen):
         found = verified_rollouts(home, seen["thread"])
         if len(found) != 1:
             return None
-        seen["rollout"] = found[0]
+        seen["rollout"], seen["offset"] = found[0], 0
     try:
-        lines = seen["rollout"].read_text(encoding="utf-8", errors="replace").splitlines()
+        with open(seen["rollout"], "rb") as handle:
+            handle.seek(seen["offset"])
+            chunk = handle.read()
     except OSError:
         return None
-    for line in lines:
+    complete = chunk[:chunk.rfind(b"\n") + 1]  # a line still being written is read on a later call
+    seen["offset"] += len(complete)
+    for line in complete.decode("utf-8", errors="replace").splitlines():
         try:
             record = json.loads(line)
         except ValueError:
-            continue  # a line still being written
-        if not (isinstance(record, dict) and record.get("type") == "turn_context"
-                and isinstance(record.get("payload"), dict)):
             continue
-        seen["checked"] = True
-        payload, problems = record["payload"], []
-        approval = codex_approval(payload["approval_policy"]) if "approval_policy" in payload else None
-        if approval != "never":
-            problems.append(f"approval policy {approval}")
-        sandbox = payload.get("sandbox_policy")
-        mode = sandbox.get("type") if isinstance(sandbox, dict) else None
-        if mode != "read-only" or not restricted_codex_profile(payload, reviewer=True):
-            problems.append(f"sandbox {mode} (not the restricted read-only profile)")
-        for field in ("model", "effort"):
-            if payload.get(field) != requested[field]:
-                problems.append(f"{field} {payload.get(field)} (requested {requested[field]})")
+        if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+            continue
+        kind, payload = record.get("type"), record["payload"]
+        problems = []
+        if kind == "turn_context":
+            settings, model, effort = payload, payload.get("model"), payload.get("effort")
+        elif kind == "event_msg" and payload.get("type") == "thread_settings_applied":
+            settings = payload.get("thread_settings") if isinstance(payload.get("thread_settings"), dict) else {}
+            model, effort = settings.get("model"), settings.get("reasoning_effort")
+        elif kind == "event_msg" and payload.get("type") == "model_reroute":
+            settings, model, effort = {}, payload.get("to_model"), None
+        else:
+            continue
+        if "approval_policy" in settings and codex_approval(settings["approval_policy"]) != "never":
+            problems.append(f"approval policy {codex_approval(settings['approval_policy'])}")
+        if not restricted_codex_profile(settings, reviewer=True):
+            sandbox = settings.get("sandbox_policy")
+            problems.append(f"permissions outside the restricted read-only profile (sandbox "
+                            f"{sandbox.get('type') if isinstance(sandbox, dict) else sandbox})")
+        if model is not None and model != requested["model"]:
+            problems.append(f"model {model} (requested {requested['model']})")
+        if effort is not None and effort != requested["effort"]:
+            problems.append(f"effort {effort} (requested {requested['effort']})")
         if problems:
-            return ("the reviewer's first turn records " + "; ".join(problems)
+            return ("the reviewer's rollout records " + "; ".join(problems)
                     + ", which no result can be admitted under; the review was stopped early")
-        return None
     return None
 
 
