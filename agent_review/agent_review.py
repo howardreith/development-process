@@ -1439,7 +1439,10 @@ class CodexReviewer:
                 "-c", f'model_reasoning_effort="{self.cfg["effort"]}"']
         for item in self.cfg.get("extra_config", []):
             args += ["-c", item]
-        args += ["--sandbox", "read-only"]
+        # `-a never` alone is not honoured by every `exec`: Codex CLI 0.174.0 records the thread as on-request. The
+        # config override sets the recorded policy on every version; it comes after extra_config so a project setting
+        # cannot replace it. The recorded policy is still verified from the rollout before a result is admitted.
+        args += ["-c", 'approval_policy="never"', "--sandbox", "read-only"]
         for feature in self.cfg.get("disabled_features", []):
             args += ["--disable", feature]
         if skip_git:

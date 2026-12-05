@@ -1265,6 +1265,18 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual([["--version"], ["login", "status"], ["-a", "never"]], [args for _, args in seen])
         self.assertEqual([self.review_home] * 3, [home for home, _ in seen])
 
+    def test_reviewer_requests_never_approval_through_config_on_every_cli_version(self):
+        """Codex CLI 0.174.0 records an `exec` thread launched with only `-a never` as on-request, which the
+        controller rejects. The launch also sets approval_policy through config, after any project extra_config,
+        so the recorded policy is `never` on every version and a project setting cannot replace it."""
+        rev = ar.CodexReviewer({"executable": sys.executable, "codex_home": self.review_home, "model": "m",
+                                "effort": "high", "extra_config": ['approval_policy="on-request"']})
+        argv = rev.argv(self.env.root, self.env.root / "schema.json", self.env.root / "result.json")
+        overrides = [argv[i + 1] for i, a in enumerate(argv) if a == "-c" and argv[i + 1].startswith("approval_policy=")]
+        self.assertEqual('approval_policy="never"', overrides[-1])
+        self.assertEqual(["-a", "never", "exec"], argv[1:4])
+        self.assertEqual("read-only", argv[argv.index("--sandbox") + 1])
+
     def test_configured_directories_never_follow_the_calling_shell(self):
         """R1-F3: a home defined through the variable it sets, or a relative one, is refused; home forms work."""
         env = self.env
