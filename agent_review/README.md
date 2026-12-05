@@ -1485,8 +1485,13 @@ continue with `resume`.
    AWAITING_OWNER_REVIEW). Cancel refuses (exit 4, nothing changed: the
    status and state file stay as they were) while a developer or a push/verify
    helper of this enrollment is still live, while its last report declares a
-   runtime restoration pending (whether or not a lock file remains), or while
-   a runtime lock exists that may be its own transaction. A lock may be its
+   runtime restoration pending (whether or not a lock file remains), while a
+   gate run of this enrollment has no completed receipt and its `verify`
+   helper or the gate process it started is still running (it may not hold
+   its runtime lock yet), or while a runtime lock exists that may be its own
+   transaction. Each `verify` invocation writes one run ID into both its start
+   marker and its receipt, and records the gate's own PID next to the
+   helper's, so two runs in the same second are told apart. A lock may be its
    own when it was created before the enrollment last recorded anything, or
    when any of the enrollment's gate runs has no completed receipt (a gate
    whose `verify` helper was interrupted can keep running and create its lock
