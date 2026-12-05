@@ -82,10 +82,14 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   enrollment's hash-pinned permission file, no MCP servers and a required
   structured report.
 - **Reviewer**: `codex -a never exec --ignore-user-config -m gpt-6.2-astra
-  -c model_reasoning_effort="max" -c windows.sandbox="elevated" --sandbox
-  read-only --disable <connectors/agents/browser/...> -C <snapshot>
+  -c model_reasoning_effort="max" -c windows.sandbox="elevated"
+  -c approval_policy="never" --sandbox read-only
+  --disable <connectors/agents/browser/...> -C <snapshot>
   --output-schema <schema> -o <result> --json -`, prompt on stdin, in a
-  detached worktree of H. Its inputs (mission, diff, prior findings, report,
+  detached worktree of H. The config override sets the approval policy on
+  every Codex CLI version: 0.174.0 records `-a never` alone as on-request,
+  which the controller rejects. No CLI version is pinned, and the recorded
+  read-only/never policy is still verified before a result is admitted. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.
