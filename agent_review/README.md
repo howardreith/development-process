@@ -1468,12 +1468,16 @@ continue with `resume`.
    AWAITING_OWNER_REVIEW). Cancel refuses (exit 4, nothing changed: the
    status and state file stay as they were) while a developer or a push/verify
    helper of this enrollment is still live, while its last report declares a
-   runtime restoration pending, or while a runtime lock exists that may be its
-   own transaction (created before the enrollment last recorded anything).
-   Runtime lock paths are often shared between projects: a lock created after
-   the enrollment's last recorded activity belongs to another task, does not
-   block the cancel and is noted. Repeat it until it reports `CANCELLED`, which
-   releases both ownership claims.
+   runtime restoration pending (whether or not a lock file remains), or while
+   a runtime lock exists that may be its own transaction. A lock may be its
+   own when it was created before the enrollment last recorded anything, or
+   when any of the enrollment's gate runs has no completed receipt (a gate
+   whose `verify` helper was interrupted can keep running and create its lock
+   later). Runtime lock paths are often shared between projects: only a lock
+   created after the enrollment's last recorded activity, with no unfinished
+   gate run, is attributed to another task; it does not block the cancel and
+   is noted. Repeat it until it reports `CANCELLED`, which releases both
+   ownership claims.
 3. Only then delete or rename `C:\Dev\agent-review\`, remove the allowances
    from `~/.claude-personal/settings.json`, and delete the state in
    `~/.agent-review\` and the host files in `C:\ProgramData\agent-review\`.

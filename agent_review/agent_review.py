@@ -5542,16 +5542,44 @@ class Controller:
                 times.append(path.stat().st_mtime)
         return max(times) if times else None
 
+    def unfinished_gate_runs(self):
+        """This enrollment's gate runs that started (a run marker exists) but have no completed receipt. The marker's
+        PID is the verify helper's: the gate it started can outlive it, so an unfinished run is never assumed over."""
+        evidence = self.dir / "evidence"
+        if not evidence.is_dir():
+            return []
+        receipts = set()
+        for path in evidence.glob("gate-*.json"):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                r = read_json(path)
+                receipts.add((r.get("gate"), r.get("candidate"), r.get("started")))
+        unfinished = []
+        for path in sorted(evidence.glob("gate-*.pending")):
+            try:
+                g = read_json(path)
+                key = (g.get("gate"), g.get("candidate"), g.get("started"))
+            except (OSError, ValueError, AttributeError):
+                key = None  # an unreadable marker cannot be shown to be answered
+            if key is None or key not in receipts:
+                unfinished.append(path.name)
+        return unfinished
+
     def own_runtime_lock_problem(self):
-        """Why a runtime lock may belong to this enrollment's own unfinished transaction, or None. The lock paths are
-        often shared by several projects: a lock created after this enrollment last recorded anything, with no
-        developer or helper of its own running, belongs to another task and is noted, not a reason to refuse."""
+        """Why a runtime transaction may still be this enrollment's own, or None. A declared pending restoration
+        refuses whether or not a lock file remains. Lock paths are often shared by several projects, and a lock's
+        timestamp alone cannot show who owns it: a lock is attributed to another task only when it was created after
+        this enrollment last recorded anything AND no gate run of this enrollment is unfinished (a gate interrupted
+        with its helper can still be running and create its lock later). Such a lock is noted, not a reason to
+        refuse."""
+        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+            return "the last developer report declares a runtime restoration still pending; let it restore first"
         locks = [Path(expand(p)) for p in self.cfg.get("runtime_lock_paths", []) if Path(expand(p)).exists()]
         if not locks:
             return None
-        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
-            return ("the last developer report declares a runtime restoration still pending and a runtime lock exists; "
-                    "let it restore first")
+        unfinished = self.unfinished_gate_runs()
+        if unfinished:
+            return (f"runtime lock(s) {[str(p) for p in locks]} exist while gate run(s) {unfinished} of this enrollment "
+                    "have no completed receipt, so a lock may be that gate's; let it finish and restore first")
         since = self.last_local_activity()
         own = []
         for lock in locks:
