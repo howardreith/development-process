@@ -3110,6 +3110,54 @@ class DevProcRoundTwoTests(CrashFixture, Base):
         self.assertTrue(lock.exists())  # never touched
         self.assertTrue(any("belong to another task" in n for n in ar.read_json(env.dir / "state.json")["notes"]))
 
+    def test_a_declared_pending_restoration_refuses_cancel_without_a_lock_file(self):
+        """The last report declares a runtime restoration pending and no lock file exists: cancel still refuses
+        (exit 4, nothing changed), as documented."""
+        env = self.env
+        ctl = env.controller()
+        ctl.state["last_report"] = {**(ctl.state.get("last_report") or {}), "runtime_restoration": "pending"}
+        ctl.save()
+        before = (env.dir / "state.json").read_bytes()
+        self.assertFalse((env.root / "runtime.lock").exists())
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("restoration still pending", out["refused"])
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+
+    def test_a_lock_created_by_an_interrupted_gate_is_never_attributed_to_another_task(self):
+        """`verify` writes its run marker, then starts the gate; the gate creates the runtime lock afterwards. When
+        the verify helper is interrupted while its gate runs, the lock is newer than everything the enrollment
+        recorded, yet it may be that gate's: cancel refuses while the run has no completed receipt, and proceeds once
+        a receipt answers the marker (the lock is then attributed to another task)."""
+        env = self.env
+        ctl = env.controller()
+        head = git(env.work, "rev-parse", "HEAD")
+        started = ar.now_iso()
+        evidence = env.dir / "evidence"
+        evidence.mkdir(parents=True, exist_ok=True)
+        marker = evidence / f"gate-native-{head[:12]}-d0-a0-20261205T000000000000Z.pending"
+        marker.write_text(json.dumps({"gate": "native", "argv": ["gate"], "candidate": head, "started": started,
+                                      "pid": 999999}) + "\n", encoding="utf-8")  # the helper's PID: it was killed
+        ctl.save()
+        time.sleep(0.05)
+        lock = env.root / "runtime.lock"  # created by the still-running gate, after the helper died
+        lock.write_text("the interrupted gate's transaction\n", encoding="utf-8")
+        self.addCleanup(lambda: lock.exists() and lock.unlink())
+        before = (env.dir / "state.json").read_bytes()
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("have no completed receipt", out["refused"])
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        self.assertTrue(ar.registry_path("owner/repo", env.branch).exists())  # the claim is kept
+        receipt = evidence / f"gate-native-{head[:12]}-d0-a0-20261205T000001000000Z.json"
+        ar.atomic_write_json(receipt, {"schema": "agent-review.gate-receipt.v1", "gate": "native", "candidate": head,
+                                       "started": started, "argv": ["gate"]})
+        os.utime(receipt, (os.path.getmtime(lock) - 5, os.path.getmtime(lock) - 5))  # recorded before the lock
+        os.utime(env.dir / "state.json", (os.path.getmtime(lock) - 5, os.path.getmtime(lock) - 5))
+        os.utime(marker, (os.path.getmtime(lock) - 5, os.path.getmtime(lock) - 5))
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+
     def test_helpers_are_bound_to_the_calling_developer(self):
         """F5."""
         env = self.env
