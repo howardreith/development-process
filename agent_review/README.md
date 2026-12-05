@@ -89,7 +89,14 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   detached worktree of H. The config override sets the approval policy on
   every Codex CLI version: 0.174.0 records `-a never` alone as on-request,
   which the controller rejects. No CLI version is pinned, and the recorded
-  read-only/never policy is still verified before a result is admitted. Its inputs (mission, diff, prior findings, report,
+  read-only/never policy is still verified before a result is admitted.
+  While the reviewer runs, the controller reads its first recorded turn
+  (every few seconds, from the event stream's thread and that thread's
+  verified rollout). If that turn records an approval policy other than
+  `never`, a sandbox other than the restricted read-only profile, or another
+  model or effort than requested, no result could be admitted: the reviewer is
+  stopped at once and the attempt fails with that reason, without a retry,
+  instead of spending a full review first. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.

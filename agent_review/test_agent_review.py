@@ -1277,6 +1277,51 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(["-a", "never", "exec"], argv[1:4])
         self.assertEqual("read-only", argv[argv.index("--sandbox") + 1])
 
+    def reviewer_shim(self, name, approval, linger_s, finish):
+        """A simulated Codex `exec` (the external boundary): it starts a thread, writes that thread's rollout in the
+        configured home with the given approval policy, then either finishes the turn or keeps running."""
+        thread = str(uuid.uuid4())
+        rollout = Path(self.review_home) / "sessions" / "2026" / "12" / "05" / f"rollout-2026-12-05T00-00-00-{thread}.jsonl"
+        meta = {"type": "session_meta", "payload": {"id": thread, "cli_version": "0.174.0"}}
+        context = {"type": "turn_context", "payload": {"turn_id": "t1", "model": "m", "effort": "high",
+                                                       "approval_policy": approval,
+                                                       "sandbox_policy": {"type": "read-only"}}}
+        return self.command_shim(self.env.root / name, "codex", [
+            "import json, os, sys, time",
+            "sys.stdin.read()",
+            f"print(json.dumps({{'type': 'thread.started', 'thread_id': {thread!r}}}), flush=True)",
+            f"path = {str(rollout)!r}",
+            "os.makedirs(os.path.dirname(path), exist_ok=True)",
+            f"open(path, 'w').write({json.dumps(meta)!r} + chr(10) + {json.dumps(context)!r} + chr(10))",
+            f"time.sleep({linger_s})",
+            *([ "print(json.dumps({'type': 'turn.started'}), flush=True)",
+                "print(json.dumps({'type': 'turn.completed'}), flush=True)"] if finish else [])])
+
+    def test_a_reviewer_whose_first_turn_is_inadmissible_is_stopped_early(self):
+        """Codex CLI 0.174.0 recorded `on-request` approval for every reviewer, and each rejected review still ran
+        to the end at max effort. The controller now reads the first recorded turn while the reviewer runs: a
+        disqualifying setting stops it within seconds with a fatal reason (a retry would repeat it). A reviewer whose
+        first turn is acceptable runs to completion untouched."""
+        work = self.env.root / "review-work"
+        work.mkdir()
+        cfg = {"codex_home": self.review_home, "model": "m", "effort": "high"}
+        with mock.patch.object(ar, "REVIEWER_LAUNCH_POLL_S", 0.2):
+            bad = ar.CodexReviewer({**cfg, "executable": str(self.reviewer_shim("bad", "on-request", 120, False))})
+            info = bad.run("prompt", work, work / "schema.json", work / "result.json", work / "events-bad.jsonl",
+                           work / "stderr-bad.txt", 90, skip_git=True)
+            good = ar.CodexReviewer({**cfg, "executable": str(self.reviewer_shim("good", "never", 1.5, True))})
+            fine = good.run("prompt", work, work / "schema.json", work / "result.json", work / "events-good.jsonl",
+                            work / "stderr-good.txt", 90, skip_git=True)
+        self.assertLess(info["duration_s"], 45)  # not the 120 s the reviewer would otherwise have run
+        self.assertFalse(info["timed_out"])
+        self.assertIn("approval policy on-request", info["stopped_early"])
+        reasons, fatal = ar.invocation_problems(info, {}, {"model": "m", "effort": "high"})
+        self.assertTrue(fatal)
+        self.assertIn(info["stopped_early"], reasons)
+        self.assertNotIn("stopped_early", fine)
+        self.assertTrue(fine["completed"])
+        self.assertEqual(0, fine["exit_code"])
+
     def test_configured_directories_never_follow_the_calling_shell(self):
         """R1-F3: a home defined through the variable it sets, or a relative one, is refused; home forms work."""
         env = self.env

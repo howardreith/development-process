@@ -1459,14 +1459,23 @@ class CodexReviewer:
                                     creationflags=flags)
             if on_start:
                 on_start(proc.pid)
-            timed_out = False
-            try:
-                proc.communicate(prompt, timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                kill_tree(proc)  # reviewer is read-only: safe to terminate
-                proc.wait()
+            timed_out, stopped_early, seen, first = False, None, {}, True
+            requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
+            while True:
+                remaining = timeout_s - (time.monotonic() - started)
+                try:  # retrying communicate loses no output; the prompt is written once
+                    proc.communicate(prompt if first else None, timeout=max(0.1, min(REVIEWER_LAUNCH_POLL_S, remaining)))
+                    break
+                except subprocess.TimeoutExpired:
+                    first = False
+                    stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
+                    if stopped_early or time.monotonic() - started >= timeout_s:
+                        timed_out = not stopped_early
+                        kill_tree(proc)  # reviewer is read-only: safe to terminate
+                        proc.wait()
+                        break
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
+                **({"stopped_early": stopped_early} if stopped_early else {}),
                 "duration_s": round(time.monotonic() - started, 1)}
 
     @staticmethod
@@ -1838,6 +1847,69 @@ class CodexForeground:
         return found
 
 
+REVIEWER_LAUNCH_POLL_S = 3  # how often a running reviewer's first recorded settings are looked for
+
+
+def reviewer_launch_problem(home, events_path, requested, seen):
+    """While a reviewer runs: why its first recorded turn already disqualifies it, or None (not yet known, or
+    acceptable). The thread comes from the event stream and its verified rollout from the configured Codex home; the
+    first turn_context records the effective approval policy, sandbox, model and effort. A mismatch there makes the
+    result inadmissible whatever the review says, so the run can stop at once instead of spending a full review.
+    `seen` caches progress between calls; once a first turn has been checked nothing more is read."""
+    if seen.get("checked"):
+        return None
+    if not seen.get("thread"):
+        try:
+            text = Path(events_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(event, dict) and event.get("type") == "thread.started"
+                    and UUID_LIKE_RE.match(str(event.get("thread_id", "")))):
+                seen["thread"] = event["thread_id"]
+                break
+        else:
+            return None
+    if not seen.get("rollout"):
+        found = verified_rollouts(home, seen["thread"])
+        if len(found) != 1:
+            return None
+        seen["rollout"] = found[0]
+    try:
+        lines = seen["rollout"].read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if not (isinstance(record, dict) and record.get("type") == "turn_context"
+                and isinstance(record.get("payload"), dict)):
+            continue
+        seen["checked"] = True
+        payload, problems = record["payload"], []
+        approval = codex_approval(payload["approval_policy"]) if "approval_policy" in payload else None
+        if approval != "never":
+            problems.append(f"approval policy {approval}")
+        sandbox = payload.get("sandbox_policy")
+        mode = sandbox.get("type") if isinstance(sandbox, dict) else None
+        if mode != "read-only" or not restricted_codex_profile(payload, reviewer=True):
+            problems.append(f"sandbox {mode} (not the restricted read-only profile)")
+        for field in ("model", "effort"):
+            if payload.get(field) != requested[field]:
+                problems.append(f"{field} {payload.get(field)} (requested {requested[field]})")
+        if problems:
+            return ("the reviewer's first turn records " + "; ".join(problems)
+                    + ", which no result can be admitted under; the review was stopped early")
+        return None
+    return None
+
+
 def parse_codex_events(events_path):
     """Outcome of the actual event sequence: completed only if the last turn event is turn.completed and no
     failure or unparseable event occurred."""
@@ -1882,6 +1954,9 @@ def invocation_problems(info, prov, requested):
     """Affirmative provenance for a reviewer invocation (shared by reviews and preflight): every observation
     must be present and agree; missing evidence is a failure, never a pass. Returns (reasons, fatal)."""
     reasons, fatal = [], False
+    if info.get("stopped_early"):  # the first recorded turn already disqualified the run: a retry would repeat it
+        reasons.append(info["stopped_early"])
+        fatal = True
     if not info.get("completed") or info.get("failed"):
         reasons.append("no successful terminal turn event from the reviewer")
     if prov.get("provenance_problem"):
