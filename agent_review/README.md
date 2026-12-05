@@ -1493,7 +1493,9 @@ unreadable blocks a new enrollment of that branch until you inspect it (see
 ## Tests
 
 ```powershell
-python -m unittest discover -s agent_review -p "test_*.py" -v
+python agent_review/run_tests.py                 # parallel: one worker per CPU (at most 8)
+python agent_review/run_tests.py -k Cancel       # only test ids containing "Cancel"
+python -m unittest discover -s agent_review -p "test_*.py" -v   # sequential, same tests
 $env:AGENT_REVIEW_LIVE = "1"; python -m unittest agent_review/test_live_smoke.py -v   # real models
 ```
 
@@ -1502,3 +1504,10 @@ archive commits, and stubs only the model and GitHub boundaries with labeled
 simulated responses. The live smoke runs a real headless Claude Opus developer
 (including the `verify` gate and the guarded push helper) and a real Astra
 reviewer against a harmless temporary repository with simulated GitHub.
+
+`run_tests.py` discovers the same tests as `unittest discover` and runs them
+in small batches across worker processes; every test isolates itself with
+its own temporary root and environment, so the batches cannot interfere. The
+bundled `unit` gate uses it. The `unit` GitHub Actions workflow runs it on
+Linux and Windows for every PR to `main` and every push to a `claude/`
+branch, so platform-specific failures show on the PR.
