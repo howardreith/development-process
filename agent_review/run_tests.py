@@ -27,8 +27,8 @@ HERE = Path(__file__).resolve().parent
 BATCH = 6  # tests per worker run: small enough to balance, large enough to amortize the import
 
 
-def discover(pattern, keywords):
-    suite = unittest.defaultTestLoader.discover(str(HERE), pattern=pattern, top_level_dir=str(HERE))
+def discover(start, pattern, keywords):
+    suite = unittest.defaultTestLoader.discover(str(start), pattern=pattern, top_level_dir=str(start))
     ids = []
 
     def walk(item):
@@ -44,9 +44,9 @@ def discover(pattern, keywords):
     return [i for i in ids if not keywords or any(k in i for k in keywords)]
 
 
-def worker(ids_file, result_file):
+def worker(ids_file, result_file, start):
     """Run the listed tests in this process and write the counts as JSON."""
-    sys.path.insert(0, str(HERE))
+    sys.path.insert(0, str(start))
     names = Path(ids_file).read_text(encoding="utf-8").split()
     suite = unittest.defaultTestLoader.loadTestsFromNames(names)
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
@@ -62,12 +62,14 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=min(os.cpu_count() or 1, 8))
     parser.add_argument("--pattern", default="test_*.py")
     parser.add_argument("-k", dest="keywords", action="append", default=[], help="substring of test ids to run")
-    parser.add_argument("--worker", nargs=2, metavar=("IDS", "RESULT"), help=argparse.SUPPRESS)
+    parser.add_argument("--worker", nargs=3, metavar=("IDS", "RESULT", "START"), help=argparse.SUPPRESS)
+    parser.add_argument("--start-dir", default=str(HERE), help=argparse.SUPPRESS)  # for the runner's own tests
     args = parser.parse_args(argv)
     if args.worker:
         return worker(*args.worker)
     started = time.monotonic()
-    ids = discover(args.pattern, args.keywords)
+    start_dir = Path(args.start_dir).resolve()
+    ids = discover(start_dir, args.pattern, args.keywords)
     batches = [ids[i:i + BATCH] for i in range(0, len(ids), BATCH)]
     total = {"run": 0, "failures": 0, "errors": 0, "skipped": 0, "expected_failures": 0, "unexpected_successes": 0}
     failed_logs, pending, running = [], list(enumerate(batches)), []
@@ -78,7 +80,8 @@ def main(argv=None):
             ids_file.write_text("\n".join(batch), encoding="utf-8")
             log = open(log_file, "w", encoding="utf-8")
             proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", str(ids_file),
-                                     str(result_file)], stdout=log, stderr=subprocess.STDOUT, cwd=str(HERE.parent))
+                                     str(result_file), str(start_dir)], stdout=log, stderr=subprocess.STDOUT,
+                                    cwd=str(start_dir.parent))
             running.append((index, batch, proc, log, result_file, log_file))
 
         while pending or running:
@@ -106,11 +109,18 @@ def main(argv=None):
     print("-" * 70)
     print(f"Ran {total['run']} tests in {elapsed:.3f}s ({max(1, args.workers)} workers)")
     print()
+    if not ids:  # like unittest: selecting nothing is not a pass
+        print("NO TESTS RAN")
+        return 5
     bad = total["failures"] + total["errors"] + total["unexpected_successes"]
+    failed_workers = len(failed_logs)  # a worker that exited non-zero fails the run whatever it reported
     extras = ", ".join(f"{k}={total[k]}" for k in ("failures", "errors", "skipped", "expected_failures",
                                                      "unexpected_successes") if total[k])
-    print(("FAILED" if bad or total["run"] != len(ids) else "OK") + (f" ({extras})" if extras else ""))
-    return 1 if bad or total["run"] != len(ids) else 0
+    if failed_workers:
+        extras = ", ".join(x for x in (extras, f"failed_workers={failed_workers}") if x)
+    failed = bool(bad or failed_workers or total["run"] != len(ids))
+    print(("FAILED" if failed else "OK") + (f" ({extras})" if extras else ""))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

@@ -3,8 +3,7 @@ name: unit
 on:
   push:
     branches: ["claude/**"]
-  pull_request:
-    branches: [main]
+  pull_request:  # every base branch, so PRs stacked on a feature branch get both platform checks too
   workflow_dispatch:
 
 permissions:
