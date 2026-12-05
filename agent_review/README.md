@@ -341,7 +341,7 @@ python $ar finalize --enrollment <id>     # after ready_for_owner_review: archiv
 # Unattended, only on the owner's explicit request:
 python $ar enroll  --project <name> --worktree <worktree> --plan single --mission <MISSION.md> --mode headless
 python $ar run     --enrollment <id>      # develop → verify → review → correct → … → owner handoff
-python $ar list                          # every enrollment on this machine (read-only)
+python $ar list [--check-prs]            # every enrollment on this machine (read-only)
 python $ar status  --enrollment <id> [--remote | --instructions]
 python $ar stop    --enrollment <id> --reason "..."
 python $ar resume  --enrollment <id> --reason "what changed" [--max-rounds N] [--guidance <file> | --amend-mission <file>]
@@ -377,6 +377,17 @@ its fields. `pr` is a positive integer or null even if the state file holds
 something else. Cancelled
 enrollments release their claim and are not listed. Use `status --enrollment
 <id>` for the full detail of one enrollment.
+
+`list --check-prs` also reads each listed PR's state from GitHub (still
+read-only: nothing is written locally or to GitHub). Each row gains
+`pr_state`; a row that is not cancelled while its PR is `MERGED` or `CLOSED`
+gets `stale: true` and `end_with`, the `cancel` command that ends it. A PR that
+cannot be read gets `pr_state_error` on its own row.
+
+An enrollment whose worktree folder was deleted (for example after its PR
+merged) still answers `status` and `cancel`, which work from its state file and
+host claim; every other command refuses (exit 4) and names the missing
+worktree.
 
 ### Foreground sprints with complete child contracts
 

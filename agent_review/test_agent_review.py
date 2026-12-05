@@ -5451,6 +5451,52 @@ class ListCommandTests(Base):
                            "updated_at": ctl.state["updated_at"]}], rows)
         self.assertEqual(ctl.state["status"], rows[0]["status"])
 
+    def test_check_prs_marks_an_enrollment_whose_pr_merged_as_stale(self):
+        """`list --check-prs` reads each PR's state (simulated GitHub). An enrollment that is not cancelled while
+        its PR is merged is marked stale with the command that ends it; an open PR is not. Plain `list` stays
+        offline and unchanged."""
+        env = self.env
+        ctl = env.controller()
+        ctl.save()
+        rows = ar.list_enrollments()
+        self.assertNotIn("pr_state", rows[0])
+        env.gh.pr_overrides = {"state": "OPEN"}
+        open_row = ar.check_pr_states([dict(r) for r in rows], github=lambda repository: env.gh)[0]
+        self.assertEqual(("OPEN", False), (open_row["pr_state"], open_row["stale"]))
+        self.assertNotIn("end_with", open_row)
+        env.gh.pr_overrides = {"state": "MERGED"}
+        merged = ar.check_pr_states([dict(r) for r in rows], github=lambda repository: env.gh)[0]
+        self.assertEqual(("MERGED", True), (merged["pr_state"], merged["stale"]))
+        self.assertEqual(f'cancel --enrollment {ctl.state["enrollment_id"]} --reason "PR #7 is merged"',
+                         merged["end_with"])
+
+        def unreachable(repository):
+            raise ar.CommandError(["gh", "pr", "view"], subprocess.CompletedProcess(["gh"], 1, "", "SIMULATED: 503"))
+        failed = ar.check_pr_states([dict(r) for r in rows], github=unreachable)[0]
+        self.assertIn("503", failed["pr_state_error"])
+        self.assertNotIn("stale", failed)
+
+    def test_an_enrollment_whose_worktree_was_deleted_can_be_inspected_and_cancelled(self):
+        """The worktree folder was removed after the PR merged. `status` and `cancel` still work from the state and
+        the host claim (cancel releases the host claim); any other command is refused with a clear reason instead
+        of a git traceback."""
+        env = self.env
+        ctl = env.controller()
+        enrollment = ctl.state["enrollment_id"]
+
+        def writable(func, path, _exc):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        shutil.rmtree(env.work, onexc=writable)
+        code, out = run_cli(env, ["status", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "ACTIVE"), (code, out["status"]), out)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "x"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("no longer exists; only cancel and status work", out["refused"])
+        code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree removed after merge"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
+
     def test_empty_registry_prints_an_empty_array(self):
         env = self.env
         ctl = env.controller()

@@ -2622,8 +2622,26 @@ class Controller:
                 return f"{fid}: a rejected correction's evidence cannot be resubmitted as new evidence"
         return None
 
+    def worktree_missing(self):
+        """The enrolled worktree folder no longer exists (for example removed after the PR merged)."""
+        return not Path(self.state["repo_root"]).exists()
+
     def lock(self, command):
+        if self.worktree_missing():
+            # nothing else can own a worktree that is gone: the host lock alone serializes the commands that still
+            # make sense (reading the status, ending the enrollment); everything else is refused, not a traceback
+            if command not in WORKTREELESS_COMMANDS:
+                raise UsageError(f"the enrolled worktree {self.state['repo_root']} no longer exists; only "
+                                 f"{' and '.join(sorted(WORKTREELESS_COMMANDS))} work for this enrollment")
+            return MultiLock([Lock(host_dir() / "locks" / f"{branch_key(self.cfg['repository'], self.state['branch'])}"
+                                   ".lock", command)])
         return writer_lock(self.cfg["repository"], self.state["branch"], self.state["repo_root"], command)
+
+    def worktree_claim(self):
+        """The worktree's own enrollment marker, or None when the worktree is gone."""
+        if self.worktree_missing():
+            return None
+        return Path(self.git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
 
     def active(self):
         n = self.state.get("active_round")
@@ -5280,9 +5298,11 @@ class Controller:
             return error
 
     def assert_claims(self):
-        """This enrollment must still hold both the host branch claim and the worktree's own marker."""
-        for claim in (registry_path(self.cfg["repository"], self.state["branch"]),
-                      Path(self.git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"):
+        """This enrollment must still hold both the host branch claim and the worktree's own marker (only the host
+        claim when the worktree is gone; lock() then admits nothing but status and cancel)."""
+        for claim in (registry_path(self.cfg["repository"], self.state["branch"]), self.worktree_claim()):
+            if claim is None:
+                continue
             if not claim.exists() or read_json(claim).get("enrollment_id") != self.state["enrollment_id"]:
                 raise UsageError(f"enrollment {self.state['enrollment_id']} no longer holds its claim ({claim.name})")
 
@@ -5588,9 +5608,8 @@ class Controller:
         except Exception as exc:  # the cancellation itself stands; publication is best effort
             self.state.setdefault("notes", []).append(f"{now_iso()} cancellation status not published: {exc}")
             self.save()
-        for claim in (registry_path(self.cfg["repository"], self.state["branch"]),
-                      Path(self.git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"):
-            if claim.exists() and read_json(claim).get("enrollment_id") == self.state["enrollment_id"]:
+        for claim in (registry_path(self.cfg["repository"], self.state["branch"]), self.worktree_claim()):
+            if claim and claim.exists() and read_json(claim).get("enrollment_id") == self.state["enrollment_id"]:
                 claim.unlink()
         return "CANCELLED"
 
@@ -8718,6 +8737,28 @@ def list_enrollments():
     return sorted(rows, key=lambda r: (r["enrollment"] is None, r["enrollment"] or ""))
 
 
+def check_pr_states(rows, github=None):
+    """`list --check-prs`: add each enrollment's PR state read from GitHub. An enrollment that is not CANCELLED
+    while its PR is MERGED or CLOSED is marked stale, with the command that ends it. Read-only: nothing is written
+    locally or to GitHub. A failed read is reported on its row and never hides the others."""
+    github = github or (lambda repository: GitHub(repository))
+    for row in rows:
+        if row.get("error") or not row.get("repository") or not isinstance(row.get("pr"), int):
+            continue
+        try:
+            state = github(row["repository"]).pr(row["pr"]).get("state")
+        except Exception as exc:  # one unreadable PR never hides the others
+            row["pr_state_error"] = f"{type(exc).__name__}: {exc}"
+            continue
+        row["pr_state"] = state
+        row["stale"] = row.get("status") != "CANCELLED" and state in ("MERGED", "CLOSED")
+        if row["stale"]:
+            row["end_with"] = f'cancel --enrollment {row["enrollment"]} --reason "PR #{row["pr"]} is {state.lower()}"'
+    return rows
+
+
+# the commands an enrollment whose worktree folder is gone still accepts
+WORKTREELESS_COMMANDS = frozenset({"status", "cancel"})
 COMMAND_STATUSES = {"run": {"ACTIVE"}, "review": {"ACTIVE"}, "finalize": {"ACTIVE"},
                     "archive": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
                     "resume": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
@@ -8943,7 +8984,9 @@ def build_parser():
                         "all supported developers may take a sprint child regardless of these entries")
     p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
     p.add_argument("--id", required=True)
-    sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
+    p = sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
+    p.add_argument("--check-prs", action="store_true",
+                   help="also read each PR's state from GitHub and mark enrollments whose PR is merged or closed")
     p = sub.add_parser("enroll", help="enroll a branch, draft PR, mission and plan")
     developer_arguments(p)
     p.add_argument("--project", required=True)
@@ -9130,7 +9173,8 @@ def dispatch(args, root=HERE):
             print(json.dumps(result, indent=2))
             return EXIT_OK
         if args.command == "list":
-            print(json.dumps(list_enrollments(), indent=2))
+            rows = list_enrollments()
+            print(json.dumps(check_pr_states(rows) if getattr(args, "check_prs", False) else rows, indent=2))
             return EXIT_OK
         if args.command == "enroll":
             folder, state = enroll(args, root=root)
