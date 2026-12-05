@@ -4665,8 +4665,17 @@ class Controller:
                 entry.get("category") == "defect" or f["category"] == "defect"  # kept across restatements
             entry.update({k: f[k] for k in ("title", "priority", "category")}, finding=f, finding_round=rnd["round"])
             entry.update(blocks_readiness=f["blocks_readiness"] or was_blocking, status="open", last_round=rnd["round"])
-        for entry in ledger.values():
+        previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
+                    and r["checkpoint_id"] == rnd["checkpoint_id"]]
+        candidate_changed = bool(previous) and previous[-1]["H"] != rnd["H"]
+        repaired = {a["finding_id"] for a in result["prior_finding_assessments"]
+                    if candidate_changed and a["assessment"] == "fix_rejected"}
+        for fid, entry in ledger.items():
             entry["rounds_open"] = entry.get("rounds_open", 0) + 1 if entry["status"] == "open" else 0
+            # a review counts toward "no progress" only when the finding saw no new repair attempt: a fix that the
+            # reviewer rejected on a changed candidate is progress (the round cap still bounds the work)
+            stalled = entry["status"] == "open" and fid not in repaired
+            entry["stalled_rounds"] = entry.get("stalled_rounds", 0) + 1 if stalled else 0
         open_ids = sorted(fid for fid, e in ledger.items() if e["status"] == "open")
         decision = result["decision"]
         rnd.update(status="accepted", decision=decision, open_findings=open_ids,
@@ -4675,15 +4684,13 @@ class Controller:
         self.state.update(active_round=None, pending_findings=open_ids)
         stop = None
         if decision == "changes_required":
-            previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
-                        and r["checkpoint_id"] == rnd["checkpoint_id"]]
             blocking_now = sorted(fid for fid in open_ids if ledger[fid]["blocks_readiness"])
-            stuck = [fid for fid in blocking_now if ledger[fid]["rounds_open"] >= self.limits["no_progress_rounds"]]
+            stuck = [fid for fid in blocking_now if ledger[fid]["stalled_rounds"] >= self.limits["no_progress_rounds"]]
             if "sprint" not in self.state and previous and previous[-1]["H"] == rnd["H"] and sorted(
                     fid for fid in previous[-1].get("open_findings", []) if ledger[fid]["blocks_readiness"]) == blocking_now:
                 stop = Stop("BLOCKED", "no progress: the same blocking findings remain on an unchanged candidate")
             elif stuck and "sprint" not in self.state:
-                stop = Stop("BLOCKED", f"no progress: {', '.join(stuck)} open for "
+                stop = Stop("BLOCKED", f"no progress: {', '.join(stuck)} open without a new repair attempt for "
                                        f"{self.limits['no_progress_rounds']} consecutive reviews")
             elif self.budget_exhausted():
                 stop = Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
@@ -4891,7 +4898,11 @@ class Controller:
             return (f"Correction of round {previous['round']}. Inspect the repair with "
                     f"`git diff {previous['H']} {rnd['H']}`. Assess the pending findings, the new evidence and "
                     "the behavior affected by the repair. An empty diff can accompany new evidence. "
-                    "Use the full feature diff when a specific risk requires wider inspection.")
+                    "Use the full feature diff when a specific risk requires wider inspection. "
+                    f"Code unchanged since round {previous['round']} was already reviewed: raise a new blocking "
+                    "finding on it only for a material defect in required behavior (category `defect`), or when "
+                    "the repair or the new evidence creates the problem. Record other observations on unchanged "
+                    "code, including new evidence requests and polish, in the summary, not as blocking findings.")
         return ("Review the full feature diff against this checkpoint's effective contract, including "
                 "important failure paths and any pending findings.")
 
@@ -6208,7 +6219,7 @@ class Controller:
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
-                entry["rounds_open"] = 0  # the owner reviewed the disagreement; counting restarts from here
+                entry["rounds_open"] = entry["stalled_rounds"] = 0  # the owner reviewed it; counting restarts
         self.state.update(status="ACTIVE", status_reason=f"resumed: {reason}")
         self.transition(self.state["phase"], f"owner resume: {reason}{note}")
 
