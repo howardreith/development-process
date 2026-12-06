@@ -12,6 +12,7 @@ docs/AGENT-REVIEW-WORKFLOW.md for architecture, permissions and recovery.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import datetime as dt
 import hashlib
@@ -468,9 +469,13 @@ def pid_alive(pid) -> bool:
         return bool(ok) and code.value == 259
     try:
         os.kill(int(pid), 0)
-        return True
     except OSError:
         return False
+    try:  # Linux: a zombie (exited, not yet reaped, e.g. under a container init that never reaps) is not running
+        stat_line = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        return stat_line.rpartition(")")[2].split()[:1] != ["Z"]
+    except (OSError, ValueError):
+        return True
 
 
 DELEGATION_TOOLS = {"spawn_agent", "followup_task"}
@@ -699,7 +704,61 @@ class StreamRedactor:
         return sanitize(row, strict=False)[0]
 
 
-def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True):
+# Runs a gate only once the controller acknowledged that it recorded the gate's process: started first, this launcher
+# waits on its standard input for "go". A controller that stops before acknowledging (interrupted, killed, or unable
+# to record the PID) closes the pipe, and the gate never starts. The gate itself reads nothing (standard input is the
+# null device, as before). POSIX replaces the launcher with the gate (same PID); Windows has no such exec, so the
+# launcher waits for the gate and passes its exit code on, staying alive exactly as long as the gate.
+GATE_LAUNCHER = """
+import os, subprocess, sys
+if sys.stdin.buffer.read(2) != b"go":
+    sys.exit(125)
+argv = sys.argv[1:]
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+try:
+    if os.name == "nt":
+        sys.exit(subprocess.call(argv, stdin=subprocess.DEVNULL))
+    os.execvp(argv[0], argv)
+except OSError as exc:
+    sys.stderr.write("agent-review: the gate could not be started: %s\\n" % exc)
+    sys.exit(127)
+"""
+
+
+def unanswered_gate_markers(evidence):
+    """The gate run markers in evidence that no receipt answers, as (path, marker, live), sorted by name. A receipt
+    answers only the marker of its own invocation, by run id. Markers and receipts written before run ids carry only
+    gate, candidate and start time (to the second), which two runs can share: each such receipt answers exactly one
+    matching marker, so a run left over stays outstanding, and the runs whose helper and gate have ended take the
+    receipts first. live: the verify helper or the gate it started is still running (a PID can be reused, so this is
+    conservative). An unreadable marker is unanswered and live, with marker None: it cannot be shown to be over."""
+    def key(record):
+        return record.get("run_id") or ("before run ids", record.get("gate"), record.get("candidate"),
+                                        record.get("started"))
+    receipts = collections.Counter()
+    for path in evidence.glob("gate-*.json"):
+        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+            receipts[key(read_json(path))] += 1
+    runs = []
+    for path in sorted(evidence.glob("gate-*.pending")):
+        try:
+            g = read_json(path)
+            run = key(g)
+            hash(run)
+            live = pid_alive(g.get("pid")) or pid_alive(g.get("gate_pid"))
+        except (OSError, ValueError, AttributeError, TypeError):
+            g, run, live = None, None, True
+        runs.append((path, g, run, live))
+    unanswered = []
+    for path, g, run, live in sorted(runs, key=lambda r: (r[3], r[0].name)):  # ended runs claim receipts first
+        if run is not None and receipts[run] > 0:
+            receipts[run] -= 1
+        else:
+            unanswered.append((path, g, live))
+    return sorted(unanswered, key=lambda r: r[0].name)
+
+
+def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None):
     """Run argv with stdout and stderr read concurrently; on_line(text) receives each line as it arrives, redacted per
     stream (StreamRedactor). Returns (exit code, stdout text, stderr text, problem): the same separate, unredacted
     streams `run` captures, so a receipt built from them is unchanged, and problem None, "timeout" or "capture failed:
@@ -708,10 +767,35 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True):
     capture failure, never a complete capture. A failing progress display never stops the evidence from draining. On a
     timeout the process tree is terminated only once may_terminate() allows it (a configured runtime restoration is
     never interrupted); a descendant that already left the gate's process tree cannot always be reached and is no
-    longer waited for."""
+    longer waited for.
+
+    With on_start, argv runs through GATE_LAUNCHER: on_start(pid) records the process first, and only then is it
+    acknowledged and allowed to start. If on_start fails, the launcher is stopped before the gate ever ran and the
+    result is (None, "", "", "not started: ..."); an interrupt is re-raised after stopping it."""
     deadline = time.monotonic() + timeout_s
-    proc = subprocess.Popen([str(a) for a in argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+    command = [str(a) for a in argv]
+    if on_start:
+        command = [sys.executable, "-I", "-c", GATE_LAUNCHER, *command]
+    proc = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.PIPE if on_start else subprocess.DEVNULL, text=True, encoding="utf-8",
+                            errors="replace")
+    if on_start:
+        try:
+            on_start(proc.pid)  # for example the PID next to the run marker: a gate that outlives us stays visible
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                kill_tree(proc)  # still waiting for its acknowledgment: the gate itself never started
+                proc.wait(timeout=30)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                with contextlib.suppress(Exception):
+                    stream.close()
+            if not isinstance(exc, Exception):
+                raise
+            return None, "", "", f"not started: its process could not be recorded: {type(exc).__name__}: {exc}"
+        with contextlib.suppress(OSError):  # a launcher that already ended reports its own exit code below
+            proc.stdin.write("go")
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
     chunks, eof, failures = {"out": [], "err": []}, {"out": False, "err": False}, []
 
     def pump(stream, key):
@@ -5105,17 +5189,26 @@ class Controller:
         pending = self.dir / "evidence" / (f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}"
                                            f"-{start_stamp}.pending")
         pending.parent.mkdir(parents=True, exist_ok=True)
-        write_text(pending, json.dumps({"gate": gate_id, "argv": argv, "candidate": head, "started": started,
-                                        "pid": os.getpid()}) + "\n")  # visible to every readiness check until done
+        run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
+        marker = {"gate": gate_id, "argv": argv, "candidate": head, "started": started, "run_id": run_id,
+                  "pid": os.getpid()}
+        write_text(pending, json.dumps(marker) + "\n")  # visible to every readiness check until done
+
+        def record_gate_process(pid):  # the gate can outlive this helper: its own PID shows whether it still runs.
+            # It starts only after this returns: a failure here (or this helper ending first) means it never runs
+            write_text(pending, json.dumps({**marker, "gate_pid": pid}) + "\n")
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
         code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
-                                                 may_terminate=lambda: not self.runtime_active())
+                                                 may_terminate=lambda: not self.runtime_active(),
+                                                 on_start=record_gate_process)
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
+        elif problem and problem.startswith("not started"):
+            output = f"[agent-review: the gate was {problem}; this receipt cannot pass]\n"
         else:
             output = out + err + (f"\n[agent-review: output {problem}; this receipt cannot pass]\n" if problem else "")
         clean_after = self.git.head() == head and self.git.clean()
@@ -5126,7 +5219,7 @@ class Controller:
         text, _ = sanitize(output, strict=False)
         write_text(base.with_suffix(".log"), text)
         receipt = {"schema": "agent-review.gate-receipt.v1", "gate": gate_id, "argv": argv, "candidate": head,
-                   "started": started, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
+                   "started": started, "run_id": run_id, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
                    "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
@@ -5563,16 +5656,79 @@ class Controller:
             raise
 
     def cancel(self, reason):
-        try:
-            with self.helper_lock("cancel"):  # no push/verify helper may be running
-                return self._cancel(reason)
-        except UsageError as exc:
-            raise Stop("PAUSED", f"cannot cancel while a developer helper is running: {exc}")
+        """End the enrollment. A refusal (live developer, running helper, or a runtime lock that may be this
+        enrollment's own transaction) changes nothing: the status, its reason and the state file stay as they were."""
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(self.helper_lock("cancel"))  # no push/verify helper may be running
+            except UsageError as exc:
+                raise RefusedUnchanged(f"cancel refused; nothing was changed: a developer helper is running ({exc})")
+            return self._cancel(reason)
+
+    def last_local_activity(self):
+        """When this enrollment last recorded anything: its state file or its newest gate evidence (a gate run,
+        including an interrupted one, leaves a marker there). None when it cannot be read."""
+        times = []
+        for path in [self.dir / "state.json", *((self.dir / "evidence").glob("gate-*")
+                                                if (self.dir / "evidence").is_dir() else [])]:
+            with contextlib.suppress(OSError):
+                times.append(path.stat().st_mtime)
+        return max(times) if times else None
+
+    def unfinished_gate_runs(self):
+        """This enrollment's gate runs that started (a run marker exists) but have no completed receipt, as
+        (marker name, live); see unanswered_gate_markers."""
+        evidence = self.dir / "evidence"
+        if not evidence.is_dir():
+            return []
+        return [(path.name, live) for path, _, live in unanswered_gate_markers(evidence)]
+
+    def own_runtime_lock_problem(self):
+        """Why a runtime transaction may still be this enrollment's own, or None. A declared pending restoration
+        refuses whether or not a lock file remains. Lock paths are often shared by several projects, and a lock's
+        timestamp alone cannot show who owns it: a lock is attributed to another task only when it was created after
+        this enrollment last recorded anything AND no gate run of this enrollment is unfinished (a gate interrupted
+        with its helper can still be running and create its lock later). Such a lock is noted, not a reason to
+        refuse."""
+        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+            return "the last developer report declares a runtime restoration still pending; let it restore first"
+        unfinished = self.unfinished_gate_runs()
+        running = [name for name, live in unfinished if live]
+        if running:  # it may not hold its runtime lock yet (still starting) but can take it at any moment
+            return (f"gate run(s) {running} of this enrollment have no completed receipt and their helper or gate "
+                    "process is still running; let them finish first")
+        locks = [Path(expand(p)) for p in self.cfg.get("runtime_lock_paths", []) if Path(expand(p)).exists()]
+        if not locks:
+            return None
+        if unfinished:
+            return (f"runtime lock(s) {[str(p) for p in locks]} exist while gate run(s) {[n for n, _ in unfinished]} of "
+                    "this enrollment have no completed receipt, so a lock may be that gate's; let it restore first")
+        since = self.last_local_activity()
+        own = []
+        for lock in locks:
+            try:
+                st = lock.stat()
+                created = getattr(st, "st_birthtime", st.st_mtime)
+            except OSError:
+                created = None
+            if since is None or created is None or created <= since:
+                own.append(lock)
+        if own:
+            return (f"runtime lock(s) {[str(p) for p in own]} existed before this enrollment last recorded activity, "
+                    "so they may be its own unfinished transaction; let it restore first")
+        self.state.setdefault("notes", []).append(
+            f"{now_iso()} cancel: runtime lock(s) {[str(p) for p in locks]} were created after this enrollment's last "
+            "recorded activity and belong to another task")
+        return None
 
     def _cancel(self, reason):
-        self.assert_no_active_developer()  # never release ownership under a live developer
-        if self.runtime_active():
-            raise Stop("PAUSED", "cannot cancel while a runtime transaction lock exists; let it restore first")
+        try:
+            self.assert_no_active_developer()  # never release ownership under a live developer
+        except Stop as stop:
+            raise RefusedUnchanged(f"cancel refused; nothing was changed: {stop.reason}") from stop
+        problem = self.own_runtime_lock_problem()
+        if problem:
+            raise RefusedUnchanged(f"cancel refused; nothing was changed: {problem}")
         self.seed_records_ledger()
         self.state.update(status="CANCELLED", status_reason=f"cancelled: {reason}")
         self.transition("cancelled", f"owner cancelled: {reason}")  # distinct from a completed handoff
@@ -8464,18 +8620,10 @@ def watch_enrollment(folder, emit=print, once=False, interval=2.0, stall_minutes
         current = actions.get(latest) if latest else None
         gate = None
         evidence = folder / "evidence"
-        receipts = set()
-        for path in sorted(evidence.glob("gate-*.json")) if evidence.exists() else []:
-            with contextlib.suppress(OSError, ValueError):
-                r = read_json(path)
-                receipts.add((r.get("gate"), r.get("candidate"), r.get("started")))
-        for path in sorted(evidence.glob("gate-*.pending")) if evidence.exists() else []:
-            with contextlib.suppress(OSError, ValueError):
-                g = read_json(path)
-                if (g.get("gate"), g.get("candidate"), g.get("started")) not in receipts:
-                    alive = pid_alive(g.get("pid"))  # a PID can be reused: liveness alone is not identity
-                    if alive or gate is None or not gate[1]:
-                        gate = (g, alive)
+        for _, g, alive in unanswered_gate_markers(evidence) if evidence.exists() else []:
+            # a PID can be reused: liveness alone is not identity
+            if g is not None and (alive or gate is None or not gate[1]):
+                gate = (g, alive)
         head = "?"
         with contextlib.suppress(Exception):
             head = Git(state["repo_root"]).head()[:12]
