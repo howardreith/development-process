@@ -5800,10 +5800,17 @@ class Controller:
             if marker is None:
                 problems.append("the worktree's enrollment marker could not be located (the worktree folder is gone "
                                 f"and no marker location was recorded); {hint}")
-            elif not marker.parent.is_dir():
-                problems.append(f"the recorded Git directory {marker.parent} no longer exists, so removal of the "
-                                f"worktree's enrollment marker could not be verified; {hint}")
-                marker = None
+            else:
+                # inspected directly: Path.is_dir and Path.exists report False for an error such as a denied permission
+                # on some Python versions, which must not read as absence; only a missing path is absence
+                try:
+                    gone = not stat.S_ISDIR(marker.parent.stat().st_mode)
+                except (FileNotFoundError, NotADirectoryError):
+                    gone = True
+                if gone:
+                    problems.append(f"the recorded Git directory {marker.parent} no longer exists, so removal of the "
+                                    f"worktree's enrollment marker could not be verified; {hint}")
+                    marker = None
         except (CommandError, OSError) as exc:  # for example no permission to look inside the Git directory
             marker = None
             problems.append(f"the worktree's Git directory could not be inspected ({type(exc).__name__}: {exc}), so "
@@ -5812,9 +5819,9 @@ class Controller:
             if claim is None:
                 continue
             try:
-                if not claim.exists():
-                    continue
-                data = read_json(claim)
+                data = read_json(claim)  # read directly: only a missing file is absence, never an unreadable one
+            except (FileNotFoundError, NotADirectoryError):
+                continue
             except (OSError, ValueError, RecursionError) as exc:
                 problems.append(f"the claim {claim} could not be read ({type(exc).__name__}); it was left in place: "
                                 "inspect and remove it by hand")

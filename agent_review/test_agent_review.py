@@ -5925,13 +5925,13 @@ class ListCommandTests(Base):
         env, linked, marker = self.linked_enrollment()
         enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
         git(env.work, "worktree", "move", str(linked), str(env.root / "linked-moved"))
-        real_is_dir = Path.is_dir
+        real_stat = Path.stat
 
-        def is_dir(path, *a, **k):
+        def denied(path, *a, **k):
             if ar.same_path(path, marker.parent):
                 raise PermissionError(13, "Permission denied", str(path))
-            return real_is_dir(path, *a, **k)
-        with mock.patch.object(Path, "is_dir", is_dir):
+            return real_stat(path, *a, **k)
+        with mock.patch.object(Path, "stat", denied):
             code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree moved"])
         self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
         self.assertIn("could not be inspected (PermissionError", out["cleanup_incomplete"])
@@ -5955,6 +5955,46 @@ class ListCommandTests(Base):
         self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
         self.assertIn("could not be", out["cleanup_incomplete"])
         self.assertEqual("CANCELLED", ar.read_json(env.dir / "state.json")["status"])
+        self.assertTrue(marker.exists())
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "POSIX directory permissions (not as root)")
+    def test_a_marker_in_a_git_directory_that_denies_traversal_is_reported(self):
+        """The moved worktree's own Git metadata directory denies traversal, so its marker cannot be read. On some
+        Python versions Path.exists reports False for that; cancel still says the marker was left in place instead
+        of treating it as already gone."""
+        env, linked, marker = self.linked_enrollment()
+        enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
+        git(env.work, "worktree", "move", str(linked), str(env.root / "linked-moved"))
+        mode = marker.parent.stat().st_mode
+        marker.parent.chmod(0)
+        self.addCleanup(marker.parent.chmod, mode)
+        code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree moved"])
+        marker.parent.chmod(mode)
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertIn(f"{marker} could not be read (PermissionError)", out.get("cleanup_incomplete", ""))
+        self.assertTrue(marker.exists())
+        self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
+
+    def test_an_unreadable_marker_is_never_taken_for_an_absent_one(self):
+        """The same on any platform: reading the marker fails with a permission error while Path.exists would
+        report it absent. Cancel reports it instead of treating it as already released."""
+        env, linked, marker = self.linked_enrollment()
+        enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
+        git(env.work, "worktree", "move", str(linked), str(env.root / "linked-moved"))
+        real_read, real_exists = ar.read_json, Path.exists
+
+        def read(path, *a, **k):
+            if ar.same_path(path, marker):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_read(path, *a, **k)
+
+        def exists(path, *a, **k):
+            return False if ar.same_path(path, marker) else real_exists(path, *a, **k)
+        with mock.patch.object(ar, "read_json", read), mock.patch.object(Path, "exists", exists):
+            code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree moved"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertIn(f"{marker} could not be read (PermissionError)", out.get("cleanup_incomplete", ""))
         self.assertTrue(marker.exists())
 
     def test_a_marker_naming_no_enrollment_is_reported_not_silently_kept(self):
