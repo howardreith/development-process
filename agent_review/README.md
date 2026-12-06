@@ -787,8 +787,13 @@ separate:
    basis, the prompt gives a Git comparison from the previously reviewed
    commit to the new candidate. The reviewer assesses the pending findings,
    the changed behavior and any new evidence. A changed comparison base or
-   contract calls for a full review. A newly discovered material defect can
-   block either review. The structured findings stay the authoritative record.
+   contract calls for a full review. In a correction, code that an earlier
+   round reviewed and the repair left unchanged is settled: a new blocking
+   finding on it must be a material defect in required behavior, evidence the
+   owner's mission, amendments or checkpoint contract explicitly require that
+   is still missing, or a problem the repair or new evidence created. Other
+   observations on it, including evidence the owner did not require, go in
+   the summary. The structured findings stay the authoritative record.
    No new field, schema or model call exists for this.
 5. **Claude continues automatically (controller).** The next developer prompt,
    whether it continues the saved session or starts a fresh one, contains that
@@ -1096,8 +1101,16 @@ they can coincide, so always check the counters in `status`:
 `developer_invocations` against the enrollment's limit (`limits.max_developer_invocations`
 in its `state.json`; default 30). The stop reason names whichever cap was hit.
 
-- A no-progress stop (`status_reason` starts with `no progress`) means the
-  same blocking findings stayed open. The no-progress check runs before the
+- A no-progress stop (`status_reason` starts with `no progress`) means a
+  blocking finding stayed open without a new repair attempt for
+  `no_progress_rounds` consecutive reviews, or the same blocking findings
+  remain on an unchanged candidate. A repair attempt is a fix commit the report
+  cites for that finding for the first time, on a changed candidate, that the
+  reviewer assessed (`fix_rejected`); resubmitting an earlier fix beside
+  unrelated commits is not one. Citations are resolved to full commit IDs
+  when the report is accepted (`HEAD` then names that candidate), so an
+  abbreviation of an earlier fix is the same fix. A developer still working on a hard finding is
+  bounded by the round cap, not stopped. The no-progress check runs before the
   round-cap check, so this reason can also be recorded on the last permitted
   round, with no budget left. An owner `resume` restarts the no-progress
   counting. If the approach must change, the supervising Claude reads the
