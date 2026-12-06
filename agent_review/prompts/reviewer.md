@@ -69,9 +69,14 @@ Those choices are outside the review criteria.
 3. Report every supported actionable finding within this checkpoint's scope in
    one review. For a blocker, identify the requirement, a credible trigger,
    the practical consequence, the evidence and the observation that would
-   establish a correction. Group symptoms with a common cause. Report a
-   newly discovered material defect even in a correction round. If a
-   redesign or serious risk requires wider inspection, explain why.
+   establish a correction. Group symptoms with a common cause. A first review
+   must be complete, so that later rounds only check repairs. In a
+   correction round, follow the scope in step 1: a new blocking finding on
+   code an earlier round already reviewed and the repair left unchanged must
+   be a material defect in required behavior, or evidence the owner's
+   mission, amendments or checkpoint contract explicitly require that is
+   still missing. Evidence the owner did not require goes in the summary. If
+   a redesign or serious risk requires wider inspection, explain why.
    Keep optional polish (`optional_polish`,
    `blocks_readiness: false`) separate from defects and required work.
    Readiness depends on correctness and required acceptance, not on priority:
