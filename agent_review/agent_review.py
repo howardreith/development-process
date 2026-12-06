@@ -503,12 +503,21 @@ def session_processes(session_id):
     return processes_with(session_id)
 
 
-def kill_tree(proc):
+def kill_tree(proc, own_group=False):
     """Terminate a process and the processes it started: the whole tree on Windows; on POSIX, the process group when
-    the process leads its own (launched with start_new_session), otherwise the process itself."""
+    the process leads its own (launched with start_new_session), otherwise the process itself. own_group: the caller
+    launched it with start_new_session, so its group ID is its PID, established at launch. That group is signalled even
+    after the process itself exited and was reaped (its children keep the group alive), when its group can no longer be
+    looked up."""
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
         return
+    if own_group:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass  # no process is left in the group
     try:
         if os.getpgid(proc.pid) == proc.pid:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -1474,11 +1483,11 @@ class CodexReviewer:
             proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=stdin,
                                     stdout=out, stderr=err, env=self.env(), creationflags=flags,
                                     start_new_session=os.name != "nt")  # POSIX: its own group, killed as a whole
-            if on_start:
-                on_start(proc.pid)
-            timed_out, stopped_early, seen = False, None, {}
-            requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
-            try:
+            try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
+                timed_out, stopped_early, seen = False, None, {}
+                requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
+                if on_start:
+                    on_start(proc.pid)
                 while True:
                     remaining = timeout_s - (time.monotonic() - started)
                     try:
@@ -1488,14 +1497,15 @@ class CodexReviewer:
                         stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
                         if stopped_early or time.monotonic() - started >= timeout_s:
                             timed_out = not stopped_early
-                            kill_tree(proc)  # reviewer is read-only: safe to terminate, with every process it started
+                            kill_tree(proc, own_group=True)  # read-only: safe to end, with every process it started
                             proc.wait()
                             break
             except BaseException:
                 # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it would
                 # not receive the terminal's signal; end it and every process it started before propagating
                 with contextlib.suppress(Exception):
-                    kill_tree(proc)  # also when the launcher itself already exited and left children in the group
+                    kill_tree(proc, own_group=True)  # also when the launcher already exited (and was reaped), leaving
+                    # children in the group it led
                 with contextlib.suppress(Exception):
                     proc.wait(timeout=30)
                 raise

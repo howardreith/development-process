@@ -1442,13 +1442,13 @@ class MachinePortabilityTests(unittest.TestCase):
         return {"type": "turn_context", "payload": {"turn_id": "t1", "model": "m", "effort": "high",
                                                     "sandbox_policy": {"type": "read-only"}, **fields}}
 
-    def run_shim(self, shim, label, prompt="prompt", timeout_s=90):
+    def run_shim(self, shim, label, prompt="prompt", timeout_s=90, on_start=None):
         work = self.env.root / f"review-work-{label}"
         work.mkdir()
         rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
         with mock.patch.object(ar, "REVIEWER_LAUNCH_POLL_S", 0.2):
             return rev.run(prompt, work, work / "schema.json", work / "result.json", work / "events.jsonl",
-                           work / "stderr.txt", timeout_s, skip_git=True)
+                           work / "stderr.txt", timeout_s, skip_git=True, on_start=on_start)
 
     def test_a_reviewer_whose_first_turn_is_inadmissible_is_stopped_early(self):
         """Codex CLI 0.174.0 recorded `on-request` approval for every reviewer, and each rejected review still ran
@@ -1511,6 +1511,41 @@ class MachinePortabilityTests(unittest.TestCase):
         with mock.patch.object(ar, "reviewer_launch_problem", side_effect=interrupt_on_second_poll), \
                 self.assertRaises(KeyboardInterrupt):
             self.run_shim(shim, "interrupted")
+        time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
+        self.assertFalse(marker.exists())
+
+    def test_a_reviewer_whose_pid_cannot_be_recorded_is_ended(self):
+        """Recording the reviewer's PID fails right after launch: the failure propagates and the reviewer (with the
+        processes it started) is ended first, so no review work continues unrecorded."""
+        marker = self.env.root / "child-after-record-failure.txt"
+        shim = self.reviewer_shim("unrecorded", [self.turn_context(approval_policy="never")], 120, False,
+                                  child_marker=marker)
+
+        def record(pid):
+            raise OSError("disk full")
+        with self.assertRaises(OSError):
+            self.run_shim(shim, "unrecorded", on_start=record)
+        time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
+        self.assertFalse(marker.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_an_interrupt_as_the_reviewer_exits_still_ends_the_processes_it_started(self):
+        """Ctrl-C arrives as the reviewer launcher exits: Python has already reaped it, so its process group can no
+        longer be looked up through it. The controller signals the group established at launch, which its child
+        still belongs to, so the child does not keep working."""
+        marker = self.env.root / "child-after-exit-interrupt.txt"
+        shim = self.reviewer_shim("exiting", [self.turn_context(approval_policy="never")], 0, True,
+                                  child_marker=marker)
+        real_wait, interrupted = subprocess.Popen.wait, []
+
+        def wait(proc, timeout=None):
+            if not interrupted:
+                interrupted.append(real_wait(proc))  # the launcher exits and is reaped ...
+                raise KeyboardInterrupt  # ... as the terminal's Ctrl-C reaches the controller
+            return real_wait(proc, timeout)
+        with mock.patch.object(subprocess.Popen, "wait", wait), self.assertRaises(KeyboardInterrupt):
+            self.run_shim(shim, "exiting")
+        self.assertEqual([0], interrupted)
         time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
         self.assertFalse(marker.exists())
 

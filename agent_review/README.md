@@ -102,8 +102,11 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   leaves out is not a conflict; the final admission check decides from all
   the evidence. The prompt is written in full to a temporary file that is the
   reviewer's standard input, so delivery never depends on the polling. If the
-  controller is interrupted (Ctrl-C) or fails while the reviewer runs, it
-  ends the reviewer and its process group before the interrupt propagates. Its inputs (mission, diff, prior findings, report,
+  controller is interrupted (Ctrl-C) or fails at any point from the launch on
+  (recording the reviewer's PID included), it ends the reviewer and its
+  process group before the interrupt propagates. On POSIX that is the group
+  set up at launch, signalled even when the launcher itself has already
+  exited and left children behind. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.
