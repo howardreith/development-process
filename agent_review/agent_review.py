@@ -21,11 +21,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import stat
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -501,10 +503,28 @@ def session_processes(session_id):
     return processes_with(session_id)
 
 
-def kill_tree(proc):
+def kill_tree(proc, own_group=False):
+    """Terminate a process and the processes it started: the whole tree on Windows; on POSIX, the process group when
+    the process leads its own (launched with start_new_session), otherwise the process itself. own_group: the caller
+    launched it with start_new_session, so its group ID is its PID, established at launch. That group is signalled even
+    after the process itself exited and was reaped (its children keep the group alive), when its group can no longer be
+    looked up."""
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-    else:
+        return
+    if own_group:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass  # no process is left in the group
+    try:
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    with contextlib.suppress(ProcessLookupError):
         proc.kill()
 
 
@@ -1452,21 +1472,45 @@ class CodexReviewer:
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
             on_start=None):
         started = time.monotonic()
-        with open(events_path, "w", encoding="utf-8") as out, open(stderr_path, "w", encoding="utf-8") as err:
+        # The prompt is written in full before launch and handed over as the child's stdin file, so how fast the
+        # reviewer reads it never depends on this loop's polling.
+        with open(events_path, "w", encoding="utf-8") as out, open(stderr_path, "w", encoding="utf-8") as err, \
+                tempfile.TemporaryFile() as stdin:
+            stdin.write(prompt.encode("utf-8"))
+            stdin.flush()
+            stdin.seek(0)
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=subprocess.PIPE,
-                                    stdout=out, stderr=err, text=True, encoding="utf-8", env=self.env(),
-                                    creationflags=flags)
-            if on_start:
-                on_start(proc.pid)
-            timed_out = False
-            try:
-                proc.communicate(prompt, timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                kill_tree(proc)  # reviewer is read-only: safe to terminate
-                proc.wait()
+            proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=stdin,
+                                    stdout=out, stderr=err, env=self.env(), creationflags=flags,
+                                    start_new_session=os.name != "nt")  # POSIX: its own group, killed as a whole
+            try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
+                timed_out, stopped_early, seen = False, None, {}
+                requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
+                if on_start:
+                    on_start(proc.pid)
+                while True:
+                    remaining = timeout_s - (time.monotonic() - started)
+                    try:
+                        proc.wait(timeout=max(0.1, min(REVIEWER_LAUNCH_POLL_S, remaining)))
+                        break
+                    except subprocess.TimeoutExpired:
+                        stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
+                        if stopped_early or time.monotonic() - started >= timeout_s:
+                            timed_out = not stopped_early
+                            kill_tree(proc, own_group=True)  # read-only: safe to end, with every process it started
+                            proc.wait()
+                            break
+            except BaseException:
+                # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it would
+                # not receive the terminal's signal; end it and every process it started before propagating
+                with contextlib.suppress(Exception):
+                    kill_tree(proc, own_group=True)  # also when the launcher already exited (and was reaped), leaving
+                    # children in the group it led
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=30)
+                raise
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
+                **({"stopped_early": stopped_early} if stopped_early else {}),
                 "duration_s": round(time.monotonic() - started, 1)}
 
     @staticmethod
@@ -1838,6 +1882,79 @@ class CodexForeground:
         return found
 
 
+REVIEWER_LAUNCH_POLL_S = 3  # how often a running reviewer's first recorded settings are looked for
+
+
+def reviewer_launch_problem(home, events_path, requested, seen):
+    """While a reviewer runs: an explicit setting in its rollout that the final admission check would reject as fatal,
+    or None. The thread comes from the event stream and its verified rollout from the configured Codex home; new
+    complete records are read on each call (`seen` keeps the position). Only an explicit conflict stops the run: an
+    approval policy other than `never`, permissions outside the restricted read-only profile, or a model or effort
+    other than requested, in a turn context, applied thread settings or a model reroute. A field a record leaves
+    out is not a conflict: the final check decides from all the evidence, exactly as before."""
+    if not seen.get("thread"):
+        try:
+            text = Path(events_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(event, dict) and event.get("type") == "thread.started"
+                    and UUID_LIKE_RE.match(str(event.get("thread_id", "")))):
+                seen["thread"] = event["thread_id"]
+                break
+        else:
+            return None
+    if not seen.get("rollout"):
+        found = verified_rollouts(home, seen["thread"])
+        if len(found) != 1:
+            return None
+        seen["rollout"], seen["offset"] = found[0], 0
+    try:
+        with open(seen["rollout"], "rb") as handle:
+            handle.seek(seen["offset"])
+            chunk = handle.read()
+    except OSError:
+        return None
+    complete = chunk[:chunk.rfind(b"\n") + 1]  # a line still being written is read on a later call
+    seen["offset"] += len(complete)
+    for line in complete.decode("utf-8", errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+            continue
+        kind, payload = record.get("type"), record["payload"]
+        problems = []
+        if kind == "turn_context":
+            settings, model, effort = payload, payload.get("model"), payload.get("effort")
+        elif kind == "event_msg" and payload.get("type") == "thread_settings_applied":
+            settings = payload.get("thread_settings") if isinstance(payload.get("thread_settings"), dict) else {}
+            model, effort = settings.get("model"), settings.get("reasoning_effort")
+        elif kind == "event_msg" and payload.get("type") == "model_reroute":
+            settings, model, effort = {}, payload.get("to_model"), None
+        else:
+            continue
+        if "approval_policy" in settings and codex_approval(settings["approval_policy"]) != "never":
+            problems.append(f"approval policy {codex_approval(settings['approval_policy'])}")
+        if not restricted_codex_profile(settings, reviewer=True):
+            sandbox = settings.get("sandbox_policy")
+            problems.append(f"permissions outside the restricted read-only profile (sandbox "
+                            f"{sandbox.get('type') if isinstance(sandbox, dict) else sandbox})")
+        if model is not None and model != requested["model"]:
+            problems.append(f"model {model} (requested {requested['model']})")
+        if effort is not None and effort != requested["effort"]:
+            problems.append(f"effort {effort} (requested {requested['effort']})")
+        if problems:
+            return ("the reviewer's rollout records " + "; ".join(problems)
+                    + ", which no result can be admitted under; the review was stopped early")
+    return None
+
+
 def parse_codex_events(events_path):
     """Outcome of the actual event sequence: completed only if the last turn event is turn.completed and no
     failure or unparseable event occurred."""
@@ -1882,6 +1999,9 @@ def invocation_problems(info, prov, requested):
     """Affirmative provenance for a reviewer invocation (shared by reviews and preflight): every observation
     must be present and agree; missing evidence is a failure, never a pass. Returns (reasons, fatal)."""
     reasons, fatal = [], False
+    if info.get("stopped_early"):  # the first recorded turn already disqualified the run: a retry would repeat it
+        reasons.append(info["stopped_early"])
+        fatal = True
     if not info.get("completed") or info.get("failed"):
         reasons.append("no successful terminal turn event from the reviewer")
     if prov.get("provenance_problem"):
