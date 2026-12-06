@@ -1412,6 +1412,154 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(["-a", "never", "exec"], argv[1:4])
         self.assertEqual("read-only", argv[argv.index("--sandbox") + 1])
 
+    def reviewer_shim(self, name, records, linger_s, finish, read_after_s=0.0, child_marker=None, received=None):
+        """A simulated Codex `exec` (the external boundary). It reads its prompt (optionally only after a delay,
+        recording how many bytes arrived), starts a thread, writes that thread's rollout in the configured home with
+        the given records, optionally starts a child process that writes a marker after 3 s, then either finishes the
+        turn or keeps running."""
+        thread = str(uuid.uuid4())
+        rollout = Path(self.review_home) / "sessions" / "2026" / "12" / "05" / f"rollout-2026-12-05T00-00-00-{thread}.jsonl"
+        lines = [json.dumps({"type": "session_meta", "payload": {"id": thread, "cli_version": "0.174.0"}})]
+        lines += [json.dumps(r) for r in records]
+        child = ("import time, pathlib; time.sleep(3); "
+                 f"pathlib.Path({str(child_marker)!r}).write_text('the child kept working')") if child_marker else None
+        return self.command_shim(self.env.root / name, "codex", [
+            "import json, os, subprocess, sys, time",
+            f"time.sleep({read_after_s})",
+            "data = sys.stdin.buffer.read()",
+            *([f"open({str(received)!r}, 'w').write(str(len(data)))"] if received else []),
+            *([f"subprocess.Popen([sys.executable, '-c', {child!r}])"] if child else []),
+            f"print(json.dumps({{'type': 'thread.started', 'thread_id': {thread!r}}}), flush=True)",
+            f"path = {str(rollout)!r}",
+            "os.makedirs(os.path.dirname(path), exist_ok=True)",
+            f"open(path, 'w').write(chr(10).join({lines!r}) + chr(10))",
+            f"time.sleep({linger_s})",
+            *(["print(json.dumps({'type': 'turn.started'}), flush=True)",
+               "print(json.dumps({'type': 'turn.completed'}), flush=True)"] if finish else [])])
+
+    @staticmethod
+    def turn_context(**fields):
+        return {"type": "turn_context", "payload": {"turn_id": "t1", "model": "m", "effort": "high",
+                                                    "sandbox_policy": {"type": "read-only"}, **fields}}
+
+    def run_shim(self, shim, label, prompt="prompt", timeout_s=90, on_start=None):
+        work = self.env.root / f"review-work-{label}"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with mock.patch.object(ar, "REVIEWER_LAUNCH_POLL_S", 0.2):
+            return rev.run(prompt, work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                           work / "stderr.txt", timeout_s, skip_git=True, on_start=on_start)
+
+    def test_a_reviewer_whose_first_turn_is_inadmissible_is_stopped_early(self):
+        """Codex CLI 0.174.0 recorded `on-request` approval for every reviewer, and each rejected review still ran
+        to the end at max effort. The controller now reads the rollout while the reviewer runs: an explicit
+        disqualifying setting stops it within seconds with a fatal reason (a retry would repeat it). A reviewer whose
+        recorded settings are acceptable runs to completion untouched."""
+        bad = self.reviewer_shim("bad", [self.turn_context(approval_policy="on-request")], 120, False)
+        info = self.run_shim(bad, "bad")
+        self.assertLess(info["duration_s"], 45)  # not the 120 s the reviewer would otherwise have run
+        self.assertFalse(info["timed_out"])
+        self.assertIn("approval policy on-request", info["stopped_early"])
+        reasons, fatal = ar.invocation_problems(info, {}, {"model": "m", "effort": "high"})
+        self.assertTrue(fatal)
+        self.assertIn(info["stopped_early"], reasons)
+        fine = self.run_shim(self.reviewer_shim("good", [self.turn_context(approval_policy="never")], 1.5, True), "good")
+        self.assertNotIn("stopped_early", fine)
+        self.assertTrue(fine["completed"])
+        self.assertEqual(0, fine["exit_code"])
+
+    def test_a_field_the_turn_context_omits_never_stops_an_admissible_reviewer(self):
+        """The turn context leaves out the approval policy and the applied thread settings record `never`: the final
+        admission check accepts that rollout, so the early check must not stop it (only an explicit conflict
+        does)."""
+        applied = {"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_settings": {
+            "model": "m", "reasoning_effort": "high", "approval_policy": "never",
+            "sandbox_policy": {"type": "read-only"}, "permission_profile": {"network": "restricted"}}}}
+        info = self.run_shim(self.reviewer_shim("omitted", [self.turn_context(), applied], 1.5, True), "omitted")
+        self.assertNotIn("stopped_early", info)
+        self.assertTrue(info["completed"])
+        conflicting = dict(applied, payload={**applied["payload"], "thread_settings": {
+            **applied["payload"]["thread_settings"], "approval_policy": "on-request"}})
+        stopped = self.run_shim(self.reviewer_shim("applied", [self.turn_context(), conflicting], 120, False), "applied")
+        self.assertIn("approval policy on-request", stopped["stopped_early"])
+
+    def test_a_large_prompt_reaches_a_reviewer_that_reads_it_late(self):
+        """The whole prompt reaches a reviewer that starts reading only after several polls: delivery never depends
+        on the polling loop."""
+        received = self.env.root / "received-bytes.txt"
+        prompt = "x" * 65537
+        shim = self.reviewer_shim("late", [self.turn_context(approval_policy="never")], 0.5, True, read_after_s=1.0,
+                                  received=received)
+        info = self.run_shim(shim, "late", prompt=prompt)
+        self.assertEqual(str(len(prompt.encode("utf-8"))), received.read_text())
+        self.assertTrue(info["completed"])
+
+    def test_an_interrupted_controller_ends_the_reviewer_it_started(self):
+        """Ctrl-C reaches the controller while a review runs. The reviewer has its own process group, so the
+        terminal's interrupt does not reach it: the controller ends it and every process it started before the
+        interrupt propagates, and no reviewer work continues afterwards."""
+        marker = self.env.root / "child-after-interrupt.txt"
+        shim = self.reviewer_shim("interrupted", [self.turn_context(approval_policy="never")], 120, False,
+                                  child_marker=marker)
+        calls = []
+
+        def interrupt_on_second_poll(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt  # what the terminal's Ctrl-C raises in the controller
+            return None
+        with mock.patch.object(ar, "reviewer_launch_problem", side_effect=interrupt_on_second_poll), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_shim(shim, "interrupted")
+        time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
+        self.assertFalse(marker.exists())
+
+    def test_a_reviewer_whose_pid_cannot_be_recorded_is_ended(self):
+        """Recording the reviewer's PID fails right after launch: the failure propagates and the reviewer (with the
+        processes it started) is ended first, so no review work continues unrecorded."""
+        marker = self.env.root / "child-after-record-failure.txt"
+        shim = self.reviewer_shim("unrecorded", [self.turn_context(approval_policy="never")], 120, False,
+                                  child_marker=marker)
+
+        def record(pid):
+            raise OSError("disk full")
+        with self.assertRaises(OSError):
+            self.run_shim(shim, "unrecorded", on_start=record)
+        time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
+        self.assertFalse(marker.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_an_interrupt_as_the_reviewer_exits_still_ends_the_processes_it_started(self):
+        """Ctrl-C arrives as the reviewer launcher exits: Python has already reaped it, so its process group can no
+        longer be looked up through it. The controller signals the group established at launch, which its child
+        still belongs to, so the child does not keep working."""
+        marker = self.env.root / "child-after-exit-interrupt.txt"
+        shim = self.reviewer_shim("exiting", [self.turn_context(approval_policy="never")], 0, True,
+                                  child_marker=marker)
+        real_wait, interrupted = subprocess.Popen.wait, []
+
+        def wait(proc, timeout=None):
+            if not interrupted:
+                interrupted.append(real_wait(proc))  # the launcher exits and is reaped ...
+                raise KeyboardInterrupt  # ... as the terminal's Ctrl-C reaches the controller
+            return real_wait(proc, timeout)
+        with mock.patch.object(subprocess.Popen, "wait", wait), self.assertRaises(KeyboardInterrupt):
+            self.run_shim(shim, "exiting")
+        self.assertEqual([0], interrupted)
+        time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
+        self.assertFalse(marker.exists())
+
+    def test_stopping_a_reviewer_also_stops_the_processes_it_started(self):
+        """A reviewer launcher that starts a child process: the early stop ends the child as well (the Windows
+        process tree; the POSIX process group), so no work continues after the controller reports the stop."""
+        marker = self.env.root / "child-finished.txt"
+        shim = self.reviewer_shim("child", [self.turn_context(approval_policy="on-request")], 120, False,
+                                  child_marker=marker)
+        info = self.run_shim(shim, "child")
+        self.assertIn("approval policy on-request", info["stopped_early"])
+        time.sleep(4.5)  # past the moment the child would have written its marker
+        self.assertFalse(marker.exists())
+
     @WINDOWS_PATH_SEMANTICS
     def test_configured_directories_never_follow_the_calling_shell(self):
         """R1-F3: a home defined through the variable it sets, or a relative one, is refused; home forms work."""
