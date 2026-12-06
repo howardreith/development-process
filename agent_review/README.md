@@ -341,7 +341,7 @@ python $ar finalize --enrollment <id>     # after ready_for_owner_review: archiv
 # Unattended, only on the owner's explicit request:
 python $ar enroll  --project <name> --worktree <worktree> --plan single --mission <MISSION.md> --mode headless
 python $ar run     --enrollment <id>      # develop → verify → review → correct → … → owner handoff
-python $ar list                          # every enrollment on this machine (read-only)
+python $ar list [--check-prs]            # every enrollment on this machine (read-only)
 python $ar status  --enrollment <id> [--remote | --instructions]
 python $ar stop    --enrollment <id> --reason "..."
 python $ar resume  --enrollment <id> --reason "what changed" [--max-rounds N] [--guidance <file> | --amend-mission <file>]
@@ -377,6 +377,28 @@ its fields. `pr` is a positive integer or null even if the state file holds
 something else. Cancelled
 enrollments release their claim and are not listed. Use `status --enrollment
 <id>` for the full detail of one enrollment.
+
+`list --check-prs` also reads each listed PR's state from GitHub (still
+read-only: nothing is written locally or to GitHub), with the GitHub CLI each
+enrollment is configured with (its project's `gh`). Each row gains
+`pr_state`; a row that is not cancelled while its PR is `MERGED` or `CLOSED`
+gets `stale: true` and `end_with`, the `cancel` command that ends it. A PR that
+cannot be read gets `pr_state_error` on its own row.
+
+An enrollment whose worktree folder was deleted (for example after its PR
+merged) still answers `status` and `cancel`, which work from its state file and
+host claim; every other command (including `stop`, `push` and `verify`)
+refuses (exit 4, nothing changed) and names the missing worktree. Each
+enrollment records its worktree's Git directory, where its enrollment marker
+lives; Git keeps that directory when a linked worktree is moved, so `cancel`
+releases the marker there too. Claim cleanup never undoes a saved
+cancellation: when a marker's removal cannot be verified (no location was
+ever recorded, the recorded Git directory is gone, as when an ordinary clone
+is renamed and takes its `.git` along, or that directory cannot be inspected,
+for example for lack of permission) or a claim cannot be read, names no
+enrollment, or cannot be removed, the enrollment is still `CANCELLED`, the
+claim is left in place, and the result's `cleanup_incomplete` says what to
+remove by hand before that worktree is enrolled again.
 
 ### Foreground sprints with complete child contracts
 
