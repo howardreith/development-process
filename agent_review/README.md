@@ -1487,7 +1487,11 @@ continue with `resume`.
    its runtime lock yet), or while a runtime lock exists that may be its own
    transaction. Each `verify` invocation writes one run ID into both its start
    marker and its receipt, and records the gate's own PID next to the
-   helper's, so two runs in the same second are told apart. A lock may be its
+   helper's, so two runs in the same second are told apart. The gate starts
+   only once its PID is recorded: if the helper stops first, or cannot record
+   it, the gate never runs. A receipt written before run IDs answers exactly
+   one run with the same gate, commit and start second; any other such run
+   stays outstanding. A lock may be its
    own when it was created before the enrollment last recorded anything, or
    when any of the enrollment's gate runs has no completed receipt (a gate
    whose `verify` helper was interrupted can keep running and create its lock

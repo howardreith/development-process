@@ -3379,6 +3379,97 @@ class DevProcRoundTwoTests(CrashFixture, Base):
         self.assertTrue(all(isinstance(m.get("gate_pid"), int) and m["gate_pid"] != m["pid"] for m in markers))
         self.assertEqual([], ctl.unfinished_gate_runs())
 
+    def test_an_older_receipt_answers_only_one_of_two_runs_started_in_the_same_second(self):
+        """Markers and receipts written before run ids carry only gate, candidate and start time (to the second).
+        Two runs started in the same second; one finished. Its receipt answers one marker, never both: the other run
+        stays outstanding, so cancel refuses while a runtime lock exists. The run still running keeps the receipt
+        from being credited to it."""
+        env = self.env
+        ctl = env.controller()
+        head, first = self.write_gate_marker(env, "20261205T000000000000Z")
+        _, second = self.write_gate_marker(env, "20261205T000000500000Z")
+        ar.atomic_write_json(env.dir / "evidence" / f"gate-native-{head[:12]}-d0-a0-20261205T000000900000Z.json",
+                             {"schema": "agent-review.gate-receipt.v1", "gate": "native", "candidate": head,
+                              "started": "2026-12-05T00:00:00Z", "argv": ["gate"]})
+        self.assertEqual([(second.name, False)], ctl.unfinished_gate_runs())
+        lock = env.root / "runtime.lock"
+        lock.write_text("the second run's transaction\n", encoding="utf-8")
+        self.addCleanup(lambda: lock.exists() and lock.unlink())
+        before = (env.dir / "state.json").read_bytes()
+        code, out = run_cli(env, ["cancel", "--enrollment", ctl.state["enrollment_id"], "--reason", "x"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("have no completed receipt", out["refused"])
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        gate = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: gate.poll() is None and gate.kill())
+        first.write_text(json.dumps({**ar.read_json(first), "gate_pid": gate.pid}) + "\n", encoding="utf-8")
+        self.assertEqual([(first.name, True)], ctl.unfinished_gate_runs())  # the ended run took the receipt
+        gate.kill()
+        gate.wait()
+
+    def test_a_gate_whose_process_cannot_be_recorded_never_starts(self):
+        """Recording the gate's PID next to its run marker fails: the gate is stopped before it ran (it waits for
+        that record), and the receipt says it was not started and cannot pass."""
+        ran = Path(tempfile.mkdtemp()) / "ran"
+        self.addCleanup(shutil.rmtree, ran.parent, True)
+        env = Env("foreground", cfg_overrides={"gates": {"unit": {
+            "argv": [sys.executable, "-c", f"open({str(ran)!r}, 'w').write('ran')"], "timeout_minutes": 5}}})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        real = ar.write_text
+
+        def failing(path, text, *a, **k):
+            if str(path).endswith(".pending") and "gate_pid" in text:
+                raise OSError("disk full")
+            return real(path, text, *a, **k)
+        with mock.patch.object(ar, "write_text", failing):
+            receipt = ctl.run_gate("unit")
+        self.assertFalse(receipt["passed"])
+        self.assertIn("not started: its process could not be recorded", receipt["output_tail"])
+        time.sleep(1)
+        self.assertFalse(ran.exists())
+        self.assertEqual([], ctl.unfinished_gate_runs())  # this run's receipt answers its marker
+
+    def test_a_gate_never_starts_when_its_helper_ends_before_acknowledging_it(self):
+        """The verify helper ends (killed) right after starting the gate and recording its PID, before
+        acknowledging it: the gate never runs, and the process the marker names ends promptly instead of running
+        unobserved."""
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, work, True)
+        ran, pid_file = work / "ran", work / "pid"
+        helper = (
+            "import os, sys; sys.path.insert(0, sys.argv[1]); import agent_review as ar\n"
+            "def started(pid):\n"
+            "    open(sys.argv[2], 'w').write(str(pid))\n"
+            "    os._exit(9)\n"
+            "ar.stream_process([sys.executable, '-c', 'open(%r, \"w\").write(\"ran\")' % sys.argv[3]], sys.argv[4], 60,\n"
+            "                  lambda row: None, on_start=started)\n")
+        done = subprocess.run([sys.executable, "-c", helper, str(Path(ar.__file__).parent), str(pid_file), str(ran),
+                               str(work)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(9, done.returncode, done.stderr)
+        launcher = int(pid_file.read_text())
+        deadline = time.monotonic() + 15
+        while ar.pid_alive(launcher) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(ar.pid_alive(launcher))
+        time.sleep(0.5)
+        self.assertFalse(ran.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc process states")
+    def test_an_exited_process_not_yet_reaped_is_not_running(self):
+        """A process that exited but was not reaped (a zombie, as under a container init that never reaps orphans) is
+        not running: a gate or helper that ended this way never keeps cancel refused."""
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(proc.wait)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with contextlib.suppress(OSError):
+                if Path(f"/proc/{proc.pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z":
+                    break
+            time.sleep(0.05)
+        self.assertFalse(ar.pid_alive(proc.pid))
+        self.assertTrue(ar.pid_alive(os.getpid()))
+
     def test_helpers_are_bound_to_the_calling_developer(self):
         """F5."""
         env = self.env
