@@ -5221,11 +5221,13 @@ class Controller:
         run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
         marker = {"gate": gate_id, "argv": argv, "candidate": head, "started": started, "run_id": run_id,
                   "pid": os.getpid()}
-        write_text(pending, json.dumps(marker) + "\n")  # visible to every readiness check until done
+        # visible to every readiness check until done. Both marker writes are atomic: a write that fails partway
+        # leaves the previous marker (and its run id, which the receipt answers) intact
+        atomic_write_json(pending, marker)
 
         def record_gate_process(pid):  # the gate can outlive this helper: its own PID shows whether it still runs.
             # It starts only after this returns: a failure here (or this helper ending first) means it never runs
-            write_text(pending, json.dumps({**marker, "gate_pid": pid}) + "\n")
+            atomic_write_json(pending, {**marker, "gate_pid": pid})
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
