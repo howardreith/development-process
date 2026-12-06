@@ -3408,27 +3408,55 @@ class DevProcRoundTwoTests(CrashFixture, Base):
         gate.wait()
 
     def test_a_gate_whose_process_cannot_be_recorded_never_starts(self):
-        """Recording the gate's PID next to its run marker fails: the gate is stopped before it ran (it waits for
-        that record), and the receipt says it was not started and cannot pass."""
+        """Recording the gate's PID next to its run marker fails partway through the write (the disk fills): the
+        gate is stopped before it ran (it waits for that record), and the receipt says it was not started and cannot
+        pass. The marker keeps its run id, so that receipt settles the run and nothing keeps cancel refused."""
         ran = Path(tempfile.mkdtemp()) / "ran"
         self.addCleanup(shutil.rmtree, ran.parent, True)
         env = Env("foreground", cfg_overrides={"gates": {"unit": {
             "argv": [sys.executable, "-c", f"open({str(ran)!r}, 'w').write('ran')"], "timeout_minutes": 5}}})
         self.addCleanup(env.cleanup)
         ctl = env.controller()
-        real = ar.write_text
+        real_open, marker_writes = open, []
 
-        def failing(path, text, *a, **k):
-            if str(path).endswith(".pending") and "gate_pid" in text:
-                raise OSError("disk full")
-            return real(path, text, *a, **k)
-        with mock.patch.object(ar, "write_text", failing):
+        class FillsUp:
+            """A file whose first write stores half its text, then fails as a full disk does."""
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+                return False
+
+            def write(self, text):
+                self.handle.write(text[:len(text) // 2])
+                self.handle.flush()
+                raise OSError(28, "No space left on device")
+
+            def __getattr__(self, name):
+                return getattr(self.handle, name)
+
+        def opening(file, mode="r", *a, **k):
+            handle = real_open(file, mode, *a, **k)
+            if ".pending" in str(file) and "w" in mode:
+                marker_writes.append(file)
+                if len(marker_writes) == 2:  # the second marker write is the one recording the gate's PID
+                    return FillsUp(handle)
+            return handle
+        with mock.patch("builtins.open", opening):
             receipt = ctl.run_gate("unit")
+        self.assertEqual(2, len(marker_writes))
         self.assertFalse(receipt["passed"])
         self.assertIn("not started: its process could not be recorded", receipt["output_tail"])
         time.sleep(1)
         self.assertFalse(ran.exists())
+        markers = list((env.dir / "evidence").glob("gate-unit-*.pending"))
+        self.assertEqual(receipt["run_id"], ar.read_json(markers[0])["run_id"])  # intact after the failed write
         self.assertEqual([], ctl.unfinished_gate_runs())  # this run's receipt answers its marker
+        self.assertIsNone(ctl.own_runtime_lock_problem())
 
     def test_a_gate_never_starts_when_its_helper_ends_before_acknowledging_it(self):
         """The verify helper ends (killed) right after starting the gate and recording its PID, before
