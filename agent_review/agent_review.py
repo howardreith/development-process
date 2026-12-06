@@ -3952,6 +3952,7 @@ class Controller:
         if report["status"] != "checkpoint_ready" or report["runtime_restoration"] == "pending":
             self.state["last_report"] = report  # stops are remembered; ready reports only once accepted
             self.state["last_report_for"] = None
+            self.state["last_report_fix_commits"] = None  # resolved only for an accepted report
             self.state["last_report_instructions"] = bindings  # always the bindings of the report last_report names
         self.save()
         if report["runtime_restoration"] == "pending":
@@ -3997,10 +3998,16 @@ class Controller:
                 for commit in item["commits"]:
                     if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.git.is_ancestor(commit, head):
                         return f"{item['finding_id']} cites {commit}, which is not in the candidate history"
+        # each cited fix as the full commit ID it names now, while HEAD and abbreviations still identify this candidate:
+        # repair attempts are compared by commit, never by how the developer spelled the revision
+        fix_commits = {item["finding_id"]: sorted({self.git("rev-parse", "--verify", f"{c}^{{commit}}")
+                                                   for c in item["commits"]})
+                       for item in report["dispositions"] if item["disposition"] == "fixed"}
         for item in report["dispositions"]:
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
+                          last_report_fix_commits=fix_commits,
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
                                                 "guidance_sha256": report_binding[1]},
@@ -4100,6 +4107,7 @@ class Controller:
                    "checkpoint_id": cp["id"], "checkpoint_type": cp["type"], **candidate,
                    "pending_findings": list(self.state.get("pending_findings", [])),
                    "report": self.state["last_report"], "developer_provenance": self.state.get("last_report_provenance"),
+                   "fix_commits": self.state.get("last_report_fix_commits"),
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
                    "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments")}
@@ -4665,8 +4673,35 @@ class Controller:
                 entry.get("category") == "defect" or f["category"] == "defect"  # kept across restatements
             entry.update({k: f[k] for k in ("title", "priority", "category")}, finding=f, finding_round=rnd["round"])
             entry.update(blocks_readiness=f["blocks_readiness"] or was_blocking, status="open", last_round=rnd["round"])
-        for entry in ledger.values():
+        previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
+                    and r["checkpoint_id"] == rnd["checkpoint_id"]]
+        candidate_changed = bool(previous) and previous[-1]["H"] != rnd["H"]
+
+        def cited_fixes(rounds, fid):
+            """Full commit IDs of the fixes each round's report cited for fid (resolved at report acceptance; a
+            round recorded before that keeps its citations as written)."""
+            out = set()
+            for r in rounds:
+                if isinstance(r.get("fix_commits"), dict):
+                    out.update(r["fix_commits"].get(fid, []))
+                else:
+                    out.update(c for d in (r.get("report") or {}).get("dispositions", [])
+                               if d.get("finding_id") == fid and d.get("disposition") == "fixed"
+                               for c in d.get("commits") or [])
+            return out
+        earlier = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd]
+        # a new repair attempt: the candidate changed, this report cites a fix commit for the finding that no earlier
+        # report cited, and the reviewer assessed that fix (fix_rejected). Resubmitting an old fix beside unrelated
+        # commits is not an attempt.
+        repaired = {a["finding_id"] for a in result["prior_finding_assessments"]
+                    if candidate_changed and a["assessment"] == "fix_rejected"
+                    and cited_fixes([rnd], a["finding_id"]) - cited_fixes(earlier, a["finding_id"])}
+        for fid, entry in ledger.items():
             entry["rounds_open"] = entry.get("rounds_open", 0) + 1 if entry["status"] == "open" else 0
+            # a review counts toward "no progress" only when the finding saw no new repair attempt: a newly cited fix
+            # that the reviewer rejected on a changed candidate is progress (the round cap still bounds the work)
+            stalled = entry["status"] == "open" and fid not in repaired
+            entry["stalled_rounds"] = entry.get("stalled_rounds", 0) + 1 if stalled else 0
         open_ids = sorted(fid for fid, e in ledger.items() if e["status"] == "open")
         decision = result["decision"]
         rnd.update(status="accepted", decision=decision, open_findings=open_ids,
@@ -4675,15 +4710,13 @@ class Controller:
         self.state.update(active_round=None, pending_findings=open_ids)
         stop = None
         if decision == "changes_required":
-            previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
-                        and r["checkpoint_id"] == rnd["checkpoint_id"]]
             blocking_now = sorted(fid for fid in open_ids if ledger[fid]["blocks_readiness"])
-            stuck = [fid for fid in blocking_now if ledger[fid]["rounds_open"] >= self.limits["no_progress_rounds"]]
+            stuck = [fid for fid in blocking_now if ledger[fid]["stalled_rounds"] >= self.limits["no_progress_rounds"]]
             if "sprint" not in self.state and previous and previous[-1]["H"] == rnd["H"] and sorted(
                     fid for fid in previous[-1].get("open_findings", []) if ledger[fid]["blocks_readiness"]) == blocking_now:
                 stop = Stop("BLOCKED", "no progress: the same blocking findings remain on an unchanged candidate")
             elif stuck and "sprint" not in self.state:
-                stop = Stop("BLOCKED", f"no progress: {', '.join(stuck)} open for "
+                stop = Stop("BLOCKED", f"no progress: {', '.join(stuck)} open without a new repair attempt for "
                                        f"{self.limits['no_progress_rounds']} consecutive reviews")
             elif self.budget_exhausted():
                 stop = Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
@@ -4891,7 +4924,14 @@ class Controller:
             return (f"Correction of round {previous['round']}. Inspect the repair with "
                     f"`git diff {previous['H']} {rnd['H']}`. Assess the pending findings, the new evidence and "
                     "the behavior affected by the repair. An empty diff can accompany new evidence. "
-                    "Use the full feature diff when a specific risk requires wider inspection.")
+                    "Use the full feature diff when a specific risk requires wider inspection. "
+                    f"Code unchanged since round {previous['round']} was already reviewed: raise a new blocking "
+                    "finding on it only for a material defect in required behavior (category `defect`), for "
+                    "evidence that the owner's mission, amendments or this checkpoint's contract explicitly require "
+                    "and that is still missing (an `evidence_gap` or `required_gap` naming that requirement), or "
+                    "when the repair or the new evidence creates the problem. Record other observations on "
+                    "unchanged code, including newly requested evidence the owner did not require and polish, in "
+                    "the summary, not as blocking findings.")
         return ("Review the full feature diff against this checkpoint's effective contract, including "
                 "important failure paths and any pending findings.")
 
@@ -6208,7 +6248,7 @@ class Controller:
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
-                entry["rounds_open"] = 0  # the owner reviewed the disagreement; counting restarts from here
+                entry["rounds_open"] = entry["stalled_rounds"] = 0  # the owner reviewed it; counting restarts
         self.state.update(status="ACTIVE", status_reason=f"resumed: {reason}")
         self.transition(self.state["phase"], f"owner resume: {reason}{note}")
 
