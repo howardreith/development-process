@@ -5720,6 +5720,58 @@ class ListCommandTests(Base):
         self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
         self.assertEqual("CANCELLED", ar.read_json(env.dir / "state.json")["status"])
 
+    def test_a_git_directory_that_cannot_be_inspected_never_leaves_a_cancelled_enrollment_paused(self):
+        """A moved linked worktree whose Git metadata directory cannot be inspected (no permission): the
+        cancellation still completes (CANCELLED, the host claim released) and cleanup_incomplete says the marker's
+        removal could not be verified."""
+        env, linked, marker = self.linked_enrollment()
+        enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
+        git(env.work, "worktree", "move", str(linked), str(env.root / "linked-moved"))
+        real_is_dir = Path.is_dir
+
+        def is_dir(path, *a, **k):
+            if ar.same_path(path, marker.parent):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_is_dir(path, *a, **k)
+        with mock.patch.object(Path, "is_dir", is_dir):
+            code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree moved"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertIn("could not be inspected (PermissionError", out["cleanup_incomplete"])
+        self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
+        self.assertEqual("CANCELLED", ar.read_json(env.dir / "state.json")["status"])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "POSIX directory permissions (not as root)")
+    def test_a_git_directory_without_traversal_permission_never_leaves_a_cancelled_enrollment_paused(self):
+        """The same, with real permissions: traversal permission removed from the moved worktree's Git metadata
+        directory."""
+        env, linked, marker = self.linked_enrollment()
+        enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
+        git(env.work, "worktree", "move", str(linked), str(env.root / "linked-moved"))
+        locked = marker.parent.parent  # .git/worktrees: no traversal into the worktree's metadata
+        mode = locked.stat().st_mode
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, mode)
+        code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree moved"])
+        locked.chmod(mode)
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertIn("could not be", out["cleanup_incomplete"])
+        self.assertEqual("CANCELLED", ar.read_json(env.dir / "state.json")["status"])
+        self.assertTrue(marker.exists())
+
+    def test_a_marker_naming_no_enrollment_is_reported_not_silently_kept(self):
+        """A marker that parses but names no enrollment ({}) blocks enrolling the branch again: cancel completes,
+        leaves it in place, and cleanup_incomplete names it."""
+        env, linked, marker = self.linked_enrollment()
+        enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
+        git(env.work, "worktree", "move", str(linked), str(env.root / "linked-moved"))
+        marker.write_text("{}", encoding="utf-8")
+        code, out = run_cli(env, ["cancel", "--enrollment", enrollment, "--reason", "worktree moved"])
+        self.assertEqual((ar.EXIT_OK, "CANCELLED"), (code, out["result"]), out)
+        self.assertIn(f"{marker} names no enrollment", out["cleanup_incomplete"])
+        self.assertTrue(marker.exists())
+        self.assertFalse(ar.registry_path("owner/repo", env.branch).exists())
+
     def test_renaming_an_ordinary_clone_reports_that_marker_removal_was_not_verified(self):
         """An ordinary clone takes its .git (and the marker in it) along when renamed. The recorded Git directory is
         gone, so cancel cannot verify the marker's removal and says so; the moved clone's marker is untouched."""

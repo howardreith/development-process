@@ -5677,35 +5677,58 @@ class Controller:
 
     def release_claims(self):
         """Release this enrollment's two ownership claims after its cancellation was saved. Each is released on its
-        own and nothing here raises: a claim that cannot be read or removed is left in place and described, and so is
-        a worktree marker whose removal cannot be verified (no location recorded, or its recorded Git directory gone,
-        as when an ordinary clone was renamed and took its .git with it). Returns those descriptions."""
-        problems, hint = [], ("if that worktree still exists elsewhere, remove agent-review-enrollment.json from its "
-                              "Git directory before enrolling it again")
+        own and nothing here raises: a claim that cannot be read, names no enrollment, or cannot be removed is left in
+        place and described, and so is a worktree marker whose removal cannot be verified (no location recorded, its
+        recorded Git directory gone, as when an ordinary clone was renamed and took its .git with it, or that directory
+        not inspectable). A claim naming another enrollment is that enrollment's and is left alone. Returns the
+        descriptions."""
+        problems = []
+        try:
+            self._release_claims(problems)
+        except Exception as exc:  # noqa: BLE001 - the cancellation is saved: an unfinished cleanup never undoes it
+            problems.append(f"releasing the ownership claims stopped early ({type(exc).__name__}: {exc}); inspect "
+                            "agent-review-enrollment.json in the worktree's Git directory and the host claim by hand")
+        return problems
+
+    def _release_claims(self, problems):
+        hint = ("if that worktree still exists elsewhere, remove agent-review-enrollment.json from its Git directory "
+                "before enrolling it again")
         try:
             marker = self.worktree_claim() or self.recorded_worktree_marker()
-        except (CommandError, OSError) as exc:
+            if marker is None:
+                problems.append("the worktree's enrollment marker could not be located (the worktree folder is gone "
+                                f"and no marker location was recorded); {hint}")
+            elif not marker.parent.is_dir():
+                problems.append(f"the recorded Git directory {marker.parent} no longer exists, so removal of the "
+                                f"worktree's enrollment marker could not be verified; {hint}")
+                marker = None
+        except (CommandError, OSError) as exc:  # for example no permission to look inside the Git directory
             marker = None
-            problems.append(f"the worktree's Git directory could not be read ({type(exc).__name__}: {exc}); {hint}")
-        if marker is None and not problems:
-            problems.append("the worktree's enrollment marker could not be located (the worktree folder is gone and no "
-                            f"marker location was recorded); {hint}")
-        elif marker is not None and not marker.parent.is_dir():
-            problems.append(f"the recorded Git directory {marker.parent} no longer exists, so removal of the worktree's "
-                            f"enrollment marker could not be verified; {hint}")
-            marker = None
+            problems.append(f"the worktree's Git directory could not be inspected ({type(exc).__name__}: {exc}), so "
+                            f"removal of its enrollment marker could not be verified; {hint}")
         for claim in (marker, registry_path(self.cfg["repository"], self.state["branch"])):
             if claim is None:
                 continue
             try:
-                if claim.exists():
-                    data = read_json(claim)
-                    if isinstance(data, dict) and data.get("enrollment_id") == self.state["enrollment_id"]:
-                        claim.unlink()
+                if not claim.exists():
+                    continue
+                data = read_json(claim)
             except (OSError, ValueError, RecursionError) as exc:
-                problems.append(f"the claim {claim} could not be read or removed ({type(exc).__name__}); it was left "
-                                "in place: inspect and remove it by hand")
-        return problems
+                problems.append(f"the claim {claim} could not be read ({type(exc).__name__}); it was left in place: "
+                                "inspect and remove it by hand")
+                continue
+            owner = data.get("enrollment_id") if isinstance(data, dict) else None
+            if not isinstance(owner, str) or not owner:
+                problems.append(f"the claim {claim} names no enrollment; it was left in place and blocks enrolling "
+                                "this branch again: inspect and remove it by hand")
+                continue
+            if owner != self.state["enrollment_id"]:
+                continue  # another enrollment's claim: never ours to release
+            try:
+                claim.unlink()
+            except OSError as exc:
+                problems.append(f"the claim {claim} could not be removed ({type(exc).__name__}); it was left in "
+                                "place: inspect and remove it by hand")
 
     def recorded_worktree_marker(self):
         """The worktree marker at its recorded Git directory when the worktree folder is gone: Git keeps a linked
