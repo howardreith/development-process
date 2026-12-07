@@ -52,21 +52,41 @@ def table_cells(row):
     return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", row)]
 
 
+def _quote_split(raw):
+    """(depth, rest): how many blockquote markers open the line (each after at most three spaces), and the rest."""
+    depth, rest = 0, raw
+    while True:
+        marker = re.match(r" {0,3}> ?", rest)
+        if not marker:
+            return depth, rest
+        depth, rest = depth + 1, rest[marker.end():]
+
+
 def _unquote(line):
-    return re.sub(r"^(?:>\s?)+", "", line).strip() if line.startswith(">") else line
+    return _quote_split(line)[1].strip()
+
+
+def _strip_markers(raw, depth):
+    """The line inside `depth` blockquote containers (exactly that many markers removed)."""
+    for _ in range(depth):
+        raw = raw[re.match(r" {0,3}> ?", raw).end():]
+    return raw
 
 
 def _blocks(source):
     """The source's Markdown blocks, in order: dicts with kind (heading, table, rule, item, para, fence), text (its
-    soft-wrapped lines joined), first (its first line), level (a heading's), and for a GFM table row its table and
-    row number (0 the header, 1 the delimiter row). Blockquote markers are removed. A quoted paragraph continues
-    through later quoted lines and through unmarked lines (a lazy continuation) until a blank line or any block start.
-    A fenced block runs from an opening fence (three or more backticks or tildes) to a closing fence of the same
-    character at least as long, matched within the fence's own container (a literal `> ~~~` inside an unquoted fence
-    is content), or to the end of its blockquote; its lines are one unit and nothing in it is a heading, item, table
-    or declaration. A GFM table is a header row followed by a delimiter row with as many cells (outer pipes optional);
-    its rows continue until a blank line or a line without a pipe."""
-    lines = (source or "").splitlines()
+    soft-wrapped lines joined), first (its first line), title (a heading's text without its marks), level (a
+    heading's), start and end (its line range in the source, end exclusive), and for a GFM table row its table and row
+    number (0 the header, 1 the delimiter row). A leading byte-order mark is ignored. Blockquote markers are removed.
+    A quoted paragraph continues through later quoted lines and through unmarked lines (a lazy continuation) until a
+    blank line or any block start. A fenced block opens with three or more backticks or tildes indented at most three
+    spaces and closes at a fence of the same character, at least as long, indented at most three spaces, inside the
+    same blockquote depth (a deeper `> ~~~` or a four-space-indented fence is content), or when its blockquote ends;
+    its lines are one unit and nothing in it is a heading, item, table or declaration. Headings are ATX (closing
+    hashes removed) or setext (a paragraph underlined with = or -). A GFM table is a header row followed by a
+    delimiter row with as many cells (outer pipes optional); its rows continue until a blank line or a line without a
+    pipe, and a heading or other block start ends it."""
+    lines = (source or "").removeprefix("\ufeff").splitlines()
     blocks, current, in_quote, fence, table = [], None, False, None, None
 
     def close():
@@ -76,62 +96,80 @@ def _blocks(source):
             blocks.append(current)
         current = None
 
-    def start(kind, text, level=0, **extra):
+    def start(kind, text, index, level=0, **extra):
         nonlocal current
         close()
-        current = {"kind": kind, "lines": [text], "first": text, "level": level, **extra}
+        current = {"kind": kind, "lines": [text], "first": text, "level": level, "start": index, "end": index + 1,
+                   **extra}
     for index, raw in enumerate(lines):
-        line = raw.strip()
-        is_quote = line.startswith(">")
-        text = _unquote(line)
+        depth, rest = _quote_split(raw)
+        is_quote, text = depth > 0, rest.strip()
         if fence:
-            char, length, quoted = fence
-            if quoted and not is_quote:  # the blockquote ended, and its fenced block with it
+            char, length, fence_depth = fence
+            if depth < fence_depth:  # its blockquote ended, and the fenced block with it
                 fence = None
                 close()
             else:
-                inner = text if quoted else line  # matched within the fence's own container
-                if re.fullmatch(re.escape(char) + "{%d,}" % length, inner):
+                inner = _strip_markers(raw, fence_depth)
+                current["end"] = index + 1
+                if re.fullmatch(r" {0,3}" + re.escape(char) + "{%d,}\\s*" % length, inner):
                     fence = None
                     close()
                 else:
-                    current["lines"].append(inner)
+                    current["lines"].append(inner.strip())
                 continue
-        opening = re.match(r"`{3,}|~{3,}", text)
+        opening = re.match(r" {0,3}(`{3,}|~{3,})", rest)
         if opening:
-            start("fence", "")
-            fence, in_quote, table = (opening.group()[0], len(opening.group()), is_quote), False, None
+            start("fence", "", index)
+            fence, in_quote, table = (opening.group(1)[0], len(opening.group(1)), depth), False, None
             continue
         if not text:
             close()
             in_quote, table = False, None
             continue
+        heading = re.match(r"(#{1,6})(?:\s+|$)", text)
+        if heading:
+            title = re.sub(r"(?:^|\s+)#+\s*$", "", text[heading.end():]).strip()
+            start("heading", text, index, len(heading.group(1)), title=title)
+            close()
+            in_quote, table = False, None
+            continue
+        if current is not None and current["kind"] == "para" and table is None and re.fullmatch(r"=+|-+", text):
+            current.update(kind="heading", level=1 if text[0] == "=" else 2, end=index + 1,
+                           title=" ".join(line for line in current["lines"] if line))
+            close()
+            in_quote = False
+            continue
+        if re.fullmatch(r"([-*_])(\s*\1){2,}", text):
+            start("rule", text, index)
+            close()
+            in_quote, table = False, None
+            continue
         if table is not None and "|" in text:
             table["row"] += 1
-            start("table", text, table=table["id"], row=table["row"])
+            start("table", text, index, table=table["id"], row=table["row"])
             close()
             continue
-        following = _unquote(lines[index + 1].strip()) if index + 1 < len(lines) else ""
+        following = _unquote(lines[index + 1]) if index + 1 < len(lines) else ""
         if "|" in text and "-" in following and _DELIMITER_ROW.fullmatch(following) and \
                 len(table_cells(text)) == len(table_cells(following)):
             table = {"id": index, "row": 0}
-            start("table", text, table=index, row=0)
+            start("table", text, index, table=index, row=0)
             close()
             in_quote = False
             continue
         table = None
-        heading = re.match(r"(#{1,6})\s", text)
-        if heading or text.startswith("|") or re.fullmatch(r"([-*_])(\s*\1){2,}", text):
-            start("heading" if heading else "table" if text.startswith("|") else "rule", text,
-                  len(heading.group(1)) if heading else 0)
+        if text.startswith("|"):
+            start("table", text, index)
             close()
             in_quote = False
             continue
         item = re.match(r"(?:[-*+]|\d+[.)])\s", text)
         if item or (is_quote and not in_quote) or current is None:
-            start("item" if item else "para", text)
+            start("item" if item else "para", text, index)
         else:
             current["lines"].append(text)
+            current["end"] = index + 1
         if item and not is_quote:
             in_quote = False  # an unquoted block ends the quoted paragraph
         in_quote = in_quote or is_quote
@@ -198,24 +236,42 @@ _CELL_ID = re.compile(rf"[*_`]*({_ID})[*_`]*")
 _ID_HEADERS = ("id", "acceptance id", "criterion id", "criterion")
 
 
-_SEPARATOR = r"(?:[:.)]?[*_`]*\s*$|[:.)][*_`]*\s|\s+[-—–]\s)"
+_WRAPPERS = ("**", "__", "*", "_", "`")
 
 
 def _label(text, known=(), cell=False):
-    """The ID a block's first line (or an ID-column cell) declares, or None: a capital-letter label with a digit, or
-    exactly an ID the plan declares (export-v2), followed by a separator or the end."""
-    match = _CELL_ID.fullmatch(text) if cell else _LABEL.match(text)
-    if match and re.search(r"\d", match.group(1)):
-        return match.group(1)
-    for k in sorted(known, key=len, reverse=True):
-        pattern = rf"[*_`]*{re.escape(k)}[*_`]*" + ("" if cell else _SEPARATOR)
-        if (re.fullmatch if cell else re.match)(pattern, text):
-            return k
+    """The ID that a block's first line (or an ID-column cell) declares, or None. The first token is normalized by
+    removing a trailing ':', '.' or ')' and wrappers in matched pairs (`**EX7**:`, `` `A1_` ``); characters of the ID
+    itself are never trimmed. It declares when it is exactly an ID the plan declares (tried first) or a capital-letter
+    label with a digit (EX7, A1.2, A1_2), and it stands alone, ends with one of those separators, or is followed by a
+    dash. A cell must hold the label alone."""
+    tokens = text.split()
+    if not tokens:
+        return None
+    token, separated = tokens[0], False
+    while True:
+        before = token
+        if token[-1:] in ":.)" and len(token) > 1:
+            token, separated = token[:-1], True
+        for wrapper in _WRAPPERS:
+            if len(token) > 2 * len(wrapper) and token.startswith(wrapper) and token.endswith(wrapper):
+                token = token[len(wrapper):-len(wrapper)]
+                break
+        if token == before:
+            break
+    rest = tokens[1:]
+    standing = (not rest and not cell) or (cell and not rest) or (not cell and (separated or rest[0] in "-—–"))
+    if not standing:
+        return None
+    if token in known:
+        return token
+    if re.fullmatch(_ID, token) and re.search(r"\d", token):
+        return token
     return None
 
 
 def declared_units(text, known=()):
-    """[(unit text, owning ID or None)] for the text's logical units. A declaration is a label of capital letters and
+    """[(unit text, owning ID or None, start line, end line)] for the text's blocks. A declaration is a label of capital letters and
     digits (EX7, A1.2, A1_2, kept literally), or exactly an ID the plan declares (known), that opens a heading, list
     item or paragraph and stands alone on its first line or is followed by ':', '.', ')' or a dash (`### EX7`,
     `- EX7: ...`, `- **EX8**` with the requirement on the next line), or a body cell of a GFM table's designated ID
@@ -223,7 +279,7 @@ def declared_units(text, known=()):
     owns the units under it until a heading of the same or a higher level. An ID inside a sentence, an ordinary table
     or a fenced block declares nothing (UTF8 in prose, node2:8080). Give each owner message its own call, so a
     section never crosses a message boundary."""
-    out, sections, id_column = [], [], None
+    out, sections, id_column = [], [], None  # entries: (unit text, owner, first line, end line)
     for block in _blocks(text):
         kind, declared = block["kind"], None
         if kind == "table" and block.get("table") is not None:
@@ -235,20 +291,19 @@ def declared_units(text, known=()):
                 declared = _label(cells[id_column], known, cell=True)
         elif kind == "heading":
             sections = [sec for sec in sections if sec[0] < block["level"]]
-            declared = _label(block["first"][block["level"]:].strip(), known)
+            declared = _label(block["title"], known)
             if declared:
                 sections.append((block["level"], declared))
         elif kind in ("item", "para"):
             declared = _label(re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", block["first"]), known)
-        if block["text"]:
-            out.append((block["text"], declared or (sections[-1][1] if sections else None)))
+        out.append((block["text"], declared or (sections[-1][1] if sections else None), block["start"], block["end"]))
     return out
 
 
 def mission_ids(text, known=()):
     """The acceptance IDs a task text explicitly declares, in order (see declared_units)."""
     ids = []
-    for unit, owner in declared_units(text, known):
+    for unit, owner, _, _ in declared_units(text, known):
         if owner and owner not in ids:
             ids.append(owner)
     return ids
@@ -278,26 +333,31 @@ def plan_scope(plan, checkpoint_id, task_texts=()):
     return sorted(set(owned)), enumerated
 
 
-def passage_sources(checkpoint, enumerated, owned, mission_text, notes, amendments, messages=(), known=()):
-    """The texts a mission_passage may quote. The final checkpoint answers for the whole effective task. Where the
-    contract enumerates acceptance IDs, an intermediate checkpoint answers for its own contract (scope, exit
-    conditions) and the owner's amendment messages, less any section declared for an ID it does not own; each run of
-    consecutive remaining units is a separate source, so a quotation can never join text around a removed section.
-    In an all-prose plan nothing marks which passage belongs to which checkpoint, and the whole task applies (later
-    checkpoints are listed to the reviewer as not yet due)."""
+def passage_sources(checkpoint, enumerated, owned, mission_text, notes, messages=(), known=()):
+    """The texts a mission_passage may quote, always the original text (never reassembled from parsed units). The
+    final checkpoint answers for the whole effective task: its contract, the mission, the plan notes and each owner
+    amendment message as the owner wrote it (no controller framing). Where the contract enumerates acceptance IDs, an
+    intermediate checkpoint answers for its own contract and the owner's amendment messages, less any section
+    declared for an ID it does not own; each run of remaining original lines is a separate source, so a quotation can
+    never join text around a removed section. In an all-prose plan nothing marks which passage belongs to which
+    checkpoint, and the whole task applies (later checkpoints are listed to the reviewer as not yet due)."""
     texts = [checkpoint.get("scope", ""), *checkpoint.get("exit_conditions", [])]
     if checkpoint.get("type") == "final" or enumerated is None:
-        return texts + [amendments, mission_text, notes]
+        return texts + [mission_text, notes, *messages]
     for message in messages:
+        lines = message.removeprefix("\ufeff").splitlines()
+        removed = set()
+        for _, owner, first, end in declared_units(message, known):
+            if owner is not None and owner not in (owned or ()):
+                removed.update(range(first, end))
         run = []
-        for unit, owner in declared_units(message, known):
-            if owner is None or owner in (owned or ()):
-                run.append(unit)
-            elif run:
-                texts.append("\n\n".join(run))
+        for index, line in enumerate(lines + [None]):
+            if line is None or index in removed:
+                if any(part.strip() for part in run):
+                    texts.append("\n".join(run))
                 run = []
-        if run:
-            texts.append("\n\n".join(run))
+            else:
+                run.append(line)
     return texts
 
 

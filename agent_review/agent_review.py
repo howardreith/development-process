@@ -4902,12 +4902,12 @@ class Controller:
                                       "; the verdict cannot be checked against it") from exc
             owned = list(sprint["acceptance_ids"])
             enumerated = sorted({i for child in frozen["children"].values() for i in child["acceptance_ids"]})
-        mission_text = data.decode("utf-8", "replace")
+        mission_text = data.decode("utf-8", "replace").removeprefix("\ufeff")
         messages = self.amendment_messages(amendments)
         if not sprint:  # the plan and the task's explicit declarations (mission, each amendment) enumerate IDs
             owned, enumerated = self.plan_scope(rnd["checkpoint_id"], (mission_text, *messages))
         task = verdict_scope.passage_sources(cp, None if sprint else enumerated, owned, mission_text,
-                                             self.state["plan"].get("notes", ""), amendments, messages,
+                                             self.state["plan"].get("notes", ""), messages,
                                              [] if sprint else verdict_scope.plan_ids(self.state["plan"]))
         rules = [self.git.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
                  for path in self.cfg.get("instructions", [])]
@@ -5317,27 +5317,51 @@ class Controller:
                                   "cannot be checked against it") from exc
 
     def amendment_messages(self, document):
-        """The owner messages of a bound cumulative amendments document, each byte-exact as captured. Boundaries come
-        from the recorded revisions (each message's length and digest after its BEGIN line), never from searching the
-        text, so a marker-like line inside a message cannot move a boundary. Stop when the document disagrees."""
+        """The owner messages of a bound cumulative amendments document, each exactly as the owner wrote it (a leading
+        byte-order mark removed). The document must consist of exactly the controller's header followed by one entry
+        per revision, in order, each message located by its recorded length and checked against its recorded digest
+        (both in its BEGIN line and in the revision record), so a marker-like line inside a message cannot move a
+        boundary. Anything else (a revision without a complete record, a missing or extra entry, trailing bytes) is
+        a Stop: the scope of the verdict cannot be established."""
         if not document:
             return []
-        data, messages, position = document.encode("utf-8"), [], 0
-        records = sorted((r for r in (self.state.get("amendments") or {}).get("revisions", []) if isinstance(r, dict)
-                          and self._revision_number(r.get("revision")) and "message_bytes" in r),
-                         key=lambda r: int(r["revision"]))
-        for rec in records:
-            begin = f"\n----- BEGIN OWNER AMENDMENT {rec['revision']} (captured ".encode("utf-8")
-            at = data.find(begin, position)
-            if at < 0:
-                break  # a later revision than the bound document
-            start = data.find(b") -----\n", at) + len(b") -----\n")
-            message = data[start:start + rec["message_bytes"]]
-            if start < len(b") -----\n") or sha256_bytes(message) != rec.get("message_sha256"):
-                raise Stop("BLOCKED", f"owner amendment {rec['revision']} does not match its recorded message; the "
-                                      "verdict cannot be checked against it")
-            messages.append(message.decode("utf-8", "replace"))
-            position = start + len(message)
+
+        def refuse(why):
+            raise Stop("BLOCKED", f"the bound owner amendments cannot be split into their recorded messages ({why}); "
+                                  "the verdict cannot be checked against them")
+        data, header = document.encode("utf-8"), AMENDMENTS_HEADER.encode("utf-8")
+        if not data.startswith(header):
+            refuse("the document does not begin with the controller's header")
+        records = {}
+        for rec in (self.state.get("amendments") or {}).get("revisions", []):
+            if isinstance(rec, dict) and self._revision_number(rec.get("revision")):
+                records[int(rec["revision"])] = rec
+        messages, position, n = [], len(header), 1
+        while position < len(data):
+            rec = records.get(n) or {}
+            length, digest = rec.get("message_bytes"), rec.get("message_sha256")
+            if not isinstance(length, int) or isinstance(length, bool) or length < 0 or not isinstance(digest, str):
+                refuse(f"owner amendment {n} has no complete recorded message length and digest")
+            begin = f"\n----- BEGIN OWNER AMENDMENT {n} (captured ".encode("utf-8")
+            close = data.find(b") -----\n", position)
+            if not data.startswith(begin, position) or close < 0 or \
+                    f"; message sha256 {digest}".encode("utf-8") not in data[position:close]:
+                refuse(f"owner amendment {n}'s entry does not match its record")
+            start = close + len(b") -----\n")
+            message = data[start:start + length]
+            if len(message) != length or sha256_bytes(message) != digest:
+                refuse(f"owner amendment {n}'s message does not match its recorded length and digest")
+            position = start + length
+            if not message.endswith(b"\n"):
+                if data[position:position + 1] != b"\n":
+                    refuse(f"owner amendment {n}'s entry is not terminated")
+                position += 1
+            end = f"----- END OWNER AMENDMENT {n} -----\n".encode("utf-8")
+            if not data.startswith(end, position):
+                refuse(f"owner amendment {n}'s END line is missing")
+            position += len(end)
+            messages.append(message.decode("utf-8", "replace").removeprefix("\ufeff"))
+            n += 1
         return messages
 
     def mission_text(self):
