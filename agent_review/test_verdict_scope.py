@@ -297,7 +297,8 @@ class ProseMissionScopeTests(unittest.TestCase):
             *extra]}]
         self.assertEqual("changes_required", self.submit(env, ctl))
         ctl = env.controller()
-        ctl.state["findings"]["R1-F1"]["category"] = "optional_polish"
+        ctl.state["findings"]["R1-F1"]["category"] = "optional_polish"  # never a defect: no obligation flag
+        ctl.state["findings"]["R1-F1"]["correctness_obligation"] = False
         ctl.save()
         env.commit("feature.txt", "v2\n", "clarify the exporter")
         env.push()
@@ -431,32 +432,39 @@ class RoundTwoScopeTests(unittest.TestCase):
         self.assertEqual({"R1-F1": ["export"], "R1-F2": ["2fa"], "R1-F3": ["A1", "export"]},
                          {fid: e["finding"]["acceptance_ids"] for fid, e in ledger.items()})
 
-    def test_a_prose_criterion_must_be_declared_and_cited_alone(self):  # R1-F4
-        """Criteria are structured: a plan that declares acceptance IDs admits exactly those; a prose mission without
-        declared IDs uses quotations. Nothing is parsed out of prose (no host:port or inline-table guesses)."""
-        mission = ("# Exporter\n\n- EX1: the exporter writes a checksum after every record.\n\n"
+    def test_a_prose_criterion_must_be_declared_and_cited_alone(self):  # R1-F4, R5-F2
+        """Criteria are structured: a plan declaring acceptance IDs per checkpoint admits exactly the current
+        checkpoint's; a later checkpoint's requirement cannot block now (the reviewer is told the same scope). Nothing
+        is parsed out of prose: an inline table sample or a host:port value is never a criterion."""
+        mission = ("# Exporter\n\n- EX1: the exporter writes a checksum after every record.\n"
+                   "- EX2: the importer verifies each checksum.\n\n"
                    "Records are encoded as UTF8 text; see `| UTF8 | sample |` and node2:8080.\n")
         plan = {"schema_version": "agent-review.plan.v1", "mission_id": "fixture", "title": "Fixture",
-                "acceptance_ids": ["EX1"], "checkpoints": [{"id": "phase-1", "type": "intermediate", "scope": "s",
-                                                            "exit_conditions": ["e"]},
-                                                           {"id": "final", "type": "final", "scope": "s",
-                                                            "exit_conditions": ["e"]}]}
+                "checkpoints": [{"id": "phase-1", "type": "intermediate", "scope": "s", "exit_conditions": ["e"],
+                                 "acceptance_ids": ["EX1"]},
+                                {"id": "final", "type": "final", "scope": "s", "exit_conditions": ["e"],
+                                 "acceptance_ids": ["EX2"]}]}
         env = t.Env(plan=plan, mission_text=mission, cfg_overrides={"instructions": ["RULES.md"]},
                     extra_files={"RULES.md": "x\n"})
         self.addCleanup(env.cleanup)
-        masked = t.finding("R1-F1", acceptance_ids=["EX1"], basis=basis("acceptance_criterion", "EX1, EX2"))
+        masked = t.finding("R1-F1", acceptance_ids=["EX1"], basis=basis("acceptance_criterion", "EX1, EX9"))
+        later = t.finding("R1-F1", basis=basis("mission_passage", "the importer verifies each checksum"))
+        later_id = t.finding("R1-F2", acceptance_ids=["EX2"], basis=basis("acceptance_criterion", "EX2"))
         incidental = t.finding("R1-F1", acceptance_ids=["UTF8"], basis=basis("acceptance_criterion", "UTF8"))
         genuine = t.finding("R1-F1", acceptance_ids=["EX1"], basis=basis("acceptance_criterion", "EX1",
                                                                          "the last record has no checksum"))
-        quoted = t.finding("R1-F2", basis=basis("mission_passage",
-                                                "the exporter writes a checksum after every record"))
         env.reviewer.script = [{"decision": "changes_required", "findings": [masked]},
-                               {"decision": "changes_required", "findings": [incidental]},
-                               {"decision": "changes_required", "findings": [genuine, quoted]}]
+                               {"decision": "changes_required", "findings": [later, later_id, incidental]},
+                               {"decision": "changes_required", "findings": [genuine]}]
         self.assertEqual("changes_required", self.submit(env.controller(), env))
-        self.assertIn("it lists EX1, EX2", env.reviewer.calls[1]["prompt"])
-        self.assertIn("the contract does not enumerate: UTF8", env.reviewer.calls[2]["prompt"])
-        self.assertEqual({"R1-F1", "R1-F2"}, set(env.controller().state["findings"]))
+        first = env.reviewer.calls[0]["prompt"]
+        self.assertIn("Acceptance IDs this checkpoint owns: EX1. The plan's other IDs (EX2) belong to other "
+                      "checkpoints", first)
+        self.assertIn("it lists EX1, EX9", env.reviewer.calls[1]["prompt"])
+        retry = env.reviewer.calls[2]["prompt"]
+        self.assertIn("R1-F1: this candidate's criteria are enumerated (EX1)", retry)
+        self.assertIn("R1-F2: cites acceptance IDs this candidate does not own (EX2)", retry)
+        self.assertEqual({"R1-F1"}, set(env.controller().state["findings"]))
 
     def test_regression_attribution_uses_complete_paths_and_the_repair_diff(self):  # R1-F6, R2-F3
         env = self.prose("# Fixture mission\n\nKeep totals working.\n",
@@ -811,6 +819,112 @@ class RoundFourScopeTests(unittest.TestCase):
                                                                                 {**defer, "finding_id": "R1-F3"}])))
 
 
+class RoundFiveScopeTests(unittest.TestCase):
+    """Round-5 findings through the ordinary verdict path."""
+
+    def test_rule_and_regression_findings_carry_only_owned_ids(self):  # R5-F1
+        env, ctl = RoundFourScopeTests.sprint(self)
+        env.commit("feature.txt", "v2\n", "change")
+        env.push()
+        self.assertTrue(ctl.run_gate("unit")["passed"])
+        rule = t.finding("R1-F1", acceptance_ids=["B1"], basis=basis("repository_rule", "a standing rule text here!"))
+        regression = t.finding("R1-F2", acceptance_ids=["Z9"], basis=basis("regression", "feature.txt changed"))
+        fixed_rule = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("regression", "feature.txt changed"))
+        fixed_regression = t.finding("R1-F2", basis=basis("regression", "feature.txt changed"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [rule, regression]},
+                               {"decision": "changes_required", "findings": [fixed_rule, fixed_regression]}]
+        self.assertIsNone(ctl.admit_report(RoundFourScopeTests.report(env), "simulated"))
+        self.assertEqual("changes_required", ctl.review_round())
+        retry = env.reviewer.calls[1]["prompt"]
+        self.assertIn("R1-F1: acceptance_ids must be empty or owned by this candidate (its IDs are A1, A2); it cites B1",
+                      retry)
+        self.assertIn("R1-F2: acceptance_ids must be empty or owned by this candidate (its IDs are A1, A2); it cites Z9",
+                      retry)
+        ledger = env.controller().state["findings"]
+        self.assertEqual({"R1-F1": ["A1"], "R1-F2": []}, {f: e["finding"]["acceptance_ids"] for f, e in ledger.items()})
+
+    def test_malformed_plan_declarations_are_refused_at_intake(self):  # R5-F3
+        for bad in ("EX1", [["EX1"]], ["EX1", "EX1"]):
+            plan = {"schema_version": "agent-review.plan.v1", "mission_id": "fixture", "title": "Fixture",
+                    "acceptance_ids": bad, "checkpoints": [{"id": "final", "type": "final", "scope": "s",
+                                                            "exit_conditions": ["e"]}]}
+            env = t.Env(plan=plan, auto_enroll=False)
+            self.addCleanup(env.cleanup)
+            with self.assertRaisesRegex(ar.UsageError, "acceptance_ids must be a list of unique acceptance IDs"):
+                ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+
+    def test_a_malformed_stored_declaration_is_a_definite_fatal_attempt(self):  # R5-F3
+        env = t.Env(plan={"schema_version": "agent-review.plan.v1", "mission_id": "fixture", "title": "Fixture",
+                          "checkpoints": [{"id": "final", "type": "final", "scope": "s", "exit_conditions": ["e"]}]})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+
+        def corrupt():  # SIMULATED stored-state damage after the reviewer launched
+            state = ar.read_json(env.dir / "state.json")
+            state["plan"]["acceptance_ids"] = [["EX1"]]
+            ar.atomic_write_json(env.dir / "state.json", state)
+            ctl.state["plan"]["acceptance_ids"] = [["EX1"]]
+        env.reviewer.during_run = corrupt
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1")]}]
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "test")
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.review_round()
+        self.assertIn("input integrity: the enrolled plan's acceptance declaration is malformed", stop.exception.reason)
+        state = env.controller().state
+        self.assertTrue(state["rounds"][-1]["attempts"][-1]["fatal"])
+        self.assertEqual({}, state.get("findings") or {})
+
+    def test_a_verified_fix_cannot_reopen_the_same_blocker(self):  # R5-F4
+        env = t.Env(mission_text="# Fixture mission\n\nWrite checksums before trailers.\n")
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        blocker = t.finding("R1-F1", basis=basis("mission_passage", "Write checksums before trailers."))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [blocker]}]
+        self.assertIsNone(ctl.accept_report(t.report(env, "phase-1")))
+        ctl.transition("review", "test")
+        self.assertEqual("changes_required", ctl.review_round())
+        before = json_findings(env)
+        fix = env.commit("feature.txt", "v2\n", "repair")
+        env.push()
+        new_defect = t.finding("R2-F1", basis=basis("regression", "feature.txt changed", "observed"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [blocker],
+                                "assessments": [("R1-F1", "fix_verified")]},
+                               {"decision": "changes_required", "findings": [new_defect],
+                                "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertIsNone(ctl.accept_report(t.report(env, "phase-1", [t.fixed("R1-F1", fix)])))
+        ctl.transition("review", "test")
+        self.assertEqual("changes_required", ctl.review_round())
+        self.assertIn("R1-F1: assessed fix_verified but restated as a finding", env.reviewer.calls[2]["prompt"])
+        self.assertNotEqual(before, json_findings(env))
+        ledger = env.controller().state["findings"]
+        self.assertEqual(("resolved", "open"), (ledger["R1-F1"]["status"], ledger["R2-F1"]["status"]))
+
+    def test_round_five_quotation_and_path_cases(self):  # R1-F5, R1-F6
+        mission = ("# Fixture mission\n\n> Never\n> skip CI.\n- a list item\n\nKeep logs.\n\n"
+                   "Never: skip CI.\n")
+        env = t.Env(mission_text=mission, cfg_overrides={"instructions": ["RULES.md"]},
+                    extra_files={"RULES.md": "x\n", "settings.json": "{}\n", ".settings.json": "{}\n"})
+        self.addCleanup(env.cleanup)
+        env.commit("settings.json", '{"a": 1}\n', "change settings.json only")
+        env.push()
+        dotfile = {**t.finding("R1-F1", basis=basis("regression", "the loader rejects .settings.json", "observed")),
+                   "location": {"file": ".settings.json", "line": 1}}
+        colon = t.finding("R1-F2", basis=basis("mission_passage", "skip CI"))
+        logs = t.finding("R1-F1", basis=basis("mission_passage", "Keep logs."))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [dotfile, colon]},
+                               {"decision": "changes_required", "findings": [logs]}]
+        ctl = env.controller()
+        self.assertIsNone(ctl.accept_report(t.report(env, "phase-1")))
+        ctl.transition("review", "test")
+        self.assertEqual("changes_required", ctl.review_round())
+        retry = env.reviewer.calls[1]["prompt"]
+        self.assertIn("R1-F1: a regression must cite, as a complete path", retry)
+        self.assertIn("R1-F2: scope_basis.reference must quote the governing passage", retry)
+        self.assertEqual({"R1-F1"}, set(env.controller().state["findings"]))
+        self.assertIn(".settings.json", ar.verdict_scope.cited_paths("the loader rejects .settings.json"))
+
+
 class QuotationMatchingTests(unittest.TestCase):
     def test_matching_is_ordered_nonoverlapping_and_admits_a_complete_short_directive(self):
         quotes = ar.verdict_scope.quotes_from
@@ -824,11 +938,13 @@ class QuotationMatchingTests(unittest.TestCase):
         self.assertTrue(quotes("Write checksums before trailers", rule))  # the complete short directive
         self.assertFalse(quotes("checksums ... checksums before", rule))  # a repeated fragment needs two occurrences
         self.assertTrue(quotes("Write ... before trailers.", ["Write the checksums before trailers. Then stop."]))
-        self.assertTrue(quotes("Never skip CI", ["Rules:\nNever skip CI.\n"]))  # under 20 characters, but whole
+        self.assertTrue(quotes("Never skip CI", ["Rules:\n\nNever skip CI.\n"]))  # under 20 characters, but whole
+        self.assertFalse(quotes("Never skip CI", ["Rules:\nNever skip CI.\n"]))  # one paragraph: not a whole unit
         for quoted in ("> Never\n> skip CI.\n", "> Never\nskip CI.\n"):  # marked and lazy continuations
             self.assertTrue(quotes("Never skip CI.", [quoted]))
             self.assertFalse(quotes("skip CI", [quoted]))
-        self.assertFalse(quotes("skip CI", ["Rules:\nNever skip CI.\n"]))  # a short fragment is not
+        self.assertFalse(quotes("skip CI", ["Rules:\n\nNever skip CI.\n"]))  # a short fragment is not
+        self.assertFalse(quotes("skip CI", ["Never: skip CI.\n"]))  # a colon keeps its sentence
 
 
 if __name__ == "__main__":

@@ -4848,6 +4848,9 @@ class Controller:
                                "by deferral")
             if a["assessment"] in REJECTING_ASSESSMENTS and a["finding_id"] not in ids:
                 reasons.append(f"{a['finding_id']}: rejected/open prior finding must be restated in findings")
+            if a["assessment"] in POSITIVE_ASSESSMENTS and a["finding_id"] in ids:
+                reasons.append(f"{a['finding_id']}: assessed {a['assessment']} but restated as a finding; close it and "
+                               "report a different defect under a new ID")
             if a["assessment"] in POSITIVE_ASSESSMENTS and a["finding_id"] not in ids:
                 open_after.discard(a["finding_id"])
         released = {f["id"] for f in result["findings"]  # legacy blocking polish restated as a follow-up
@@ -4894,9 +4897,12 @@ class Controller:
                                       "; the verdict cannot be checked against it") from exc
             owned = list(sprint["acceptance_ids"])
             enumerated = sorted({i for child in frozen["children"].values() for i in child["acceptance_ids"]})
-        else:  # a plan may enumerate acceptance IDs; otherwise criteria are quoted passages
-            declared = [*(self.state["plan"].get("acceptance_ids") or []), *(cp.get("acceptance_ids") or [])]
-            owned = enumerated = sorted(set(declared)) or None
+        else:  # a plan may enumerate acceptance IDs per checkpoint; otherwise criteria are quoted passages
+            try:
+                owned, enumerated = verdict_scope.plan_scope(self.state["plan"], rnd["checkpoint_id"])
+            except ValueError as exc:
+                raise Stop("BLOCKED", f"the enrolled plan's acceptance declaration is malformed ({exc}); the verdict "
+                                      "cannot be checked against it") from exc
         task = [data.decode("utf-8", "replace"), self.state["plan"].get("notes", ""), amendments]
         task += [cp.get("scope", ""), *cp.get("exit_conditions", [])]
         rules = [self.git.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
@@ -5297,8 +5303,26 @@ class Controller:
         return ("Review the full feature diff against this checkpoint's effective contract, including "
                 "important failure paths and any pending findings.")
 
+    def acceptance_scope(self, checkpoint_id):
+        """The acceptance IDs the reviewer may block on, as admission will check them."""
+        sprint = self.state.get("sprint")
+        if sprint:
+            return (f"Acceptance IDs this candidate owns: {', '.join(sprint['acceptance_ids'])}. Other children's IDs "
+                    "and anything outside these are not this candidate's criteria.")
+        try:
+            owned, enumerated = verdict_scope.plan_scope(self.state["plan"], checkpoint_id)
+        except ValueError:
+            return "Acceptance IDs: the plan's declaration is malformed; quote the governing passage."
+        if enumerated is None:
+            return ("Acceptance IDs: none are enumerated; a blocking finding quotes the governing passage of the task "
+                    "(mission_passage), a standing rule, or a regression.")
+        return (f"Acceptance IDs this checkpoint owns: {', '.join(owned) or 'none'}. The plan's other IDs "
+                f"({', '.join(i for i in enumerated if i not in owned) or 'none'}) belong to other checkpoints; their "
+                "requirements cannot block this one.")
+
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
+        fields["acceptance_scope"] = self.acceptance_scope(rnd["checkpoint_id"])
         fields.update(developer_label=self.developer_name, developer_name=self.developer_name)
         fields.update({"request_id": rnd["request_id"], "round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
                        "M": rnd["M"], "review_scope": self.review_scope(rnd),
@@ -8254,6 +8278,10 @@ def enroll(args, github=None, root=HERE, developer=None):
     if cfg.get("enrollment_allowed") is False:  # the repository's own instructions forbid this workflow's actions
         raise UsageError(f"project {cfg['project_id']} does not allow enrollment: {cfg.get('enrollment_blocked_reason')}")
     plan = load_plan(args.plan, root)
+    try:
+        verdict_scope.plan_scope(plan, plan["checkpoints"][0]["id"])  # declared acceptance IDs are well formed
+    except ValueError as exc:
+        raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
     git = Git(args.worktree)
     top = git.toplevel()
     branch = git.branch()

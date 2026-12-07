@@ -44,6 +44,8 @@ Scope: $checkpoint_scope
 Exit conditions:
 $exit_conditions
 
+$acceptance_scope
+
 Later checkpoints (work not yet due; record it as pending, never as a defect
 or a reason to stop):
 $later_checkpoints

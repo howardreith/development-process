@@ -29,9 +29,10 @@ SCOPE_BASIS_KINDS = ("acceptance_criterion", "mission_passage", "repository_rule
 MIN_QUOTED_CHARS = 20  # a cited passage must be specific, unless it is a complete short directive of the source
 _ELLIPSIS = re.compile(r"\[\.\.\.\]|\[…\]|\.\.\.|…")
 _MARKUP = re.compile(r"[*_`>#|]")
-_SENTENCE = re.compile(r"(?<=[.!?;:])\s+")
+_SENTENCE = re.compile(r"(?<=[.!?])\s+")  # a colon or semicolon keeps its sentence: "Never: skip CI." is one
 _QUOTED = re.compile(r"`([^`]+)`|\"([^\"]+)\"|“([^”]+)”|'([^'\s][^']*?)'")
-_EDGE = ".,;:!?()[]{}<>“”\"'`"
+_LEAD = "([{<“\"'`"  # prose punctuation before a path (a leading dot belongs to the name: .settings.json)
+_TRAIL = ".,;:!?)]}>”\"'`"
 
 
 def passage_key(text):
@@ -66,6 +67,8 @@ def logical_units(source):
         starts_item = re.match(r"(?:[-*+]\s|\d+[.)]\s)", text)
         if starts_item or (is_quote and not in_quote):
             close()
+        if starts_item and not is_quote:
+            in_quote = False  # an unquoted block ends the quoted paragraph
         current.append(text)
         in_quote = in_quote or is_quote
     close()
@@ -106,6 +109,34 @@ def quotes_from(reference, sources):
     return False
 
 
+ACCEPTANCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def declared_ids(value, where):
+    """A plan's or checkpoint's `acceptance_ids`: a list of unique acceptance IDs, or ValueError."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(i, str) and ACCEPTANCE_ID.fullmatch(i) for i in value) \
+            or len(set(value)) != len(value):
+        raise ValueError(f"{where}: acceptance_ids must be a list of unique acceptance IDs")
+    return list(value)
+
+
+def plan_scope(plan, checkpoint_id):
+    """(owned, enumerated) for an ordinary plan: a checkpoint owns its declared IDs (the final checkpoint also owns
+    the plan-level IDs); every declared ID is enumerated. (None, None) when the plan declares none."""
+    enumerated = declared_ids(plan.get("acceptance_ids"), "plan")
+    owned = None
+    for cp in plan["checkpoints"]:
+        ids = declared_ids(cp.get("acceptance_ids"), f"checkpoint {cp.get('id')}")
+        enumerated += ids
+        if cp["id"] == checkpoint_id:
+            owned = ids + (declared_ids(plan.get("acceptance_ids"), "plan") if cp["type"] == "final" else [])
+    if not enumerated:
+        return None, None
+    return sorted(set(owned or ())), sorted(set(enumerated))
+
+
 def criterion_list(reference):
     """The IDs a structured criterion reference lists (comma- or space-separated)."""
     return [token for token in re.split(r"[,\s]+", (reference or "").strip()) if token]
@@ -120,7 +151,8 @@ def cited_paths(text):
         spans.append(next(g for g in match.groups() if g is not None).strip())
         return " "
     rest = _QUOTED.sub(keep, text or "")
-    return set(spans) | {token.strip(_EDGE) for token in rest.split() if token.strip(_EDGE)}
+    tokens = (token.lstrip(_LEAD).rstrip(_TRAIL) for token in rest.split())
+    return set(spans) | {token for token in tokens if token}
 
 
 def is_follow_up(finding):
@@ -144,7 +176,8 @@ def polish_released(entry, finding):
     """An open ledger entry recorded as blocking optional polish (by an earlier workflow version) may be restated as a
     non-blocking follow-up: polish never blocks, and that restatement is the only valid one left for it. Only an entry
     whose own recorded category is optional_polish qualifies, so relabeling a real blocker cannot release it."""
-    return entry.get("category") == "optional_polish" and finding["category"] == "optional_polish"
+    return (entry.get("category") == "optional_polish" and finding["category"] == "optional_polish"
+            and not entry.get("correctness_obligation"))
 
 
 def _basis_problem(f, enumerated, owned, task_texts, rule_texts, changed_files, child=False):
@@ -175,9 +208,9 @@ def _basis_problem(f, enumerated, owned, task_texts, rule_texts, changed_files, 
             return (f"{fid}: cites acceptance IDs this candidate does not own ({', '.join(stray)}); its assigned IDs "
                     f"are {', '.join(owned)}")
     elif kind == "mission_passage":
-        if child:
-            return (f"{fid}: this candidate's criteria are enumerated; cite an assigned acceptance ID, a standing "
-                    "repository rule or a regression")
+        if child or enumerated is not None:
+            return (f"{fid}: this candidate's criteria are enumerated ({', '.join(owned) or 'none at this checkpoint'}"
+                    "); cite an owned acceptance ID, a standing repository rule or a regression")
         if not quotes_from(basis["reference"], task_texts):
             return f"{fid}: scope_basis.reference must quote the governing passage of the effective task verbatim"
     elif kind == "repository_rule":
@@ -224,6 +257,12 @@ def scope_problems(findings, ledger, owned, task_texts, rule_texts, changed_file
             continue
         label = "" if f["blocks_readiness"] else " (a non-blocking defect is still a correctness obligation " \
                                                  "unless it is a follow_up)"
+        foreign = [i for i in f["acceptance_ids"] if owned is None or i not in owned]
+        if foreign and kind != "acceptance_criterion":
+            reasons.append(f"{fid}: acceptance_ids must be empty or owned by this candidate ("
+                           + (f"its IDs are {', '.join(owned)}" if owned else "the contract enumerates none")
+                           + f"); it cites {', '.join(foreign)}" + label)
+            continue
         established = (prior.get("finding") or {}).get("scope_basis") \
             if prior.get("status") == "open" and entry_obligation(prior) else None
         if established is not None and f["scope_basis"] == established and \
