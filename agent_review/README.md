@@ -46,8 +46,10 @@ Every primary repository under `C:\Dev` except nima has a project config in
 | `getnoellecom` | LeitbyteLLC/getnoellecom | main | `claude/*` | built-in | `unit` |
 
 The Kingmaker projects list all six shared runtime transaction locks, so a
-developer is never terminated and a handoff never declared while any lab's
-game transaction is active. `kingmaker-gunslinger` also lists its
+developer is never terminated while any lab's game transaction is active, and a
+handoff, amendment, guidance update, activation or transfer is refused while a
+lock may be the enrollment's own (see [Runtime locks](#runtime-locks); another
+task's lock is reported with its owner instead, owner decision 2026-12-07). `kingmaker-gunslinger` also lists its
 loader-compat game-copy lock (`game-copies/loader-compat.lock`), and its
 developer may run `Build-Local.ps1` and the loader-compat harness/session
 scripts, which operate only on the disposable game copy (owner decision
@@ -709,12 +711,47 @@ Claude Code shows a tool's output only when the tool finishes, so in the
 conversation the session follows the live log with a monitor while the
 command runs in the background; the owner can watch it directly:
 
+### Runtime locks
+
+A runtime lock (a file in the project's `runtime_lock_paths`, such as a game
+lab's transaction lock) is never removed or changed by the controller. What it
+blocks depends on whose it may be:
+
+- **This enrollment's, or not ruled out** (refuses a handoff, an amendment, a
+  guidance update, an activation or a transfer): a gate run of this enrollment
+  has no completed receipt; one of its gate runs left the lock (each gate
+  receipt records `runtime_locks.before` and `.after`, the identity of every
+  configured lock around the run); its last report declares a pending
+  restoration; or it declared runtime use outside its gates
+  (`restored_confirmed`), has no report yet, or has gate receipts from before
+  lock snapshots, and the lock is not newer than its last recorded activity.
+- **Another task's** (for example another project's session on a shared game
+  lane): reported, not refused.
+
+Every refusal and note names the lock's recorded owner (`session`, `pid`, start
+time and purpose, read from `key=value` lines or a JSON object), whether that
+process is still running (on Windows with its process start time, to match a
+journal's recorded identity) and the lock's age, so a lock left by a dead
+runner is identified at once for the owner's recovery procedure.
+
+Gates and the reviewer run inside a Windows job object (created suspended,
+joined to the job, verified, then resumed), so ending a gate's tree also ends a
+descendant whose parent already exited, such as a game left behind by its
+runner; `taskkill /T` alone cannot reach such a process. The reviewer's job is
+kill-on-close (it is read-only); a gate's is not, so a gate left running after
+the restoration grace keeps running. A developer is still terminated at its
+deadline only while no configured runtime lock exists: its own runtime work can
+be in progress without gate evidence.
+
 Gate streaming keeps the evidence rules: a receipt passes only when the gate
 process has exited and both of its output streams reached their end within the
 gate's deadline (a descendant still holding a pipe is waited for; otherwise the
 receipt is a nonpassing timeout); on a timeout nothing is terminated while a
-configured runtime lock exists, so a restoration reaches its safe boundary
-first; and each stream is redacted before it is shown, so a multiline private
+runtime lock that the run itself created or changed exists, so its restoration
+reaches its safe boundary first, but only for `runtime_restoration_grace_minutes`
+(project config, default 30): past it the gate is left running, uninterrupted,
+its receipt records `left_running`, the run stays unfinished while that process
+lives, and the command returns; and each stream is redacted before it is shown, so a multiline private
 key block never reaches the live log or terminal (the receipt log is redacted
 as a whole, as before).
 
@@ -943,8 +980,9 @@ supervisor never claims an agent saw text that only the supervisor received.
   without a recorded return, a last developer report declaring a runtime
   restoration still pending, a reviewer attempt without a recorded end (its
   PID is consulted only then), a push/verify helper holding the helper lock, a
-  configured runtime lock (checked during admission and again immediately
-  before the application is committed), a publication whose POST outcome is
+  runtime lock that may be this enrollment's (checked during admission and
+  again immediately before the application is committed; see
+  [Runtime locks](#runtime-locks)), a publication whose POST outcome is
   unknown and whose exact marked body is not found on the PR from the expected
   account (one that is found is recorded as delivered), an archive commit in
   progress, a closed or non-draft PR, a damaged guidance or amendments

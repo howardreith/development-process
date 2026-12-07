@@ -508,13 +508,145 @@ def session_processes(session_id):
     return processes_with(session_id)
 
 
+CREATE_SUSPENDED = 0x00000004
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+class WindowsJob:
+    """A Windows job object that holds one launched process tree (see popen_contained). Every process the launched
+    process starts joins the job automatically, so terminating the job reaches descendants that `taskkill /T` cannot:
+    one created while the tree was being enumerated, or one whose parent already exited. kill_on_close: closing the
+    last handle (including when this controller dies) ends the tree; used only for read-only work that is always safe
+    to end, never for a gate, whose runtime restoration must not be interrupted."""
+
+    def __init__(self, kill_on_close=False):
+        import ctypes
+        from ctypes import wintypes
+        self._ctypes, self._wintypes = ctypes, wintypes
+        k32 = self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+        k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+        self.handle = k32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if kill_on_close:
+            class Basic(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class Extended(ctypes.Structure):
+                _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            info = Extended()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                error = ctypes.get_last_error()
+                self.close()
+                raise ctypes.WinError(error)
+
+    def adopt(self, proc):
+        """Put a process created suspended into this job, confirm it is a member, then let it run."""
+        ctypes, wintypes = self._ctypes, self._wintypes
+        handle = int(proc._handle)
+        if not self._k32.AssignProcessToJobObject(self.handle, handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        member = wintypes.BOOL()
+        if not self._k32.IsProcessInJob(handle, self.handle, ctypes.byref(member)) or not member.value:
+            raise OSError("the launched process is not in its job")
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        status = ntdll.NtResumeProcess(handle)
+        if status != 0:
+            raise OSError(f"the launched process could not be resumed (NTSTATUS {status & 0xFFFFFFFF:#010x})")
+
+    def terminate(self):
+        if self.handle and not self._k32.TerminateJobObject(self.handle, 1):
+            raise self._ctypes.WinError(self._ctypes.get_last_error())
+
+    def close(self):
+        handle, self.handle = self.handle, None
+        if handle:
+            self._k32.CloseHandle(handle)
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self.close()
+
+
+def popen_contained(command, kill_on_close=False, **kwargs):
+    """subprocess.Popen, with the process tree held in a Windows job object (WindowsJob) from before its first
+    instruction: the process is created suspended, put in the job, confirmed a member, then resumed, so none of its
+    descendants can escape. Elsewhere, and if Windows refuses the job, it is an ordinary Popen and kill_tree keeps its
+    previous means (a process created suspended that could not join its job is ended before it ever ran, then
+    launched normally). proc.contained tells which."""
+    if os.name != "nt":
+        proc = subprocess.Popen(command, **kwargs)
+        proc.contained = False
+        return proc
+    try:
+        job = WindowsJob(kill_on_close)
+    except OSError:
+        job = None
+    if job is not None:
+        proc = subprocess.Popen(command, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) |
+                                            CREATE_SUSPENDED})
+        try:
+            job.adopt(proc)
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                proc.kill()  # suspended since creation: it never ran
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=30)
+            job.close()
+            if not isinstance(exc, Exception):
+                raise
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                with contextlib.suppress(Exception):
+                    if stream:
+                        stream.close()
+            job = None
+            stdin = kwargs.get("stdin")
+            with contextlib.suppress(Exception):
+                if hasattr(stdin, "seek"):
+                    stdin.seek(0)  # a prepared input file is handed over again from its start
+        else:
+            proc._agent_review_job = job
+            proc.contained = True
+            return proc
+    proc = subprocess.Popen(command, **kwargs)
+    proc.contained = False
+    return proc
+
+
+def release_job(proc):
+    """Close a contained process's job handle (its kill-on-close limit, if any, then applies)."""
+    job = getattr(proc, "_agent_review_job", None)
+    if job is not None:
+        job.close()
+
+
 def kill_tree(proc, own_group=False):
-    """Terminate a process and the processes it started: the whole tree on Windows; on POSIX, the process group when
-    the process leads its own (launched with start_new_session), otherwise the process itself. own_group: the caller
-    launched it with start_new_session, so its group ID is its PID, established at launch. That group is signalled even
-    after the process itself exited and was reaped (its children keep the group alive), when its group can no longer be
-    looked up."""
+    """Terminate a process and the processes it started: the whole tree on Windows (its job object when it was
+    launched with popen_contained, which also reaches descendants whose parent already exited; then `taskkill /T`);
+    on POSIX, the process group when the process leads its own (launched with start_new_session), otherwise the
+    process itself. own_group: the caller launched it with start_new_session, so its group ID is its PID, established
+    at launch. That group is signalled even after the process itself exited and was reaped (its children keep the
+    group alive), when its group can no longer be looked up."""
     if os.name == "nt":
+        job = getattr(proc, "_agent_review_job", None)
+        if job is not None:
+            with contextlib.suppress(OSError):
+                job.terminate()
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
         return
     if own_group:
@@ -745,6 +877,111 @@ except OSError as exc:
 """
 
 
+def runtime_lock_paths(cfg):
+    return [Path(expand(p)) for p in (cfg or {}).get("runtime_lock_paths", [])]
+
+
+def lock_identity(path):
+    """A runtime lock's identity, for comparing snapshots: its content digest (a directory: its modification stamp);
+    None when it does not exist."""
+    try:
+        if path.is_dir():
+            return f"directory:{path.stat().st_mtime_ns}"
+        return "sha256:" + sha256_file(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"unreadable:{type(exc).__name__}"
+
+
+def runtime_lock_snapshot(cfg):
+    """{lock path: identity} for the configured runtime locks that exist now."""
+    out = {}
+    for path in runtime_lock_paths(cfg):
+        identity = lock_identity(path)
+        if identity is not None:
+            out[str(path)] = identity
+    return out
+
+
+LOCK_OWNER_KEYS = {"session": ("session", "sessionid", "session_id", "owner"),
+                   "pid": ("pid", "processid", "process_id", "ownerpid", "owner_pid"),
+                   "started": ("startedutc", "started", "starttime", "start_time", "createdutc", "created"),
+                   "purpose": ("purpose", "runid", "run_id", "transaction", "lease")}
+
+
+def lock_owner(path):
+    """The owner a lock file records, read-only: `key=value` lines (or `key: value`) or a JSON object, matched by
+    common field names (session, pid, start time, purpose). {} when it records none or cannot be read."""
+    try:
+        text = path.read_bytes()[:65536].decode("utf-8", "replace") if path.is_file() else ""
+    except OSError:
+        return {}
+    fields = {}
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            fields = {str(k).casefold(): v for k, v in obj.items() if isinstance(v, (str, int)) and v is not True}
+    except ValueError:
+        for line in text.splitlines():
+            match = re.match(r"\s*([A-Za-z_]+)\s*[=:]\s*(.*?)\s*$", line)
+            if match:
+                fields.setdefault(match.group(1).casefold(), match.group(2))
+    owner = {}
+    for name, keys in LOCK_OWNER_KEYS.items():
+        value = next((fields[k] for k in keys if k in fields), None)
+        if value not in (None, ""):
+            owner[name] = re.sub(r"[\x00-\x1f]", " ", str(value))[:200]
+    return owner
+
+
+def process_started(pid):
+    """(running, start time) for a PID: running True/False, or None when it cannot be determined; the start time
+    (UTC ISO 8601, Windows only) lets an owner match a journal's recorded process identity."""
+    if not pid_alive(pid):
+        return False, None
+    if os.name != "nt":
+        return True, None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        handle = k32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return True, None
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not k32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                return True, None
+            ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            started = dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(microseconds=ticks // 10)
+            return True, started.isoformat().replace("+00:00", "Z")
+        finally:
+            k32.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError):
+        return True, None
+
+
+def describe_lock(path):
+    """A runtime lock, as a refusal or note names it: its path, recorded owner, whether that process is still running
+    (with its start time), and its age. Read-only."""
+    owner, parts = lock_owner(path), []
+    if owner.get("session"):
+        parts.append(f"session {owner['session']}")
+    if owner.get("purpose"):
+        parts.append(f"purpose {owner['purpose']}")
+    if str(owner.get("pid", "")).isdigit():
+        running, started = process_started(int(owner["pid"]))
+        parts.append(f"pid {owner['pid']} " + ("not running" if running is False else "running" + (
+            f" (process started {started})" if started else "")))
+    if owner.get("started"):
+        parts.append(f"recorded start {owner['started']}")
+    with contextlib.suppress(OSError):
+        parts.append(f"modified {max(0, int((time.time() - path.stat().st_mtime) // 60))} min ago")
+    return f"{path} ({'; '.join(parts) or 'no owner recorded'})"
+
+
 def unanswered_gate_markers(evidence):
     """The gate run markers in evidence that no receipt answers, as (path, marker, live), sorted by name. A receipt
     answers only the marker of its own invocation, by run id. Markers and receipts written before run ids carry only
@@ -758,7 +995,10 @@ def unanswered_gate_markers(evidence):
     receipts = collections.Counter()
     for path in evidence.glob("gate-*.json"):
         with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
-            receipts[key(read_json(path))] += 1
+            record = read_json(path)
+            if pid_alive((record.get("left_running") or {}).get("pid")):
+                continue  # its gate was left running after a timeout: the run is not over while it lives
+            receipts[key(record)] += 1
     runs = []
     for path in sorted(evidence.glob("gate-*.pending")):
         try:
@@ -778,7 +1018,8 @@ def unanswered_gate_markers(evidence):
     return sorted(unanswered, key=lambda r: r[0].name)
 
 
-def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None):
+def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None,
+                   restoration_grace_s=None):
     """Run argv with stdout and stderr read concurrently; on_line(text) receives each line as it arrives, redacted per
     stream (StreamRedactor). Returns (exit code, stdout text, stderr text, problem): the same separate, unredacted
     streams `run` captures, so a receipt built from them is unchanged, and problem None, "timeout" or "capture failed:
@@ -786,8 +1027,11 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
     within the deadline (descendants can keep a pipe open); a reader that stopped without reaching end of file is a
     capture failure, never a complete capture. A failing progress display never stops the evidence from draining. On a
     timeout the process tree is terminated only once may_terminate() allows it (a configured runtime restoration is
-    never interrupted); a descendant that already left the gate's process tree cannot always be reached and is no
-    longer waited for.
+    never interrupted). The tree is held in a Windows job object (popen_contained), so termination also reaches a
+    descendant whose parent already exited, such as a game left behind by its runner. restoration_grace_s bounds the
+    wait for may_terminate(): past it the gate is left running, uninterrupted and visible, and this returns
+    (None, ..., "timeout: ...left running...") so the caller is never held indefinitely by a restoration that does not
+    finish.
 
     With on_start, argv runs through GATE_LAUNCHER: on_start(pid) records the process first, and only then is it
     acknowledged and allowed to start. If on_start fails, the launcher is stopped before the gate ever ran and the
@@ -796,9 +1040,16 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
     command = [str(a) for a in argv]
     if on_start:
         command = [sys.executable, "-I", "-c", GATE_LAUNCHER, *command]
-    proc = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            stdin=subprocess.PIPE if on_start else subprocess.DEVNULL, text=True, encoding="utf-8",
-                            errors="replace")
+    proc = popen_contained(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=subprocess.PIPE if on_start else subprocess.DEVNULL, text=True, encoding="utf-8",
+                           errors="replace")
+    try:
+        return _stream_contained(proc, deadline, on_line, may_terminate, on_start, restoration_grace_s)
+    finally:
+        release_job(proc)  # a gate's job has no kill-on-close limit: a gate left running keeps running
+
+
+def _stream_contained(proc, deadline, on_line, may_terminate, on_start, restoration_grace_s):
     if on_start:
         try:
             on_start(proc.pid)  # for example the PID next to the run marker: a gate that outlives us stays visible
@@ -852,12 +1103,18 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
         if all(eof.values()):
             return proc.returncode, out, err, None
         return proc.returncode, out, err, "capture failed: " + ("; ".join(failures) or "a stream ended without EOF")
+    waiting = time.monotonic()
     while not may_terminate():  # a protected runtime restoration reaches its safe boundary first
+        if restoration_grace_s is not None and time.monotonic() - waiting >= restoration_grace_s:
+            for reader in readers:
+                reader.join(timeout=1)
+            return None, "".join(chunks["out"]), "".join(chunks["err"]), (
+                f"timeout: its runtime restoration had not finished {int(restoration_grace_s)} s after the deadline, "
+                f"so the gate was left running (pid {proc.pid}) and not interrupted")
         time.sleep(2)
-    if proc.poll() is None:
-        kill_tree(proc)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=30)
+    kill_tree(proc)  # the whole tree, also when the gate itself already exited but a descendant still runs
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=30)
     for reader in readers:
         reader.join(timeout=5)
     return None, "".join(chunks["out"]), "".join(chunks["err"]), "timeout"
@@ -1564,9 +1821,10 @@ class CodexReviewer:
             stdin.flush()
             stdin.seek(0)
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=stdin,
-                                    stdout=out, stderr=err, env=self.env(), creationflags=flags,
-                                    start_new_session=os.name != "nt")  # POSIX: its own group, killed as a whole
+            proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
+                                   stdin=stdin, stdout=out, stderr=err, env=self.env(), creationflags=flags,
+                                   start_new_session=os.name != "nt")  # POSIX: its own group, killed as a whole
+            # Windows: its job (kill-on-close) holds every process it starts, from before its first instruction
             try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
                 timed_out, stopped_early, seen = False, None, {}
                 requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
@@ -1593,6 +1851,8 @@ class CodexReviewer:
                 with contextlib.suppress(Exception):
                     proc.wait(timeout=30)
                 raise
+            finally:
+                release_job(proc)  # read-only: anything it left running ends with its job
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
                 **({"stopped_early": stopped_early} if stopped_early else {}),
                 "duration_s": round(time.monotonic() - started, 1)}
@@ -3420,10 +3680,9 @@ class Controller:
                     raise UsageError(f"{option} refused: {getattr(exc, 'reason', exc)}; nothing was captured or changed")
             # last, after the remote identity checks and immediately before capture: runtime lock files can be shared
             # with other projects' enrollments, which the writer and helper locks do not exclude
-            if self.runtime_active():
-                raise UsageError(f"{option} refused: a runtime transaction lock exists ("
-                                 + ", ".join(self.cfg.get("runtime_lock_paths", [])) + "); let it restore first. "
-                                 "Nothing was captured or changed")
+            refusal = self.runtime_lock_refusal()
+            if refusal:
+                raise UsageError(f"{option} refused: {refusal}; let it restore first. Nothing was captured or changed")
         except BaseException:
             lock.__exit__()
             raise
@@ -5349,15 +5608,25 @@ class Controller:
             # It starts only after this returns: a failure here (or this helper ending first) means it never runs
             atomic_write_json(pending, {**marker, "gate_pid": pid})
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
+        grace_s = float(self.cfg.get("runtime_restoration_grace_minutes", 30)) * 60
+        locks_before = runtime_lock_snapshot(self.cfg)
+
+        def own_locks():  # locks this run created or changed: only those can be its restoration in progress
+            return {p: i for p, i in runtime_lock_snapshot(self.cfg).items() if locks_before.get(p) != i}
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
         code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
-                                                 may_terminate=lambda: not self.runtime_active(),
-                                                 on_start=record_gate_process)
-        if problem == "timeout":
-            output = f"timed out after {timeout_s}s"
+                                                 may_terminate=lambda: not own_locks(),
+                                                 on_start=record_gate_process, restoration_grace_s=grace_s)
+        locks_after = runtime_lock_snapshot(self.cfg)
+        left_running = None
+        if problem and problem.startswith("timeout: ") and "left running" in problem:
+            pid = int(re.search(r"\(pid (\d+)\)", problem).group(1))
+            left_running = {"pid": pid, "reason": problem[len("timeout: "):]}
+        if problem and problem.startswith("timeout"):
+            output = f"timed out after {timeout_s}s" + (f"; {left_running['reason']}" if left_running else "")
         elif problem and problem.startswith("not started"):
             output = f"[agent-review: the gate was {problem}; this receipt cannot pass]\n"
         else:
@@ -5373,12 +5642,82 @@ class Controller:
                    "started": started, "run_id": run_id, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
                    "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
-                   "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
+                   "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)",
+                   "runtime_locks": {"before": locks_before, "after": locks_after},
+                   **({"left_running": left_running} if left_running else {})}
         atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
         return receipt
 
     def runtime_active(self, cfg=None):
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
+
+    def locks_left_by_gates(self):
+        """({lock path: {identity: receipt time}} for the runtime locks this enrollment's gate runs left behind (present
+        after the run with an identity they did not have before it), legacy): legacy is True when a gate receipt
+        predates lock snapshots, so what that run left is unknown."""
+        left, legacy = {}, False
+        evidence = self.dir / "evidence"
+        for path in sorted(evidence.glob("gate-*.json")) if evidence.is_dir() else []:
+            try:
+                receipt = read_json(path)
+                locks = receipt["runtime_locks"]
+                before, after = dict(locks["before"]), dict(locks["after"])
+            except (OSError, ValueError, KeyError, TypeError):
+                legacy = True
+                continue
+            for lock, identity in after.items():
+                if before.get(lock) != identity:
+                    left.setdefault(lock, {})[identity] = receipt.get("recorded_at")
+        return left, legacy
+
+    def runtime_lock_attribution(self, cfg=None):
+        """(blocking, notes) for the configured runtime locks that exist now; nothing is ever removed or changed. A
+        lock blocks when it is, or cannot be ruled out as, this enrollment's: a gate run of this enrollment is
+        unfinished; one of its gate runs left it (same identity); the last report declares a pending restoration; or
+        this enrollment declared runtime use outside its gates (restored_confirmed), has no report yet, or has a gate
+        receipt from before lock snapshots, and the lock is not newer than its last recorded activity. Any other lock
+        is another task's (for example another project's game session on a shared lane): it is noted with its owner,
+        not a reason to refuse. Each entry names the lock's recorded owner and whether that process still runs."""
+        snapshot = runtime_lock_snapshot(cfg or self.cfg)
+        if not snapshot:
+            return [], []
+        report = self.state.get("last_report") or {}
+        declared = report.get("runtime_restoration")
+        unfinished = self.unfinished_gate_runs()
+        left, legacy = self.locks_left_by_gates()
+        since = self.last_local_activity()
+        blocking, notes = [], []
+        for lock, identity in snapshot.items():
+            path, what = Path(lock), describe_lock(Path(lock))
+            if unfinished:
+                blocking.append(f"{what}: gate run(s) {[n for n, _ in unfinished]} of this enrollment have no completed "
+                                "receipt and may hold it")
+            elif identity in left.get(lock, {}):
+                blocking.append(f"{what}: left by this enrollment's gate run recorded {left[lock][identity]}")
+            elif declared == "pending":
+                blocking.append(f"{what}: this enrollment's last report declares a pending runtime restoration")
+            elif declared != "not_applicable" or legacy:
+                try:
+                    st = path.stat()
+                    created = getattr(st, "st_birthtime", st.st_mtime)
+                except OSError:
+                    created = None
+                if since is None or created is None or created <= since:
+                    why = ("this enrollment reported runtime use" if declared == "restored_confirmed" else
+                           "this enrollment has no report yet" if not report else
+                           "this enrollment has gate receipts recorded before runtime lock snapshots")
+                    blocking.append(f"{what}: {why}, and the lock is not newer than its last recorded activity")
+                else:
+                    notes.append(f"{what}: created after this enrollment's last recorded activity; another task's")
+            else:
+                notes.append(f"{what}: another task's (none of this enrollment's gate runs left it, and its report "
+                             "declares no runtime use)")
+        return blocking, notes
+
+    def runtime_lock_refusal(self, cfg=None):
+        """A refusal naming the locks that may be this enrollment's, or None (another task's locks never refuse)."""
+        blocking, _ = self.runtime_lock_attribution(cfg)
+        return ("a runtime transaction lock may be this enrollment's: " + "; ".join(blocking)) if blocking else None
 
     def develop_step(self, correction=None):
         dev = self.state["developer"]
@@ -5770,8 +6109,9 @@ class Controller:
                 problems = foreground_session_problems(observed, policy)
                 if problems:
                     raise UsageError(f"incoming {provider} provenance failed: " + "; ".join(problems))
-                if self.runtime_active():
-                    raise UsageError("a runtime transaction is active; let it restore first")
+                refusal = self.runtime_lock_refusal()
+                if refusal:
+                    raise UsageError(f"a runtime transaction is active ({refusal}); let it restore first")
 
                 record = {"id": uuid.uuid4().hex, "at": dt.datetime.now(dt.timezone.utc).isoformat(),
                           "from_session": from_session, "from_transfer": assignment,
@@ -6114,8 +6454,9 @@ class Controller:
                 if problem:
                     raise UsageError(problem)
                 self.assert_no_active_developer()
-                if self.runtime_active():
-                    raise UsageError("a runtime transaction is active; let it restore first")
+                refusal = self.runtime_lock_refusal()
+                if refusal:
+                    raise UsageError(f"a runtime transaction is active ({refusal}); let it restore first")
                 original_cfg = self.cfg  # its runtime locks guard restoration even if --refresh-project replaces it
                 dependents = []
                 if "sprint" in self.state:
@@ -6132,8 +6473,10 @@ class Controller:
                                   if c.get("after") == self.state["sprint"]["chunk"]]
 
                 def before_save():
-                    if self.runtime_active(original_cfg) or self.runtime_active():
-                        raise UsageError("a runtime transaction began during activation; nothing was changed")
+                    refusal = self.runtime_lock_refusal(original_cfg) or self.runtime_lock_refusal()
+                    if refusal:
+                        raise UsageError(f"a runtime transaction began during activation ({refusal}); nothing was "
+                                         "changed")
                     self.require_current_helper_lock(helper, alias)
                     if self.state_directory_fd is not None and not os.path.samestat(os.stat(path),
                                                                                     os.fstat(self.state_directory_fd)):
@@ -6479,10 +6822,10 @@ class Controller:
                 invalidated = self.apply_amendment(rec)
                 # last, after the retirement observations (which may read the PR) and immediately before the commit:
                 # runtime lock files can be shared with other projects' enrollments
-                if self.runtime_active():
-                    raise RefusedUnchanged("--amend-mission refused: a runtime transaction lock appeared ("
-                                           + ", ".join(self.cfg.get("runtime_lock_paths", [])) + "); let it restore "
-                                           "first. Nothing was selected or changed")
+                refusal = self.runtime_lock_refusal()
+                if refusal:
+                    raise RefusedUnchanged(f"--amend-mission refused: a runtime transaction lock appeared ({refusal}); "
+                                           "let it restore first. Nothing was selected or changed")
                 self._resume_updates(reason, None, f"; owner amendment {rec['revision']} applied (amendments sha256 "
                                      f"{short(rec['sha256'])}" + (f"; invalidated {', '.join(invalidated)}"
                                                                     if invalidated else "") + ")")
@@ -6880,9 +7223,9 @@ class Controller:
         report = self.state.get("last_report") or {}
         if report.get("runtime_restoration") == "pending":
             reasons.append("runtime restoration is pending")
-        if self.runtime_active():
-            reasons.append("a runtime transaction lock is present (" + ", ".join(self.cfg.get("runtime_lock_paths", []))
-                           + f"); the developer reported restoration '{report.get('runtime_restoration')}'")
+        refusal = self.runtime_lock_refusal()
+        if refusal:
+            reasons.append(f"{refusal}; the developer reported restoration '{report.get('runtime_restoration')}'")
         missing = self.missing_publications(include_receipt=receipt)
         try:
             self.verify_transcripts(archive_head)  # every recorded record present and intact at the handoff head

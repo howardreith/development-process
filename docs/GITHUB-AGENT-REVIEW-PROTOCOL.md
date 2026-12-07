@@ -514,8 +514,9 @@ PAUSED) in develop, review or finalize, at a recorded owner-review handoff on
 its open PR, or, from the enrolled foreground session only, for a foreground
 enrollment ACTIVE in develop, review or finalize, with no live agent,
 unreturned launch, declared pending restoration, unfinished reviewer attempt,
-helper, runtime lock (checked again immediately before the application is
-committed), delivery still ambiguous after authenticated reconciliation
+helper, runtime lock that may be this enrollment's (checked again immediately
+before the application is committed; another task's lock is reported, not
+refused), delivery still ambiguous after authenticated reconciliation
 against the PR, unpublishable text or archive in progress; anything else is
 refused with no change and the instruction stays pending. Visible parts of a
 superseded request (including one whose verdict never reached the PR) and a

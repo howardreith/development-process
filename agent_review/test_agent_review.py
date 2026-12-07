@@ -289,6 +289,18 @@ def fixed(fid, sha):
     return {"finding_id": fid, "disposition": "fixed", "commits": [sha], "evidence": "simulated focused test"}
 
 
+def left_by_own_gate(env, lock, text="simulated runtime transaction\n"):
+    """SIMULATED: one of this enrollment's gate runs left the runtime lock (its receipt records the lock appearing
+    during the run), so the controller attributes the lock to this enrollment (runtime_lock_attribution)."""
+    lock.write_text(text, encoding="utf-8")
+    evidence = env.dir / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    ar.atomic_write_json(evidence / f"gate-simulated-runtime-{uuid.uuid4().hex}.json",
+                         {"schema": "agent-review.gate-receipt.v1", "gate": "simulated-runtime",
+                          "run_id": uuid.uuid4().hex, "recorded_at": ar.now_iso(),
+                          "runtime_locks": {"before": {}, "after": {str(lock): ar.lock_identity(lock)}}})
+
+
 class Env:
     def __init__(self, mode="foreground", max_rounds=None, cfg_overrides=None, plan=None, mission_text=None,
                  extra_files=None, extra_wf_files=None, auto_enroll=True):
@@ -2648,16 +2660,46 @@ class RoundTwoRegressionTests(Base):
         with self.assertRaises(ar.UsageError):
             ctl.run_gate("unknown")
 
+    def test_another_tasks_runtime_lock_does_not_hold_back_the_handoff(self):
+        """Owner decision (2026-12-07): a runtime lock the controller can show is another task's (no gate run of this
+        enrollment left it and its report declares no runtime use) is reported with its owner, not a reason to refuse.
+        A lock this enrollment may hold, here after declaring runtime use, still refuses."""
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        lock = env.root / "runtime.lock"
+        lock.write_text("session=20261207T154722Z-another-project\npid=999999\nstartedUtc=2026-12-07T15:47:37Z\n",
+                        encoding="utf-8")
+        self.addCleanup(lambda: lock.unlink(missing_ok=True))
+        blocking, notes = ctl.runtime_lock_attribution()
+        self.assertEqual([], blocking)
+        self.assertEqual(1, len(notes))
+        for part in ("session 20261207T154722Z-another-project", "pid 999999 not running",
+                     "recorded start 2026-12-07T15:47:37Z", "another task's"):
+            self.assertIn(part, notes[0])
+        declared = json.loads(json.dumps(ctl.state))
+        declared["last_report"]["runtime_restoration"] = "restored_confirmed"  # SIMULATED declared runtime use
+        ctl.state = declared
+        ctl.save()  # recorded after the lock appeared: the lock may be this enrollment's
+        blocking, _ = ctl.runtime_lock_attribution()
+        self.assertIn("this enrollment reported runtime use", blocking[0])
+        ctl.state["last_report"]["runtime_restoration"] = "not_applicable"
+        ctl.save()
+        ctl.finalize()
+        self.assertEqual("AWAITING_OWNER_REVIEW", ar.read_json(env.dir / "state.json")["status"])
+        self.assertTrue(lock.is_file())  # never removed or changed
+
     def test_readiness_checks_runtime_lock_records_and_check_providers(self):
         """R3-F4, R1-F7 (handoff), R1-F6."""
         env = self.env
         ctl = env.controller()
         self.to_finalize(ctl)
         lock = env.root / "runtime.lock"
-        lock.write_text("run-id\n", encoding="utf-8")
+        left_by_own_gate(env, lock, "run-id\n")
         with self.assertRaises(ar.Stop) as stop:
             ctl.finalize()
-        self.assertIn("runtime transaction lock", stop.exception.reason)
+        self.assertIn("runtime transaction lock may be this enrollment's", stop.exception.reason)
+        self.assertIn("left by this enrollment's gate run", stop.exception.reason)
         lock.unlink()
         removed = env.gh.comments_list.pop(0)
         with self.assertRaises(ar.Stop) as stop:
@@ -7158,14 +7200,14 @@ class ResumeGuidanceTests(Base):
                 refused(expect="refused before any change")
                 target.write_bytes(saved)
         with self.subTest("runtime lock"):
-            (env.root / "runtime.lock").write_text("simulated runtime transaction\n", encoding="utf-8")
+            left_by_own_gate(env, env.root / "runtime.lock")
             refused(expect="runtime transaction")
             (env.root / "runtime.lock").unlink()
         with self.subTest("runtime transaction starts during the remote admission checks"):
             calls = len(env.developer.calls)
 
-            def viewer():  # simulated: another project's enrollment takes the shared runtime lock meanwhile
-                (env.root / "runtime.lock").write_text("simulated shared runtime transaction\n", encoding="utf-8")
+            def viewer():  # simulated: this enrollment's gate run leaves the shared runtime lock meanwhile
+                left_by_own_gate(env, env.root / "runtime.lock", "simulated shared runtime transaction\n")
                 return "owner"
             env.gh.viewer = viewer
             try:
@@ -8408,6 +8450,22 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
         self.assertIn(self.A1, env.developer.calls[-1]["prompt"])
         self.assertEqual(1, self.state(env)["amendments"]["current"])
 
+    def test_another_tasks_runtime_lock_does_not_refuse_an_amendment(self):
+        """Owner decision (2026-12-07): another project's runtime lock on a shared lane no longer refuses this
+        enrollment's amendment; the lock is left untouched."""
+        env = self.env
+        self.pause_in_develop(env)
+        path = self.doc(env, "update.md", self.A1)
+        ar.write_text(env.dir / "STOP", "owner stop (simulated)\n")
+        lock = env.root / "runtime.lock"
+        lock.write_text("session=another-project\npid=999999\n", encoding="utf-8")
+        self.addCleanup(lambda: lock.unlink(missing_ok=True))
+        env.developer.script += [self.paused()]
+        code, out = self.resume(env.controller(), amendment=path)
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertEqual(1, self.state(env)["amendments"]["revisions"][-1]["revision"])
+        self.assertTrue(lock.is_file())
+
     def test_an_amendment_is_refused_unchanged_outside_a_safe_boundary(self):
         env = self.env
         self.pause_in_develop(env)
@@ -8471,7 +8529,7 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
             refused(expect="refused before any change")
             env.gh.pr_overrides = {}
         with self.subTest("runtime lock"):
-            (env.root / "runtime.lock").write_text("simulated runtime transaction\n", encoding="utf-8")
+            left_by_own_gate(env, env.root / "runtime.lock")
             refused(expect="runtime transaction")
             (env.root / "runtime.lock").unlink()
         with self.subTest("helper lock held"):
@@ -8592,8 +8650,8 @@ class AmendmentBoundaryTests(OwnerFlowFixture, Base):
         ar.write_text(env2.dir / "STOP", "owner update pending (simulated)\n")
         lock = env2.root / "runtime.lock"
 
-        def comments(number):  # simulated: another project's enrollment takes the shared lock meanwhile
-            lock.write_text("simulated shared runtime transaction\n", encoding="utf-8")
+        def comments(number):  # simulated: this enrollment's gate run leaves the shared lock meanwhile
+            left_by_own_gate(env2, lock, "simulated shared runtime transaction\n")
             return FakeGitHub.comments(env2.gh, number)
         env2.gh.comments = comments
         path2 = self.doc(env2, "a1.md", self.A1)
@@ -9648,7 +9706,7 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         with env.controller().lock("review"):
             refused("lock")
         runtime = env.root / "runtime.lock"
-        runtime.touch()
+        left_by_own_gate(env, runtime)
         refused("runtime transaction is active")
         self.assertTrue(runtime.is_file())
         runtime.unlink()
@@ -10026,7 +10084,7 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         real_compose = ar.compose_developer_settings
 
         def a_runtime_transaction_starts_under_the_original_project(*args, **kwargs):
-            original_lock.touch()
+            left_by_own_gate(env, original_lock)
             return real_compose(*args, **kwargs)
 
         before = self.state_bytes(env)
@@ -10567,7 +10625,7 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         with env.controller().lock("review"):
             refused("lock")
         runtime = env.root / "runtime.lock"
-        runtime.touch()
+        left_by_own_gate(env, runtime)
         refused("runtime transaction is active")
         runtime.unlink()
         (env.work / "uncommitted.txt").touch()
@@ -14653,8 +14711,8 @@ class ForegroundSprintTests(unittest.TestCase):
         runtime = env.root / "runtime.lock"  # the fixture project's shared runtime lock
         real_compose = ar.compose_developer_settings
 
-        def another_enrollment_starts_a_runtime_transaction(*args, **kwargs):
-            runtime.touch()
+        def another_enrollment_starts_a_runtime_transaction(*args, **kwargs):  # its lock cannot be ruled out as ours
+            left_by_own_gate(env, runtime)
             return real_compose(*args, **kwargs)
         saved, files = (env.dir / "state.json").read_bytes(), sorted(p.name for p in env.dir.iterdir())
         with mock.patch.object(ar, "compose_developer_settings", side_effect=another_enrollment_starts_a_runtime_transaction):
@@ -14931,3 +14989,99 @@ class ForegroundSprintTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RuntimeLockContainmentTests(unittest.TestCase):
+    """A hanging game lock cannot hold every thread: gates record the runtime locks around each run, a timed-out gate
+    waits only for its own lock and only for a bounded restoration grace, and process trees are contained (Windows job
+    objects). Real processes and files; nothing external is simulated."""
+
+    def env_with(self, script, grace_minutes=0.1):
+        env = Env("foreground", cfg_overrides={
+            "gates": {"runtime": {"argv": [sys.executable, "-c", script, "{repo_root}"], "timeout_minutes": 0.05}},
+            "runtime_restoration_grace_minutes": grace_minutes})
+        self.addCleanup(env.cleanup)
+        lock = env.root / "runtime.lock"
+        self.addCleanup(lambda: lock.unlink(missing_ok=True))
+        return env, lock
+
+    def end(self, pid):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 9)
+
+    def test_another_tasks_lock_does_not_stall_a_timed_out_gate(self):
+        env, lock = self.env_with("import time; time.sleep(120)")
+        lock.write_text("session=another-project\n", encoding="utf-8")  # present before the run: not the gate's
+        t0 = time.monotonic()
+        receipt = env.controller().run_gate("runtime")
+        self.assertLess(time.monotonic() - t0, 60)  # before: waited for the lock to disappear, indefinitely
+        self.assertFalse(receipt["passed"])
+        self.assertIn("timed out", receipt["output_tail"])
+        self.assertNotIn("left_running", receipt)
+        identity = ar.lock_identity(lock)
+        self.assertEqual({"before": {str(lock): identity}, "after": {str(lock): identity}}, receipt["runtime_locks"])
+        self.assertEqual([], env.controller().unfinished_gate_runs())
+        self.assertEqual("session=another-project\n", lock.read_text(encoding="utf-8"))
+
+    def test_a_gate_still_restoring_past_the_grace_is_left_running_and_visible(self):
+        script = ("import os, pathlib, sys, time; lock = pathlib.Path(sys.argv[1]).parent / 'runtime.lock'; "
+                  "lock.write_text(f'session=simulated-gate\\npid={os.getpid()}\\n'); time.sleep(120)")
+        env, lock = self.env_with(script)
+        t0 = time.monotonic()
+        receipt = env.controller().run_gate("runtime")
+        elapsed = time.monotonic() - t0
+        pid = receipt.get("left_running", {}).get("pid")
+        if pid:
+            self.addCleanup(self.end, pid)
+        self.assertLess(elapsed, 60)  # deadline 3 s plus a 6 s grace: the command returns
+        self.assertTrue(pid and ar.pid_alive(pid), receipt)  # never interrupted mid-restoration
+        self.assertIn("left running", receipt["output_tail"])
+        self.assertTrue(lock.is_file())
+        self.assertEqual({}, receipt["runtime_locks"]["before"])
+        self.assertIn(str(lock), receipt["runtime_locks"]["after"])
+        ctl = env.controller()
+        self.assertEqual([True], [live for _, live in ctl.unfinished_gate_runs()])  # the run is not over
+        blocking, _ = ctl.runtime_lock_attribution()
+        self.assertIn("have no completed receipt", blocking[0])
+        self.assertIn("session simulated-gate", blocking[0])
+        self.end(pid)
+        deadline = time.monotonic() + 30
+        while ar.pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.5)
+        blocking, _ = env.controller().runtime_lock_attribution()  # its lock is still this enrollment's
+        self.assertIn("left by this enrollment's gate run", blocking[0])
+
+    def test_a_lock_names_its_owner_and_whether_it_still_runs(self):
+        path = Path(tempfile.mkdtemp()) / "runtime.lock"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait()
+        path.write_text(json.dumps({"sessionId": "s1", "pid": ended.pid, "purpose": "loader-compat s1"}),
+                        encoding="utf-8")
+        described = ar.describe_lock(path)
+        for part in ("session s1", "purpose loader-compat s1", f"pid {ended.pid} not running"):
+            self.assertIn(part, described)
+        path.write_text(f"session=s2\npid={os.getpid()}\n", encoding="utf-8")
+        self.assertIn(f"pid {os.getpid()} running", ar.describe_lock(path))
+        if os.name == "nt":
+            self.assertIn("process started", ar.describe_lock(path))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_contained_tree_ends_with_a_descendant_whose_parent_exited(self):
+        """The incident shape: a runner exits and leaves its game running. taskkill /T cannot reach the orphan
+        (its parent is gone); the job that held the tree from its first instruction can."""
+        marker = Path(tempfile.mkdtemp()) / "orphan.txt"
+        self.addCleanup(shutil.rmtree, marker.parent, True)
+        grandchild = f"import time, pathlib; time.sleep(3); pathlib.Path({str(marker)!r}).write_text('survived')"
+        parent = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {grandchild!r}])"
+        proc = ar.popen_contained([sys.executable, "-c", parent], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+        self.assertTrue(proc.contained)
+        proc.wait(timeout=30)  # the parent exited; its child runs on
+        ar.kill_tree(proc)
+        ar.release_job(proc)
+        time.sleep(4.5)
+        self.assertFalse(marker.exists())
