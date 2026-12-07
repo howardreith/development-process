@@ -3,13 +3,12 @@
 A finding that blocks readiness, or that would become a correctness obligation of the candidate (a non-blocking
 `defect` that is not a follow-up), is admitted only on a basis the controller can check against the enrolled
 contract:
-- `acceptance_criterion`: structured, never parsed out of prose. `acceptance_ids` names the criteria the finding
-  fails and the basis `reference` lists exactly those IDs (comma- or space-separated, nothing else); the description
-  belongs in `evidence`. The IDs must be enumerated by the contract: a sprint child's frozen assigned IDs, or the
-  acceptance IDs a plan declares (plan or checkpoint `acceptance_ids`). A prose mission without declared IDs uses
-  `mission_passage` instead;
-- `mission_passage` (missions without enumerated IDs): a verbatim passage of the effective task (mission, owner
-  amendments, the checkpoint contract or the plan notes);
+- `acceptance_criterion`: structured. `acceptance_ids` names the criteria the finding fails and the basis `reference`
+  lists exactly those IDs (comma- or space-separated, nothing else); the description belongs in `evidence`. The IDs
+  must be owned by the candidate: a sprint child's frozen assigned IDs, or a checkpoint's declared IDs (the final
+  checkpoint also owns the plan-level IDs and the mission's explicit declarations, see mission_ids);
+- `mission_passage` (not for a sprint child): a verbatim passage of the sources passage_sources gives for the
+  checkpoint (the whole effective task at the final checkpoint);
 - `repository_rule`: a verbatim passage of a standing repository instruction file, read at the merge base, so a rule
   the candidate itself adds cannot be cited;
 - `regression`: behavior the change broke, including an unchanged caller, at a named location, attributed to a file
@@ -30,7 +29,7 @@ MIN_QUOTED_CHARS = 20  # a cited passage must be specific, unless it is a comple
 _ELLIPSIS = re.compile(r"\[\.\.\.\]|\[…\]|\.\.\.|…")
 _MARKUP = re.compile(r"[*_`>#|]")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")  # a colon or semicolon keeps its sentence: "Never: skip CI." is one
-_QUOTED = re.compile(r"`([^`]+)`|\"([^\"]+)\"|“([^”]+)”|'([^'\s][^']*?)'")
+_QUOTED = re.compile(r"`([^`]+)`|\"([^\"]+)\"|“([^”]+)”|(?<!\w)'([^'\s](?:[^'\n]*?[^'\s])?)'(?!\w)")
 _LEAD = "([{<“\"'`"  # prose punctuation before a path (a leading dot belongs to the name: .settings.json)
 _TRAIL = ".,;:!?)]}>”\"'`"
 
@@ -51,15 +50,27 @@ def logical_units(source):
         if current:
             units.append(" ".join(current))
         current.clear()
+    fence = None
     for raw in (source or "").splitlines():
         line = raw.strip()
         is_quote = line.startswith(">")
         text = line.lstrip(">").strip() if is_quote else line
+        if fence:  # inside a fenced block: its lines are one unit, closed by the matching fence
+            if text.startswith(fence):
+                close()
+                fence = None
+            else:
+                current.append(text)
+            continue
+        if text.startswith(("```", "~~~")):
+            close()
+            fence, in_quote = text[:3], False
+            continue
         if not text:
             close()
             in_quote = False
             continue
-        if re.match(r"#{1,6}\s", text) or text.startswith("|"):
+        if re.match(r"#{1,6}\s", text) or text.startswith("|") or re.fullmatch(r"([-*_])(\s*\1){2,}", text):
             close()
             units.append(text)
             in_quote = False
@@ -122,19 +133,64 @@ def declared_ids(value, where):
     return list(value)
 
 
-def plan_scope(plan, checkpoint_id):
-    """(owned, enumerated) for an ordinary plan: a checkpoint owns its declared IDs (the final checkpoint also owns
-    the plan-level IDs); every declared ID is enumerated. (None, None) when the plan declares none."""
-    enumerated = declared_ids(plan.get("acceptance_ids"), "plan")
-    owned = None
-    for cp in plan["checkpoints"]:
-        ids = declared_ids(cp.get("acceptance_ids"), f"checkpoint {cp.get('id')}")
-        enumerated += ids
-        if cp["id"] == checkpoint_id:
-            owned = ids + (declared_ids(plan.get("acceptance_ids"), "plan") if cp["type"] == "final" else [])
+_LABEL = re.compile(r"([A-Z][A-Z0-9]*[0-9][A-Z0-9]*(?:[.-][A-Z0-9]+)*)(?:[:.)]?\s*$|[:.)]\s|\s+[-—–]\s)")
+
+
+def mission_ids(text):
+    """Acceptance IDs the mission explicitly declares. A declaration is a label of capital letters and digits (EX7,
+    A1.2) that opens a block, either a heading, a list item or a paragraph's first line, and stands alone on its line
+    or is followed by ':', '.', ')' or a dash: `### EX7`, `- EX7: ...`, `- **EX7**` with the requirement on the next
+    line. An ID inside a sentence, a table row or a fenced block declares nothing (UTF8 in prose, node2:8080)."""
+    ids, block_start, fence = [], True, None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if fence:
+            fence = None if line.startswith(fence) else fence
+            block_start = fence is None
+            continue
+        if line.startswith(("```", "~~~")):
+            fence = line[:3]
+            continue
+        body = line.lstrip(">").strip()
+        if not body:
+            block_start = True
+            continue
+        opener = re.match(r"#{1,6}\s+|(?:[-*+]|\d+[.)])\s+", body)
+        if opener or block_start:
+            label = _LABEL.match(re.sub(r"[*_`]", "", body[opener.end():] if opener else body))
+            if label and label.group(1) not in ids:
+                ids.append(label.group(1))
+        block_start = bool(opener and opener.group().startswith("#"))  # the line after a heading opens a block
+    return ids
+
+
+def plan_scope(plan, checkpoint_id, mission_text=""):
+    """(owned, enumerated) for an ordinary plan: a checkpoint owns its declared IDs; the final checkpoint also owns
+    the plan-level IDs and the mission's own declarations that no checkpoint claims. (None, None) when nothing is
+    enumerated."""
+    plan_ids = declared_ids(plan.get("acceptance_ids"), "plan")
+    per_checkpoint = {cp["id"]: declared_ids(cp.get("acceptance_ids"), f"checkpoint {cp.get('id')}")
+                      for cp in plan["checkpoints"]}
+    claimed = {i for ids in per_checkpoint.values() for i in ids}
+    unclaimed = [i for i in plan_ids + mission_ids(mission_text) if i not in claimed]
+    enumerated = sorted(claimed | set(unclaimed))
     if not enumerated:
         return None, None
-    return sorted(set(owned or ())), sorted(set(enumerated))
+    cp = next((c for c in plan["checkpoints"] if c["id"] == checkpoint_id), {})
+    owned = per_checkpoint.get(checkpoint_id, []) + (unclaimed if cp.get("type") == "final" else [])
+    return sorted(set(owned)), enumerated
+
+
+def passage_sources(checkpoint, enumerated, mission_text, notes, amendments):
+    """The texts a mission_passage may quote. The final checkpoint answers for the whole effective task. Where the
+    contract enumerates acceptance IDs, an intermediate checkpoint answers for its own contract (scope, exit
+    conditions) and the owner's amendments, so a later checkpoint's requirement cannot block it; in an all-prose plan
+    nothing marks which passage belongs to which checkpoint, and the whole task applies (later checkpoints are listed
+    to the reviewer as not yet due)."""
+    texts = [amendments, checkpoint.get("scope", ""), *checkpoint.get("exit_conditions", [])]
+    if checkpoint.get("type") == "final" or enumerated is None:
+        texts += [mission_text, notes]
+    return texts
 
 
 def criterion_list(reference):
@@ -208,11 +264,14 @@ def _basis_problem(f, enumerated, owned, task_texts, rule_texts, changed_files, 
             return (f"{fid}: cites acceptance IDs this candidate does not own ({', '.join(stray)}); its assigned IDs "
                     f"are {', '.join(owned)}")
     elif kind == "mission_passage":
-        if child or enumerated is not None:
-            return (f"{fid}: this candidate's criteria are enumerated ({', '.join(owned) or 'none at this checkpoint'}"
-                    "); cite an owned acceptance ID, a standing repository rule or a regression")
+        if child:
+            return (f"{fid}: this candidate's criteria are its assigned acceptance IDs ({', '.join(owned)}); cite one "
+                    "of them, a standing repository rule or a regression")
         if not quotes_from(basis["reference"], task_texts):
-            return f"{fid}: scope_basis.reference must quote the governing passage of the effective task verbatim"
+            where = "the effective task" if enumerated is None else \
+                "this checkpoint's effective task (at an intermediate checkpoint of a plan with acceptance IDs: its " \
+                "own contract or the owner's amendments)"
+            return f"{fid}: scope_basis.reference must quote the governing passage of {where} verbatim"
     elif kind == "repository_rule":
         if not quotes_from(basis["reference"], rule_texts):
             return (f"{fid}: scope_basis.reference must quote a standing rule from the repository's instruction "
@@ -257,17 +316,20 @@ def scope_problems(findings, ledger, owned, task_texts, rule_texts, changed_file
             continue
         label = "" if f["blocks_readiness"] else " (a non-blocking defect is still a correctness obligation " \
                                                  "unless it is a follow_up)"
-        foreign = [i for i in f["acceptance_ids"] if owned is None or i not in owned]
-        if foreign and kind != "acceptance_criterion":
-            reasons.append(f"{fid}: acceptance_ids must be empty or owned by this candidate ("
-                           + (f"its IDs are {', '.join(owned)}" if owned else "the contract enumerates none")
-                           + f"); it cites {', '.join(foreign)}" + label)
-            continue
         established = (prior.get("finding") or {}).get("scope_basis") \
             if prior.get("status") == "open" and entry_obligation(prior) else None
-        if established is not None and f["scope_basis"] == established and \
-                f["acceptance_ids"] == prior["finding"].get("acceptance_ids"):
-            continue  # an established obligation restated with its recorded basis
+        restated = established is not None and f["scope_basis"] == established and \
+            f["acceptance_ids"] == prior["finding"].get("acceptance_ids")
+        foreign = [i for i in f["acceptance_ids"] if owned is None or i not in owned]
+        carried = restated and not f["blocks_readiness"]  # an open obligation kept as it was recorded
+        if foreign and not carried and (kind != "acceptance_criterion" or restated):
+            reasons.append(f"{fid}: acceptance_ids must be empty or owned by this candidate ("
+                           + (f"its IDs are {', '.join(owned)}" if owned else "the contract enumerates none")
+                           + f"); it cites {', '.join(foreign)}"
+                           + (" (blocking here needs a basis valid for this checkpoint)" if restated else "") + label)
+            continue
+        if restated:
+            continue  # an established obligation restated with its recorded basis, within this candidate's IDs
         problem = _basis_problem(f, enumerated, list(owned or ()), task_texts, rule_texts, changed_files, child)
         if problem:
             note = " (a restatement keeps its established basis or must carry a valid new one)" \

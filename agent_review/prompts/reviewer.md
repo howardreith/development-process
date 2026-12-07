@@ -90,12 +90,14 @@ Those choices are outside the review criteria.
    - `acceptance_criterion`: the acceptance IDs it fails, listed in
      `acceptance_ids`, with `reference` listing exactly those IDs and nothing
      else (for example `A1, A2`). Put the description in `evidence`. Only
-     IDs the contract enumerates qualify: a sprint child's assigned IDs, or
-     the plan's declared `acceptance_ids`. A sprint child can block only on
-     its own IDs, and a mission passage alone cannot stand in for them.
-   - `mission_passage` (missions without enumerated IDs): `reference` quotes
-     the governing passage of the mission, amendments or checkpoint contract
-     verbatim, in source order (use `...` for an omission).
+     the IDs this candidate owns qualify (stated above): a sprint child's
+     assigned IDs, a checkpoint's declared `acceptance_ids`, or at the final
+     checkpoint the plan's IDs and the mission's explicit declarations (a
+     heading, list item or paragraph opening with the ID). A sprint child can
+     block only on its own IDs, and a mission passage cannot stand in for them.
+   - `mission_passage` (not for a sprint child): `reference` quotes the
+     governing passage verbatim, in source order (use `...` for an omission),
+     from the sources stated above for this checkpoint.
    - `repository_rule`: `reference` quotes a standing rule from the applicable
      repository instructions verbatim, as they were before this change.
    - `regression`: behavior this change broke, including an unchanged caller
