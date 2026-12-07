@@ -131,10 +131,12 @@ GitHub afterwards.
    `agent-review.review.v1`, echoed identity, decision vs checkpoint type,
    finding/evidence consistency (no pass with blocking findings or required
    gaps; a `required_gap` must block; open blocking findings stay blocking),
-   review scope (`verdict_scope.py`: a new blocker rests on an acceptance ID
-   the candidate owns, a verbatim mission passage for a prose mission, a
-   verbatim standing repository rule, or a regression; optional polish and
-   follow-ups never block; protocol section 6), prior-finding assessments
+   review scope (`verdict_scope.py`: a blocker or a mandatory non-blocking
+   defect rests on an acceptance ID the contract enumerates and the
+   candidate owns (a sprint child's IDs, or a plan's declared
+   `acceptance_ids`), a verbatim mission passage, a verbatim standing
+   repository rule, or a regression attributed by complete path; optional
+   polish and follow-ups never block; protocol section 6), prior-finding assessments
    (unique, pending, compatible with the disposition, no deferral of blocking
    items, rejections restated) and provenance from the Codex rollout (model
    and effort per turn, read-only sandbox, approval `never`, no sub-agents).

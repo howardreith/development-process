@@ -90,12 +90,13 @@ class SprintChildScopeTests(unittest.TestCase):
         env = self.env
         mismatched = t.finding("R1-F1", acceptance_ids=["A1"],
                                basis=basis("acceptance_criterion", "UNASSIGNED-999 export behavior"))
-        valid = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1 export behavior"))
+        valid = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1",
+                                                                      "export behavior fails at the candidate"))
         env.reviewer.script = [{"decision": "changes_required", "findings": [mismatched]},
                                {"decision": "changes_required", "findings": [valid]}]
         self.assertEqual("changes_required", self.submit(self.child_report()))
-        self.assertIn("must name exactly the acceptance IDs in acceptance_ids (A1); it omits A1",
-                      env.reviewer.calls[1]["prompt"])
+        self.assertIn("must list exactly the acceptance IDs in acceptance_ids (A1)", env.reviewer.calls[1]["prompt"])
+        self.assertEqual(["A1"], env.controller().state["findings"]["R1-F1"]["finding"]["acceptance_ids"])
 
     def test_retry_converges_when_the_polish_becomes_a_follow_up(self):
         env = self.env
@@ -138,7 +139,7 @@ class SprintChildScopeTests(unittest.TestCase):
 
     def test_a_restated_blocker_keeps_its_scope_rules(self):
         env = self.env
-        established = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1 export"))
+        established = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1"))
         env.reviewer.script = [{"decision": "changes_required", "findings": [established]}]
         self.assertEqual("changes_required", self.submit(self.child_report()))
         fix = env.commit("feature.txt", "attempt\n", "attempted repair")
@@ -152,7 +153,7 @@ class SprintChildScopeTests(unittest.TestCase):
                                for f in (as_follow_up, unassigned, established)]
         self.assertEqual("changes_required", self.submit(self.child_report([t.fixed("R1-F1", fix)])))
         self.assertIn("R1-F1: a follow_up cannot block readiness", env.reviewer.calls[2]["prompt"])
-        self.assertIn("does not own (UNASSIGNED-999)", env.reviewer.calls[3]["prompt"])
+        self.assertIn("the contract does not enumerate: UNASSIGNED-999", env.reviewer.calls[3]["prompt"])
         entry = env.controller().state["findings"]["R1-F1"]
         self.assertEqual("acceptance_criterion", entry["finding"]["scope_basis"]["kind"])  # its scope is preserved
         self.assertEqual(["A1"], entry["finding"]["acceptance_ids"])
@@ -189,7 +190,7 @@ class SprintChildScopeTests(unittest.TestCase):
                                {"decision": "changes_required", "findings": [regression, observation],
                                 "assessments": [("R1-F1", "fix_verified")]}]
         self.assertEqual("changes_required", self.submit(self.child_report([t.fixed("R1-F1", fix)])))
-        self.assertIn("by its complete repository path", env.reviewer.calls[2]["prompt"])
+        self.assertIn("as a complete path", env.reviewer.calls[2]["prompt"])
         ledger = env.controller().state["findings"]
         self.assertEqual("resolved", ledger["R1-F1"]["status"])
         for fid, kind in (("R2-F1", "regression"), ("R2-F2", "acceptance_criterion")):
@@ -244,6 +245,7 @@ class ProseMissionScopeTests(unittest.TestCase):
         added_rule = t.finding("R1-F1", basis=basis("repository_rule",
                                                     "Every exporter prints a banner before the first record."))
         word_as_id = t.finding("R1-F2", acceptance_ids=["exporter"], basis=basis("acceptance_criterion", "exporter"))
+        # this prose mission enumerates no acceptance IDs: a criterion claim cannot stand in for a quotation
         passage = t.finding("R1-F1", basis=basis(
             "mission_passage", "“the exporter must write a checksum line after every record, ... the last one”"))
         short = t.finding("R1-F2", basis=basis("mission_passage", "Never skip CI."))  # a whole short directive
@@ -255,7 +257,7 @@ class ProseMissionScopeTests(unittest.TestCase):
         self.assertEqual(3, len(env.reviewer.calls))
         first_retry = env.reviewer.calls[1]["prompt"]
         self.assertIn("must quote the governing passage", first_retry)
-        self.assertIn("not acceptance identifiers: exporter", first_retry)
+        self.assertIn("this contract enumerates no acceptance IDs", first_retry)
         second_retry = env.reviewer.calls[2]["prompt"]
         self.assertIn("as of the merge base", second_retry)
         self.assertIn("R1-F1: scope_basis.reference must quote the governing passage", second_retry)  # order
@@ -399,7 +401,7 @@ class RoundTwoScopeTests(unittest.TestCase):
                                {"decision": "ready_for_owner_review", "findings": [follow_up("R1-F1")]}]
         self.assertIsNone(ctl.admit_report(self.child_report(env, ["A1", "A2"]), "simulated"))
         self.assertEqual("ready_for_owner_review", ctl.review_round())
-        self.assertIn("R1-F1: cites acceptance IDs this candidate does not own (UNASSIGNED-999)",
+        self.assertIn("R1-F1: acceptance IDs the contract does not enumerate: UNASSIGNED-999",
                       env.reviewer.calls[1]["prompt"])
         self.assertIn("a non-blocking defect is still a correctness obligation", env.reviewer.calls[1]["prompt"])
         entry = env.controller().state["findings"]["R1-F1"]
@@ -409,34 +411,51 @@ class RoundTwoScopeTests(unittest.TestCase):
 
     def test_the_childs_frozen_ids_are_the_authority(self):  # R2-F2
         ids = ["export", "2fa", "A1"]
-        env, ctl = self.sprint_child(ids)
-        unassigned = t.finding("R1-F1", acceptance_ids=["B7"], basis=basis("acceptance_criterion", "B7 fails"))
-        alphabetic = t.finding("R1-F1", acceptance_ids=["export"], basis=basis("acceptance_criterion",
-                                                                               "Criterion export fails."))
-        digit_led = t.finding("R1-F2", acceptance_ids=["2fa"], basis=basis("acceptance_criterion", "(2fa) fails"))
-        punctuated = t.finding("R1-F3", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "See A1."))
-        env.reviewer.script = [{"decision": "changes_required", "findings": [unassigned]},
-                               {"decision": "changes_required", "findings": [alphabetic, digit_led, punctuated]}]
+        env, ctl = self.sprint_child(ids, siblings={"b": ["import"]})
+        invented = t.finding("R1-F1", acceptance_ids=["B7"], basis=basis("acceptance_criterion", "B7"))
+        sibling = t.finding("R1-F1", acceptance_ids=["A1", "import"], basis=basis("acceptance_criterion",
+                                                                                  "A1, import"))
+        alphabetic = t.finding("R1-F1", acceptance_ids=["export"], basis=basis("acceptance_criterion", "export",
+                                                                               "the export command fails"))
+        digit_led = t.finding("R1-F2", acceptance_ids=["2fa"], basis=basis("acceptance_criterion", "2fa"))
+        both = t.finding("R1-F3", acceptance_ids=["A1", "export"], basis=basis("acceptance_criterion", "A1, export",
+                                                                               "the import step is unaffected"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [invented]},
+                               {"decision": "changes_required", "findings": [sibling]},
+                               {"decision": "changes_required", "findings": [alphabetic, digit_led, both]}]
         self.assertIsNone(ctl.admit_report(self.child_report(env, ids), "simulated"))
         self.assertEqual("changes_required", ctl.review_round())
-        self.assertIn("does not own (B7)", env.reviewer.calls[1]["prompt"])
-        self.assertEqual({"R1-F1", "R1-F2", "R1-F3"}, set(env.controller().state["findings"]))
+        self.assertIn("the contract does not enumerate: B7", env.reviewer.calls[1]["prompt"])
+        self.assertIn("does not own (import)", env.reviewer.calls[2]["prompt"])
+        ledger = env.controller().state["findings"]
+        self.assertEqual({"R1-F1": ["export"], "R1-F2": ["2fa"], "R1-F3": ["A1", "export"]},
+                         {fid: e["finding"]["acceptance_ids"] for fid, e in ledger.items()})
 
     def test_a_prose_criterion_must_be_declared_and_cited_alone(self):  # R1-F4
+        """Criteria are structured: a plan that declares acceptance IDs admits exactly those; a prose mission without
+        declared IDs uses quotations. Nothing is parsed out of prose (no host:port or inline-table guesses)."""
         mission = ("# Exporter\n\n- EX1: the exporter writes a checksum after every record.\n\n"
-                   "Records are encoded as UTF8 text.\n")
-        env = self.prose(mission)
-        masked = t.finding("R1-F1", acceptance_ids=["EX1"], basis=basis("acceptance_criterion", "EX1 and EX2"))
+                   "Records are encoded as UTF8 text; see `| UTF8 | sample |` and node2:8080.\n")
+        plan = {"schema_version": "agent-review.plan.v1", "mission_id": "fixture", "title": "Fixture",
+                "acceptance_ids": ["EX1"], "checkpoints": [{"id": "phase-1", "type": "intermediate", "scope": "s",
+                                                            "exit_conditions": ["e"]},
+                                                           {"id": "final", "type": "final", "scope": "s",
+                                                            "exit_conditions": ["e"]}]}
+        env = t.Env(plan=plan, mission_text=mission, cfg_overrides={"instructions": ["RULES.md"]},
+                    extra_files={"RULES.md": "x\n"})
+        self.addCleanup(env.cleanup)
+        masked = t.finding("R1-F1", acceptance_ids=["EX1"], basis=basis("acceptance_criterion", "EX1, EX2"))
         incidental = t.finding("R1-F1", acceptance_ids=["UTF8"], basis=basis("acceptance_criterion", "UTF8"))
-        genuine = t.finding("R1-F1", acceptance_ids=["EX1"], basis=basis("acceptance_criterion", "EX1"))
+        genuine = t.finding("R1-F1", acceptance_ids=["EX1"], basis=basis("acceptance_criterion", "EX1",
+                                                                         "the last record has no checksum"))
         quoted = t.finding("R1-F2", basis=basis("mission_passage",
                                                 "the exporter writes a checksum after every record"))
         env.reviewer.script = [{"decision": "changes_required", "findings": [masked]},
                                {"decision": "changes_required", "findings": [incidental]},
                                {"decision": "changes_required", "findings": [genuine, quoted]}]
         self.assertEqual("changes_required", self.submit(env.controller(), env))
-        self.assertIn("also names EX2", env.reviewer.calls[1]["prompt"])
-        self.assertIn("not criteria of the effective task", env.reviewer.calls[2]["prompt"])
+        self.assertIn("it lists EX1, EX2", env.reviewer.calls[1]["prompt"])
+        self.assertIn("the contract does not enumerate: UTF8", env.reviewer.calls[2]["prompt"])
         self.assertEqual({"R1-F1", "R1-F2"}, set(env.controller().state["findings"]))
 
     def test_regression_attribution_uses_complete_paths_and_the_repair_diff(self):  # R1-F6, R2-F3
@@ -451,7 +470,7 @@ class RoundTwoScopeTests(unittest.TestCase):
         env.reviewer.script = [{"decision": "changes_required", "findings": [wrong_path]}] * 3
         with self.assertRaises(ar.Stop) as stop:
             self.submit(ctl, env)
-        self.assertIn("by its complete repository path", stop.exception.reason)
+        self.assertIn("as a complete path", stop.exception.reason)
         self.assertEqual({}, env.controller().state.get("findings") or {})
         # a repair that restores dep.py to its merge-base content: absent from M..H, present in the repair diff
         env2 = self.prose("# Fixture mission\n\nKeep totals working.\n",
@@ -563,46 +582,62 @@ class RoundTwoScopeTests(unittest.TestCase):
         self.assertEqual({}, env.controller().state.get("findings") or {})
 
     def test_round_three_quotation_criterion_and_path_cases(self):  # R1-F4, R1-F5, R1-F6
-        mission = ("# Exporter\n\nConnect to node2:8080 before exporting.\n\n### EX7\n\nRecords end with a "
-                   "checksum.\n\n> Never\n> skip CI.\n\n## Rules\nKeep logs.\n")
+        mission = ("# Exporter\n\nConnect to node2:8080 before exporting.\n\n> Never\nskip CI.\n\n"
+                   "## Rules\nKeep logs.\n")
         env = self.prose(mission, extra_files={"RULES.md": "x\n", "settings.json": "{}\n",
-                                               "settings.json.example": "{}\n"})
+                                               "settings.json.example": "{}\n", "default settings.json": "{}\n"})
         env.commit("settings.json", '{"a": 1}\n', "change settings only")
         env.push()
         host = t.finding("R1-F1", acceptance_ids=["node2"], basis=basis("acceptance_criterion", "node2"))
         negation_lost = t.finding("R1-F1", basis=basis("mission_passage", "skip CI"))
-        wrong_file = {**t.finding("R1-F1", basis=basis("regression", "settings.json.example fails",
-                                                       "it failed before and after")),
-                      "location": {"file": "settings.json.example", "line": 1}}
-        heading_id = t.finding("R1-F1", acceptance_ids=["EX7"], basis=basis("acceptance_criterion", "EX7"))
-        quoted = t.finding("R1-F2", basis=basis("mission_passage", "Never skip CI."))
-        below_heading = t.finding("R1-F3", basis=basis("mission_passage", "Keep logs."))
-        real_file = {**t.finding("R1-F4", basis=basis("regression", "settings.json changed; the loader rejects it",
+        dotted = {**t.finding("R1-F2", basis=basis("regression", "settings.json.example fails",
+                                                   "it failed before and after")),
+                  "location": {"file": "settings.json.example", "line": 1}}
+        spaced = {**t.finding("R1-F1", basis=basis("regression", "`default settings.json` fails",
+                                                   "it failed before and after")),
+                  "location": {"file": "default settings.json", "line": 1}}
+        quoted = t.finding("R1-F1", basis=basis("mission_passage", "Never skip CI."))
+        below_heading = t.finding("R1-F2", basis=basis("mission_passage", "Keep logs."))
+        real_file = {**t.finding("R1-F3", basis=basis("regression", "`settings.json` changed; the loader rejects it",
                                                       "load failed at the candidate")),
                      "location": {"file": "settings.json", "line": 1}}
         env.reviewer.script = [{"decision": "changes_required", "findings": [host]},
-                               {"decision": "changes_required", "findings": [negation_lost, wrong_file]},
-                               {"decision": "changes_required",
-                                "findings": [heading_id, quoted, below_heading, real_file]}]
+                               {"decision": "changes_required", "findings": [negation_lost, dotted]},
+                               {"decision": "changes_required", "findings": [quoted, below_heading, real_file]}]
         self.assertEqual("changes_required", self.submit(env.controller(), env))
-        self.assertIn("not criteria of the effective task", env.reviewer.calls[1]["prompt"])
+        self.assertIn("this contract enumerates no acceptance IDs", env.reviewer.calls[1]["prompt"])
         retry = env.reviewer.calls[2]["prompt"]
         self.assertIn("R1-F1: scope_basis.reference must quote the governing passage", retry)
-        self.assertEqual(4, len(env.controller().state["findings"]))
+        self.assertIn("R1-F2: a regression must cite, as a complete path", retry)
+        self.assertEqual(3, len(env.controller().state["findings"]))
+        env2 = self.prose("# Fixture mission\n\nKeep totals.\n",
+                          extra_files={"RULES.md": "x\n", "settings.json": "{}\n", "default settings.json": "{}\n"})
+        env2.commit("settings.json", '{"a": 1}\n', "change settings only")
+        env2.push()
+        env2.reviewer.script = [{"decision": "changes_required", "findings": [spaced]}] * 3
+        with self.assertRaises(ar.Stop) as stop:  # the longer quoted path is not the changed file
+            self.submit(env2.controller(), env2)
+        self.assertIn("as a complete path", stop.exception.reason)
+        self.assertEqual({}, env2.controller().state.get("findings") or {})
 
     def test_sprint_citations_resolve_against_the_frozen_contract(self):  # R2-F2
         env, ctl = self.sprint_child(["A1", "A1.1"], siblings={"b": ["export"]})
-        sibling = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion",
-                                                                        "A1, and export is affected too"))
-        nested = t.finding("R1-F1", acceptance_ids=["A1.1"], basis=basis("acceptance_criterion", "A1.1 fails"))
-        described = t.finding("R1-F2", acceptance_ids=["A1"], basis=basis("acceptance_criterion",
-                                                                          "A1: the UTF8 header is missing"))
+        sibling = t.finding("R1-F1", acceptance_ids=["A1", "export"], basis=basis("acceptance_criterion",
+                                                                                  "A1, export"))
+        invented = t.finding("R1-F1", acceptance_ids=["A1", "A9"], basis=basis("acceptance_criterion", "A1, A9"))
+        nested = t.finding("R1-F1", acceptance_ids=["A1.1"], basis=basis("acceptance_criterion", "A1.1"))
+        described = t.finding("R1-F2", acceptance_ids=["A1"], basis=basis(
+            "acceptance_criterion", "A1", "A1's export command omits the UTF8 header"))
         env.reviewer.script = [{"decision": "changes_required", "findings": [sibling]},
+                               {"decision": "changes_required", "findings": [invented]},
                                {"decision": "changes_required", "findings": [nested, described]}]
         self.assertIsNone(ctl.admit_report(self.child_report(env, ["A1", "A1.1"]), "simulated"))
         self.assertEqual("changes_required", ctl.review_round())
-        self.assertIn("also names export", env.reviewer.calls[1]["prompt"])
-        self.assertEqual({"R1-F1", "R1-F2"}, set(env.controller().state["findings"]))
+        self.assertIn("does not own (export)", env.reviewer.calls[1]["prompt"])
+        self.assertIn("the contract does not enumerate: A9", env.reviewer.calls[2]["prompt"])
+        ledger = env.controller().state["findings"]
+        self.assertEqual({"R1-F1": ["A1.1"], "R1-F2": ["A1"]},
+                         {fid: e["finding"]["acceptance_ids"] for fid, e in ledger.items()})
 
     def test_a_target_change_moves_the_basis_for_attribution(self):  # R3-F1
         env = self.prose("# Fixture mission\n\nKeep totals working.\n", extra_files={"RULES.md": "x\n"})
@@ -624,7 +659,7 @@ class RoundTwoScopeTests(unittest.TestCase):
                                 "assessments": [("R1-F1", "fix_verified")]}] * 3
         with self.assertRaises(ar.Stop) as stop:
             self.submit(ctl, env, dispositions=[t.fixed("R1-F1", fix)])
-        self.assertIn("by its complete repository path", stop.exception.reason)
+        self.assertIn("as a complete path", stop.exception.reason)
 
     def test_a_mandatory_defect_cannot_be_restated_as_a_follow_up(self):  # R3-F2
         env, ctl = self.sprint_child(["A1", "A2"])
@@ -646,7 +681,7 @@ class RoundTwoScopeTests(unittest.TestCase):
         self.assertIsNone(ctl.admit_report(self.child_report(env, ["A1", "A2"], [t.fixed("R1-F1", fix),
                                                                                 t.fixed("R1-F2", fix)]), "s"))
         self.assertEqual("changes_required", ctl.review_round())
-        self.assertIn("R1-F1: an open finding the candidate must resolve cannot be restated as a follow-up",
+        self.assertIn("R1-F1: this ID is (or was) a finding the candidate must resolve",
                       env.reviewer.calls[2]["prompt"])
         entry = env.controller().state["findings"]["R1-F1"]
         self.assertEqual((["A1"], True), (entry["finding"]["acceptance_ids"], entry["correctness_obligation"]))
@@ -674,6 +709,108 @@ def json_findings(env):
                        for fid, e in ledger.items()}, sort_keys=True)
 
 
+class RoundFourScopeTests(unittest.TestCase):
+    """Round-4 findings through the ordinary verdict path."""
+
+    def sprint(self, mutate=None):
+        env = t.Env(auto_enroll=False, cfg_overrides=dict(GATE))
+        self.addCleanup(env.cleanup)
+        contracts = env.root / "contracts.json"
+        (env.root / "child.md").write_text("# Child\n", encoding="utf-8")
+        ar.atomic_write_json(contracts, {"parent": env.mission.name, "children": [
+            {"id": "a", "branch": env.branch, "contract": "child.md", "acceptance_ids": ["A1", "A2"]},
+            {"id": "b", "branch": "codex/b", "contract": "child.md", "acceptance_ids": ["B1"]}]})
+        ar.create_foreground_sprint(argparse.Namespace(
+            id="round-four", project=env.args().project, repo=str(env.work), contracts=str(contracts), hours=12,
+            prior_active_seconds=0), env.wf)
+        env.dir, _ = ar.enroll(env.args(plan="single", mission=None, sprint="round-four", chunk="a"),
+                               github=env.gh, root=env.wf, developer=env.developer)
+        ctl = env.controller()
+        self.assertTrue(ctl.run_gate("unit")["passed"])
+        return env, ctl
+
+    @staticmethod
+    def report(env, dispositions=()):
+        return {**t.report(env, "final", dispositions), "self_review": "checked",
+                "criterion_evidence": {"A1": "unit gate receipt", "A2": "unit gate receipt"}}
+
+    def test_a_sprint_plan_changed_or_lost_during_review_is_a_fatal_input_failure(self):  # R4-F1
+        for change in ("reassign", "remove"):
+            env, ctl = self.sprint()
+            plan = ar.foreground_sprint_path("round-four")
+
+            def tamper(plan=plan, change=change):
+                if change == "remove":
+                    plan.unlink()
+                    return
+                data = ar.read_json(plan)
+                data["children"]["b"]["acceptance_ids"] = ["A9"]  # a sibling assignment changed after launch
+                ar.atomic_write_json(plan, data)
+            env.reviewer.during_run = tamper
+            env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding(
+                "R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1"))]}]
+            self.assertIsNone(ctl.admit_report(self.report(env), "simulated"))
+            with self.assertRaises(ar.Stop) as stop:
+                ctl.review_round()
+            self.assertIn("input integrity: the enrolled sprint plan cannot be authenticated", stop.exception.reason)
+            state = env.controller().state
+            self.assertTrue(state["rounds"][-1]["attempts"][-1]["fatal"])
+            self.assertEqual({}, state.get("findings") or {})
+
+    def test_obligations_follow_the_persisted_rule_for_legacy_and_resolved_ids(self):  # R3-F2
+        env, ctl = self.sprint()
+        legacy = t.finding("R1-F1", blocks=False, acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1"))
+        solved = t.finding("R1-F2", blocks=False, acceptance_ids=["A2"], basis=basis("acceptance_criterion", "A2"))
+        blocker = t.finding("R1-F3", acceptance_ids=["A2"], basis=basis("acceptance_criterion", "A2"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [legacy, solved, blocker]}]
+        self.assertIsNone(ctl.admit_report(self.report(env), "simulated"))
+        self.assertEqual("changes_required", ctl.review_round())
+        ctl = env.controller()  # SIMULATED older record: R1-F1's obligation is known only from its category
+        entry = ctl.state["findings"]["R1-F1"]
+        entry["correctness_obligation"] = False
+        entry["finding"].pop("scope_basis")
+        ctl.save()
+        fix = env.commit("feature.txt", "v2\n", "repair")
+        env.push()
+        self.assertTrue(ctl.run_gate("unit")["passed"])
+        downgraded = t.finding("R1-F1", blocks=False, basis=basis("follow_up", "unrelated now"))
+        reused = t.finding("R1-F2", blocks=False, basis=basis("follow_up", "a different preference"))
+        genuine = t.finding("R2-F1", blocks=False, basis=basis("follow_up", "an unrelated preference"))
+        disp = [t.fixed(fid, fix) for fid in ("R1-F1", "R1-F2", "R1-F3")]
+        first = [("R1-F1", "fix_rejected"), ("R1-F2", "fix_verified"), ("R1-F3", "fix_rejected")]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [downgraded, blocker],
+                                "assessments": first},
+                               {"decision": "changes_required", "findings": [legacy, reused, blocker],
+                                "assessments": first},
+                               {"decision": "changes_required", "findings": [legacy, genuine, blocker],
+                                "assessments": first}]
+        self.assertIsNone(ctl.admit_report(self.report(env, disp), "simulated"))
+        self.assertEqual("changes_required", ctl.review_round())
+        self.assertIn("R1-F1: this ID is (or was) a finding the candidate must resolve", env.reviewer.calls[2]["prompt"])
+        self.assertIn("R1-F2: this ID is (or was) a finding the candidate must resolve", env.reviewer.calls[3]["prompt"])
+        ledger = env.controller().state["findings"]
+        self.assertEqual(("resolved", ["A2"]), (ledger["R1-F2"]["status"], ledger["R1-F2"]["finding"]["acceptance_ids"]))
+        self.assertEqual(["A1"], ledger["R1-F1"]["finding"]["acceptance_ids"])
+        self.assertFalse(ledger["R2-F1"]["correctness_obligation"])
+
+    def test_the_published_review_shows_what_must_be_resolved(self):  # R4-F2
+        env, ctl = self.sprint()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [
+            t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1")),
+            t.finding("R1-F2", blocks=False, acceptance_ids=["A2"], basis=basis("acceptance_criterion", "A2")),
+            follow_up("R1-F3")]}]
+        self.assertIsNone(ctl.admit_report(self.report(env), "simulated"))
+        self.assertEqual("changes_required", ctl.review_round())
+        body = env.gh.comments(7)[-1]["body"]
+        must = body.index("#### Must be resolved (does not block readiness; cannot be deferred)")
+        follow = body.index("#### Follow-up (does not block readiness)")
+        self.assertLess(body.index("#### Findings that block readiness"), body.index("**R1-F1**"))
+        self.assertTrue(must < body.index("**R1-F2**") < follow < body.index("**R1-F3**"))
+        defer = {"finding_id": "R1-F2", "disposition": "deferred_optional", "commits": [], "evidence": "x"}
+        self.assertIn("cannot be deferred", ctl.accept_report(self.report(env, [defer, t.fixed("R1-F1", "HEAD"),
+                                                                                {**defer, "finding_id": "R1-F3"}])))
+
+
 class QuotationMatchingTests(unittest.TestCase):
     def test_matching_is_ordered_nonoverlapping_and_admits_a_complete_short_directive(self):
         quotes = ar.verdict_scope.quotes_from
@@ -688,6 +825,9 @@ class QuotationMatchingTests(unittest.TestCase):
         self.assertFalse(quotes("checksums ... checksums before", rule))  # a repeated fragment needs two occurrences
         self.assertTrue(quotes("Write ... before trailers.", ["Write the checksums before trailers. Then stop."]))
         self.assertTrue(quotes("Never skip CI", ["Rules:\nNever skip CI.\n"]))  # under 20 characters, but whole
+        for quoted in ("> Never\n> skip CI.\n", "> Never\nskip CI.\n"):  # marked and lazy continuations
+            self.assertTrue(quotes("Never skip CI.", [quoted]))
+            self.assertFalse(quotes("skip CI", [quoted]))
         self.assertFalse(quotes("skip CI", ["Rules:\nNever skip CI.\n"]))  # a short fragment is not
 
 

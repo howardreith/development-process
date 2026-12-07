@@ -86,9 +86,11 @@ Those choices are outside the review criteria.
    must rest on one of these, and the controller rejects the whole result
    otherwise:
    - `acceptance_criterion`: the acceptance IDs it fails, listed in
-     `acceptance_ids` and named in `reference`. When the candidate is
-     assigned enumerated IDs (a sprint child), only those IDs can block, and
-     a mission passage alone cannot.
+     `acceptance_ids`, with `reference` listing exactly those IDs and nothing
+     else (for example `A1, A2`). Put the description in `evidence`. Only
+     IDs the contract enumerates qualify: a sprint child's assigned IDs, or
+     the plan's declared `acceptance_ids`. A sprint child can block only on
+     its own IDs, and a mission passage alone cannot stand in for them.
    - `mission_passage` (missions without enumerated IDs): `reference` quotes
      the governing passage of the mission, amendments or checkpoint contract
      verbatim, in source order (use `...` for an omission).

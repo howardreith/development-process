@@ -68,12 +68,7 @@ verdict_scope = _package_module("verdict_scope")
 polish_released = verdict_scope.polish_released
 
 
-def obligation_of(entry):
-    """A ledger entry this candidate must resolve, not defer: a blocker or an actionable correctness finding. A
-    follow-up (an unrelated pre-existing defect or a preference) is neither, unless it was established as a real
-    defect first."""
-    return bool(entry.get("blocks_readiness") or entry.get("correctness_obligation") or
-                (entry.get("category") == "defect" and not verdict_scope.is_follow_up(entry.get("finding") or {})))
+obligation_of = verdict_scope.entry_obligation  # one obligation rule for admission, persistence and deferral
 EXIT_OK, EXIT_BLOCKED, EXIT_PAUSED, EXIT_USAGE = 0, 2, 3, 4
 
 # Projects can select their headless developer launch preferences. Only the independent reviewer is pinned.
@@ -4890,12 +4885,19 @@ class Controller:
                                   "checked against it")
         amendments = self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")[1]
         sprint = self.state.get("sprint")
-        known_ids = []
-        if sprint:  # the frozen contract decides which words are criterion citations
-            frozen, _ = load_foreground_sprint(sprint["id"])
-            known_ids = sorted({i for child in frozen["children"].values() for i in child["acceptance_ids"]})
-        task = [data.decode("utf-8", "replace"), self.state["plan"].get("notes", ""), amendments]
         cp = next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]), None) or {}
+        if sprint:  # the frozen contract, authenticated against this enrollment's binding (digest, child, contract)
+            try:
+                frozen = self.sprint_record()
+            except (UsageError, OSError, ValueError) as exc:
+                raise Stop("BLOCKED", f"the enrolled sprint plan cannot be authenticated ({getattr(exc, 'reason', exc)})"
+                                      "; the verdict cannot be checked against it") from exc
+            owned = list(sprint["acceptance_ids"])
+            enumerated = sorted({i for child in frozen["children"].values() for i in child["acceptance_ids"]})
+        else:  # a plan may enumerate acceptance IDs; otherwise criteria are quoted passages
+            declared = [*(self.state["plan"].get("acceptance_ids") or []), *(cp.get("acceptance_ids") or [])]
+            owned = enumerated = sorted(set(declared)) or None
+        task = [data.decode("utf-8", "replace"), self.state["plan"].get("notes", ""), amendments]
         task += [cp.get("scope", ""), *cp.get("exit_conditions", [])]
         rules = [self.git.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
                  for path in self.cfg.get("instructions", [])]
@@ -4909,9 +4911,8 @@ class Controller:
         previous = self.correction_base(rnd)
         if previous:  # a repair on the same review basis can restore merge-base content
             changed |= set(changed_between(previous["H"], rnd["H"]))
-        return verdict_scope.scope_problems(result["findings"], self.state.get("findings", {}),
-                                            sprint["acceptance_ids"] if sprint else None, task, rules,
-                                            sorted(changed), known_ids)
+        return verdict_scope.scope_problems(result["findings"], self.state.get("findings", {}), owned, task, rules,
+                                            sorted(changed), enumerated, child=bool(sprint))
 
     def tracked_path(self, commit, path):
         """A configured instruction path as Git tracks it at commit: native separators become "/", and on Windows a
@@ -5179,9 +5180,14 @@ class Controller:
         lines += [f"**Decision:** `{result['decision']}` — {result['decision_rationale']}", ""]
         if not result["findings"]:
             lines.append("#### Findings\n\nNone.\n")
-        for heading, blocks in (("#### Findings that block readiness", True),
-                                ("#### Follow-up (does not block readiness)", False)):
-            group = [f for f in result["findings"] if f["blocks_readiness"] is blocks]
+        def group_of(f):
+            if f["blocks_readiness"]:
+                return "block"
+            return "must" if verdict_scope.imposes_obligation(f) else "follow"
+        for heading, key in (("#### Findings that block readiness", "block"),
+                             ("#### Must be resolved (does not block readiness; cannot be deferred)", "must"),
+                             ("#### Follow-up (does not block readiness)", "follow")):
+            group = [f for f in result["findings"] if group_of(f) == key]
             if group:
                 lines.append(heading + "\n")
             for f in group:
