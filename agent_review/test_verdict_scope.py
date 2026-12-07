@@ -94,8 +94,7 @@ class SprintChildScopeTests(unittest.TestCase):
         env.reviewer.script = [{"decision": "changes_required", "findings": [mismatched]},
                                {"decision": "changes_required", "findings": [valid]}]
         self.assertEqual("changes_required", self.submit(self.child_report()))
-        self.assertIn("must name exactly the acceptance IDs in acceptance_ids (A1); it omits A1; also names "
-                      "UNASSIGNED-999",
+        self.assertIn("must name exactly the acceptance IDs in acceptance_ids (A1); it omits A1",
                       env.reviewer.calls[1]["prompt"])
 
     def test_retry_converges_when_the_polish_becomes_a_follow_up(self):
@@ -358,13 +357,15 @@ class ProseMissionScopeTests(unittest.TestCase):
 class RoundTwoScopeTests(unittest.TestCase):
     """Round-2 findings, each through the ordinary verdict path."""
 
-    def sprint_child(self, ids, extra_files=None):
+    def sprint_child(self, ids, extra_files=None, siblings=None):
         env = t.Env(auto_enroll=False, cfg_overrides=dict(GATE), extra_files=extra_files)
         self.addCleanup(env.cleanup)
         contracts = env.root / "contracts.json"
         (env.root / "child.md").write_text("# Child\n", encoding="utf-8")
-        ar.atomic_write_json(contracts, {"parent": env.mission.name, "children": [
-            {"id": "a", "branch": env.branch, "contract": "child.md", "acceptance_ids": list(ids)}]})
+        children = [{"id": "a", "branch": env.branch, "contract": "child.md", "acceptance_ids": list(ids)}]
+        children += [{"id": name, "branch": f"codex/{name}", "contract": "child.md", "acceptance_ids": list(sib)}
+                     for name, sib in (siblings or {}).items()]
+        ar.atomic_write_json(contracts, {"parent": env.mission.name, "children": children})
         ar.create_foreground_sprint(argparse.Namespace(
             id="round-two", project=env.args().project, repo=str(env.work), contracts=str(contracts), hours=12,
             prior_active_seconds=0), env.wf)
@@ -508,28 +509,151 @@ class RoundTwoScopeTests(unittest.TestCase):
         self.assertIn("input integrity: the enrolled mission snapshot is missing or altered", stop.exception.reason)
         self.assertEqual(before, json_findings(env))  # the prior ledger is intact; the pass was not accepted
 
-    def test_an_unreadable_task_snapshot_is_recorded_as_fatal(self):  # R1-F7
+    @t.WINDOWS_PATH_SEMANTICS
+    def test_an_unreadable_task_snapshot_is_recorded_as_fatal(self):  # R1-F7, R3-F3
+        """A real sharing violation on the task file after the reviewer's inputs were prepared: admission cannot read
+        the task and records a fatal input-integrity attempt; the prior ledger is untouched."""
+        import ctypes
+        from ctypes import wintypes
         env = self.prose("# Fixture mission\n\nWrite checksums before trailers.\n")
         ctl = env.controller()
-        snapshot = Path(ctl.state["mission"]["snapshot"]).resolve()
-        real = Path.read_bytes
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1", basis=basis(
+            "mission_passage", "Write checksums before trailers."))]}]
+        self.assertEqual("changes_required", self.submit(ctl, env))
+        before = json_findings(env)
+        fix = env.commit("feature.txt", "v2\n", "repair")
+        env.push()
+        snapshot = str(Path(ctl.state["mission"]["snapshot"]).resolve())
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        handles = []
 
-        def unreadable(path):
-            if Path(path).resolve() == snapshot:
-                raise PermissionError("SIMULATED: the task file exists but cannot be read")
-            return real(path)
-        env.reviewer.script = [{"decision": "checkpoint_passed"}]
-        with mock.patch.object(Path, "read_bytes", unreadable):
-            with self.assertRaises(ar.Stop) as stop:
-                self.submit(ctl, env)
+        def hold_exclusively():  # after input preparation, while the reviewer runs: no sharing at all
+            handle = kernel32.CreateFileW(snapshot, 0x80000000, 0, None, 3, 0x80, None)  # GENERIC_READ, no share
+            self.assertNotEqual(wintypes.HANDLE(-1).value, handle)
+            handles.append(handle)
+        self.addCleanup(lambda: [kernel32.CloseHandle(h) for h in handles])
+        env.reviewer.during_run = hold_exclusively
+        env.reviewer.script = [{"decision": "checkpoint_passed", "assessments": [("R1-F1", "fix_verified")]}]
+        with self.assertRaises(ar.Stop) as stop:
+            self.submit(ctl, env, dispositions=[t.fixed("R1-F1", fix)])
         self.assertIn("input integrity: the enrolled mission snapshot cannot be read (PermissionError)",
                       stop.exception.reason)
-        attempt = env.controller().state["rounds"][0]["attempts"][0]
-        self.assertTrue(attempt["fatal"])  # recorded through the attempt, not an escaped exception
+        for h in handles:
+            kernel32.CloseHandle(h)
+        handles.clear()
+        state = env.controller().state
+        self.assertTrue(state["rounds"][-1]["attempts"][-1]["fatal"])  # recorded through the attempt
+        self.assertEqual(before, json_findings(env))
+
+    def test_a_transient_task_change_never_reaches_the_reviewer(self):  # R1-F7
+        env = self.prose("# Fixture mission\n\nWrite checksums before trailers.\n")
+        ctl = env.controller()
+        snapshot = Path(ctl.state["mission"]["snapshot"])
+        original = snapshot.read_bytes()
+        snapshot.write_bytes(original + b"\nA requirement added outside the controller.\n")
+        env.reviewer.script = [{"decision": "checkpoint_passed"}]
+        with self.assertRaises(ar.Stop) as stop:
+            self.submit(ctl, env)
+        snapshot.write_bytes(original)  # restored afterwards: nothing was delivered or accepted meanwhile
+        self.assertIn("the reviewer is not given an unverified task", stop.exception.reason)
+        self.assertEqual(0, len(env.reviewer.calls))
+        self.assertEqual({}, env.controller().state.get("findings") or {})
+
+    def test_round_three_quotation_criterion_and_path_cases(self):  # R1-F4, R1-F5, R1-F6
+        mission = ("# Exporter\n\nConnect to node2:8080 before exporting.\n\n### EX7\n\nRecords end with a "
+                   "checksum.\n\n> Never\n> skip CI.\n\n## Rules\nKeep logs.\n")
+        env = self.prose(mission, extra_files={"RULES.md": "x\n", "settings.json": "{}\n",
+                                               "settings.json.example": "{}\n"})
+        env.commit("settings.json", '{"a": 1}\n', "change settings only")
+        env.push()
+        host = t.finding("R1-F1", acceptance_ids=["node2"], basis=basis("acceptance_criterion", "node2"))
+        negation_lost = t.finding("R1-F1", basis=basis("mission_passage", "skip CI"))
+        wrong_file = {**t.finding("R1-F1", basis=basis("regression", "settings.json.example fails",
+                                                       "it failed before and after")),
+                      "location": {"file": "settings.json.example", "line": 1}}
+        heading_id = t.finding("R1-F1", acceptance_ids=["EX7"], basis=basis("acceptance_criterion", "EX7"))
+        quoted = t.finding("R1-F2", basis=basis("mission_passage", "Never skip CI."))
+        below_heading = t.finding("R1-F3", basis=basis("mission_passage", "Keep logs."))
+        real_file = {**t.finding("R1-F4", basis=basis("regression", "settings.json changed; the loader rejects it",
+                                                      "load failed at the candidate")),
+                     "location": {"file": "settings.json", "line": 1}}
+        env.reviewer.script = [{"decision": "changes_required", "findings": [host]},
+                               {"decision": "changes_required", "findings": [negation_lost, wrong_file]},
+                               {"decision": "changes_required",
+                                "findings": [heading_id, quoted, below_heading, real_file]}]
+        self.assertEqual("changes_required", self.submit(env.controller(), env))
+        self.assertIn("not criteria of the effective task", env.reviewer.calls[1]["prompt"])
+        retry = env.reviewer.calls[2]["prompt"]
+        self.assertIn("R1-F1: scope_basis.reference must quote the governing passage", retry)
+        self.assertEqual(4, len(env.controller().state["findings"]))
+
+    def test_sprint_citations_resolve_against_the_frozen_contract(self):  # R2-F2
+        env, ctl = self.sprint_child(["A1", "A1.1"], siblings={"b": ["export"]})
+        sibling = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion",
+                                                                        "A1, and export is affected too"))
+        nested = t.finding("R1-F1", acceptance_ids=["A1.1"], basis=basis("acceptance_criterion", "A1.1 fails"))
+        described = t.finding("R1-F2", acceptance_ids=["A1"], basis=basis("acceptance_criterion",
+                                                                          "A1: the UTF8 header is missing"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [sibling]},
+                               {"decision": "changes_required", "findings": [nested, described]}]
+        self.assertIsNone(ctl.admit_report(self.child_report(env, ["A1", "A1.1"]), "simulated"))
+        self.assertEqual("changes_required", ctl.review_round())
+        self.assertIn("also names export", env.reviewer.calls[1]["prompt"])
+        self.assertEqual({"R1-F1", "R1-F2"}, set(env.controller().state["findings"]))
+
+    def test_a_target_change_moves_the_basis_for_attribution(self):  # R3-F1
+        env = self.prose("# Fixture mission\n\nKeep totals working.\n", extra_files={"RULES.md": "x\n"})
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1", basis=basis(
+            "mission_passage", "Keep totals working."))]}]
+        self.assertEqual("changes_required", self.submit(ctl, env))
+        t.git(env.work, "checkout", "--quiet", "master")  # the target moves; the branch incorporates it
+        env.commit("target_only.py", "landed on the target\n", "target change")
+        t.git(env.work, "push", "--quiet", "origin", "master")
+        t.git(env.work, "checkout", "--quiet", env.branch)
+        t.git(env.work, "merge", "--quiet", "--no-edit", "master")
+        fix = env.commit("feature.txt", "v2\n", "repair")
+        env.push()
+        upstream = {**t.finding("R2-F1", basis=basis("regression", "target_only.py breaks the caller",
+                                                     "observed after the merge")),
+                    "location": {"file": "target_only.py", "line": 1}}
+        env.reviewer.script = [{"decision": "changes_required", "findings": [upstream],
+                                "assessments": [("R1-F1", "fix_verified")]}] * 3
+        with self.assertRaises(ar.Stop) as stop:
+            self.submit(ctl, env, dispositions=[t.fixed("R1-F1", fix)])
+        self.assertIn("by its complete repository path", stop.exception.reason)
+
+    def test_a_mandatory_defect_cannot_be_restated_as_a_follow_up(self):  # R3-F2
+        env, ctl = self.sprint_child(["A1", "A2"])
+        defect = t.finding("R1-F1", blocks=False, acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1"))
+        blocker = t.finding("R1-F2", acceptance_ids=["A2"], basis=basis("acceptance_criterion", "A2"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [defect, blocker]}]
+        self.assertIsNone(ctl.admit_report(self.child_report(env, ["A1", "A2"]), "simulated"))
+        self.assertEqual("changes_required", ctl.review_round())
+        fix = env.commit("feature.txt", "v2\n", "repair")
+        env.push()
+        self.assertTrue(ctl.run_gate("unit")["passed"])
+        downgraded = t.finding("R1-F1", blocks=False, acceptance_ids=["UNASSIGNED-9"],
+                               basis=basis("follow_up", "now unrelated"))
+        assessments = [("R1-F1", "fix_rejected"), ("R1-F2", "fix_rejected")]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [downgraded, blocker],
+                                "assessments": assessments},
+                               {"decision": "changes_required", "findings": [defect, blocker],
+                                "assessments": assessments}]
+        self.assertIsNone(ctl.admit_report(self.child_report(env, ["A1", "A2"], [t.fixed("R1-F1", fix),
+                                                                                t.fixed("R1-F2", fix)]), "s"))
+        self.assertEqual("changes_required", ctl.review_round())
+        self.assertIn("R1-F1: an open finding the candidate must resolve cannot be restated as a follow-up",
+                      env.reviewer.calls[2]["prompt"])
+        entry = env.controller().state["findings"]["R1-F1"]
+        self.assertEqual((["A1"], True), (entry["finding"]["acceptance_ids"], entry["correctness_obligation"]))
 
     @t.WINDOWS_PATH_SEMANTICS
     def test_a_case_variant_windows_instruction_path_finds_the_tracked_rule(self):  # R2-F4
-        env = self.prose("# Fixture mission\n\nKeep totals.\n", instructions=("DOCS\\Policy\\rules.md",),
+        env = self.prose("# Fixture mission\n\nKeep totals.\n", instructions=("./DOCS/Policy/rules.md",),
                          extra_files={"docs/policy/RULES.md": "Never weaken a safeguard to make a test pass.\n"})
         env.commit("docs/policy/RULES.md", "Never weaken a safeguard to make a test pass.\nAdd banners to every "
                                            "exporter output.\n", "the candidate adds a rule")

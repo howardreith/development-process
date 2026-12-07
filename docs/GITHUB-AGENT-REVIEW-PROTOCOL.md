@@ -206,10 +206,10 @@ never downgrades the reviewer's judgment itself.
 
 | Kind | Admitted when |
 |---|---|
-| `acceptance_criterion` | `acceptance_ids` is non-empty. The basis `reference` names exactly those IDs and no other criterion (citations may be punctuated, such as `A1.` or `(A1)`). For a sprint child, the authority is its frozen assigned IDs, whatever their form. For a prose mission, each ID must be identifier-shaped and declared in the effective task as a criterion label (a list item, table cell, heading or `ID:` label), not merely mentioned in prose. |
-| `mission_passage` | Prose missions only. `reference` quotes the effective task verbatim (mission, amendments, checkpoint contract, plan notes). Fragments separated by `...` must appear in order without overlapping. Markdown marks, case and wrapping are ignored. The quotation needs at least 20 characters unless it is one complete logical sentence or paragraph, with soft-wrapped lines joined. |
+| `acceptance_criterion` | `acceptance_ids` is non-empty. The basis `reference` names exactly those IDs and no other criterion (citations may be punctuated, such as `A1.` or `(A1)`). For a sprint child, the authority is its frozen assigned IDs, whatever their form. Other citations are resolved against the sprint contract's IDs, and a name inside a longer dotted name (`A1` in `A1.1`) is not a citation. For a prose mission, each ID must be identifier-shaped and declared by its structural position: at the start of a line, list item or heading followed by a delimiter and text, as a heading of its own, or as a table cell. A value inside prose, such as `node2:8080`, is not a declaration. |
+| `mission_passage` | Prose missions only. `reference` quotes the effective task verbatim (mission, amendments, checkpoint contract, plan notes). Fragments separated by `...` must appear in order without overlapping. Markdown marks, case and wrapping are ignored. The quotation needs at least 20 characters unless it is one complete logical sentence or paragraph. Soft-wrapped lines and consecutive quoted (`>`) lines join, and a heading or table row is a unit of its own. |
 | `repository_rule` | `reference` quotes a configured instruction file, with the same quotation rules, as the file stood at the merge base. A candidate cannot cite a rule it adds. Native separators, and on Windows a letter-case variant of a tracked path, are resolved to the tracked file. |
-| `regression` | `location` names the broken behavior or unchanged caller. The reference or evidence names, by its complete repository path, a file the candidate changed (merge base to candidate) or the repair under review changed (previous reviewed candidate to this one, which covers a file restored to its merge-base content). Paths come unquoted from Git. |
+| `regression` | `location` names the broken behavior or unchanged caller. The reference or evidence names, by its complete repository path, a file the candidate changed (merge base to candidate). For an eligible correction (the same merge base, target, contract and instructions as the previous review), a file the repair changed also counts, which covers a file restored to its merge-base content. Paths come unquoted from Git, and a path inside a longer name (`settings.json` in `settings.json.example`) is not a citation. |
 | `follow_up` | Never blocks and imposes nothing. It records unrelated pre-existing defects and optional preferences. |
 
 Every new blocker must also state:
@@ -219,14 +219,16 @@ Every new blocker must also state:
 - the evidence (`scope_basis.evidence`);
 - the observation that would settle it (`requested_evidence`).
 
-An open blocker restated under its stable ID can keep its recorded basis, or it
-can carry a new basis that passes the same checks. In both cases, follow-ups
+An open blocker or correctness obligation restated under its stable ID can keep
+its recorded basis, or it can carry a new basis that passes the same checks. It
+cannot be restated as a follow-up or as a non-obligating finding. In both cases, follow-ups
 and polish never block, and only owned IDs block. An earlier version may have
 recorded an open blocking polish item. Such an item can be restated only as a
 non-blocking follow-up, and a pass can follow.
 
 Every verdict, passing or not, is admitted only against the round's
-authenticated inputs. A missing, unreadable or altered mission snapshot or
+authenticated inputs. The reviewer receives the verified enrolled mission
+bytes, re-checked after they are written. A missing, unreadable or altered mission snapshot or
 bound amendment is a fatal input-integrity failure recorded with the attempt,
 never a silent omission.
 

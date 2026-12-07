@@ -32,7 +32,8 @@ _SENTENCE = re.compile(r"(?<=[.!?;:])\s+")
 _BLOCK_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|\||>)")
 # an identifier-shaped criterion for prose missions: a letter, then letters/digits/separators, with a digit
 _ID = r"[A-Za-z][A-Za-z0-9._-]*?\d(?:[A-Za-z0-9._-]*[A-Za-z0-9])?"  # ends in a letter or digit
-_ID_TOKEN = re.compile(rf"(?<![A-Za-z0-9_-])({_ID})(?![A-Za-z0-9_-])")
+_AFTER = r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"  # a name ends before punctuation, not inside a longer dotted name
+_ID_TOKEN = re.compile(rf"(?<![A-Za-z0-9_.-])({_ID}){_AFTER}")
 
 
 def passage_key(text):
@@ -42,18 +43,32 @@ def passage_key(text):
 
 
 def logical_units(source):
-    """The source's logical paragraphs: soft-wrapped lines joined; a blank line, list item, heading, table row or
-    quote starts a new unit."""
-    units, current = [], []
-    for line in (source or "").splitlines():
-        if not line.strip() or _BLOCK_START.match(line):
-            if current:
-                units.append(" ".join(current))
-            current = [line.strip()] if line.strip() else []
-        else:
-            current.append(line.strip())
-    if current:
-        units.append(" ".join(current))
+    """The source's logical paragraphs. Soft-wrapped lines join; consecutive quoted lines (">") join as one quoted
+    paragraph; a heading or table row is a unit of its own; a blank line or a list item starts a new unit."""
+    units, current, quoted = [], [], False
+
+    def close():
+        if current:
+            units.append(" ".join(current))
+        current.clear()
+    for raw in (source or "").splitlines():
+        line = raw.strip()
+        is_quote = line.startswith(">")
+        text = line.lstrip(">").strip() if is_quote else line
+        if not text:
+            close()
+            quoted = False
+            continue
+        if re.match(r"#{1,6}\s", text) or text.startswith("|"):
+            close()
+            units.append(text)
+            quoted = is_quote
+            continue
+        if is_quote != quoted or re.match(r"(?:[-*+]\s|\d+[.)]\s)", text):
+            close()
+        current.append(text)
+        quoted = is_quote
+    close()
     return units
 
 
@@ -92,7 +107,7 @@ def quotes_from(reference, sources):
 
 
 def _token(identifier):
-    return re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(identifier)}(?![A-Za-z0-9_-])")
+    return re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(identifier)}{_AFTER}")
 
 
 def names(text, identifier):
@@ -101,14 +116,17 @@ def names(text, identifier):
 
 
 def is_criterion_label(identifier, sources):
-    """Whether a prose task declares identifier as a criterion: a list item, table cell, heading or "ID:" label."""
+    """Whether a prose task declares identifier as a criterion, by its structural position: at the start of a line,
+    list item or heading, followed by a delimiter and text ("EX1: ...", "- EX1 — ..."); as a heading of its own
+    ("### EX1"); or as a table cell ("| EX1 |"). An ID inside prose, such as a host:port value, is not a declaration."""
     ident = re.escape(identifier)
     edge = r"(?:\*\*|`|\[)?"
     close = r"(?:\*\*|`|\])?"
-    label = re.compile(rf"(?m)(?:^\s*(?:[-*+]\s+|\d+[.)]\s+|#{{1,6}}\s+)?{edge}{ident}{close}\s*(?:[:.)|—–-]\s)"
-                       rf"|(?:\|\s*{edge}{ident}{close}\s*\|)"
-                       rf"|(?<![A-Za-z0-9_-]){edge}{ident}{close}:)")
-    return any(label.search(s) for s in sources if s)
+    lead = r"^[ \t]*(?:>[ \t]*)?(?:[-*+][ \t]+|\d+[.)][ \t]+|#{1,6}[ \t]+)?"
+    label = re.compile(rf"(?m)(?:{lead}{edge}{ident}{close}[ \t]*(?:[:.)|—–-][ \t]+\S))"
+                       rf"|(?:^[ \t]*#{{1,6}}[ \t]+{edge}{ident}{close}[ \t]*$)"
+                       rf"|(?:\|[ \t]*{edge}{ident}{close}[ \t]*\|)")
+    return any(label.search(s.replace("\r\n", "\n")) for s in sources if s)
 
 
 def ids_in(text):
@@ -131,8 +149,9 @@ def polish_released(entry, finding):
     return entry.get("category") == "optional_polish" and finding["category"] == "optional_polish"
 
 
-def _basis_problem(f, assigned, task_texts, rule_texts, changed_files):
-    """Why a finding's basis cannot support a blocker or correctness obligation, or None."""
+def _basis_problem(f, assigned, task_texts, rule_texts, changed_files, known_ids=()):
+    """Why a finding's basis cannot support a blocker or correctness obligation, or None. known_ids: every acceptance
+    ID of the sprint's frozen contract (a sprint child)."""
     fid, basis = f["id"], f["scope_basis"]
     kind = basis["kind"]
     missing = [k for k in ("reference", "evidence") if not basis[k].strip()]
@@ -147,9 +166,8 @@ def _basis_problem(f, assigned, task_texts, rule_texts, changed_files):
             return f"{fid}: an acceptance_criterion basis must name the acceptance IDs it fails"
         reference = basis["reference"]
         unnamed = [i for i in ids if not names(reference, i)]
-        if assigned is not None:
-            others = sorted(i for i in ids_in(reference) | {a for a in assigned if names(reference, a)}
-                            if i not in ids)
+        if assigned is not None:  # the frozen contract decides what is a citation, not the shape of a word
+            others = sorted(i for i in set(known_ids) | set(assigned) if i not in ids and names(reference, i))
         else:
             malformed = [i for i in ids if not re.fullmatch(_ID, i)]
             if malformed:
@@ -183,23 +201,29 @@ def _basis_problem(f, assigned, task_texts, rule_texts, changed_files):
 
 
 def _path_cited(path, text):
-    return re.search(rf"(?<![A-Za-z0-9_./\\-]){re.escape(path)}(?![A-Za-z0-9_/\\-])", text) is not None
+    return re.search(rf"(?<![A-Za-z0-9_./\\-]){re.escape(path)}(?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9])", text) is not None
 
 
-def scope_problems(findings, ledger, assigned, task_texts, rule_texts, changed_files=()):
+def scope_problems(findings, ledger, assigned, task_texts, rule_texts, changed_files=(), known_ids=()):
     """Reasons the reviewer's findings violate the review scope ([] when they comply).
 
     findings: the result's findings; ledger: the enrollment's findings ledger; assigned: the frozen acceptance IDs this
     candidate owns (a sprint child), or None for a prose mission; task_texts: the authenticated effective task;
     rule_texts: the repository instruction files at the merge base; changed_files: complete repository paths changed
-    between the merge base and the candidate, and by the repair under review."""
+    between the merge base and the candidate, and by the repair under review; known_ids: the sprint contract's IDs."""
     reasons = []
     for f in findings:
         fid, kind = f["id"], f["scope_basis"]["kind"]
         if f["category"] == "optional_polish" and f["blocks_readiness"]:
             reasons.append(f"{fid}: optional polish cannot block readiness; report it with blocks_readiness false "
                            "as a follow-up")
+        prior = ledger.get(fid) or {}
         if not imposes_obligation(f):
+            if prior.get("status") == "open" and (prior.get("blocks_readiness") or prior.get("correctness_obligation")) \
+                    and not polish_released(prior, f):
+                reasons.append(f"{fid}: an open finding the candidate must resolve cannot be restated as a follow-up "
+                               "or a non-obligating finding; assess it (fix_verified, rebuttal_accepted) or restate it "
+                               "with its obligation")
             continue
         if kind == "follow_up":
             reasons.append(f"{fid}: a follow_up cannot block readiness; give the blocking basis or set "
@@ -213,14 +237,13 @@ def scope_problems(findings, ledger, assigned, task_texts, rule_texts, changed_f
                 reasons.append(f"{fid}: cites acceptance IDs this candidate does not own ({', '.join(stray)}); its "
                                f"assigned IDs are {', '.join(assigned)}" + label)
                 continue
-        prior = ledger.get(fid) or {}
         established = (prior.get("finding") or {}).get("scope_basis") \
             if prior.get("status") == "open" and (prior.get("blocks_readiness") or prior.get("correctness_obligation")) \
             else None
         if established is not None and f["scope_basis"] == established and \
                 f["acceptance_ids"] == prior["finding"].get("acceptance_ids"):
             continue  # an established obligation restated with its recorded basis
-        problem = _basis_problem(f, assigned, task_texts, rule_texts, changed_files)
+        problem = _basis_problem(f, assigned, task_texts, rule_texts, changed_files, known_ids)
         if problem:
             note = " (a restatement keeps its established basis or must carry a valid new one)" \
                 if prior.get("status") == "open" else ""

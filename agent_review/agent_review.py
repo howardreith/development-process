@@ -21,6 +21,7 @@ import http.client
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -4696,7 +4697,14 @@ class Controller:
             (inbox / "evidence").mkdir()
             for path in receipts:
                 shutil.copy2(path, inbox / "evidence" / path.name)
-        shutil.copy2(self.state["mission"]["snapshot"], inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix))
+        mission_copy = inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix)
+        mission_bytes = Path(self.state["mission"]["snapshot"]).read_bytes()
+        if sha256_bytes(mission_bytes) != self.state["mission"]["sha256"]:
+            raise Stop("BLOCKED", "the enrolled mission snapshot is altered; the reviewer is not given an unverified "
+                                  "task")
+        mission_copy.write_bytes(mission_bytes)
+        if sha256_file(mission_copy) != self.state["mission"]["sha256"]:
+            raise Stop("BLOCKED", "the reviewer's copy of the mission does not match its digest")
         return {"diff": inbox / "feature.diff", "names": inbox / "changed-files.txt",
                 "prior": inbox / "prior-findings.json", "report": inbox / "developer-report.json",
                 "mission": inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix),
@@ -4881,9 +4889,11 @@ class Controller:
             raise Stop("BLOCKED", "the enrolled mission snapshot is missing or altered; the verdict cannot be "
                                   "checked against it")
         amendments = self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")[1]
-        if not any(verdict_scope.imposes_obligation(f) for f in result["findings"]):
-            return verdict_scope.scope_problems(result["findings"], {}, None, [], [])
         sprint = self.state.get("sprint")
+        known_ids = []
+        if sprint:  # the frozen contract decides which words are criterion citations
+            frozen, _ = load_foreground_sprint(sprint["id"])
+            known_ids = sorted({i for child in frozen["children"].values() for i in child["acceptance_ids"]})
         task = [data.decode("utf-8", "replace"), self.state["plan"].get("notes", ""), amendments]
         cp = next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]), None) or {}
         task += [cp.get("scope", ""), *cp.get("exit_conditions", [])]
@@ -4896,18 +4906,18 @@ class Controller:
                            exclude)
             return [p for p in out.split("\0") if p]
         changed = set(changed_between(rnd["M"], rnd["H"]))
-        previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"
-                         and r is not rnd), None)
-        if previous and self.git.is_ancestor(previous["H"], rnd["H"]):  # a repair can restore merge-base content
+        previous = self.correction_base(rnd)
+        if previous:  # a repair on the same review basis can restore merge-base content
             changed |= set(changed_between(previous["H"], rnd["H"]))
         return verdict_scope.scope_problems(result["findings"], self.state.get("findings", {}),
                                             sprint["acceptance_ids"] if sprint else None, task, rules,
-                                            sorted(changed))
+                                            sorted(changed), known_ids)
 
     def tracked_path(self, commit, path):
         """A configured instruction path as Git tracks it at commit: native separators become "/", and on Windows a
         spelling that differs only in letter case resolves to the tracked file (paths are case-insensitive there)."""
-        posix = PureWindowsPath(path).as_posix() if "\\" in path else path
+        posix = posixpath.normpath(PureWindowsPath(path).as_posix() if "\\" in path else path)
+        posix = posix[2:] if posix.startswith("./") else posix
         if os.name != "nt" or self.git.text_at(commit, posix) is not None:
             return posix
         tracked = self.git("-c", "core.quotepath=false", "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
@@ -5248,15 +5258,25 @@ class Controller:
             "plan_notes": plan.get("notes", ""),
         }
 
-    def review_scope(self, rnd):
-        """Describe the comparison to inspect. Every review still receives the whole feature diff."""
-        previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"), None)
+    def correction_base(self, rnd):
+        """The previous accepted round when rnd is a comparable correction of it (same checkpoint, merge base, target,
+        contract and owner instructions; its candidate an ancestor), else None. The reviewer's correction scope and
+        regression admission use the same rule."""
+        previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"
+                         and r is not rnd), None)
         if (rnd["pending_findings"] and previous and previous.get("decision") == "changes_required"
                 and previous.get("contract") is not None
                 and all(previous.get(k) == rnd.get(k) for k in ("checkpoint_id", "M", "B", "contract"))
                 and self.binding_of(previous) == self.binding_of(rnd)
                 and self.binding_of(previous, "amendments") == self.binding_of(rnd, "amendments")
                 and self.git.is_ancestor(previous["H"], rnd["H"])):
+            return previous
+        return None
+
+    def review_scope(self, rnd):
+        """Describe the comparison to inspect. Every review still receives the whole feature diff."""
+        previous = self.correction_base(rnd)
+        if previous:
             return (f"Correction of round {previous['round']}. Inspect the repair with "
                     f"`git diff {previous['H']} {rnd['H']}`. Assess the pending findings, the new evidence and "
                     "the behavior affected by the repair. An empty diff can accompany new evidence. "
