@@ -4903,10 +4903,12 @@ class Controller:
             owned = list(sprint["acceptance_ids"])
             enumerated = sorted({i for child in frozen["children"].values() for i in child["acceptance_ids"]})
         mission_text = data.decode("utf-8", "replace")
-        if not sprint:  # the plan and the task's explicit declarations (mission, amendments) enumerate IDs
-            owned, enumerated = self.plan_scope(rnd["checkpoint_id"], (mission_text, amendments))
+        messages = self.amendment_messages(amendments)
+        if not sprint:  # the plan and the task's explicit declarations (mission, each amendment) enumerate IDs
+            owned, enumerated = self.plan_scope(rnd["checkpoint_id"], (mission_text, *messages))
         task = verdict_scope.passage_sources(cp, None if sprint else enumerated, owned, mission_text,
-                                             self.state["plan"].get("notes", ""), amendments)
+                                             self.state["plan"].get("notes", ""), amendments, messages,
+                                             [] if sprint else verdict_scope.plan_ids(self.state["plan"]))
         rules = [self.git.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
                  for path in self.cfg.get("instructions", [])]
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
@@ -5314,6 +5316,30 @@ class Controller:
             raise Stop("BLOCKED", f"the enrolled plan's acceptance declaration is malformed ({exc}); the verdict "
                                   "cannot be checked against it") from exc
 
+    def amendment_messages(self, document):
+        """The owner messages of a bound cumulative amendments document, each byte-exact as captured. Boundaries come
+        from the recorded revisions (each message's length and digest after its BEGIN line), never from searching the
+        text, so a marker-like line inside a message cannot move a boundary. Stop when the document disagrees."""
+        if not document:
+            return []
+        data, messages, position = document.encode("utf-8"), [], 0
+        records = sorted((r for r in (self.state.get("amendments") or {}).get("revisions", []) if isinstance(r, dict)
+                          and self._revision_number(r.get("revision")) and "message_bytes" in r),
+                         key=lambda r: int(r["revision"]))
+        for rec in records:
+            begin = f"\n----- BEGIN OWNER AMENDMENT {rec['revision']} (captured ".encode("utf-8")
+            at = data.find(begin, position)
+            if at < 0:
+                break  # a later revision than the bound document
+            start = data.find(b") -----\n", at) + len(b") -----\n")
+            message = data[start:start + rec["message_bytes"]]
+            if start < len(b") -----\n") or sha256_bytes(message) != rec.get("message_sha256"):
+                raise Stop("BLOCKED", f"owner amendment {rec['revision']} does not match its recorded message; the "
+                                      "verdict cannot be checked against it")
+            messages.append(message.decode("utf-8", "replace"))
+            position = start + len(message)
+        return messages
+
     def mission_text(self):
         """The enrolled mission as authenticated text (Stop when missing or altered)."""
         path = Path(self.state["mission"]["snapshot"])
@@ -5329,7 +5355,8 @@ class Controller:
             return (f"Acceptance IDs this candidate owns: {', '.join(sprint['acceptance_ids'])}. Other children's IDs "
                     "and anything outside these are not this candidate's criteria; a blocking finding cites one of "
                     "these IDs, a standing rule or a regression.")
-        owned, enumerated = self.plan_scope(checkpoint["id"], (self.mission_text(), amendments))
+        owned, enumerated = self.plan_scope(checkpoint["id"], (self.mission_text(),
+                                                               *self.amendment_messages(amendments)))
         if enumerated is None:
             return ("Acceptance IDs: none are enumerated; a blocking finding quotes the governing passage of the task "
                     "(mission_passage), a standing rule, or a regression.")

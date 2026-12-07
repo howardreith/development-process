@@ -41,14 +41,33 @@ def passage_key(text):
     return " ".join(_MARKUP.sub(" ", text or "").split()).casefold()
 
 
+_DELIMITER_ROW = re.compile(r"\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?")
+
+
+def table_cells(row):
+    """A table row's cells: outer pipes are optional and an escaped pipe (\\|) stays inside its cell."""
+    row = row.strip()
+    row = row[1:] if row.startswith("|") else row
+    row = row[:-1] if row.endswith("|") and not row.endswith("\\|") else row
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", row)]
+
+
+def _unquote(line):
+    return re.sub(r"^(?:>\s?)+", "", line).strip() if line.startswith(">") else line
+
+
 def _blocks(source):
     """The source's Markdown blocks, in order: dicts with kind (heading, table, rule, item, para, fence), text (its
-    soft-wrapped lines joined), first (its first line) and level (a heading's). Blockquote markers are removed. A quoted
-    paragraph continues through later quoted lines and through unmarked lines (a lazy continuation) until a blank line
-    or any block start. A fenced block runs from an opening fence (three or more backticks or tildes) to a closing
-    fence of the same character at least as long, or to the end of its blockquote; its lines are one unit and nothing
-    in it is a heading, item or declaration."""
-    blocks, current, in_quote, fence = [], None, False, None
+    soft-wrapped lines joined), first (its first line), level (a heading's), and for a GFM table row its table and
+    row number (0 the header, 1 the delimiter row). Blockquote markers are removed. A quoted paragraph continues
+    through later quoted lines and through unmarked lines (a lazy continuation) until a blank line or any block start.
+    A fenced block runs from an opening fence (three or more backticks or tildes) to a closing fence of the same
+    character at least as long, matched within the fence's own container (a literal `> ~~~` inside an unquoted fence
+    is content), or to the end of its blockquote; its lines are one unit and nothing in it is a heading, item, table
+    or declaration. A GFM table is a header row followed by a delimiter row with as many cells (outer pipes optional);
+    its rows continue until a blank line or a line without a pipe."""
+    lines = (source or "").splitlines()
+    blocks, current, in_quote, fence, table = [], None, False, None, None
 
     def close():
         nonlocal current
@@ -57,35 +76,50 @@ def _blocks(source):
             blocks.append(current)
         current = None
 
-    def start(kind, text, level=0):
+    def start(kind, text, level=0, **extra):
         nonlocal current
         close()
-        current = {"kind": kind, "lines": [text], "first": text, "level": level}
-    for raw in (source or "").splitlines():
+        current = {"kind": kind, "lines": [text], "first": text, "level": level, **extra}
+    for index, raw in enumerate(lines):
         line = raw.strip()
         is_quote = line.startswith(">")
-        text = re.sub(r"^(?:>\s?)+", "", line).strip() if is_quote else line
+        text = _unquote(line)
         if fence:
             char, length, quoted = fence
             if quoted and not is_quote:  # the blockquote ended, and its fenced block with it
                 fence = None
                 close()
-            elif re.fullmatch(re.escape(char) + "{%d,}" % length, text):
-                fence = None
-                close()
-                continue
             else:
-                current["lines"].append(text)
+                inner = text if quoted else line  # matched within the fence's own container
+                if re.fullmatch(re.escape(char) + "{%d,}" % length, inner):
+                    fence = None
+                    close()
+                else:
+                    current["lines"].append(inner)
                 continue
         opening = re.match(r"`{3,}|~{3,}", text)
         if opening:
             start("fence", "")
-            fence, in_quote = (opening.group()[0], len(opening.group()), is_quote), False
+            fence, in_quote, table = (opening.group()[0], len(opening.group()), is_quote), False, None
             continue
         if not text:
             close()
+            in_quote, table = False, None
+            continue
+        if table is not None and "|" in text:
+            table["row"] += 1
+            start("table", text, table=table["id"], row=table["row"])
+            close()
+            continue
+        following = _unquote(lines[index + 1].strip()) if index + 1 < len(lines) else ""
+        if "|" in text and "-" in following and _DELIMITER_ROW.fullmatch(following) and \
+                len(table_cells(text)) == len(table_cells(following)):
+            table = {"id": index, "row": 0}
+            start("table", text, table=index, row=0)
+            close()
             in_quote = False
             continue
+        table = None
         heading = re.match(r"(#{1,6})\s", text)
         if heading or text.startswith("|") or re.fullmatch(r"([-*_])(\s*\1){2,}", text):
             start("heading" if heading else "table" if text.startswith("|") else "rule", text,
@@ -164,81 +198,107 @@ _CELL_ID = re.compile(rf"[*_`]*({_ID})[*_`]*")
 _ID_HEADERS = ("id", "acceptance id", "criterion id", "criterion")
 
 
-def _label(text, pattern=_LABEL):
-    match = pattern.match(text) if pattern is _LABEL else pattern.fullmatch(text)
-    return match.group(1) if match and re.search(r"\d", match.group(1)) else None
+_SEPARATOR = r"(?:[:.)]?[*_`]*\s*$|[:.)][*_`]*\s|\s+[-—–]\s)"
 
 
-def declared_units(text):
+def _label(text, known=(), cell=False):
+    """The ID a block's first line (or an ID-column cell) declares, or None: a capital-letter label with a digit, or
+    exactly an ID the plan declares (export-v2), followed by a separator or the end."""
+    match = _CELL_ID.fullmatch(text) if cell else _LABEL.match(text)
+    if match and re.search(r"\d", match.group(1)):
+        return match.group(1)
+    for k in sorted(known, key=len, reverse=True):
+        pattern = rf"[*_`]*{re.escape(k)}[*_`]*" + ("" if cell else _SEPARATOR)
+        if (re.fullmatch if cell else re.match)(pattern, text):
+            return k
+    return None
+
+
+def declared_units(text, known=()):
     """[(unit text, owning ID or None)] for the text's logical units. A declaration is a label of capital letters and
-    digits (EX7, A1.2, A1_2, kept literally) that opens a heading, list item or paragraph and stands alone on its first
-    line or is followed by ':', '.', ')' or a dash (`### EX7`, `- EX7: ...`, `- **EX8**` with the requirement on the
-    next line), or a cell of a table's designated ID column (a header named ID, Acceptance ID or Criterion). A
-    heading's declaration owns the units under it until a heading of the same or a higher level. An ID inside a
-    sentence, an ordinary table row or a fenced block declares nothing (UTF8 in prose, node2:8080)."""
-    out, sections, id_column, in_table = [], [], None, False
+    digits (EX7, A1.2, A1_2, kept literally), or exactly an ID the plan declares (known), that opens a heading, list
+    item or paragraph and stands alone on its first line or is followed by ':', '.', ')' or a dash (`### EX7`,
+    `- EX7: ...`, `- **EX8**` with the requirement on the next line), or a body cell of a GFM table's designated ID
+    column (a header named ID, Acceptance ID or Criterion; each table has its own header). A heading's declaration
+    owns the units under it until a heading of the same or a higher level. An ID inside a sentence, an ordinary table
+    or a fenced block declares nothing (UTF8 in prose, node2:8080). Give each owner message its own call, so a
+    section never crosses a message boundary."""
+    out, sections, id_column = [], [], None
     for block in _blocks(text):
         kind, declared = block["kind"], None
-        if kind == "table":
-            cells = [c.strip() for c in block["text"].strip().strip("|").split("|")]
-            if not in_table:  # a header row
+        if kind == "table" and block.get("table") is not None:
+            cells = table_cells(block["text"])
+            if block["row"] == 0:
                 names = [re.sub(r"[*_`]", "", c).strip().casefold() for c in cells]
                 id_column = next((i for i, n in enumerate(names) if n in _ID_HEADERS), None)
-            elif id_column is not None and id_column < len(cells) and \
-                    not all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
-                declared = _label(cells[id_column], _CELL_ID)
-            in_table = True
-        else:
-            in_table, id_column = False, None
-            if kind == "heading":
-                sections = [sec for sec in sections if sec[0] < block["level"]]
-                declared = _label(block["first"][block["level"]:].strip())
-                if declared:
-                    sections.append((block["level"], declared))
-            elif kind in ("item", "para"):
-                declared = _label(re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", block["first"]))
+            elif block["row"] >= 2 and id_column is not None and id_column < len(cells):
+                declared = _label(cells[id_column], known, cell=True)
+        elif kind == "heading":
+            sections = [sec for sec in sections if sec[0] < block["level"]]
+            declared = _label(block["first"][block["level"]:].strip(), known)
+            if declared:
+                sections.append((block["level"], declared))
+        elif kind in ("item", "para"):
+            declared = _label(re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", block["first"]), known)
         if block["text"]:
             out.append((block["text"], declared or (sections[-1][1] if sections else None)))
     return out
 
 
-def mission_ids(text):
+def mission_ids(text, known=()):
     """The acceptance IDs a task text explicitly declares, in order (see declared_units)."""
     ids = []
-    for unit, owner in declared_units(text):
+    for unit, owner in declared_units(text, known):
         if owner and owner not in ids:
             ids.append(owner)
     return ids
 
 
+def plan_ids(plan):
+    """Every acceptance ID the plan declares (plan level and checkpoints), validated."""
+    ids = declared_ids(plan.get("acceptance_ids"), "plan")
+    for cp in plan["checkpoints"]:
+        ids += declared_ids(cp.get("acceptance_ids"), f"checkpoint {cp.get('id')}")
+    return sorted(set(ids))
+
+
 def plan_scope(plan, checkpoint_id, task_texts=()):
     """(owned, enumerated) for an ordinary plan. Enumerated: the plan's IDs, every checkpoint's and the explicit
-    declarations of the task texts (the mission and the owner's amendments). An intermediate checkpoint owns its
-    declared IDs; the final checkpoint answers for the whole mission and owns every enumerated ID. (None, None) when
-    nothing is enumerated."""
-    plan_ids = declared_ids(plan.get("acceptance_ids"), "plan")
-    per_checkpoint = {cp["id"]: declared_ids(cp.get("acceptance_ids"), f"checkpoint {cp.get('id')}")
-                      for cp in plan["checkpoints"]}
-    declared = [i for text in task_texts for i in mission_ids(text)]
-    enumerated = sorted(set(plan_ids) | {i for ids in per_checkpoint.values() for i in ids} | set(declared))
+    declarations of the task texts (the mission and each owner amendment message, separately). An intermediate
+    checkpoint owns its declared IDs; the final checkpoint answers for the whole mission and owns every enumerated ID.
+    (None, None) when nothing is enumerated."""
+    known = plan_ids(plan)
+    declared = [i for text in task_texts for i in mission_ids(text, known)]
+    enumerated = sorted(set(known) | set(declared))
     if not enumerated:
         return None, None
     cp = next((c for c in plan["checkpoints"] if c["id"] == checkpoint_id), {})
-    owned = enumerated if cp.get("type") == "final" else per_checkpoint.get(checkpoint_id, [])
+    own = declared_ids(cp.get("acceptance_ids"), f"checkpoint {checkpoint_id}")
+    owned = enumerated if cp.get("type") == "final" else own
     return sorted(set(owned)), enumerated
 
 
-def passage_sources(checkpoint, enumerated, owned, mission_text, notes, amendments):
+def passage_sources(checkpoint, enumerated, owned, mission_text, notes, amendments, messages=(), known=()):
     """The texts a mission_passage may quote. The final checkpoint answers for the whole effective task. Where the
     contract enumerates acceptance IDs, an intermediate checkpoint answers for its own contract (scope, exit
-    conditions) and the owner's amendments, less any amendment section declared for an ID it does not own, so a later
-    checkpoint's requirement cannot block it. In an all-prose plan nothing marks which passage belongs to which
-    checkpoint, and the whole task applies (later checkpoints are listed to the reviewer as not yet due)."""
+    conditions) and the owner's amendment messages, less any section declared for an ID it does not own; each run of
+    consecutive remaining units is a separate source, so a quotation can never join text around a removed section.
+    In an all-prose plan nothing marks which passage belongs to which checkpoint, and the whole task applies (later
+    checkpoints are listed to the reviewer as not yet due)."""
     texts = [checkpoint.get("scope", ""), *checkpoint.get("exit_conditions", [])]
     if checkpoint.get("type") == "final" or enumerated is None:
         return texts + [amendments, mission_text, notes]
-    kept = [unit for unit, owner in declared_units(amendments) if owner is None or owner in (owned or ())]
-    return texts + ["\n\n".join(kept)]
+    for message in messages:
+        run = []
+        for unit, owner in declared_units(message, known):
+            if owner is None or owner in (owned or ()):
+                run.append(unit)
+            elif run:
+                texts.append("\n\n".join(run))
+                run = []
+        if run:
+            texts.append("\n\n".join(run))
+    return texts
 
 
 def criterion_list(reference):
