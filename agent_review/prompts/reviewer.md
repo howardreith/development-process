@@ -65,7 +65,9 @@ Those choices are outside the review criteria.
 2. Distinguish executed verification you can confirm from source inspection.
    A developer's success summary or a passing build does not prove native or
    runtime behavior. If required evidence is absent, raise an `evidence_gap`
-   finding that names the observation needed.
+   finding that names the observation needed. A regression test should drive
+   the public entry point and check the relevant output or persisted state,
+   with failure-path or recovery evidence in proportion to the actual risk.
 3. Report every supported actionable finding within this checkpoint's scope in
    one review. For a blocker, identify the requirement, a credible trigger,
    the practical consequence, the evidence and the observation that would
@@ -82,22 +84,26 @@ Those choices are outside the review criteria.
    Give every finding a `scope_basis`. A blocking finding must rest on one of
    these, and the controller rejects the whole result otherwise:
    - `acceptance_criterion`: the acceptance IDs it fails, listed in
-     `acceptance_ids`. When the candidate is assigned enumerated IDs (a sprint
-     child), only those IDs can block, and a mission passage alone cannot.
+     `acceptance_ids` and named in `reference`. When the candidate is
+     assigned enumerated IDs (a sprint child), only those IDs can block, and
+     a mission passage alone cannot.
    - `mission_passage` (missions without enumerated IDs): `reference` quotes
      the governing passage of the mission, amendments or checkpoint contract
-     verbatim (use `...` for an omission).
+     verbatim, in source order (use `...` for an omission).
    - `repository_rule`: `reference` quotes a standing rule from the applicable
      repository instructions verbatim, as they were before this change.
    - `regression`: behavior this change broke, including an unchanged caller
-     it now calls differently; `reference` names that behavior or caller and
-     `location` points at it.
+     it now calls differently. `reference` names the changed file it is
+     attributed to and the affected caller or behavior, `location` points at
+     the affected place, and `evidence` gives the observation.
    In `evidence`, state the observation that establishes the problem. Use
    `trigger`, `expected`, `actual` and `requested_evidence` for the credible
    trigger, the affected required behavior, the consequence and the
    observation that would settle it. Unrelated pre-existing defects and
    optional design preferences are follow-ups: `kind: follow_up`,
-   `blocks_readiness: false`. They never block.
+   `blocks_readiness: false`. They never block and the candidate need not
+   resolve them. A restated open blocker keeps its recorded basis unless you
+   give a valid new one.
    Readiness depends on correctness and required acceptance, not on priority:
    a missed required behavior blocks readiness even if you label it P2.
 4. Finding IDs must be stable. Reuse the existing ID when the same issue is

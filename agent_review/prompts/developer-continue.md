@@ -61,7 +61,10 @@ the evidence on that candidate or report the precise verification blocker.
 Correct root causes in one coherent batch. For a repeated finding, explain the
 failing production path, reproduce that exact boundary and check affected
 neighbors. A test that supplies the answer, bypasses the real orchestration, or
-only tests a neighboring condition does not establish the fix. Optional polish
+only tests a neighboring condition does not establish the fix. A regression test
+drives the public entry point (the command or API a user calls) and checks the
+relevant output or persisted state, with failure-path or recovery evidence in
+proportion to the actual risk. Optional polish
 remains optional; do not grow generic recovery or compatibility infrastructure
 to satisfy speculative findings.
 

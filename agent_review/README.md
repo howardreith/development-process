@@ -561,7 +561,11 @@ iterations need no owner relay.
    CLI-recorded transcript (next paragraph) and refuses, creating nothing, if
    the session identity or permissions cannot be verified. `status` shows the same check as
    `foreground_session`.
-2. Complete the checkpoint and perform a bounded self-review: inspect the full
+2. Regression evidence drives the public entry point (the command or API a
+   user calls) and checks the relevant output or persisted state, with
+   failure-path or recovery evidence in proportion to the actual risk. The
+   role prompts state the same rule.
+   Complete the checkpoint and perform a bounded self-review: inspect the full
    proposed diff on its first submission; on corrections, inspect the repair,
    affected behavior and new evidence. Fix concrete issues and recheck the
    affected behavior. Commit, push through the project's push route

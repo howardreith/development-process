@@ -206,19 +206,39 @@ controller never downgrades the reviewer's judgment itself.
 
 | Kind | Admitted when |
 |---|---|
-| `acceptance_criterion` | `acceptance_ids` is non-empty and contains only IDs the candidate owns. For a sprint child, these are its assigned IDs. For a prose mission, each ID must appear in the effective task. |
-| `mission_passage` | Prose missions only. `reference` quotes the effective task verbatim (mission, amendments, checkpoint contract, plan notes), ignoring Markdown marks, case and wrapping, with at least 20 quoted characters. |
-| `repository_rule` | `reference` quotes a configured instruction file as it stood at the merge base, so a candidate cannot cite a rule it adds. |
-| `regression` | `location` names the broken behavior or unchanged caller. |
+| `acceptance_criterion` | `acceptance_ids` is non-empty and contains identifier-shaped IDs the candidate owns. The basis `reference` names exactly those IDs. For a sprint child, the IDs are its assigned IDs. For a prose mission, each ID must appear in the effective task. |
+| `mission_passage` | Prose missions only. `reference` quotes the effective task verbatim (mission, amendments, checkpoint contract, plan notes). Fragments separated by `...` must appear in order without overlapping. Markdown marks, case and wrapping are ignored. The quotation needs at least 20 characters unless it is one complete short line or sentence. |
+| `repository_rule` | `reference` quotes a configured instruction file, with the same quotation rules, as the file stood at the merge base. A candidate cannot cite a rule it adds. Native path separators in the configuration are accepted. |
+| `regression` | `location` names the broken behavior or unchanged caller. The reference or evidence names a file the candidate changed, so the claim is attributable to the change. |
 | `follow_up` | Never blocks. It records unrelated pre-existing defects and optional preferences. |
 
-The `optional_polish` category never blocks. Every new blocker must also
-state its trigger, the affected required behavior (`expected`), its
-consequence (`actual`), the evidence (`scope_basis.evidence`) and the
-observation that would settle it (`requested_evidence`). An established open
-blocker that is restated under its stable ID keeps its history. The published
-review lists blocking findings and follow-ups separately. A retry is told why
-its predecessor's result was rejected.
+The `optional_polish` category never blocks.
+
+A follow-up, including a follow-up defect, is not a correctness obligation of
+the candidate. It can be deferred, and it does not prevent
+`ready_for_owner_review`. An obligation already established for a real defect
+stays in force whatever a later restatement says.
+
+Every new blocker must also state:
+- its trigger;
+- the affected required behavior (`expected`);
+- its consequence (`actual`);
+- the evidence (`scope_basis.evidence`);
+- the observation that would settle it (`requested_evidence`).
+
+An open blocker restated under its stable ID can keep its recorded basis, or it
+can carry a new basis that passes the same checks. In both cases, follow-ups
+and polish never block, and only owned IDs block. An earlier version may have
+recorded an open blocking polish item. Such an item can be restated only as a
+non-blocking follow-up, and a pass can follow.
+
+Scope is checked against the round's authenticated inputs. A missing or
+altered mission snapshot or bound amendment is a fatal input-integrity
+failure, never a silent omission.
+
+The published review lists blocking findings and follow-ups separately. A
+retry is told why its predecessor's result was rejected, as a JSON array of
+data strings.
 
 The developer cannot lower the acceptance bar, remove a required behavior,
 rewrite the mission, or weaken validation to obtain a clean review. A necessary
