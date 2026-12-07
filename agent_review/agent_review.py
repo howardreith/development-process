@@ -65,6 +65,7 @@ def _package_module(name):
 
 
 verdict_scope = _package_module("verdict_scope")
+scenario_evidence = _package_module("scenario_evidence")
 polish_released = verdict_scope.polish_released
 
 
@@ -4233,7 +4234,8 @@ class Controller:
         missing_gates = self.missing_gates(head)  # controller-run receipts, not report text
         if missing_gates:
             return ("the checkpoint requires passing controller-run gates on this candidate: " + ", ".join(missing_gates)
-                    + f" (run `verify --enrollment {self.state['enrollment_id']} --gate <id>`)")
+                    + f" (run `verify --enrollment {self.state['enrollment_id']} --gate <id>`, followed by `-- <args>` "
+                      "for a required scenario's arguments)")
         pending = set(self.state.get("pending_findings", []))
         ledger = self.state.get("findings", {})
         disposed = [d["finding_id"] for d in report["dispositions"]]
@@ -4373,6 +4375,9 @@ class Controller:
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
                    "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments")}
+            scenarios = self.scenario_evidence(candidate["H"], cp)[0]
+            if scenarios:  # the stable references the request publishes and the reviewer receives
+                rnd["scenarios"] = scenarios
             self.state["rounds"].append(rnd)
             self.state["active_round"] = number
             self.save()
@@ -4645,7 +4650,9 @@ class Controller:
             "pr_url": self.state["pr"]["url"],
             "guidance_revision": rnd.get("guidance_revision"), "guidance_sha256": rnd.get("guidance_sha256") or "none",
             "amendment_revision": rnd.get("amendment_revision"),
-            "amendment_sha256": rnd.get("amendment_sha256") or "none"})
+            "amendment_sha256": rnd.get("amendment_sha256") or "none",
+            # required scenarios resolved by the controller: receipt, log and the matched line of every observation
+            "required_scenarios": rnd.get("scenarios") or []})
         names = ["feature.diff", "changed-files.txt", "prior-findings.json", "developer-report.json", "request.json",
                  "developer-tool-transcript.md"]
         if guidance_rec:  # the round's guidance: a byte-exact copy of the verified snapshot
@@ -5172,6 +5179,12 @@ class Controller:
                               *[f"- {key.replace('_', ' ')} — {item[key]}" for key in DIAGNOSIS_FIELDS]]
             if report.get("evidence_refs"):
                 lines += ["", "**Evidence references:**", *[f"- {e}" for e in report["evidence_refs"]]]
+        if rnd.get("scenarios"):
+            lines += ["", "**Required scenarios (controller-run receipts on this candidate)**"]
+            for ref in rnd["scenarios"]:
+                seen = "; ".join(f"`{o['pattern']}` at line {o['line']}" for o in ref["observations"])
+                lines.append(f"- `{ref['scenario']}` — `{' '.join([ref['gate'], *ref['args']])}`, receipt "
+                             f"`{ref['receipt']}`, log sha256 `{short(ref['log_sha256'])}`: {seen}")
         if rnd["pending_findings"]:
             lines += ["", "**Prior findings to assess:** " + ", ".join(f"`{f}`" for f in rnd["pending_findings"])]
         lines += self.amendments_public_section(rnd, amendments_text)
@@ -5533,9 +5546,45 @@ class Controller:
         return status
 
     def missing_gates(self, commit, checkpoint=None):
+        """Required gates and required scenarios not satisfied by controller-run receipts on commit."""
         cp = checkpoint or self.checkpoint
         status = self.gate_status(commit)
-        return [g for g in self.required_gates(cp) if not status.get(g, (False, []))[0]]
+        gates = [g for g in self.required_gates(cp) if not status.get(g, (False, []))[0]]
+        return gates + [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(commit, cp)[1]]
+
+    def required_scenarios(self, checkpoint=None):
+        """Scenarios due at a checkpoint: its own, the plan's mission-wide list at the final checkpoint, and a sprint
+        child's (scenario_evidence)."""
+        cp = checkpoint or self.checkpoint
+        specs = list(cp.get("required_scenarios") or [])
+        if cp["type"] == "final":
+            specs += self.state["plan"].get("required_scenarios") or []
+        return specs + list((self.state.get("sprint") or {}).get("scenarios") or [])
+
+    def scenario_evidence(self, commit, checkpoint=None):
+        """([reference], [(scenario id, problem)]) for the required scenarios on commit."""
+        specs = self.required_scenarios(checkpoint)
+        if not specs:
+            return [], []
+        gates, receipts = self.cfg.get("gates") or {}, self.gate_receipts(commit)
+        refs, problems = [], []
+        for spec in specs:
+            gate = gates.get(spec["gate"])
+            if not gate:
+                problems.append((spec["id"], f"gate {spec['gate']} is no longer declared by the project"))
+                continue
+            want = argv_id([a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + spec["args"])
+            runs = [(path, data, ident["stamp"]) for path, data, ident in receipts
+                    if ident["gate"] == spec["gate"] and ident["definition"] == gate_definition_id(gate)
+                    and ident["argv"] == want]
+            ref, problem = scenario_evidence.resolve(
+                spec, runs, lambda path, data: self.receipt_problems(path, data, commit),
+                lambda path, data: path.with_name(data["log"]).read_text(encoding="utf-8", errors="replace"))
+            if ref:
+                refs.append(ref)
+            else:
+                problems.append((spec["id"], problem))
+        return refs, problems
 
     def required_gates(self, checkpoint=None):
         """The gates required at a checkpoint: the project's required gates (its own validation policy; by default
@@ -8186,8 +8235,10 @@ def create_foreground_sprint(args, root=HERE):
         children, branches, assigned = {}, set(), set()
         for child in plan["children"]:
             fields = {"id", "branch", "contract", "acceptance_ids"}
-            if not isinstance(child, dict) or not fields <= child.keys() <= fields | {"after"}:
-                raise ValueError("each child needs id, branch, contract and acceptance_ids, and optionally after")
+            if not isinstance(child, dict) or not fields <= child.keys() <= fields | {"after", "scenarios"}:
+                raise ValueError("each child needs id, branch, contract and acceptance_ids, and optionally after "
+                                 "and scenarios")
+            scenario_evidence.validate_specs(child.get("scenarios"), cfg.get("gates"), f"child {child['id']}")
             chunk, branch, ids = child["id"], child["branch"], child["acceptance_ids"]
             if not re.fullmatch(SPRINT_ID, chunk) or chunk in children:
                 raise ValueError(f"invalid or duplicate child ID: {chunk}")
@@ -8293,6 +8344,8 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
     binding = {"id": sprint_id, "sha256": digest, "chunk": chunk, "base": base, "target": target,
                "acceptance_ids": child["acceptance_ids"], "contract_sha256": child["contract_sha256"],
                "parent_sha256": sprint["parent_sha256"]}
+    if child.get("scenarios"):
+        binding["scenarios"] = child["scenarios"]
     if dependency:
         binding["dependency"] = dependency
     return binding, sprint_child_mission({**sprint, "base": base}, child)
@@ -8353,6 +8406,9 @@ def enroll(args, github=None, root=HERE, developer=None):
     plan = load_plan(args.plan, root)
     try:
         verdict_scope.plan_ids(plan)  # declared acceptance IDs are well formed
+        scenario_evidence.validate_specs(plan.get("required_scenarios"), cfg.get("gates"), "plan")
+        for cp in plan["checkpoints"]:
+            scenario_evidence.validate_specs(cp.get("required_scenarios"), cfg.get("gates"), f"checkpoint {cp['id']}")
     except ValueError as exc:
         raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
     git = Git(args.worktree)

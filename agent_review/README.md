@@ -340,6 +340,65 @@ plan. A plan checkpoint can add gates but cannot drop them. Declare
 supplemental gates and list only the required ones, as development-process
 does (`"required_gates": ["unit"]`).
 
+### Required scenarios (`scenario_evidence.py`)
+
+A passing gate does not show which behavior ran. When a mission needs a
+specific observed scenario, declare it so the controller can check it. A
+scenario can be declared in three places:
+
+- a plan checkpoint (`required_scenarios`);
+- the plan's top level (`required_scenarios`), due at the final checkpoint;
+- a sprint child (`scenarios` in the contracts file).
+
+A scenario names:
+
+- a declared gate;
+- the exact extra arguments, which the gate's `extra_args_pattern` must
+  permit;
+- one or more `observations`, which are regular expressions that a line of
+  the controller-captured log must match.
+
+```json
+{"id": "save-load", "gate": "focused", "args": ["-Filter", "SaveLoadRoundTrip"],
+ "observations": ["^PASS SaveLoadRoundTrip\\b"], "acceptance_ids": ["E1"]}
+```
+
+How the controller checks a scenario:
+
+- **Evidence that counts.** It uses only the newest controller-written
+  receipt, on the candidate, of that gate under its current definition and
+  with exactly those arguments. That receipt must pass and its log must show
+  every observation.
+- **Evidence that does not count.** A prose claim, an unfiltered smoke run, a
+  failed or interrupted run, a receipt for an older commit or a replaced
+  definition, and a run whose log lacks an observation are all refused at
+  `review --report`, before any reviewer is launched.
+- **Several claims from one run.** One run can satisfy several scenarios.
+- **Stable references.** A satisfied scenario becomes a reference: the
+  receipt and log names, the log digest, and each observation's line number
+  and line digest. The request publishes these references, and the reviewer
+  receives them in `request.json`, with the receipts in `evidence/`.
+- **Rechecks.** Acceptance and readiness check the references again, so
+  evidence altered after the request is not accepted.
+
+Projects and plans that declare no scenario behave as before.
+
+**Binding a filtered gate without changing a downstream project.** Use a
+gate the project already declares with a filter argument. For example,
+Kingmaker Gunslinger's `focused` gate (`scripts/Invoke-KmgGate.ps1`,
+`extra_args_pattern` `-Filter [A-Za-z0-9._-]+`):
+
+1. Add the scenario to the mission's plan checkpoint, or to the sprint
+   child's contract entry. Name the gate, the filter arguments and the
+   output line the runner prints for that scenario.
+2. Run it on the committed candidate:
+   `verify --enrollment <id> --gate focused -- -Filter SaveLoadRoundTrip`.
+3. Submit the report. If the requirement is unmet, the refusal names the
+   unmet scenario and what is missing.
+
+Neither the game nor its scripts change. Only the plan or contract that
+governs the mission does.
+
 ## Running a mission
 
 Normal interactive work is **foreground**: the owner's main Claude or Codex conversation
