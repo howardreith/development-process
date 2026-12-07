@@ -1575,11 +1575,9 @@ exception. A small `scope` job (`ci_scope.py`) skips the pull request's
 matrix only when both of these hold:
 
 - the merge tree is exactly the head tree;
-- a push run of the same workflow has already scheduled both platforms for
-  that exact head.
+- a push run of the same workflow already has completed Linux and Windows
+  results for that exact head (scope waits for them).
 
 In every other case, including a failed or silent `scope`, both platforms
-run. The `unit-coverage-guard` workflow re-runs both platforms on a branch tip
-whose push run ended without both results. So every reviewed source carries
-Linux and Windows results.
+run. So every reviewed source carries Linux and Windows results.
 `docs/CI-SCHEDULING.md` records the evidence.

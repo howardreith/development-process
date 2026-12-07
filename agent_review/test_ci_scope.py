@@ -33,11 +33,13 @@ def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def push_run(head, run_id=11, jobs=("unit (ubuntu-latest)", "unit (windows-latest)"), conclusion=None,
-             job_conclusion=None, path=ci_scope.WORKFLOW_PATH):
-    """SIMULATED GitHub documents for one push run of a workflow and its jobs."""
-    return ({"id": run_id, "path": path, "head_sha": head, "event": "push", "conclusion": conclusion},
-            [{"id": run_id * 100 + i, "name": name, "conclusion": job_conclusion} for i, name in enumerate(jobs)])
+def push_run(head, run_id=11, jobs=("unit (ubuntu-latest)", "unit (windows-latest)"), conclusion="success",
+             job_conclusion="success", path=ci_scope.WORKFLOW_PATH, status="completed", per_job=None):
+    """SIMULATED GitHub documents for one push run of a workflow and its jobs (per_job: {name: conclusion})."""
+    return ({"id": run_id, "path": path, "head_sha": head, "event": "push", "status": status,
+             "conclusion": conclusion},
+            [{"id": run_id * 100 + i, "name": name, "conclusion": (per_job or {}).get(name, job_conclusion)}
+             for i, name in enumerate(jobs)])
 
 
 class SimulatedGitHub:
@@ -141,8 +143,9 @@ class PullRequestScopeTests(unittest.TestCase):
         api = SimulatedGitHub(self, [push_run(self.head)])
         output, summary, _ = self.repo.decide(head_sha=self.head, api=api)
         self.assertEqual("run=false\n", output)
-        self.assertIn(f"push run 11 of .github/workflows/unit.yml covers {self.head[:12]}", summary)
-        self.assertIn("unit (ubuntu-latest) job 1100, unit (windows-latest) job 1101", summary)
+        self.assertIn(f"push run 11 of .github/workflows/unit.yml has both platform results on {self.head[:12]}",
+                      summary)
+        self.assertIn("unit (ubuntu-latest) job 1100 success, unit (windows-latest) job 1101 success", summary)
         self.assertEqual("Bearer simulated-token", api.calls[0][1])
         self.assertIn(f"head_sha={self.head}&event=push", api.calls[0][0])
 
@@ -150,9 +153,13 @@ class PullRequestScopeTests(unittest.TestCase):
         self.repo.merge_ref(self.base, self.head)
         failing = push_run(self.head, job_conclusion="failure")  # a visible failure on the source is coverage
         cases = (([], "no push run of this workflow"),
-                 ([push_run(self.head, jobs=("unit (ubuntu-latest)",))], "has no unit (windows-latest) job"),
-                 ([push_run(self.head, conclusion="cancelled")], "was cancelled"),
-                 ([push_run(self.head, job_conclusion="skipped")], "was skipped or cancelled"),
+                 ([push_run(self.head, jobs=("unit (ubuntu-latest)",), conclusion="success")],
+                  "unit (windows-latest): none"),
+                 ([push_run(self.head, conclusion="cancelled", per_job={"unit (windows-latest)": "cancelled"})],
+                  "unit (windows-latest): cancelled"),
+                 ([push_run(self.head, job_conclusion="skipped")], "ended without both results"),
+                 ([push_run(self.head, status="in_progress", conclusion=None, per_job={"unit (windows-latest)": None})],
+                  "has no result yet for unit (windows-latest) after 20 s"),  # a queued job is not a result
                  ([push_run(self.head, path=".github/workflows/other.yml")], "no push run of this workflow"),
                  ([push_run("0" * 40)], "no push run of this workflow"))
         for runs, why in cases:
@@ -163,22 +170,55 @@ class PullRequestScopeTests(unittest.TestCase):
             self.assertIn(why, detail)
         self.assertTrue(ci_scope.source_coverage(SimulatedGet([failing]), "owner/repo", self.head, wait_s=0,
                                                  sleep=lambda s: None)[0])
-        api = SimulatedGitHub(self, [push_run(self.head, conclusion="cancelled")])
+        api = SimulatedGitHub(self, [push_run(self.head, conclusion="cancelled",
+                                              per_job={"unit (windows-latest)": "cancelled"})])
         output, _, stdout = self.repo.decide(head_sha=self.head, api=api)
         self.assertEqual("run=true\n", output)  # through the entry point: coverage not verified, so it runs
-        self.assertIn("source coverage is not verified", stdout)
+        self.assertIn("its push results are missing", stdout)
 
-    def test_coverage_that_appears_while_waiting_is_found(self):
-        runs = []
+    def test_results_that_complete_while_waiting_are_found(self):
+        pending = push_run(self.head, status="in_progress", conclusion=None, per_job={"unit (windows-latest)": None})
+        runs = [pending]
         clock = Clock()
 
         def sleep(_s):
-            clock.now += 10
-            if clock.now >= 30:
-                runs[:] = [push_run(self.head)]  # the push run is created a little after the pull request event
-        covered, detail = ci_scope.source_coverage(SimulatedGet(runs), "owner/repo", self.head, wait_s=180,
-                                                   poll_s=10, sleep=sleep, clock=clock)
+            clock.now += 30
+            if clock.now >= 600:  # windows finishes ten minutes after the pull request event
+                runs[:] = [push_run(self.head)]
+        covered, detail = ci_scope.source_coverage(SimulatedGet(runs), "owner/repo", self.head, wait_s=2700,
+                                                   poll_s=30, sleep=sleep, clock=clock)
         self.assertTrue(covered, detail)
+        self.assertEqual(600, clock.now)
+
+    def test_the_branch_moving_on_to_an_archive_commit_does_not_matter(self):
+        """Coverage is a property of the head SHA's own push run, so an archive commit pushed after H changes
+        nothing: a cancelled windows job on H is no coverage, and the PR matrix for H runs."""
+        archive = "c" * 40
+        runs = [push_run(self.head, conclusion="cancelled", per_job={"unit (windows-latest)": "cancelled"}),
+                push_run(archive, run_id=12)]
+        covered, detail = ci_scope.source_coverage(SimulatedGet(runs), "owner/repo", self.head, wait_s=2700,
+                                                   sleep=lambda s: None)
+        self.assertFalse(covered)
+        self.assertIn("unit (windows-latest): cancelled", detail)
+
+    def test_a_scope_that_fails_after_writing_its_output_exits_nonzero(self):
+        """The step fails (nonzero exit) when it cannot record its summary after writing run=false: GitHub then
+        reports the scope job as failed, and unit.yml runs the matrix unless scope SUCCEEDED (that job condition is
+        attributed to source inspection of unit.yml and to the hosted runs cited in docs/CI-SCHEDULING.md)."""
+        self.repo.merge_ref(self.base, self.head)
+        api = SimulatedGitHub(self, [push_run(self.head)])
+        output, summary = self.repo.root.parent / f"{self.repo.root.name}-o", self.repo.root.parent / "not-a-file"
+        summary.mkdir()
+        self.addCleanup(summary.rmdir)
+        env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_WORKSPACE": str(self.repo.root),
+               "GITHUB_REPOSITORY": "owner/repo", "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
+               "SCOPE_HEAD_SHA": self.head, "SCOPE_HEAD_REPO": "owner/repo", "GITHUB_TOKEN": "simulated-token",
+               "GITHUB_API_URL": api.url, "SCOPE_COVERAGE_WAIT_S": "0"}
+        proc = subprocess.run([sys.executable, str(SCRIPT)], cwd=self.repo.root, env=env, capture_output=True,
+                              text=True, timeout=120)
+        self.addCleanup(lambda: output.unlink(missing_ok=True))
+        self.assertNotEqual(0, proc.returncode)
+        self.assertEqual("run=false\n", output.read_text(encoding="utf-8"))  # the retained output
 
     def test_moved_base_is_a_distinct_integration_tree(self):
         git(self.repo.root, "checkout", "--quiet", "main")
@@ -219,81 +259,6 @@ class PullRequestScopeTests(unittest.TestCase):
     def test_push_and_manual_runs_always_run(self):
         for event in ("push", "workflow_dispatch"):
             self.assertEqual("run=true\n", self.repo.decide(event=event, head_sha=None)[0])
-
-
-class CoverageGuardTests(unittest.TestCase):
-    """The fallback behind a skipped PR matrix, through `ci_scope.py guard` (SIMULATED GitHub)."""
-
-    HEAD = "a" * 40
-
-    def guard(self, api):
-        env = {**os.environ, "GITHUB_REPOSITORY": "owner/repo", "GITHUB_TOKEN": "simulated-token",
-               "GITHUB_API_URL": api.url, "GUARD_RUN_ID": "11", "GUARD_HEAD_SHA": self.HEAD,
-               "GUARD_BRANCH": "claude/feature"}
-        proc = subprocess.run([sys.executable, str(SCRIPT), "guard"], env=env, capture_output=True, text=True,
-                              timeout=120)
-        self.assertEqual(0, proc.returncode, proc.stderr)
-        return proc.stdout
-
-    def test_both_platform_results_need_nothing(self):
-        for conclusion in ("success", "failure"):
-            api = SimulatedGitHub(self, [push_run(self.HEAD, job_conclusion=conclusion)],
-                                  tips={"claude/feature": self.HEAD})
-            self.assertIn("has results for both platforms", self.guard(api))
-            self.assertEqual([], api.posts)
-
-    def test_a_push_without_both_results_dispatches_both_platforms_on_the_tip(self):
-        cancelled = (push_run(self.HEAD)[0], [{"id": 1, "name": "unit (ubuntu-latest)", "conclusion": "success"},
-                                              {"id": 2, "name": "unit (windows-latest)", "conclusion": "cancelled"}])
-        never = push_run(self.HEAD, jobs=())  # the matrix was never scheduled
-        for run in (cancelled, never):
-            api = SimulatedGitHub(self, [run], tips={"claude/feature": self.HEAD})
-            out = self.guard(api)
-            self.assertIn("dispatched", out)
-            self.assertEqual([("/repos/owner/repo/actions/workflows/unit.yml/dispatches",
-                               {"ref": "claude/feature"})], api.posts)
-
-    def test_a_superseded_commit_is_left_to_its_successor(self):
-        api = SimulatedGitHub(self, [push_run(self.HEAD, conclusion="cancelled", job_conclusion="cancelled")],
-                              tips={"claude/feature": "b" * 40})
-        self.assertIn("moved to bbbbbbbbbbbb", self.guard(api))
-        self.assertEqual([], api.posts)
-
-
-class WorkflowConditionTests(unittest.TestCase):
-    """The unit job's `if:` in .github/workflows/unit.yml, evaluated with GitHub's semantics for the operators it
-    uses (string comparison, &&, ||, !, cancelled()), for each scope outcome."""
-
-    @staticmethod
-    def condition():
-        text = (HERE.parent / ".github" / "workflows" / "unit.yml").read_text(encoding="utf-8")
-        block = text[text.index("\n  unit:"):]
-        line = next(line for line in block.splitlines() if line.strip().startswith("if:"))
-        return line.split("${{", 1)[1].rsplit("}}", 1)[0].strip()
-
-    @staticmethod
-    def evaluate(expression, context):
-        python = expression.replace("!cancelled()", "(not cancelled)").replace("&&", " and ").replace("||", " or ")
-        python = python.replace("!=", " NE ").replace("==", " EQ ")
-        python = python.replace(" NE ", " != ").replace(" EQ ", " == ")
-        names = {"cancelled": context["cancelled"],
-                 "github": type("G", (), {"event_name": context["event"]}),
-                 "needs": type("N", (), {"scope": type("S", (), {
-                     "result": context["scope_result"],
-                     "outputs": type("O", (), {"run": context["scope_output"]})})})}
-        return bool(eval(python, {"__builtins__": {}}, names))  # noqa: S307 - the repository's own expression
-
-    def test_only_a_successful_false_decision_skips_the_pull_request_matrix(self):
-        expression = self.condition()
-        cases = {("pull_request", "success", "false"): False, ("pull_request", "success", "true"): True,
-                 ("pull_request", "failure", "false"): True, ("pull_request", "failure", ""): True,
-                 ("pull_request", "cancelled", "false"): True, ("pull_request", "success", ""): True,
-                 ("push", "skipped", ""): True, ("workflow_dispatch", "skipped", ""): True}
-        for (event, result, output), runs in cases.items():
-            context = {"cancelled": False, "event": event, "scope_result": result, "scope_output": output}
-            self.assertEqual(runs, self.evaluate(expression, context), (event, result, output))
-        self.assertFalse(self.evaluate(expression, {"cancelled": True, "event": "push", "scope_result": "skipped",
-                                                    "scope_output": ""}))  # a cancelled workflow stays cancelled
 
 
 class SimulatedGet:

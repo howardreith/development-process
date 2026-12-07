@@ -16,7 +16,7 @@ jobs:
     # this workflow already scheduled both platforms for that exact head; anything else runs it.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 50  # waits for the push run's platform results (SCOPE_COVERAGE_WAIT_S, 45 min)
     permissions:
       contents: read
       actions: read  # to verify the push run's platform jobs for the head

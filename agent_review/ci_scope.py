@@ -5,21 +5,18 @@ A `pull_request` run tests GitHub's merge of the head into the base; a `push` ru
 two-platform matrix is skipped only when both hold:
 - the merge commit's tree is exactly the head's tree (the base is already contained in the head), so the two runs
   would execute the same tests on the same files; and
-- matching source coverage is established on GitHub: a `push` run of this same workflow file for exactly the head
-  SHA has scheduled both `unit (ubuntu-latest)` and `unit (windows-latest)`, neither skipped nor cancelled (a failure
-  counts: it is visible on the reviewed source). The check waits briefly for that run to appear. A job that is still
-  queued or running counts only because the coverage guard backs it: when that push run completes, the
-  `unit-coverage-guard` workflow (`guard` below) re-runs both platforms on the branch tip if the run ended without
-  both platform results, so a skipped PR matrix never leaves the source untested.
+- the head already HAS both platform results: a `push` run of this same workflow file for exactly the head SHA whose
+  `unit (ubuntu-latest)` and `unit (windows-latest)` jobs completed with `success` or `failure` (a failure counts: it
+  is visible on that source). Queued or running jobs are not results; the scope job waits for them (up to
+  SCOPE_COVERAGE_WAIT_S, default 45 minutes). A cancelled or skipped job, or no result in time, is no coverage.
 Otherwise the matrix runs: the trees differ (the base moved, a stacked base holds commits the head lacks), the head
-is in another repository, the coverage cannot be found or read, or anything fails. This job runs only for pull
+is in another repository, the coverage is absent or cannot be read, or anything fails. This job runs only for pull
 requests; push and manual runs always run the matrix, and the workflow runs it unless this job succeeded with a
 `false` decision.
 
-    python agent_review/ci_scope.py          # PR scope: reads GITHUB_* and SCOPE_* variables, writes run=true|false
-    python agent_review/ci_scope.py guard    # coverage guard: reads GITHUB_* and GUARD_* variables
+    python agent_review/ci_scope.py    # in the workflow: reads GITHUB_* and SCOPE_* variables, writes run=true|false
 
-Standard library only. Any error decides `run=true`: the scheduler can only remove proven duplicates.
+Standard library only. Any decision error decides `run=true`: the scheduler can only remove proven duplicates.
 """
 from __future__ import annotations
 
@@ -32,6 +29,8 @@ import urllib.request
 
 PLATFORM_JOBS = ("unit (ubuntu-latest)", "unit (windows-latest)")
 WORKFLOW_PATH = ".github/workflows/unit.yml"
+RESULTS = ("success", "failure")
+DEFAULT_WAIT_S = 45 * 60
 
 
 def tree(git_dir, rev):
@@ -51,78 +50,37 @@ def github_get(token, api="https://api.github.com"):
     return get
 
 
-def source_coverage(get, repo, head_sha, wait_s=180, poll_s=10, sleep=time.sleep, clock=time.monotonic):
-    """(covered, detail): whether a push run of this workflow for exactly head_sha scheduled both platform jobs
-    (neither skipped nor cancelled). Polls until wait_s for the push run and its jobs to appear."""
+def source_coverage(get, repo, head_sha, wait_s=DEFAULT_WAIT_S, poll_s=30, sleep=time.sleep, clock=time.monotonic):
+    """(covered, detail): whether a push run of this workflow for exactly head_sha has COMPLETED both platform jobs
+    with a result (success or failure). Polls while they are pending, until wait_s."""
     deadline = clock() + wait_s
-    seen = "no push run of this workflow for the head yet"
     while True:
+        seen, pending, matched = "no push run of this workflow for the head", False, False
         runs = get(f"repos/{repo}/actions/runs?head_sha={head_sha}&event=push&per_page=30").get("workflow_runs", [])
         for run in runs:
             if run.get("path") != WORKFLOW_PATH or run.get("head_sha") != head_sha or run.get("event") != "push":
                 continue
-            if run.get("conclusion") in ("cancelled", "skipped"):
-                seen = f"push run {run.get('id')} was {run.get('conclusion')}"
-                continue
+            matched = True
             jobs = {job.get("name"): job for job in get(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
                     .get("jobs", [])}
-            missing = [name for name in PLATFORM_JOBS if name not in jobs]
-            dropped = [name for name in PLATFORM_JOBS if name in jobs
-                       and jobs[name].get("conclusion") in ("skipped", "cancelled")]
-            if not missing and not dropped:
-                return True, (f"push run {run['id']} of {WORKFLOW_PATH} covers {head_sha[:12]}: "
-                              + ", ".join(f"{name} job {jobs[name].get('id')}" for name in PLATFORM_JOBS))
-            seen = (f"push run {run['id']} " + (f"has no {', '.join(missing)} job yet" if missing
-                                               else f"{', '.join(dropped)} was skipped or cancelled"))
+            results = {name: (jobs.get(name) or {}).get("conclusion") for name in PLATFORM_JOBS}
+            if all(results[name] in RESULTS for name in PLATFORM_JOBS):
+                return True, (f"push run {run['id']} of {WORKFLOW_PATH} has both platform results on {head_sha[:12]}: "
+                              + ", ".join(f"{name} job {jobs[name].get('id')} {results[name]}"
+                                          for name in PLATFORM_JOBS))
+            unfinished = [name for name in PLATFORM_JOBS
+                          if results[name] is None and (run.get("status") != "completed")]
+            if unfinished:
+                pending = True
+                seen = f"push run {run['id']} has no result yet for {', '.join(unfinished)}"
+            else:
+                seen = (f"push run {run['id']} ended without both results ("
+                        + ", ".join(f"{name}: {results[name] or 'none'}" for name in PLATFORM_JOBS) + ")")
+        if matched and not pending:
+            return False, seen  # every push run of this head finished without both results: nothing to wait for
         if clock() >= deadline:
-            return False, seen
+            return False, seen + f" after {int(wait_s)} s"
         sleep(poll_s)
-
-
-def platform_results(get, repo, run_id):
-    """{job name: conclusion} for the platform jobs of one workflow run."""
-    jobs = get(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", [])
-    return {job.get("name"): job.get("conclusion") for job in jobs if job.get("name") in PLATFORM_JOBS}
-
-
-def guard(get, post, repo, run_id, head_sha, branch, workflow="unit.yml"):
-    """(dispatched, reason) after a push run of the unit workflow completed: dispatch both platforms on the branch
-    when that run ended without a success or failure result for each platform and its commit is still the tip."""
-    results = platform_results(get, repo, run_id)
-    missing = [name for name in PLATFORM_JOBS if results.get(name) not in ("success", "failure")]
-    if not missing:
-        return False, f"push run {run_id} has results for both platforms on {head_sha[:12]}"
-    tip = (get(f"repos/{repo}/branches/{branch}").get("commit") or {}).get("sha")
-    if tip != head_sha:
-        return False, (f"push run {run_id} lacks {', '.join(missing)}, but {branch} moved to {str(tip)[:12]}: the "
-                       "newer commit has its own runs")
-    post(f"repos/{repo}/actions/workflows/{workflow}/dispatches", {"ref": branch})
-    return True, (f"push run {run_id} ended without {', '.join(missing)} results on {head_sha[:12]}; dispatched "
-                  f"{workflow} on {branch} so the source gets both platforms")
-
-
-def github_post(token, api="https://api.github.com"):
-    def post(path, body):
-        request = urllib.request.Request(f"{api}/{path.lstrip('/')}", data=json.dumps(body).encode("utf-8"),
-                                         method="POST", headers={
-                                             "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-                                             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "agent-review-ci-scope",
-                                             "Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status
-    return post
-
-
-def guard_main(env=os.environ):
-    api = env.get("GITHUB_API_URL") or "https://api.github.com"
-    token = env["GITHUB_TOKEN"]
-    dispatched, reason = guard(github_get(token, api), github_post(token, api), env["GITHUB_REPOSITORY"],
-                               env["GUARD_RUN_ID"], env["GUARD_HEAD_SHA"], env["GUARD_BRANCH"])
-    print(("dispatched: " if dispatched else "no action: ") + reason)
-    if env.get("GITHUB_STEP_SUMMARY"):
-        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
-            handle.write(reason + "\n")
-    return 0
 
 
 def decide(event, git_dir=".", tested="HEAD", head_sha=None, head_repo=None, base_repo=None, coverage=None):
@@ -139,16 +97,19 @@ def decide(event, git_dir=".", tested="HEAD", head_sha=None, head_repo=None, bas
         return True, f"the merge tree {merged[:12]} differs from the head tree {head[:12]}: an integration result"
     covered, detail = coverage(head_sha) if coverage else (False, "no coverage check available")
     if not covered:
-        return True, f"the merge tree is the head tree {head[:12]}, but source coverage is not verified ({detail})"
+        return True, f"the merge tree is the head tree {head[:12]}, but its push results are missing ({detail})"
     return False, f"the merge tree is the head tree {head[:12]}; {detail}"
 
 
 def main(env=os.environ):
+    """Decide, then write the decision. A decision error decides run=true. A failure to write the output or summary
+    exits nonzero: the job then fails, and the workflow runs the matrix whatever output was written."""
     try:
         token, repo = env.get("GITHUB_TOKEN"), env.get("GITHUB_REPOSITORY")
-        wait_s = float(env.get("SCOPE_COVERAGE_WAIT_S") or 180)  # how long to wait for the push run to appear
+        wait_s = float(env.get("SCOPE_COVERAGE_WAIT_S") or DEFAULT_WAIT_S)
         coverage = (lambda sha: source_coverage(github_get(token, env.get("GITHUB_API_URL") or "https://api.github.com"),
-                                                repo, sha, wait_s=wait_s)) if token else None
+                                                repo, sha, wait_s=wait_s,
+                                                poll_s=float(env.get("SCOPE_POLL_S") or 30))) if token else None
         run, reason = decide(env.get("GITHUB_EVENT_NAME", ""), env.get("GITHUB_WORKSPACE", "."), "HEAD",
                              env.get("SCOPE_HEAD_SHA"), env.get("SCOPE_HEAD_REPO"), repo, coverage)
     except Exception as exc:  # noqa: BLE001 - fail toward running the tests
@@ -164,4 +125,4 @@ def main(env=os.environ):
 
 
 if __name__ == "__main__":
-    sys.exit(guard_main() if sys.argv[1:] == ["guard"] else main())
+    sys.exit(main())

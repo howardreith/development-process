@@ -46,14 +46,14 @@ replaced. Runner time is the sum of job durations from the jobs API, both platfo
 - **Wait.** Push and PR runs of a head started together. The time until all of a head's checks finished had a median
   of 1,096 s (max 1,930 s). The push run alone had a median of 863 s (max 1,107 s). Removing the duplicate shortens
   the wait for a complete set of checks; the push result itself is not faster.
-- **Added cost.** The `scope` job runs only for pull requests, on ubuntu. Measured durations:
-  - 6 s for the first revision (`3acf98f`, PR run 47850870457, job started 15:11:00Z and completed 15:11:06Z);
-  - 5 s for the coverage-checking revision (`51c3cce`, PR run 47858835389, job 146767078672, 15:49:47Z to
-    15:49:52Z).
+- **Added cost.** The `scope` job runs only for pull requests, on ubuntu. Measured durations for the earlier
+  revisions, which decided without waiting for results:
+  - 6 s on `3acf98f` (PR run 47850870457, job started 15:11:00Z and completed 15:11:06Z);
+  - 5 s on `51c3cce` (PR run 47858835389, job 146767078672, 15:49:47Z to 15:49:52Z).
 
-  180 s is the polling target used while waiting for a push run to become visible. It is not a measured bound. The
-  guard adds one short ubuntu job per completed push run. Captured records:
-  `docs/ci-evidence/51c3cce-and-3acf98f.json`.
+  The final revision waits until the push run's two platform jobs have results. On the recorded history that
+  would have been 8,880 ubuntu runner-seconds over the 11 duplicates: the time from each PR event until its push
+  jobs finished, mostly the Windows job. Captured records: `docs/ci-evidence/51c3cce-and-3acf98f.json`.
 - No push or PR run was superseded by a newer run of the same branch while still running (0 overlapping pairs).
 
 | Head (source) | PR run: tested merge = head into base | PR jobs (ubuntu / windows) | Push run | Push jobs (ubuntu / windows) | PR runner-s |
@@ -76,25 +76,25 @@ The only change: a pull request's two-platform matrix is skipped when, and only 
 
 1. **Same tree.** The merge commit's tree equals the head's tree. The `scope` job checks out the merge commit and
    its head parent.
-2. **Source coverage, backed by a guard.** `agent_review/ci_scope.py` asks GitHub, using the job's read-only token
-   (`actions: read`), for a `push` run of this same workflow file for exactly the head SHA. That run must have
-   scheduled both `unit (ubuntu-latest)` and `unit (windows-latest)`, and neither may be skipped or cancelled. A
-   failed job counts as coverage, because the failure is visible on that source. The step summary names the run and
-   job IDs.
+2. **Completed source results.** `agent_review/ci_scope.py` asks GitHub, using the job's read-only token
+   (`actions: read`), for a `push` run of this same workflow file for exactly the head SHA. Both
+   `unit (ubuntu-latest)` and `unit (windows-latest)` must have completed with `success` or `failure`. A failure
+   counts, because it is visible on that source.
+   - Queued or running jobs are not results. The scope job waits for them, polling every 30 s for up to 45 minutes
+     (job timeout 50 minutes).
+   - A cancelled or skipped job, a push run that ended without both results, or no result in time means no
+     coverage, and the PR matrix runs.
+   - Coverage belongs to the head SHA's own push run. A later commit on the branch, such as an archive commit A
+     after H, cannot stand in for it or take it away.
 
-   Jobs that are still queued or running count only because of the fallback.
-   `.github/workflows/unit-coverage-guard.yml` runs when each push run of `unit` completes (`workflow_run`). If that
-   run ended without a success or failure result for both platforms, and its commit is still the branch tip, it
-   dispatches `unit` on the branch (`ci_scope.py guard`, `actions: write`). That dispatched run tests the same head
-   tree on both platforms. So a skipped PR matrix never leaves a reviewable source without Linux and Windows
-   results. GitHub runs `workflow_run` workflows from the default branch's definition, so the guard takes effect
-   once this change is on `main`. Until then, a cancelled push run on H still shows as `cancelled` and fails the
-   controller's readiness check; it is never silently passed.
+   The step summary names the run and both job IDs with their results. An earlier draft accepted pending jobs
+   behind a recovery workflow. It was withdrawn because an archive push could leave H without results and a retry
+   could dispatch twice.
 
 Everything else runs both platforms. That includes:
 - different trees (a moved base, or the same source on a stacked base whose tip it lacks);
 - forks;
-- no push run, an incomplete push run, or a cancelled push run;
+- no push run, a push run without both results within the wait, or a cancelled or skipped platform job;
 - an unreadable tree or an unavailable API;
 - a failed, cancelled or silent `scope` job, whatever output it left. The matrix condition is
   `!cancelled() && (event != pull_request || needs.scope.result != 'success' || needs.scope.outputs.run != 'false')`.
@@ -114,9 +114,15 @@ Push and manual runs never wait for `scope`, which is skipped for them.
 
 ## Expected effect
 
-On the recorded history, the 11 duplicate PR matrices (11,734 of 25,800 runner-seconds, gross) would have been
-skipped, against about 5 to 6 s of `scope` per pull-request event and one short guard job per push run. A guard
-dispatch re-runs both platforms (about the same cost as the matrix it replaces) only when a push run ends without
-both results, which no recorded run did. This is a projection under the final policy: coverage is established by
-the push run plus the guard on `main`. Report production effects as measured from new run records after adoption,
-not from this estimate.
+On the recorded history, the 11 duplicate PR matrices would have been skipped:
+- 10,794 s of Windows runner time and 940 s of ubuntu runner time (11,734 s gross);
+- against about 8,880 s of ubuntu time spent by `scope` waiting for the push results;
+- about 2,850 runner-seconds net.
+
+The repository is public, so GitHub does not bill standard runners and the effect is runner capacity. A Windows
+runner, the long pole of every run, is freed for about 18 minutes per duplicate. The time until a head has its
+complete set of checks becomes the push run's own duration, a median of 863 s against 1,096 s with duplicates,
+because the PR's check completes when the push results exist.
+
+This is a projection under the final policy. Report production effects as measured from new run records after
+adoption, not from this estimate.
