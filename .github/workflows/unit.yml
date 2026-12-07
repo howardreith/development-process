@@ -3,10 +3,7 @@ name: unit
 # Scheduling policy and its evidence: docs/CI-SCHEDULING.md.
 on:
   push:
-    branches: ["claude/**"]
-    # A push that only adds controller archive records (the pure-addition commit A after a reviewed source H) cannot
-    # change the suite's outcome: the tests read nothing under docs/. H keeps its own runs.
-    paths-ignore: ["docs/agent-reviews/**"]
+    branches: ["claude/**"]  # every pushed commit, archive commits included: any of them can be a reviewed source
   pull_request:  # every base branch, so PRs stacked on a feature branch get both platform checks too
   workflow_dispatch:
 
@@ -15,10 +12,14 @@ permissions:
 
 jobs:
   scope:
-    # A pull request whose merge tree is exactly its head tree repeats the push run of that head; any other run tests
-    # a distinct tree and runs.
+    # Pull requests only. The PR matrix is skipped only when the merge tree is exactly the head tree AND a push run of
+    # this workflow already scheduled both platforms for that exact head; anything else runs it.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read  # to verify the push run's platform jobs for the head
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
@@ -27,14 +28,16 @@ jobs:
           fetch-depth: 2  # a pull request's merge commit and its head parent
       - id: decide
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           SCOPE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SCOPE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          SCOPE_HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: python3 agent_review/ci_scope.py
 
   unit:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    # Runs for push and manual runs (scope is skipped there), and for a pull request unless scope proved the run a
+    # duplicate: a failed, cancelled or silent scope decision runs both platforms.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.run != 'false') }}
     strategy:
       fail-fast: false
       matrix:
