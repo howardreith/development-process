@@ -198,26 +198,19 @@ the requested scope in a coherent review. It must not expand the mission into
 speculative refactors or a whole-project audit. Required corrections should
 receive the failing reproduction and affected-neighbor checks first.
 
-Every finding carries a `scope_basis` (`kind`, `reference`, `evidence`). A new
-blocking finding is admitted only on a basis the controller can check against
-the enrolled contract. Otherwise the whole result is invalid, and the bounded
-attempt handling retries or stops with every unresolved finding preserved. The
-controller never downgrades the reviewer's judgment itself.
+Every finding carries a `scope_basis` (`kind`, `reference`, `evidence`). A finding that blocks readiness, or that
+would become a correctness obligation of the candidate (a non-blocking `defect` that is not a follow-up), is
+admitted only on a basis the controller can check against the enrolled contract. Otherwise the whole result is
+invalid, and the bounded attempt handling retries or stops with every unresolved finding preserved. The controller
+never downgrades the reviewer's judgment itself.
 
 | Kind | Admitted when |
 |---|---|
-| `acceptance_criterion` | `acceptance_ids` is non-empty and contains identifier-shaped IDs the candidate owns. The basis `reference` names exactly those IDs. For a sprint child, the IDs are its assigned IDs. For a prose mission, each ID must appear in the effective task. |
-| `mission_passage` | Prose missions only. `reference` quotes the effective task verbatim (mission, amendments, checkpoint contract, plan notes). Fragments separated by `...` must appear in order without overlapping. Markdown marks, case and wrapping are ignored. The quotation needs at least 20 characters unless it is one complete short line or sentence. |
-| `repository_rule` | `reference` quotes a configured instruction file, with the same quotation rules, as the file stood at the merge base. A candidate cannot cite a rule it adds. Native path separators in the configuration are accepted. |
-| `regression` | `location` names the broken behavior or unchanged caller. The reference or evidence names a file the candidate changed, so the claim is attributable to the change. |
-| `follow_up` | Never blocks. It records unrelated pre-existing defects and optional preferences. |
-
-The `optional_polish` category never blocks.
-
-A follow-up, including a follow-up defect, is not a correctness obligation of
-the candidate. It can be deferred, and it does not prevent
-`ready_for_owner_review`. An obligation already established for a real defect
-stays in force whatever a later restatement says.
+| `acceptance_criterion` | `acceptance_ids` is non-empty. The basis `reference` names exactly those IDs and no other criterion (citations may be punctuated, such as `A1.` or `(A1)`). For a sprint child, the authority is its frozen assigned IDs, whatever their form. For a prose mission, each ID must be identifier-shaped and declared in the effective task as a criterion label (a list item, table cell, heading or `ID:` label), not merely mentioned in prose. |
+| `mission_passage` | Prose missions only. `reference` quotes the effective task verbatim (mission, amendments, checkpoint contract, plan notes). Fragments separated by `...` must appear in order without overlapping. Markdown marks, case and wrapping are ignored. The quotation needs at least 20 characters unless it is one complete logical sentence or paragraph, with soft-wrapped lines joined. |
+| `repository_rule` | `reference` quotes a configured instruction file, with the same quotation rules, as the file stood at the merge base. A candidate cannot cite a rule it adds. Native separators, and on Windows a letter-case variant of a tracked path, are resolved to the tracked file. |
+| `regression` | `location` names the broken behavior or unchanged caller. The reference or evidence names, by its complete repository path, a file the candidate changed (merge base to candidate) or the repair under review changed (previous reviewed candidate to this one, which covers a file restored to its merge-base content). Paths come unquoted from Git. |
+| `follow_up` | Never blocks and imposes nothing. It records unrelated pre-existing defects and optional preferences. |
 
 Every new blocker must also state:
 - its trigger;
@@ -232,9 +225,10 @@ and polish never block, and only owned IDs block. An earlier version may have
 recorded an open blocking polish item. Such an item can be restated only as a
 non-blocking follow-up, and a pass can follow.
 
-Scope is checked against the round's authenticated inputs. A missing or
-altered mission snapshot or bound amendment is a fatal input-integrity
-failure, never a silent omission.
+Every verdict, passing or not, is admitted only against the round's
+authenticated inputs. A missing, unreadable or altered mission snapshot or
+bound amendment is a fatal input-integrity failure recorded with the attempt,
+never a silent omission.
 
 The published review lists blocking findings and follow-ups separately. A
 retry is told why its predecessor's result was rejected, as a JSON array of

@@ -4867,29 +4867,51 @@ class Controller:
         return reasons
 
     def scope_problems(self, rnd, result):
-        """Protocol section 6: a new blocking finding needs a basis in this candidate's contract (verdict_scope)."""
-        if not any(f["blocks_readiness"] for f in result["findings"]):
+        """Protocol section 6: a blocker or correctness obligation needs a basis in this candidate's contract
+        (verdict_scope). Every verdict, passing or not, is admitted only against the round's authenticated task: an
+        unreadable or altered mission snapshot or bound amendment raises Stop, which validate_review records as a
+        fatal input-integrity failure (the ledger is untouched)."""
+        try:
+            mission = Path(self.state["mission"]["snapshot"])
+            data = mission.read_bytes() if mission.is_file() else None
+        except OSError as exc:
+            raise Stop("BLOCKED", f"the enrolled mission snapshot cannot be read ({type(exc).__name__}); the "
+                                  "verdict cannot be checked against it") from exc
+        if data is None or sha256_bytes(data) != self.state["mission"]["sha256"]:
+            raise Stop("BLOCKED", "the enrolled mission snapshot is missing or altered; the verdict cannot be "
+                                  "checked against it")
+        amendments = self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")[1]
+        if not any(verdict_scope.imposes_obligation(f) for f in result["findings"]):
             return verdict_scope.scope_problems(result["findings"], {}, None, [], [])
         sprint = self.state.get("sprint")
-        # the round's own authenticated inputs: an unreadable or altered mission snapshot or bound amendment raises
-        # Stop, which validate_review records as a fatal input-integrity failure (the ledger is untouched)
-        mission = Path(self.state["mission"]["snapshot"])
-        data = mission.read_bytes() if mission.is_file() else None
-        if data is None or sha256_bytes(data) != self.state["mission"]["sha256"]:
-            raise Stop("BLOCKED", "the enrolled mission snapshot is missing or altered; the review scope cannot be "
-                                  "checked against it")
-        task = [data.decode("utf-8", "replace"), self.state["plan"].get("notes", "")]
+        task = [data.decode("utf-8", "replace"), self.state["plan"].get("notes", ""), amendments]
         cp = next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]), None) or {}
         task += [cp.get("scope", ""), *cp.get("exit_conditions", [])]
-        task.append(self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")[1])
-        # instruction paths may be configured with native separators; Git trees use "/"
-        rules = [self.git.text_at(rnd["M"], PureWindowsPath(path).as_posix() if "\\" in path else path)
+        rules = [self.git.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
                  for path in self.cfg.get("instructions", [])]
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
-        changed = [p for p in self.git("diff", "--name-only", "--no-renames", rnd["M"], rnd["H"], "--", ".",
-                                       exclude).splitlines() if p]
+
+        def changed_between(a, b):  # complete, unquoted repository paths
+            out = self.git("-c", "core.quotepath=false", "diff", "-z", "--name-only", "--no-renames", a, b, "--", ".",
+                           exclude)
+            return [p for p in out.split("\0") if p]
+        changed = set(changed_between(rnd["M"], rnd["H"]))
+        previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"
+                         and r is not rnd), None)
+        if previous and self.git.is_ancestor(previous["H"], rnd["H"]):  # a repair can restore merge-base content
+            changed |= set(changed_between(previous["H"], rnd["H"]))
         return verdict_scope.scope_problems(result["findings"], self.state.get("findings", {}),
-                                            sprint["acceptance_ids"] if sprint else None, task, rules, changed)
+                                            sprint["acceptance_ids"] if sprint else None, task, rules,
+                                            sorted(changed))
+
+    def tracked_path(self, commit, path):
+        """A configured instruction path as Git tracks it at commit: native separators become "/", and on Windows a
+        spelling that differs only in letter case resolves to the tracked file (paths are case-insensitive there)."""
+        posix = PureWindowsPath(path).as_posix() if "\\" in path else path
+        if os.name != "nt" or self.git.text_at(commit, posix) is not None:
+            return posix
+        tracked = self.git("-c", "core.quotepath=false", "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
+        return next((t for t in tracked if t.casefold() == posix.casefold()), posix)
 
     def finish_round(self, rnd):
         """Accept a validated round: binding and freshness checks, publication, freshness again, then one

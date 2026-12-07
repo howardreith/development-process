@@ -81,8 +81,10 @@ Those choices are outside the review criteria.
    a redesign or serious risk requires wider inspection, explain why.
    Keep optional polish (`optional_polish`,
    `blocks_readiness: false`) separate from defects and required work.
-   Give every finding a `scope_basis`. A blocking finding must rest on one of
-   these, and the controller rejects the whole result otherwise:
+   Give every finding a `scope_basis`. A blocking finding, and a non-blocking
+   `defect` that is not a follow-up (the candidate must still resolve it),
+   must rest on one of these, and the controller rejects the whole result
+   otherwise:
    - `acceptance_criterion`: the acceptance IDs it fails, listed in
      `acceptance_ids` and named in `reference`. When the candidate is
      assigned enumerated IDs (a sprint child), only those IDs can block, and
