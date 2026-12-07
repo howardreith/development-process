@@ -30,6 +30,8 @@ import urllib.request
 PLATFORM_JOBS = ("unit (ubuntu-latest)", "unit (windows-latest)")
 WORKFLOW_PATH = ".github/workflows/unit.yml"
 RESULTS = ("success", "failure")
+UNUSABLE = ("cancelled", "skipped", "timed_out", "action_required", "stale", "neutral", "startup_failure")
+PUSH_BRANCH_PREFIX = "claude/"  # unit.yml's push filter: claude/**
 DEFAULT_WAIT_S = 45 * 60
 
 
@@ -50,9 +52,14 @@ def github_get(token, api="https://api.github.com"):
     return get
 
 
-def source_coverage(get, repo, head_sha, wait_s=DEFAULT_WAIT_S, poll_s=30, sleep=time.sleep, clock=time.monotonic):
+def source_coverage(get, repo, head_sha, wait_s=DEFAULT_WAIT_S, poll_s=30, sleep=time.sleep, clock=time.monotonic,
+                    head_ref=None):
     """(covered, detail): whether a push run of this workflow for exactly head_sha has COMPLETED both platform jobs
-    with a result (success or failure). Polls while they are pending, until wait_s."""
+    with a result (success or failure). Waits only while a viable push run can still supply them: a branch outside
+    the push filter gets no push run, and a run with a platform job that ended unusable (cancelled, skipped, timed
+    out, ...) cannot supply both results, so the answer is immediate."""
+    if head_ref is not None and not head_ref.startswith(PUSH_BRANCH_PREFIX):
+        return False, f"branch {head_ref} is outside the push filter ({PUSH_BRANCH_PREFIX}**): no push run will come"
     deadline = clock() + wait_s
     while True:
         seen, pending, matched = "no push run of this workflow for the head", False, False
@@ -68,9 +75,13 @@ def source_coverage(get, repo, head_sha, wait_s=DEFAULT_WAIT_S, poll_s=30, sleep
                 return True, (f"push run {run['id']} of {WORKFLOW_PATH} has both platform results on {head_sha[:12]}: "
                               + ", ".join(f"{name} job {jobs[name].get('id')} {results[name]}"
                                           for name in PLATFORM_JOBS))
+            unusable = [name for name in PLATFORM_JOBS if results[name] in UNUSABLE]
             unfinished = [name for name in PLATFORM_JOBS
                           if results[name] is None and (run.get("status") != "completed")]
-            if unfinished:
+            if unusable:
+                seen = (f"push run {run['id']} cannot supply both results ("
+                        + ", ".join(f"{name}: {results[name]}" for name in unusable) + ")")
+            elif unfinished:
                 pending = True
                 seen = f"push run {run['id']} has no result yet for {', '.join(unfinished)}"
             else:
@@ -108,8 +119,8 @@ def main(env=os.environ):
         token, repo = env.get("GITHUB_TOKEN"), env.get("GITHUB_REPOSITORY")
         wait_s = float(env.get("SCOPE_COVERAGE_WAIT_S") or DEFAULT_WAIT_S)
         coverage = (lambda sha: source_coverage(github_get(token, env.get("GITHUB_API_URL") or "https://api.github.com"),
-                                                repo, sha, wait_s=wait_s,
-                                                poll_s=float(env.get("SCOPE_POLL_S") or 30))) if token else None
+                                                repo, sha, wait_s=wait_s, poll_s=float(env.get("SCOPE_POLL_S") or 30),
+                                                head_ref=env.get("SCOPE_HEAD_REF"))) if token else None
         run, reason = decide(env.get("GITHUB_EVENT_NAME", ""), env.get("GITHUB_WORKSPACE", "."), "HEAD",
                              env.get("SCOPE_HEAD_SHA"), env.get("SCOPE_HEAD_REPO"), repo, coverage)
     except Exception as exc:  # noqa: BLE001 - fail toward running the tests

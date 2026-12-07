@@ -12,8 +12,9 @@ permissions:
 
 jobs:
   scope:
-    # Pull requests only. The PR matrix is skipped only when the merge tree is exactly the head tree AND a push run of
-    # this workflow already scheduled both platforms for that exact head; anything else runs it.
+    # Pull requests only. The PR matrix is skipped only when the merge tree is exactly the head tree AND the push run
+    # of this workflow for that exact head has COMPLETED results (success or failure) on both platforms; anything
+    # else runs it.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 50  # waits for the push run's platform results (SCOPE_COVERAGE_WAIT_S, 45 min)
@@ -31,6 +32,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           SCOPE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SCOPE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          SCOPE_HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: python3 agent_review/ci_scope.py
 
   unit:

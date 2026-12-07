@@ -156,8 +156,8 @@ class PullRequestScopeTests(unittest.TestCase):
                  ([push_run(self.head, jobs=("unit (ubuntu-latest)",), conclusion="success")],
                   "unit (windows-latest): none"),
                  ([push_run(self.head, conclusion="cancelled", per_job={"unit (windows-latest)": "cancelled"})],
-                  "unit (windows-latest): cancelled"),
-                 ([push_run(self.head, job_conclusion="skipped")], "ended without both results"),
+                  "cannot supply both results"),
+                 ([push_run(self.head, job_conclusion="skipped")], "cannot supply both results"),
                  ([push_run(self.head, status="in_progress", conclusion=None, per_job={"unit (windows-latest)": None})],
                   "has no result yet for unit (windows-latest) after 20 s"),  # a queued job is not a result
                  ([push_run(self.head, path=".github/workflows/other.yml")], "no push run of this workflow"),
@@ -190,6 +190,22 @@ class PullRequestScopeTests(unittest.TestCase):
         self.assertTrue(covered, detail)
         self.assertEqual(600, clock.now)
 
+    def test_no_viable_push_answers_at_once(self):
+        """No waiting when the push cannot supply both results: a branch outside the push filter, or a push run with
+        a platform job that already ended unusable while the other is still queued. A viable queued job is waited
+        for (test_results_that_complete_while_waiting_are_found)."""
+        clock = Clock()
+        covered, detail = ci_scope.source_coverage(SimulatedGet([]), "owner/repo", self.head, wait_s=2700,
+                                                   sleep=clock.advance, clock=clock, head_ref="feature/x")
+        self.assertEqual((False, 0), (covered, clock.now))
+        self.assertIn("outside the push filter", detail)
+        broken = push_run(self.head, status="in_progress", conclusion=None,
+                          per_job={"unit (ubuntu-latest)": "timed_out", "unit (windows-latest)": None})
+        covered, detail = ci_scope.source_coverage(SimulatedGet([broken]), "owner/repo", self.head, wait_s=2700,
+                                                   sleep=clock.advance, clock=clock, head_ref="claude/feature")
+        self.assertEqual((False, 0), (covered, clock.now))
+        self.assertIn("cannot supply both results (unit (ubuntu-latest): timed_out)", detail)
+
     def test_the_branch_moving_on_to_an_archive_commit_does_not_matter(self):
         """Coverage is a property of the head SHA's own push run, so an archive commit pushed after H changes
         nothing: a cancelled windows job on H is no coverage, and the PR matrix for H runs."""
@@ -207,7 +223,8 @@ class PullRequestScopeTests(unittest.TestCase):
         attributed to source inspection of unit.yml and to the hosted runs cited in docs/CI-SCHEDULING.md)."""
         self.repo.merge_ref(self.base, self.head)
         api = SimulatedGitHub(self, [push_run(self.head)])
-        output, summary = self.repo.root.parent / f"{self.repo.root.name}-o", self.repo.root.parent / "not-a-file"
+        output = self.repo.root.parent / f"{self.repo.root.name}-o"
+        summary = self.repo.root.parent / f"{self.repo.root.name}-summary-is-a-directory"  # private to this test
         summary.mkdir()
         self.addCleanup(summary.rmdir)
         env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_WORKSPACE": str(self.repo.root),

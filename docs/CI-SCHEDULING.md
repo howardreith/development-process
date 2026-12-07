@@ -6,10 +6,17 @@ everything here is runner time and wait, accounted separately from model usage.
 
 ## What the controller relies on
 
-- **Reviewed source H.** Readiness reads every check run on H (`readiness` → `commit_checks(H)`). Each run must
-  have completed as success, neutral or skipped. A `failure`, `error`, `timed_out` or `cancelled` run blocks
-  readiness. Any commit at the branch head can become H, including an archive commit A after a resume or an
-  amendment. So every pushed commit keeps its own Linux and Windows push run.
+- **Reviewed source H.** Readiness (`readiness`) reads the check runs on H (`commit_checks(H)`) in two ways:
+  - Every *required* status check of the target (from branch protection or rulesets) must be present on H and
+    completed as success, neutral or skipped. A missing, pending or failing required context blocks readiness.
+  - Any check run on H that concluded `failure`, `error`, `timed_out` or `cancelled` blocks readiness, required
+    or not. A *pending* check that is not required does not block it.
+
+  With no required checks on `main` (below), a pending optional Windows check on H does not hold readiness back,
+  but a cancelled or failed one does. That is why a cancellation must never hit a run on H, and why the PR matrix
+  for H is skipped only once H's own push results exist. Any commit at the branch head can become H, including an
+  archive commit A after a resume or an amendment, so every pushed commit keeps its own Linux and Windows push
+  run.
 - **Branch protection.** `main` has none and there are no rulesets (`gh api …/branches/main/protection` returns
   404 "Branch not protected"; the rulesets list is `[]`, as of 2026-12-07). No check context is required by name.
 
