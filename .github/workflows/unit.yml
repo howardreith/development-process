@@ -1,8 +1,12 @@
 name: unit
 
+# Scheduling policy and its evidence: docs/CI-SCHEDULING.md.
 on:
   push:
     branches: ["claude/**"]
+    # A push that only adds controller archive records (the pure-addition commit A after a reviewed source H) cannot
+    # change the suite's outcome: the tests read nothing under docs/. H keeps its own runs.
+    paths-ignore: ["docs/agent-reviews/**"]
   pull_request:  # every base branch, so PRs stacked on a feature branch get both platform checks too
   workflow_dispatch:
 
@@ -10,7 +14,27 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    # A pull request whose merge tree is exactly its head tree repeats the push run of that head; any other run tests
+    # a distinct tree and runs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # a pull request's merge commit and its head parent
+      - id: decide
+        env:
+          SCOPE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SCOPE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          SCOPE_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: python3 agent_review/ci_scope.py
+
   unit:
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
     strategy:
       fail-fast: false
       matrix:
