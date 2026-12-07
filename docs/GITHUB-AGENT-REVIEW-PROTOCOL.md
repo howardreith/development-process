@@ -167,7 +167,7 @@ authority.
 |---|---|
 | Controller envelope | Protocol version, request/round/checkpoint IDs, repository/PR, H/B/M, mission identity, workflow versions, timestamps, invocation/model metadata, exit/parse outcome, response hash, and published comment identifiers. |
 | Review decision | `changes_required`, `checkpoint_passed` for an intermediate checkpoint, `ready_for_owner_review` for a final checkpoint, or `blocked`. |
-| Findings | Stable finding ID, priority, whether it blocks readiness and why, concrete triggering behavior, expected/actual behavior, relevant file location, affected acceptance IDs, and requested correction/evidence. |
+| Findings | Stable finding ID, priority, whether it blocks readiness and why, concrete triggering behavior, expected/actual behavior, relevant file location, affected acceptance IDs, scope basis (section 6), and requested correction/evidence. |
 | Evidence assessment | Tests/observations inspected, required gaps, limitations, and explicit distinction between executed verification and source inspection. |
 | Summary | Delivered behavior, scope reviewed, unresolved questions, and exact remaining owner review. |
 
@@ -197,6 +197,28 @@ The reviewer should report all supported actionable findings discovered within
 the requested scope in a coherent review. It must not expand the mission into
 speculative refactors or a whole-project audit. Required corrections should
 receive the failing reproduction and affected-neighbor checks first.
+
+Every finding carries a `scope_basis` (`kind`, `reference`, `evidence`). A new
+blocking finding is admitted only on a basis the controller can check against
+the enrolled contract. Otherwise the whole result is invalid, and the bounded
+attempt handling retries or stops with every unresolved finding preserved. The
+controller never downgrades the reviewer's judgment itself.
+
+| Kind | Admitted when |
+|---|---|
+| `acceptance_criterion` | `acceptance_ids` is non-empty and contains only IDs the candidate owns. For a sprint child, these are its assigned IDs. For a prose mission, each ID must appear in the effective task. |
+| `mission_passage` | Prose missions only. `reference` quotes the effective task verbatim (mission, amendments, checkpoint contract, plan notes), ignoring Markdown marks, case and wrapping, with at least 20 quoted characters. |
+| `repository_rule` | `reference` quotes a configured instruction file as it stood at the merge base, so a candidate cannot cite a rule it adds. |
+| `regression` | `location` names the broken behavior or unchanged caller. |
+| `follow_up` | Never blocks. It records unrelated pre-existing defects and optional preferences. |
+
+The `optional_polish` category never blocks. Every new blocker must also
+state its trigger, the affected required behavior (`expected`), its
+consequence (`actual`), the evidence (`scope_basis.evidence`) and the
+observation that would settle it (`requested_evidence`). An established open
+blocker that is restated under its stable ID keeps its history. The published
+review lists blocking findings and follow-ups separately. A retry is told why
+its predecessor's result was rejected.
 
 The developer cannot lower the acceptance bar, remove a required behavior,
 rewrite the mission, or weaken validation to obtain a clean review. A necessary

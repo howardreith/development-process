@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import importlib.util
 import contextlib
 import datetime as dt
 import hashlib
@@ -48,6 +49,21 @@ REVIEW_SCHEMA_FILE = "review-result.v1.schema.json"
 REPORT_SCHEMA_FILE = "developer-report.v1.schema.json"
 HERE = Path(__file__).resolve().parent
 COMMENT_LIMIT = 60000
+
+
+def _package_module(name):
+    """A behavior module of this same immutable package (loaded by path, so another version's copy on sys.path or in
+    sys.modules can never stand in for it)."""
+    key = f"_agent_review_{name}_{abs(hash(str(HERE))):x}"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, HERE / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+verdict_scope = _package_module("verdict_scope")
 EXIT_OK, EXIT_BLOCKED, EXIT_PAUSED, EXIT_USAGE = 0, 2, 3, 4
 
 # Projects can select their headless developer launch preferences. Only the independent reviewer is pinned.
@@ -1062,6 +1078,11 @@ class Git:
     def blob_sha256(self, commit, path):
         proc = subprocess.run(["git", "-C", self.root, "show", f"{commit}:{path}"], capture_output=True)
         return sha256_bytes(proc.stdout) if proc.returncode == 0 else None
+
+    def text_at(self, commit, path):
+        """The file's text at a commit, or None when it is absent there."""
+        proc = subprocess.run(["git", "-C", self.root, "show", f"{commit}:{path}"], capture_output=True)
+        return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else None
 
     def tree_files(self, commit, folder):
         return [p for p in self("ls-tree", "-r", "--name-only", commit, "--", folder).splitlines() if p]
@@ -3326,7 +3347,7 @@ class Controller:
         result = json.loads(raw)["result"]
         out["continuation"] = result.get("decision_rationale")
         out["findings"] = [{k: f.get(k) for k in ("id", "priority", "category", "blocks_readiness", "title",
-                                                   "requested_correction", "requested_evidence", "location")}
+                                                   "requested_correction", "requested_evidence", "location", "scope_basis")}
                            for f in result.get("findings") or []]
         out["prior_finding_assessments"] = result.get("prior_finding_assessments") or []
         phase, decision, status = self.state.get("phase"), rnd.get("decision"), self.state.get("status")
@@ -4450,6 +4471,13 @@ class Controller:
                 atomic_write_json(schema, strict_schema_copy(json.loads(self.files[REVIEW_SCHEMA_FILE])))
                 result_path = rnd_dir / f"result-{n}.json"
                 prompt = self.render("reviewer.md", self.reviewer_fields(rnd, inputs, snapshot))
+                rejected = [a for a in rnd["attempts"][:-1] if a.get("ended") and a.get("ok") is False
+                            and a.get("launched", True) is not False and a.get("reasons")]
+                if rejected:  # a retry learns why its predecessor's result was not admitted; the judgment stays its own
+                    prompt += ("\n## The controller rejected the previous attempt of this round\n\n"
+                               + "\n".join(f"- {r[:400]}" for r in rejected[-1]["reasons"][:12])
+                               + "\n\nReturn a complete result that satisfies the output contract. The assessment of "
+                                 "the candidate remains yours.\n")
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
             except (Stop, CommandError, subprocess.TimeoutExpired, OSError) as exc:
                 not_launched(exc, "reviewer input preparation")
@@ -4780,6 +4808,7 @@ class Controller:
             prior = ledger.get(f["id"])
             if prior and prior.get("status") == "open" and prior.get("blocks_readiness") and not f["blocks_readiness"]:
                 reasons.append(f"{f['id']}: an open blocking finding cannot be restated as non-blocking")
+        reasons += self.scope_problems(rnd, result)
         pending = set(rnd["pending_findings"])
         assessed = [a["finding_id"] for a in result["prior_finding_assessments"]]
         if len(assessed) != len(set(assessed)):
@@ -4817,6 +4846,23 @@ class Controller:
                 reasons.append("ready_for_owner_review with actionable correctness findings lacking an accepted "
                                "disposition: " + ", ".join(defects))
         return reasons
+
+    def scope_problems(self, rnd, result):
+        """Protocol section 6: a new blocking finding needs a basis in this candidate's contract (verdict_scope)."""
+        if not any(f["blocks_readiness"] for f in result["findings"]):
+            return verdict_scope.scope_problems(result["findings"], {}, None, [], [])
+        sprint = self.state.get("sprint")
+        task = [Path(self.state["mission"]["snapshot"]).read_text(encoding="utf-8", errors="replace"),
+                self.state["plan"].get("notes", "")]
+        cp = next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]), None) or {}
+        task += [cp.get("scope", ""), *cp.get("exit_conditions", [])]
+        try:  # the amendments this round is bound to (already verified when the request was made)
+            task.append(self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")[1])
+        except Stop:
+            pass
+        rules = [self.git.text_at(rnd["M"], path) for path in self.cfg.get("instructions", [])]
+        return verdict_scope.scope_problems(result["findings"], self.state.get("findings", {}),
+                                            sprint["acceptance_ids"] if sprint else None, task, rules)
 
     def finish_round(self, rnd):
         """Accept a validated round: binding and freshness checks, publication, freshness again, then one
@@ -5070,21 +5116,27 @@ class Controller:
             lines += [f"**Historical:** comparison inputs changed before acceptance ({'; '.join(stale)}). "
                       "This review is preserved but is not a current verdict.", ""]
         lines += [f"**Decision:** `{result['decision']}` — {result['decision_rationale']}", ""]
-        if result["findings"]:
-            lines.append("#### Findings\n")
-            for f in result["findings"]:
+        if not result["findings"]:
+            lines.append("#### Findings\n\nNone.\n")
+        for heading, blocks in (("#### Findings that block readiness", True),
+                                ("#### Follow-up (does not block readiness)", False)):
+            group = [f for f in result["findings"] if f["blocks_readiness"] is blocks]
+            if group:
+                lines.append(heading + "\n")
+            for f in group:
                 loc = f["location"]["file"] or "—"
                 if f["location"]["line"]:
                     loc += f":{f['location']['line']}"
                 lines += [f"**{f['id']}** · {f['priority']} · {f['category']} · "
                           f"{'blocks readiness' if f['blocks_readiness'] else 'non-blocking'} — {f['title']}",
                           f"- Location: `{loc}`; acceptance: {', '.join(f['acceptance_ids']) or '—'}",
+                          f"- Scope basis: `{(f.get('scope_basis') or {}).get('kind', '—')}` — "
+                          f"{(f.get('scope_basis') or {}).get('reference') or '—'}; evidence: "
+                          f"{(f.get('scope_basis') or {}).get('evidence') or '—'}",
                           f"- Trigger: {f['trigger']}", f"- Expected: {f['expected']}", f"- Actual: {f['actual']}",
                           f"- Why it blocks / does not: {f['blocking_rationale']}",
                           f"- Requested correction: {f['requested_correction']}",
                           f"- Requested evidence: {f['requested_evidence']}", ""]
-        else:
-            lines.append("#### Findings\n\nNone.\n")
         if result["prior_finding_assessments"]:
             lines.append("#### Prior finding assessments\n")
             lines += [f"- **{a['finding_id']}** — `{a['assessment']}` — {a['rationale']}"

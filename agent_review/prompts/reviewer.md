@@ -79,6 +79,25 @@ Those choices are outside the review criteria.
    a redesign or serious risk requires wider inspection, explain why.
    Keep optional polish (`optional_polish`,
    `blocks_readiness: false`) separate from defects and required work.
+   Give every finding a `scope_basis`. A blocking finding must rest on one of
+   these, and the controller rejects the whole result otherwise:
+   - `acceptance_criterion`: the acceptance IDs it fails, listed in
+     `acceptance_ids`. When the candidate is assigned enumerated IDs (a sprint
+     child), only those IDs can block, and a mission passage alone cannot.
+   - `mission_passage` (missions without enumerated IDs): `reference` quotes
+     the governing passage of the mission, amendments or checkpoint contract
+     verbatim (use `...` for an omission).
+   - `repository_rule`: `reference` quotes a standing rule from the applicable
+     repository instructions verbatim, as they were before this change.
+   - `regression`: behavior this change broke, including an unchanged caller
+     it now calls differently; `reference` names that behavior or caller and
+     `location` points at it.
+   In `evidence`, state the observation that establishes the problem. Use
+   `trigger`, `expected`, `actual` and `requested_evidence` for the credible
+   trigger, the affected required behavior, the consequence and the
+   observation that would settle it. Unrelated pre-existing defects and
+   optional design preferences are follow-ups: `kind: follow_up`,
+   `blocks_readiness: false`. They never block.
    Readiness depends on correctness and required acceptance, not on priority:
    a missed required behavior blocks readiness even if you label it P2.
 4. Finding IDs must be stable. Reuse the existing ID when the same issue is

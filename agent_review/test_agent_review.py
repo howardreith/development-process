@@ -198,10 +198,14 @@ class FakeReviewer:
         return self.prov.get(thread_id, {"rollout_found": False})
 
 
-def finding(fid, blocks=True, category="defect"):
+def finding(fid, blocks=True, category="defect", acceptance_ids=(), basis=None):
+    """A SIMULATED reviewer finding. By default a regression at feature.txt, a basis any contract admits (see
+    test_verdict_scope.py for the scope rules themselves)."""
     return {"id": fid, "priority": "P1", "category": category, "blocks_readiness": blocks,
             "blocking_rationale": "simulated", "title": f"simulated finding {fid}", "trigger": "t", "expected": "e",
-            "actual": "a", "location": {"file": "feature.txt", "line": 1}, "acceptance_ids": ["X1"],
+            "actual": "a", "location": {"file": "feature.txt", "line": 1}, "acceptance_ids": list(acceptance_ids),
+            "scope_basis": basis or {"kind": "regression", "reference": "feature.txt behavior",
+                                     "evidence": "simulated observation"},
             "requested_correction": "c", "requested_evidence": "v"}
 
 
