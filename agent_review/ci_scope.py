@@ -58,8 +58,9 @@ def source_coverage(get, repo, head_sha, wait_s=DEFAULT_WAIT_S, poll_s=30, sleep
     with a result (success or failure). Waits only while a viable push run can still supply them: a branch outside
     the push filter gets no push run, and a run with a platform job that ended unusable (cancelled, skipped, timed
     out, ...) cannot supply both results, so the answer is immediate."""
-    if head_ref is not None and not head_ref.startswith(PUSH_BRANCH_PREFIX):
-        return False, f"branch {head_ref} is outside the push filter ({PUSH_BRANCH_PREFIX}**): no push run will come"
+    outside = head_ref is not None and not head_ref.startswith(PUSH_BRANCH_PREFIX)
+    if outside:  # no push run will come for this branch: use existing results for the commit, never wait
+        wait_s = 0
     deadline = clock() + wait_s
     while True:
         seen, pending, matched = "no push run of this workflow for the head", False, False
@@ -90,6 +91,9 @@ def source_coverage(get, repo, head_sha, wait_s=DEFAULT_WAIT_S, poll_s=30, sleep
         if matched and not pending:
             return False, seen  # every push run of this head finished without both results: nothing to wait for
         if clock() >= deadline:
+            if outside:
+                return False, (f"branch {head_ref} is outside the push filter ({PUSH_BRANCH_PREFIX}**) and the "
+                               f"commit has no completed push results ({seen})")
             return False, seen + f" after {int(wait_s)} s"
         sleep(poll_s)
 

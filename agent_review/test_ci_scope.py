@@ -110,12 +110,13 @@ class Checkout:
         git(self.root, "merge", "--quiet", "--no-ff", "--no-edit", head)
         return git(self.root, "rev-parse", "HEAD")
 
-    def decide(self, event="pull_request", head_sha=None, head_repo="owner/repo", api=None, token="simulated-token"):
+    def decide(self, event="pull_request", head_sha=None, head_repo="owner/repo", api=None, token="simulated-token",
+               head_ref="claude/feature"):
         """Run the script as the workflow step does; returns (output file text, summary text, stdout)."""
         output, summary = self.root.parent / f"{self.root.name}-out", self.root.parent / f"{self.root.name}-sum"
         env = {**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_WORKSPACE": str(self.root),
                "GITHUB_REPOSITORY": "owner/repo", "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
-               "SCOPE_HEAD_SHA": head_sha or "", "SCOPE_HEAD_REPO": head_repo or ""}
+               "SCOPE_HEAD_SHA": head_sha or "", "SCOPE_HEAD_REPO": head_repo or "", "SCOPE_HEAD_REF": head_ref}
         env.pop("GITHUB_TOKEN", None)
         env["SCOPE_COVERAGE_WAIT_S"] = "0"  # the simulated API answers at once; no waiting for a push run
         if token:
@@ -205,6 +206,20 @@ class PullRequestScopeTests(unittest.TestCase):
                                                    sleep=clock.advance, clock=clock, head_ref="claude/feature")
         self.assertEqual((False, 0), (covered, clock.now))
         self.assertIn("cannot supply both results (unit (ubuntu-latest): timed_out)", detail)
+
+    def test_an_out_of_filter_branch_uses_existing_results_for_the_commit(self):
+        """A PR from a branch the push filter excludes, for a commit a claude/** branch already pushed: the scope
+        entry point finds that push run's completed results (run=false); with no run it falls back at once."""
+        self.repo.merge_ref(self.base, self.head)
+        api = SimulatedGitHub(self, [push_run(self.head)])
+        output, summary, _ = self.repo.decide(head_sha=self.head, api=api, head_ref="feature/review")
+        self.assertEqual("run=false\n", output)
+        self.assertIn("unit (ubuntu-latest) job 1100 success, unit (windows-latest) job 1101 success", summary)
+        empty = SimulatedGitHub(self, [])
+        output, _, stdout = self.repo.decide(head_sha=self.head, api=empty, head_ref="feature/review")
+        self.assertEqual("run=true\n", output)
+        self.assertIn("outside the push filter", stdout)
+        self.assertEqual(1, len(empty.calls))  # one lookup, no polling
 
     def test_the_branch_moving_on_to_an_archive_commit_does_not_matter(self):
         """Coverage is a property of the head SHA's own push run, so an archive commit pushed after H changes
