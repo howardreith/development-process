@@ -4317,7 +4317,7 @@ class Controller:
             self.require_foreground_launcher()
         self.require_sprint_time()
         if "sprint" not in self.state:  # a known input error is surfaced before dispatch, not after a review
-            self.plan_scope(cp["id"], "")
+            self.plan_scope(cp["id"], ())
         completed = self.state["rounds_completed"].get(cp["id"], 0)
         if self.budget_exhausted():
             raise Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
@@ -4903,9 +4903,9 @@ class Controller:
             owned = list(sprint["acceptance_ids"])
             enumerated = sorted({i for child in frozen["children"].values() for i in child["acceptance_ids"]})
         mission_text = data.decode("utf-8", "replace")
-        if not sprint:  # the plan and the mission's explicit declarations enumerate IDs per checkpoint
-            owned, enumerated = self.plan_scope(rnd["checkpoint_id"], mission_text)
-        task = verdict_scope.passage_sources(cp, None if sprint else enumerated, mission_text,
+        if not sprint:  # the plan and the task's explicit declarations (mission, amendments) enumerate IDs
+            owned, enumerated = self.plan_scope(rnd["checkpoint_id"], (mission_text, amendments))
+        task = verdict_scope.passage_sources(cp, None if sprint else enumerated, owned, mission_text,
                                              self.state["plan"].get("notes", ""), amendments)
         rules = [self.git.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
                  for path in self.cfg.get("instructions", [])]
@@ -5305,11 +5305,11 @@ class Controller:
         return ("Review the full feature diff against this checkpoint's effective contract, including "
                 "important failure paths and any pending findings.")
 
-    def plan_scope(self, checkpoint_id, mission_text):
+    def plan_scope(self, checkpoint_id, task_texts):
         """(owned, enumerated) for an ordinary enrollment; a malformed stored declaration is an input-integrity
         failure (Stop)."""
         try:
-            return verdict_scope.plan_scope(self.state["plan"], checkpoint_id, mission_text)
+            return verdict_scope.plan_scope(self.state["plan"], checkpoint_id, task_texts)
         except ValueError as exc:
             raise Stop("BLOCKED", f"the enrolled plan's acceptance declaration is malformed ({exc}); the verdict "
                                   "cannot be checked against it") from exc
@@ -5322,28 +5322,33 @@ class Controller:
             raise Stop("BLOCKED", "the enrolled mission snapshot is missing or altered")
         return data.decode("utf-8", "replace")
 
-    def acceptance_scope(self, checkpoint):
+    def acceptance_scope(self, checkpoint, amendments=""):
         """The criteria the reviewer may block on, stated exactly as admission will check them."""
         sprint = self.state.get("sprint")
         if sprint:
             return (f"Acceptance IDs this candidate owns: {', '.join(sprint['acceptance_ids'])}. Other children's IDs "
                     "and anything outside these are not this candidate's criteria; a blocking finding cites one of "
                     "these IDs, a standing rule or a regression.")
-        owned, enumerated = self.plan_scope(checkpoint["id"], self.mission_text())
+        owned, enumerated = self.plan_scope(checkpoint["id"], (self.mission_text(), amendments))
         if enumerated is None:
             return ("Acceptance IDs: none are enumerated; a blocking finding quotes the governing passage of the task "
                     "(mission_passage), a standing rule, or a regression.")
-        passages = ("A mission_passage may quote any part of the effective task." if checkpoint["type"] == "final"
-                    else "A mission_passage may quote only this checkpoint's contract (scope and exit conditions above) "
-                    "or the owner's amendments.")
+        if checkpoint["type"] == "final":
+            return (f"Acceptance IDs this checkpoint owns: {', '.join(owned)}. The final checkpoint answers for the "
+                    "whole mission: every enumerated ID (from the plan, the mission's explicit declarations and the "
+                    "owner's amendments) is owned here, and a mission_passage may quote any part of the effective "
+                    "task. A finding's acceptance_ids lists only owned IDs.")
         return (f"Acceptance IDs this checkpoint owns: {', '.join(owned) or 'none'}. The plan's other IDs "
                 f"({', '.join(i for i in enumerated if i not in owned) or 'none'}) belong to other checkpoints; their "
-                f"requirements cannot block this one. {passages} A finding's acceptance_ids lists only owned IDs.")
+                "requirements cannot block this one. A mission_passage may quote only this checkpoint's contract "
+                "(scope and exit conditions above) or the owner's amendments outside sections declared for another "
+                "checkpoint's ID. A finding's acceptance_ids lists only owned IDs.")
 
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
         fields["acceptance_scope"] = self.acceptance_scope(
-            next(c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]))
+            next(c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]),
+            self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")[1])
         fields.update(developer_label=self.developer_name, developer_name=self.developer_name)
         fields.update({"request_id": rnd["request_id"], "round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
                        "M": rnd["M"], "review_scope": self.review_scope(rnd),

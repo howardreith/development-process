@@ -5,8 +5,9 @@ A finding that blocks readiness, or that would become a correctness obligation o
 contract:
 - `acceptance_criterion`: structured. `acceptance_ids` names the criteria the finding fails and the basis `reference`
   lists exactly those IDs (comma- or space-separated, nothing else); the description belongs in `evidence`. The IDs
-  must be owned by the candidate: a sprint child's frozen assigned IDs, or a checkpoint's declared IDs (the final
-  checkpoint also owns the plan-level IDs and the mission's explicit declarations, see mission_ids);
+  must be owned by the candidate: a sprint child's frozen assigned IDs, or an intermediate checkpoint's declared IDs
+  (the final checkpoint owns every enumerated ID, including the explicit declarations of the mission and the owner's
+  amendments, see declared_units);
 - `mission_passage` (not for a sprint child): a verbatim passage of the sources passage_sources gives for the
   checkpoint (the whole effective task at the final checkpoint);
 - `repository_rule`: a verbatim passage of a standing repository instruction file, read at the merge base, so a rule
@@ -29,7 +30,7 @@ MIN_QUOTED_CHARS = 20  # a cited passage must be specific, unless it is a comple
 _ELLIPSIS = re.compile(r"\[\.\.\.\]|\[…\]|\.\.\.|…")
 _MARKUP = re.compile(r"[*_`>#|]")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")  # a colon or semicolon keeps its sentence: "Never: skip CI." is one
-_QUOTED = re.compile(r"`([^`]+)`|\"([^\"]+)\"|“([^”]+)”|(?<!\w)'([^'\s](?:[^'\n]*?[^'\s])?)'(?!\w)")
+_QUOTED = re.compile(r"`([^`]+)`|\"([^\"]+)\"|“([^”]+)”|(?<!\w)'([^'\s](?:(?:[^'\n]|(?<=\w)'(?=\w))*?[^'\s])?)'(?!\w)")
 _LEAD = "([{<“\"'`"  # prose punctuation before a path (a leading dot belongs to the name: .settings.json)
 _TRAIL = ".,;:!?)]}>”\"'`"
 
@@ -40,50 +41,74 @@ def passage_key(text):
     return " ".join(_MARKUP.sub(" ", text or "").split()).casefold()
 
 
-def logical_units(source):
-    """The source's logical paragraphs, as Markdown reads them. Soft-wrapped lines join. A quoted paragraph (">")
-    continues through later quoted lines and through unmarked lines (a lazy continuation) until a blank line or a
-    block. A heading or table row is a unit of its own; a list item starts a new unit."""
-    units, current, in_quote = [], [], False
+def _blocks(source):
+    """The source's Markdown blocks, in order: dicts with kind (heading, table, rule, item, para, fence), text (its
+    soft-wrapped lines joined), first (its first line) and level (a heading's). Blockquote markers are removed. A quoted
+    paragraph continues through later quoted lines and through unmarked lines (a lazy continuation) until a blank line
+    or any block start. A fenced block runs from an opening fence (three or more backticks or tildes) to a closing
+    fence of the same character at least as long, or to the end of its blockquote; its lines are one unit and nothing
+    in it is a heading, item or declaration."""
+    blocks, current, in_quote, fence = [], None, False, None
 
     def close():
-        if current:
-            units.append(" ".join(current))
-        current.clear()
-    fence = None
+        nonlocal current
+        if current is not None:
+            current["text"] = " ".join(line for line in current.pop("lines") if line)
+            blocks.append(current)
+        current = None
+
+    def start(kind, text, level=0):
+        nonlocal current
+        close()
+        current = {"kind": kind, "lines": [text], "first": text, "level": level}
     for raw in (source or "").splitlines():
         line = raw.strip()
         is_quote = line.startswith(">")
-        text = line.lstrip(">").strip() if is_quote else line
-        if fence:  # inside a fenced block: its lines are one unit, closed by the matching fence
-            if text.startswith(fence):
-                close()
+        text = re.sub(r"^(?:>\s?)+", "", line).strip() if is_quote else line
+        if fence:
+            char, length, quoted = fence
+            if quoted and not is_quote:  # the blockquote ended, and its fenced block with it
                 fence = None
+                close()
+            elif re.fullmatch(re.escape(char) + "{%d,}" % length, text):
+                fence = None
+                close()
+                continue
             else:
-                current.append(text)
-            continue
-        if text.startswith(("```", "~~~")):
-            close()
-            fence, in_quote = text[:3], False
+                current["lines"].append(text)
+                continue
+        opening = re.match(r"`{3,}|~{3,}", text)
+        if opening:
+            start("fence", "")
+            fence, in_quote = (opening.group()[0], len(opening.group()), is_quote), False
             continue
         if not text:
             close()
             in_quote = False
             continue
-        if re.match(r"#{1,6}\s", text) or text.startswith("|") or re.fullmatch(r"([-*_])(\s*\1){2,}", text):
+        heading = re.match(r"(#{1,6})\s", text)
+        if heading or text.startswith("|") or re.fullmatch(r"([-*_])(\s*\1){2,}", text):
+            start("heading" if heading else "table" if text.startswith("|") else "rule", text,
+                  len(heading.group(1)) if heading else 0)
             close()
-            units.append(text)
             in_quote = False
             continue
-        starts_item = re.match(r"(?:[-*+]\s|\d+[.)]\s)", text)
-        if starts_item or (is_quote and not in_quote):
-            close()
-        if starts_item and not is_quote:
+        item = re.match(r"(?:[-*+]|\d+[.)])\s", text)
+        if item or (is_quote and not in_quote) or current is None:
+            start("item" if item else "para", text)
+        else:
+            current["lines"].append(text)
+        if item and not is_quote:
             in_quote = False  # an unquoted block ends the quoted paragraph
-        current.append(text)
         in_quote = in_quote or is_quote
     close()
-    return units
+    return blocks
+
+
+def logical_units(source):
+    """The source's logical paragraphs, as Markdown reads them (see _blocks): soft-wrapped lines join; a heading,
+    table row or fenced block is a unit of its own; any block start ends a quoted paragraph."""
+    return [b["text"] for b in _blocks(source) if b["text"]]
 
 
 def _directives(source):
@@ -133,64 +158,87 @@ def declared_ids(value, where):
     return list(value)
 
 
-_LABEL = re.compile(r"([A-Z][A-Z0-9]*[0-9][A-Z0-9]*(?:[.-][A-Z0-9]+)*)(?:[:.)]?\s*$|[:.)]\s|\s+[-—–]\s)")
+_ID = r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*(?:[.-][A-Z0-9]+(?:_[A-Z0-9]+)*)*"
+_LABEL = re.compile(rf"[*_`]*({_ID})[*_`]*(?:[:.)]?[*_`]*\s*$|[:.)][*_`]*\s|\s+[-—–]\s)")
+_CELL_ID = re.compile(rf"[*_`]*({_ID})[*_`]*")
+_ID_HEADERS = ("id", "acceptance id", "criterion id", "criterion")
+
+
+def _label(text, pattern=_LABEL):
+    match = pattern.match(text) if pattern is _LABEL else pattern.fullmatch(text)
+    return match.group(1) if match and re.search(r"\d", match.group(1)) else None
+
+
+def declared_units(text):
+    """[(unit text, owning ID or None)] for the text's logical units. A declaration is a label of capital letters and
+    digits (EX7, A1.2, A1_2, kept literally) that opens a heading, list item or paragraph and stands alone on its first
+    line or is followed by ':', '.', ')' or a dash (`### EX7`, `- EX7: ...`, `- **EX8**` with the requirement on the
+    next line), or a cell of a table's designated ID column (a header named ID, Acceptance ID or Criterion). A
+    heading's declaration owns the units under it until a heading of the same or a higher level. An ID inside a
+    sentence, an ordinary table row or a fenced block declares nothing (UTF8 in prose, node2:8080)."""
+    out, sections, id_column, in_table = [], [], None, False
+    for block in _blocks(text):
+        kind, declared = block["kind"], None
+        if kind == "table":
+            cells = [c.strip() for c in block["text"].strip().strip("|").split("|")]
+            if not in_table:  # a header row
+                names = [re.sub(r"[*_`]", "", c).strip().casefold() for c in cells]
+                id_column = next((i for i, n in enumerate(names) if n in _ID_HEADERS), None)
+            elif id_column is not None and id_column < len(cells) and \
+                    not all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+                declared = _label(cells[id_column], _CELL_ID)
+            in_table = True
+        else:
+            in_table, id_column = False, None
+            if kind == "heading":
+                sections = [sec for sec in sections if sec[0] < block["level"]]
+                declared = _label(block["first"][block["level"]:].strip())
+                if declared:
+                    sections.append((block["level"], declared))
+            elif kind in ("item", "para"):
+                declared = _label(re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", block["first"]))
+        if block["text"]:
+            out.append((block["text"], declared or (sections[-1][1] if sections else None)))
+    return out
 
 
 def mission_ids(text):
-    """Acceptance IDs the mission explicitly declares. A declaration is a label of capital letters and digits (EX7,
-    A1.2) that opens a block, either a heading, a list item or a paragraph's first line, and stands alone on its line
-    or is followed by ':', '.', ')' or a dash: `### EX7`, `- EX7: ...`, `- **EX7**` with the requirement on the next
-    line. An ID inside a sentence, a table row or a fenced block declares nothing (UTF8 in prose, node2:8080)."""
-    ids, block_start, fence = [], True, None
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if fence:
-            fence = None if line.startswith(fence) else fence
-            block_start = fence is None
-            continue
-        if line.startswith(("```", "~~~")):
-            fence = line[:3]
-            continue
-        body = line.lstrip(">").strip()
-        if not body:
-            block_start = True
-            continue
-        opener = re.match(r"#{1,6}\s+|(?:[-*+]|\d+[.)])\s+", body)
-        if opener or block_start:
-            label = _LABEL.match(re.sub(r"[*_`]", "", body[opener.end():] if opener else body))
-            if label and label.group(1) not in ids:
-                ids.append(label.group(1))
-        block_start = bool(opener and opener.group().startswith("#"))  # the line after a heading opens a block
+    """The acceptance IDs a task text explicitly declares, in order (see declared_units)."""
+    ids = []
+    for unit, owner in declared_units(text):
+        if owner and owner not in ids:
+            ids.append(owner)
     return ids
 
 
-def plan_scope(plan, checkpoint_id, mission_text=""):
-    """(owned, enumerated) for an ordinary plan: a checkpoint owns its declared IDs; the final checkpoint also owns
-    the plan-level IDs and the mission's own declarations that no checkpoint claims. (None, None) when nothing is
-    enumerated."""
+def plan_scope(plan, checkpoint_id, task_texts=()):
+    """(owned, enumerated) for an ordinary plan. Enumerated: the plan's IDs, every checkpoint's and the explicit
+    declarations of the task texts (the mission and the owner's amendments). An intermediate checkpoint owns its
+    declared IDs; the final checkpoint answers for the whole mission and owns every enumerated ID. (None, None) when
+    nothing is enumerated."""
     plan_ids = declared_ids(plan.get("acceptance_ids"), "plan")
     per_checkpoint = {cp["id"]: declared_ids(cp.get("acceptance_ids"), f"checkpoint {cp.get('id')}")
                       for cp in plan["checkpoints"]}
-    claimed = {i for ids in per_checkpoint.values() for i in ids}
-    unclaimed = [i for i in plan_ids + mission_ids(mission_text) if i not in claimed]
-    enumerated = sorted(claimed | set(unclaimed))
+    declared = [i for text in task_texts for i in mission_ids(text)]
+    enumerated = sorted(set(plan_ids) | {i for ids in per_checkpoint.values() for i in ids} | set(declared))
     if not enumerated:
         return None, None
     cp = next((c for c in plan["checkpoints"] if c["id"] == checkpoint_id), {})
-    owned = per_checkpoint.get(checkpoint_id, []) + (unclaimed if cp.get("type") == "final" else [])
+    owned = enumerated if cp.get("type") == "final" else per_checkpoint.get(checkpoint_id, [])
     return sorted(set(owned)), enumerated
 
 
-def passage_sources(checkpoint, enumerated, mission_text, notes, amendments):
+def passage_sources(checkpoint, enumerated, owned, mission_text, notes, amendments):
     """The texts a mission_passage may quote. The final checkpoint answers for the whole effective task. Where the
     contract enumerates acceptance IDs, an intermediate checkpoint answers for its own contract (scope, exit
-    conditions) and the owner's amendments, so a later checkpoint's requirement cannot block it; in an all-prose plan
-    nothing marks which passage belongs to which checkpoint, and the whole task applies (later checkpoints are listed
-    to the reviewer as not yet due)."""
-    texts = [amendments, checkpoint.get("scope", ""), *checkpoint.get("exit_conditions", [])]
+    conditions) and the owner's amendments, less any amendment section declared for an ID it does not own, so a later
+    checkpoint's requirement cannot block it. In an all-prose plan nothing marks which passage belongs to which
+    checkpoint, and the whole task applies (later checkpoints are listed to the reviewer as not yet due)."""
+    texts = [checkpoint.get("scope", ""), *checkpoint.get("exit_conditions", [])]
     if checkpoint.get("type") == "final" or enumerated is None:
-        texts += [mission_text, notes]
-    return texts
+        return texts + [amendments, mission_text, notes]
+    kept = [unit for unit, owner in declared_units(amendments) if owner is None or owner in (owned or ())]
+    return texts + ["\n\n".join(kept)]
 
 
 def criterion_list(reference):
@@ -328,8 +376,9 @@ def scope_problems(findings, ledger, owned, task_texts, rule_texts, changed_file
                            + f"); it cites {', '.join(foreign)}"
                            + (" (blocking here needs a basis valid for this checkpoint)" if restated else "") + label)
             continue
-        if restated:
+        if restated and (carried or prior.get("blocks_readiness")):
             continue  # an established obligation restated with its recorded basis, within this candidate's IDs
+        # a new finding, a changed basis, or a promotion to blocking: its basis must hold for this checkpoint
         problem = _basis_problem(f, enumerated, list(owned or ()), task_texts, rule_texts, changed_files, child)
         if problem:
             note = " (a restatement keeps its established basis or must carry a valid new one)" \
