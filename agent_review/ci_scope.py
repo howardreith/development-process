@@ -5,15 +5,19 @@ A `pull_request` run tests GitHub's merge of the head into the base; a `push` ru
 two-platform matrix is skipped only when both hold:
 - the merge commit's tree is exactly the head's tree (the base is already contained in the head), so the two runs
   would execute the same tests on the same files; and
-- matching source coverage is verified on GitHub: a `push` run of this same workflow file for exactly the head SHA
-  has scheduled both `unit (ubuntu-latest)` and `unit (windows-latest)`, neither skipped nor cancelled (a failure
-  counts: it is visible on the reviewed source). The check waits briefly for that run to appear.
+- matching source coverage is established on GitHub: a `push` run of this same workflow file for exactly the head
+  SHA has scheduled both `unit (ubuntu-latest)` and `unit (windows-latest)`, neither skipped nor cancelled (a failure
+  counts: it is visible on the reviewed source). The check waits briefly for that run to appear. A job that is still
+  queued or running counts only because the coverage guard backs it: when that push run completes, the
+  `unit-coverage-guard` workflow (`guard` below) re-runs both platforms on the branch tip if the run ended without
+  both platform results, so a skipped PR matrix never leaves the source untested.
 Otherwise the matrix runs: the trees differ (the base moved, a stacked base holds commits the head lacks), the head
 is in another repository, the coverage cannot be found or read, or anything fails. This job runs only for pull
-requests; push and manual runs always run the matrix, and the workflow runs it when this job fails or decides
-nothing.
+requests; push and manual runs always run the matrix, and the workflow runs it unless this job succeeded with a
+`false` decision.
 
-    python agent_review/ci_scope.py    # in the workflow: reads GITHUB_* and SCOPE_* variables, writes run=true|false
+    python agent_review/ci_scope.py          # PR scope: reads GITHUB_* and SCOPE_* variables, writes run=true|false
+    python agent_review/ci_scope.py guard    # coverage guard: reads GITHUB_* and GUARD_* variables
 
 Standard library only. Any error decides `run=true`: the scheduler can only remove proven duplicates.
 """
@@ -75,6 +79,52 @@ def source_coverage(get, repo, head_sha, wait_s=180, poll_s=10, sleep=time.sleep
         sleep(poll_s)
 
 
+def platform_results(get, repo, run_id):
+    """{job name: conclusion} for the platform jobs of one workflow run."""
+    jobs = get(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", [])
+    return {job.get("name"): job.get("conclusion") for job in jobs if job.get("name") in PLATFORM_JOBS}
+
+
+def guard(get, post, repo, run_id, head_sha, branch, workflow="unit.yml"):
+    """(dispatched, reason) after a push run of the unit workflow completed: dispatch both platforms on the branch
+    when that run ended without a success or failure result for each platform and its commit is still the tip."""
+    results = platform_results(get, repo, run_id)
+    missing = [name for name in PLATFORM_JOBS if results.get(name) not in ("success", "failure")]
+    if not missing:
+        return False, f"push run {run_id} has results for both platforms on {head_sha[:12]}"
+    tip = (get(f"repos/{repo}/branches/{branch}").get("commit") or {}).get("sha")
+    if tip != head_sha:
+        return False, (f"push run {run_id} lacks {', '.join(missing)}, but {branch} moved to {str(tip)[:12]}: the "
+                       "newer commit has its own runs")
+    post(f"repos/{repo}/actions/workflows/{workflow}/dispatches", {"ref": branch})
+    return True, (f"push run {run_id} ended without {', '.join(missing)} results on {head_sha[:12]}; dispatched "
+                  f"{workflow} on {branch} so the source gets both platforms")
+
+
+def github_post(token, api="https://api.github.com"):
+    def post(path, body):
+        request = urllib.request.Request(f"{api}/{path.lstrip('/')}", data=json.dumps(body).encode("utf-8"),
+                                         method="POST", headers={
+                                             "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "agent-review-ci-scope",
+                                             "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status
+    return post
+
+
+def guard_main(env=os.environ):
+    api = env.get("GITHUB_API_URL") or "https://api.github.com"
+    token = env["GITHUB_TOKEN"]
+    dispatched, reason = guard(github_get(token, api), github_post(token, api), env["GITHUB_REPOSITORY"],
+                               env["GUARD_RUN_ID"], env["GUARD_HEAD_SHA"], env["GUARD_BRANCH"])
+    print(("dispatched: " if dispatched else "no action: ") + reason)
+    if env.get("GITHUB_STEP_SUMMARY"):
+        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+            handle.write(reason + "\n")
+    return 0
+
+
 def decide(event, git_dir=".", tested="HEAD", head_sha=None, head_repo=None, base_repo=None, coverage=None):
     """(run, reason) for one workflow run. `tested` is the commit the run checked out (for a pull request, GitHub's
     merge commit); head_sha is the pull request's head commit; coverage(head_sha) -> (covered, detail)."""
@@ -114,4 +164,4 @@ def main(env=os.environ):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(guard_main() if sys.argv[1:] == ["guard"] else main())

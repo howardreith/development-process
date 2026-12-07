@@ -35,9 +35,9 @@ jobs:
 
   unit:
     needs: scope
-    # Runs for push and manual runs (scope is skipped there), and for a pull request unless scope proved the run a
-    # duplicate: a failed, cancelled or silent scope decision runs both platforms.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.run != 'false') }}
+    # Runs for push and manual runs (scope is skipped there), and for a pull request unless scope SUCCEEDED and proved
+    # the run a duplicate: a failed, cancelled or silent scope decision runs both platforms, whatever output it left.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run != 'false') }}
     strategy:
       fail-fast: false
       matrix:

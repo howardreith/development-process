@@ -43,24 +43,35 @@ def push_run(head, run_id=11, jobs=("unit (ubuntu-latest)", "unit (windows-lates
 class SimulatedGitHub:
     """A local HTTP server answering the two REST calls the scope job makes (SIMULATED GitHub)."""
 
-    def __init__(self, test, runs=()):
-        self.runs, self.calls = list(runs), []
+    def __init__(self, test, runs=(), tips=None):
+        self.runs, self.calls, self.tips, self.posts = list(runs), [], dict(tips or {}), []
         sim = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            def reply(self, body, status=200):
+                data = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_GET(self):  # noqa: N802
                 sim.calls.append((self.path, self.headers.get("Authorization")))
                 if "/jobs" in self.path:
                     run_id = int(self.path.split("/runs/")[1].split("/")[0])
                     body = {"jobs": next(jobs for run, jobs in sim.runs if run["id"] == run_id)}
+                elif "/branches/" in self.path:
+                    body = {"commit": {"sha": sim.tips[self.path.split("/branches/")[1]]}}
                 else:
                     body = {"workflow_runs": [run for run, _ in sim.runs]}
-                data = json.dumps(body).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
+                self.reply(body)
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                sim.posts.append((self.path, json.loads(self.rfile.read(length) or b"{}")))
+                self.send_response(204)
                 self.end_headers()
-                self.wfile.write(data)
 
             def log_message(self, *_args):
                 pass
@@ -208,6 +219,81 @@ class PullRequestScopeTests(unittest.TestCase):
     def test_push_and_manual_runs_always_run(self):
         for event in ("push", "workflow_dispatch"):
             self.assertEqual("run=true\n", self.repo.decide(event=event, head_sha=None)[0])
+
+
+class CoverageGuardTests(unittest.TestCase):
+    """The fallback behind a skipped PR matrix, through `ci_scope.py guard` (SIMULATED GitHub)."""
+
+    HEAD = "a" * 40
+
+    def guard(self, api):
+        env = {**os.environ, "GITHUB_REPOSITORY": "owner/repo", "GITHUB_TOKEN": "simulated-token",
+               "GITHUB_API_URL": api.url, "GUARD_RUN_ID": "11", "GUARD_HEAD_SHA": self.HEAD,
+               "GUARD_BRANCH": "claude/feature"}
+        proc = subprocess.run([sys.executable, str(SCRIPT), "guard"], env=env, capture_output=True, text=True,
+                              timeout=120)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        return proc.stdout
+
+    def test_both_platform_results_need_nothing(self):
+        for conclusion in ("success", "failure"):
+            api = SimulatedGitHub(self, [push_run(self.HEAD, job_conclusion=conclusion)],
+                                  tips={"claude/feature": self.HEAD})
+            self.assertIn("has results for both platforms", self.guard(api))
+            self.assertEqual([], api.posts)
+
+    def test_a_push_without_both_results_dispatches_both_platforms_on_the_tip(self):
+        cancelled = (push_run(self.HEAD)[0], [{"id": 1, "name": "unit (ubuntu-latest)", "conclusion": "success"},
+                                              {"id": 2, "name": "unit (windows-latest)", "conclusion": "cancelled"}])
+        never = push_run(self.HEAD, jobs=())  # the matrix was never scheduled
+        for run in (cancelled, never):
+            api = SimulatedGitHub(self, [run], tips={"claude/feature": self.HEAD})
+            out = self.guard(api)
+            self.assertIn("dispatched", out)
+            self.assertEqual([("/repos/owner/repo/actions/workflows/unit.yml/dispatches",
+                               {"ref": "claude/feature"})], api.posts)
+
+    def test_a_superseded_commit_is_left_to_its_successor(self):
+        api = SimulatedGitHub(self, [push_run(self.HEAD, conclusion="cancelled", job_conclusion="cancelled")],
+                              tips={"claude/feature": "b" * 40})
+        self.assertIn("moved to bbbbbbbbbbbb", self.guard(api))
+        self.assertEqual([], api.posts)
+
+
+class WorkflowConditionTests(unittest.TestCase):
+    """The unit job's `if:` in .github/workflows/unit.yml, evaluated with GitHub's semantics for the operators it
+    uses (string comparison, &&, ||, !, cancelled()), for each scope outcome."""
+
+    @staticmethod
+    def condition():
+        text = (HERE.parent / ".github" / "workflows" / "unit.yml").read_text(encoding="utf-8")
+        block = text[text.index("\n  unit:"):]
+        line = next(line for line in block.splitlines() if line.strip().startswith("if:"))
+        return line.split("${{", 1)[1].rsplit("}}", 1)[0].strip()
+
+    @staticmethod
+    def evaluate(expression, context):
+        python = expression.replace("!cancelled()", "(not cancelled)").replace("&&", " and ").replace("||", " or ")
+        python = python.replace("!=", " NE ").replace("==", " EQ ")
+        python = python.replace(" NE ", " != ").replace(" EQ ", " == ")
+        names = {"cancelled": context["cancelled"],
+                 "github": type("G", (), {"event_name": context["event"]}),
+                 "needs": type("N", (), {"scope": type("S", (), {
+                     "result": context["scope_result"],
+                     "outputs": type("O", (), {"run": context["scope_output"]})})})}
+        return bool(eval(python, {"__builtins__": {}}, names))  # noqa: S307 - the repository's own expression
+
+    def test_only_a_successful_false_decision_skips_the_pull_request_matrix(self):
+        expression = self.condition()
+        cases = {("pull_request", "success", "false"): False, ("pull_request", "success", "true"): True,
+                 ("pull_request", "failure", "false"): True, ("pull_request", "failure", ""): True,
+                 ("pull_request", "cancelled", "false"): True, ("pull_request", "success", ""): True,
+                 ("push", "skipped", ""): True, ("workflow_dispatch", "skipped", ""): True}
+        for (event, result, output), runs in cases.items():
+            context = {"cancelled": False, "event": event, "scope_result": result, "scope_output": output}
+            self.assertEqual(runs, self.evaluate(expression, context), (event, result, output))
+        self.assertFalse(self.evaluate(expression, {"cancelled": True, "event": "push", "scope_result": "skipped",
+                                                    "scope_output": ""}))  # a cancelled workflow stays cancelled
 
 
 class SimulatedGet:

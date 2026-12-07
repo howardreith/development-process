@@ -46,8 +46,14 @@ replaced. Runner time is the sum of job durations from the jobs API, both platfo
 - **Wait.** Push and PR runs of a head started together. The time until all of a head's checks finished had a median
   of 1,096 s (max 1,930 s). The push run alone had a median of 863 s (max 1,107 s). Removing the duplicate shortens
   the wait for a complete set of checks; the push result itself is not faster.
-- **Added cost.** The new `scope` job runs only for pull requests, on ubuntu. It took 6 s on this PR's first hosted
-  run. If the push run is not yet visible it polls for up to 180 s, which bounds the added time.
+- **Added cost.** The `scope` job runs only for pull requests, on ubuntu. Measured durations:
+  - 6 s for the first revision (`3acf98f`, PR run 47850870457, job started 15:11:00Z and completed 15:11:06Z);
+  - 5 s for the coverage-checking revision (`51c3cce`, PR run 47858835389, job 146767078672, 15:49:47Z to
+    15:49:52Z).
+
+  180 s is the polling target used while waiting for a push run to become visible. It is not a measured bound. The
+  guard adds one short ubuntu job per completed push run. Captured records:
+  `docs/ci-evidence/51c3cce-and-3acf98f.json`.
 - No push or PR run was superseded by a newer run of the same branch while still running (0 overlapping pairs).
 
 | Head (source) | PR run: tested merge = head into base | PR jobs (ubuntu / windows) | Push run | Push jobs (ubuntu / windows) | PR runner-s |
@@ -70,19 +76,28 @@ The only change: a pull request's two-platform matrix is skipped when, and only 
 
 1. **Same tree.** The merge commit's tree equals the head's tree. The `scope` job checks out the merge commit and
    its head parent.
-2. **Verified source coverage.** `agent_review/ci_scope.py` asks GitHub, using the job's read-only token
+2. **Source coverage, backed by a guard.** `agent_review/ci_scope.py` asks GitHub, using the job's read-only token
    (`actions: read`), for a `push` run of this same workflow file for exactly the head SHA. That run must have
    scheduled both `unit (ubuntu-latest)` and `unit (windows-latest)`, and neither may be skipped or cancelled. A
    failed job counts as coverage, because the failure is visible on that source. The step summary names the run and
    job IDs.
+
+   Jobs that are still queued or running count only because of the fallback.
+   `.github/workflows/unit-coverage-guard.yml` runs when each push run of `unit` completes (`workflow_run`). If that
+   run ended without a success or failure result for both platforms, and its commit is still the branch tip, it
+   dispatches `unit` on the branch (`ci_scope.py guard`, `actions: write`). That dispatched run tests the same head
+   tree on both platforms. So a skipped PR matrix never leaves a reviewable source without Linux and Windows
+   results. GitHub runs `workflow_run` workflows from the default branch's definition, so the guard takes effect
+   once this change is on `main`. Until then, a cancelled push run on H still shows as `cancelled` and fails the
+   controller's readiness check; it is never silently passed.
 
 Everything else runs both platforms. That includes:
 - different trees (a moved base, or the same source on a stacked base whose tip it lacks);
 - forks;
 - no push run, an incomplete push run, or a cancelled push run;
 - an unreadable tree or an unavailable API;
-- a failed, cancelled or silent `scope` job. The matrix condition is
-  `!cancelled() && (event != pull_request || needs.scope.outputs.run != 'false')`.
+- a failed, cancelled or silent `scope` job, whatever output it left. The matrix condition is
+  `!cancelled() && (event != pull_request || needs.scope.result != 'success' || needs.scope.outputs.run != 'false')`.
 
 Push and manual runs never wait for `scope`, which is skipped for them.
 
@@ -100,5 +115,8 @@ Push and manual runs never wait for `scope`, which is skipped for them.
 ## Expected effect
 
 On the recorded history, the 11 duplicate PR matrices (11,734 of 25,800 runner-seconds, gross) would have been
-skipped. The scope job adds about 6 s per pull-request event, or at most 180 s while it waits for a push run to
-appear. Report production effects as measured from new run records after adoption, not from this estimate.
+skipped, against about 5 to 6 s of `scope` per pull-request event and one short guard job per push run. A guard
+dispatch re-runs both platforms (about the same cost as the matrix it replaces) only when a push run ends without
+both results, which no recorded run did. This is a projection under the final policy: coverage is established by
+the push run plus the guard on `main`. Report production effects as measured from new run records after adoption,
+not from this estimate.

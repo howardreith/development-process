@@ -1579,5 +1579,7 @@ matrix only when both of these hold:
   that exact head.
 
 In every other case, including a failed or silent `scope`, both platforms
-run. So every reviewed source carries Linux and Windows results.
+run. The `unit-coverage-guard` workflow re-runs both platforms on a branch tip
+whose push run ended without both results. So every reviewed source carries
+Linux and Windows results.
 `docs/CI-SCHEDULING.md` records the evidence.

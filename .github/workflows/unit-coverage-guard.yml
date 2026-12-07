@@ -1,0 +1,30 @@
+name: unit-coverage-guard
+
+# The fallback behind a skipped pull-request matrix (docs/CI-SCHEDULING.md): when a push run of `unit` completes
+# without a success or failure result for both platforms (cancelled, skipped, never scheduled) and its commit is still
+# the branch tip, dispatch `unit` on that branch so the source gets both platforms. GitHub runs workflow_run workflows
+# from the default branch's definition, so this guard takes effect once it is on main.
+on:
+  workflow_run:
+    workflows: [unit]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    if: github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write  # to dispatch the unit workflow
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GUARD_RUN_ID: ${{ github.event.workflow_run.id }}
+          GUARD_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          GUARD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: python3 agent_review/ci_scope.py guard
