@@ -43,6 +43,13 @@ def mentions_id(acceptance_id, sources):
     return any(pattern.search(s) for s in sources if s)
 
 
+def polish_released(entry, finding):
+    """An open ledger entry recorded as blocking optional polish (by an earlier workflow version) may be restated as a
+    non-blocking follow-up: polish never blocks, and that restatement is the only valid one left for it. Only an entry
+    whose own recorded category is optional_polish qualifies, so relabeling a real blocker cannot release it."""
+    return entry.get("category") == "optional_polish" and finding["category"] == "optional_polish"
+
+
 def scope_problems(findings, ledger, assigned, task_texts, rule_texts):
     """Reasons the reviewer's findings violate the review scope ([] when they comply).
 

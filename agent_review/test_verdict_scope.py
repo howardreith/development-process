@@ -177,6 +177,37 @@ class ProseMissionScopeTests(unittest.TestCase):
         self.assertEqual(2, env.controller().state["findings"]["R1-F1"]["last_round"])
 
 
+    def test_legacy_blocking_polish_can_only_be_released_as_a_follow_up(self):
+        env = self.env
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [
+            t.finding("R1-F1", basis=basis("mission_passage", "write a checksum line after every record")),
+            t.finding("R1-F2", basis=basis("mission_passage", "including the last one"))]}]
+        self.assertEqual("changes_required", self.submit(ctl))
+        ctl = env.controller()  # SIMULATED legacy ledger: an earlier workflow version recorded R1-F1 as blocking polish
+        ctl.state["findings"]["R1-F1"]["category"] = "optional_polish"
+        ctl.save()
+        env.commit("feature.txt", "v2\n", "clarify the exporter")
+        env.push()
+        rebut = [{"finding_id": fid, "disposition": "rebutted", "commits": [], "evidence": "naming preference only"}
+                 for fid in ("R1-F1", "R1-F2")]
+        released = t.finding("R1-F1", blocks=False, category="optional_polish",
+                             basis=basis("follow_up", "naming preference"))
+        relabeled = t.finding("R1-F2", blocks=False, category="optional_polish",
+                              basis=basis("follow_up", "a real blocker relabeled"))
+        kept = t.finding("R1-F2", basis=basis("mission_passage", "including the last one"))
+        assessments = [("R1-F1", "rebuttal_rejected"), ("R1-F2", "rebuttal_rejected")]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [released, relabeled],
+                                "assessments": assessments},
+                               {"decision": "changes_required", "findings": [released, kept],
+                                "assessments": assessments}]
+        self.assertEqual("changes_required", self.submit(ctl, dispositions=rebut))
+        self.assertIn("R1-F2: an open blocking finding cannot be restated", env.reviewer.calls[2]["prompt"])
+        ledger = env.controller().state["findings"]
+        self.assertFalse(ledger["R1-F1"]["blocks_readiness"])  # polish released; the real blocker kept
+        self.assertTrue(ledger["R1-F2"]["blocks_readiness"])
+
+
 class QuotationMatchingTests(unittest.TestCase):
     def test_matching_ignores_markup_case_and_wrapping_but_not_content(self):
         source = ["Keep the **CLI** thin.\nPrefer the existing `Python` standard library."]

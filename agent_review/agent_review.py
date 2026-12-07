@@ -64,6 +64,7 @@ def _package_module(name):
 
 
 verdict_scope = _package_module("verdict_scope")
+polish_released = verdict_scope.polish_released
 EXIT_OK, EXIT_BLOCKED, EXIT_PAUSED, EXIT_USAGE = 0, 2, 3, 4
 
 # Projects can select their headless developer launch preferences. Only the independent reviewer is pinned.
@@ -4806,7 +4807,8 @@ class Controller:
             if f["category"] == "required_gap" and not f["blocks_readiness"]:
                 reasons.append(f"{f['id']}: a required_gap must block readiness (contradictory classification)")
             prior = ledger.get(f["id"])
-            if prior and prior.get("status") == "open" and prior.get("blocks_readiness") and not f["blocks_readiness"]:
+            if prior and prior.get("status") == "open" and prior.get("blocks_readiness") and not f["blocks_readiness"] \
+                    and not polish_released(prior, f):
                 reasons.append(f"{f['id']}: an open blocking finding cannot be restated as non-blocking")
         reasons += self.scope_problems(rnd, result)
         pending = set(rnd["pending_findings"])
@@ -4947,7 +4949,8 @@ class Controller:
             entry["status"] = "resolved" if a["assessment"] in POSITIVE_ASSESSMENTS else "open"
         for f in result["findings"]:
             entry = ledger.setdefault(f["id"], {"first_round": rnd["round"], "rounds_open": 0})
-            was_blocking = bool(entry.get("blocks_readiness")) and entry.get("status") == "open"
+            was_blocking = bool(entry.get("blocks_readiness")) and entry.get("status") == "open" \
+                and not polish_released(entry, f)
             entry["correctness_obligation"] = bool(entry.get("correctness_obligation")) or \
                 entry.get("category") == "defect" or f["category"] == "defect"  # kept across restatements
             entry.update({k: f[k] for k in ("title", "priority", "category")}, finding=f, finding_round=rnd["round"])
