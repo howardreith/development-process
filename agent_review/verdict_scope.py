@@ -385,13 +385,18 @@ def scope_problems(findings, ledger, owned, task_texts, rule_texts, changed_file
                 reasons.append(f"{fid}: this ID is (or was) a finding the candidate must resolve; it cannot be "
                                "restated or reused as a follow-up or a non-obligating finding (use a new ID for an "
                                "unrelated follow-up)")
-            elif f["acceptance_ids"] != (prior.get("finding") or {}).get("acceptance_ids", []) and \
-                    [i for i in f["acceptance_ids"] if enumerated is None or i not in enumerated]:
-                # a new finding, or a restatement that changes its IDs: every ID must be structured contract data
+            elif [i for i in f["acceptance_ids"] if owned is None or i not in owned]:
+                # every finding, new or restated (a legacy record included), lists only this candidate's own
+                # structured IDs (owner amendment 1)
                 unknown = [i for i in f["acceptance_ids"] if enumerated is None or i not in enumerated]
-                reasons.append(f"{fid}: acceptance IDs the contract does not enumerate: {', '.join(unknown)} (every "
-                               "finding's acceptance_ids come from structured contract data, owner amendment 1; give "
-                               "a non-blocking finding empty acceptance_ids or an enumerated ID)")
+                unowned = [i for i in f["acceptance_ids"] if i not in unknown and (owned is None or i not in owned)]
+                if unknown:
+                    reasons.append(f"{fid}: acceptance IDs the contract does not enumerate: {', '.join(unknown)} "
+                                   "(every finding's acceptance_ids come from structured contract data, owner "
+                                   "amendment 1; give a non-blocking finding empty acceptance_ids or an owned ID)")
+                else:
+                    reasons.append(f"{fid}: cites acceptance IDs this candidate does not own ({', '.join(unowned)}); "
+                                   "a finding's acceptance_ids list only this candidate's own IDs")
             elif kind in ("acceptance_criterion", "mission_passage"):  # a published citation must exist as cited
                 problem = _basis_problem(f, enumerated, list(owned or ()), task_texts, rule_texts, changed_files,
                                          child)

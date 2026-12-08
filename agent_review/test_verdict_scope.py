@@ -854,6 +854,48 @@ class RoundFourScopeTests(unittest.TestCase):
                                                                                 {**defer, "finding_id": "R1-F3"}])))
 
 
+class FollowUpIdTests(unittest.TestCase):
+    """Round 16: a follow-up, new or restated, lists only the candidate's own structured IDs."""
+
+    def test_a_follow_up_cannot_take_a_sibling_childs_id(self):  # R16-F2
+        env, ctl = RoundFourScopeTests.sprint(self)
+        env.commit("feature.txt", "v2\n", "change")
+        env.push()
+        self.assertTrue(ctl.run_gate("unit")["passed"])
+        sibling = {**follow_up("R1-F2"), "acceptance_ids": ["B1"]}
+        blocker = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [blocker, sibling]},
+                               {"decision": "changes_required", "findings": [blocker, follow_up("R1-F2")]}]
+        self.assertIsNone(ctl.admit_report(RoundFourScopeTests.report(env), "simulated"))
+        self.assertEqual("changes_required", ctl.review_round())
+        self.assertIn("R1-F2: cites acceptance IDs this candidate does not own (B1)", env.reviewer.calls[-1]["prompt"])
+        self.assertEqual([], env.controller().state["findings"]["R1-F2"]["finding"]["acceptance_ids"])
+        self.assertNotIn("acceptance: B1", json.dumps(env.gh.comments_list))
+
+    def test_a_legacy_follow_up_cannot_republish_a_prose_label(self):  # R16-F1
+        """An older version recorded an open follow-up labeled with a prose ID (EX7, SIMULATED legacy record); a
+        restatement repeating it is retried with the record intact, and the corrected restatement (same ID, empty
+        list) is published."""
+        env = t.Env(plan=plan_of(("final", "final", (), ("e",))), mission_text="# Exporter\n\n### EX7\n\nx\n")
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        legacy = {**follow_up("R1-F2"), "acceptance_ids": ["EX7"]}
+        ctl.state["findings"] = {"R1-F2": {"first_round": 1, "rounds_open": 0, "status": "open", "title": legacy["title"],
+                                           "priority": "P1", "category": "defect", "finding": legacy,
+                                           "finding_round": 1, "blocks_readiness": False, "last_round": 1}}
+        ctl.save()
+        before = json.dumps(env.controller().state["findings"]["R1-F2"], sort_keys=True)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1"), legacy]},
+                               {"decision": "changes_required", "findings": [t.finding("R1-F1"), follow_up("R1-F2")]}]
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "test")
+        self.assertEqual("changes_required", ctl.review_round())
+        self.assertIn("R1-F2: acceptance IDs the contract does not enumerate: EX7", env.reviewer.calls[-1]["prompt"])
+        self.assertNotEqual(before, json.dumps(env.controller().state["findings"]["R1-F2"], sort_keys=True))
+        self.assertEqual([], env.controller().state["findings"]["R1-F2"]["finding"]["acceptance_ids"])
+        self.assertNotIn("acceptance: EX7", json.dumps(env.gh.comments_list))
+
+
 class RoundFiveScopeTests(unittest.TestCase):
     """Round-5 findings through the ordinary verdict path."""
 
