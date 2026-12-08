@@ -380,9 +380,10 @@ How the controller checks a scenario:
   either: a supplemental pair that cannot be read is left out whole; a pair the
   launch needs (a required gate's latest receipt under the same settings rule
   as admission, or a bound scenario receipt) that cannot be read stops the
-  launch (as does a required gate with no receipt to stage), and every such
-  pair is verified inside the snapshot before dispatch, receipt bytes and log
-  alike;
+  launch (as does a required gate that is not passing or has no receipt to
+  stage), and every such pair is verified inside the snapshot before dispatch,
+  receipt bytes and log alike; the receipts the final dispatch check selects
+  must be exactly the staged ones;
   a failure writing the snapshot is a preparation failure. Which recovery
   applies is decided by invocation, never by wording: losing a scenario's own
   run (even when its gate is also project-required) returns to development,
@@ -450,13 +451,14 @@ How the controller checks a scenario:
   (a headless enrollment continues in its `run` loop). An independent
   readiness failure found together with the loss (an altered published record
   or a separately failing gate invocation, for example; the scenario's own run
-  is not one) still stops the enrollment: the stop and its notice are saved in
-  the same transaction as the reopening, before anything is published, and a
-  failure to publish them never replaces the stop: until the owner resumes
-  with allowance left, any later failure (a retried publication or PR edit, a
-  capped resume) is reported beside it. With an exhausted round
-  allowance, both the cap and the independent failure are named. Re-verifying an existing handoff
-  (`status --remote`, `resume`) applies the same scenario check last.
+  is not one) takes the established not-ready stop instead, naming every cause:
+  nothing is reopened, and the next finalization after the owner resolves it
+  checks again. A stop that reopening saves at an exhausted round allowance
+  stays the status when its notices or PR edit cannot be published (they stay
+  queued for `settle-publications`, which treats an undecodable PR response as
+  a retryable failure), and a capped amendment keeps an earlier not-ready
+  reason beside its own. Re-verifying an existing handoff (`status --remote`,
+  `resume`) applies the same scenario check last.
 - **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at
   the final checkpoint, a sprint child's) need distinct IDs; enrollment
   refuses a collision before anything is created.
