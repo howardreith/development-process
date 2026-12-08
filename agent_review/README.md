@@ -382,8 +382,10 @@ How the controller checks a scenario:
   as admission, or a bound scenario receipt) that cannot be read stops the
   launch (as does a required gate that is not passing or has no receipt to
   stage), and every such pair is verified inside the snapshot before dispatch,
-  receipt bytes and log alike; the receipts the final dispatch check selects
-  must be exactly the staged ones;
+  receipt bytes and log alike; at the final check before dispatch, every
+  required gate must pass and every due scenario (on a required or a
+  supplemental gate) must be satisfied by exactly the staged receipts, each
+  failure classified by its own invocation;
   a failure writing the snapshot is a preparation failure. Which recovery
   applies is decided by invocation, never by wording: losing a scenario's own
   run (even when its gate is also project-required) returns to development,
@@ -455,7 +457,8 @@ How the controller checks a scenario:
   every cause: the handoff is retired and the PR status corrected (queued in
   the same save, before anything is published), and the owner's resume lets
   the developer re-verify and report for a new review. Such causes, and the cap
-  reason when reopening exhausts the allowance, are kept as structured state:
+  reason when reopening exhausts the allowance, and an ordinary not-ready
+  stop's causes, are kept as structured state:
   every later stop (a failed notice or PR edit, a capped resume, a capped
   amendment) names them beside its own reason, with its own notice, until the
   owner resumes with allowance left. `settle-publications` treats an

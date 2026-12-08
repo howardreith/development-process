@@ -5887,30 +5887,54 @@ class Controller:
         return gates, self.launch_scenario_problems(rnd, cp)
 
     def staged_evidence_changes(self, rnd, inputs=None):
-        """None when each required gate's receipts that admission's rule selects now are exactly the staged ones (same
-        names and bytes); else (kind, [problem]) for the first difference."""
+        """None when, at the final check before dispatch, every required gate passes and every due scenario is
+        satisfied by exactly the receipts staged for the reviewer (same names and bytes); else (kind, [problem]).
+        Each failure is classified by its own invocation: a scenario's (bound or due) is "scenario", any other
+        required invocation is "gate"; an independent failure decides."""
         staged = getattr(self, "_staged", None) or {}
         needed = staged.get("needed") or {}
         cp = self.round_checkpoint(rnd)
         bound_inv = self.bound_invocations(rnd, cp)
         status = self.gate_status(rnd["H"], bound_inv)
         idents = {path: ident for path, _, ident in self.gate_receipts(rnd["H"])}
+        gate_problems, scenario_problems = [], []
         for gate in self.required_gates(cp):
             ok, listed = status.get(gate, (False, []))
-            if not ok or not listed:
-                invocations = {(gate, (idents.get(path) or {}).get("argv")) for path in listed}
-                kind = "scenario" if invocations and invocations <= set(bound_inv) else "gate"
-                return kind, [f"required gate {gate} is not passing at the final check before dispatch"]
+            if not listed:
+                (scenario_problems if gate in {g for g, _ in bound_inv} else gate_problems).append(
+                    f"required gate {gate} has no receipt at the final check before dispatch")
             for path in listed:
-                kind = "scenario" if (gate, (idents.get(path) or {}).get("argv")) in bound_inv else "gate"
-                entry = needed.get(path.name)
+                invocation = (gate, (idents.get(path) or {}).get("argv"))
+                problems = []
                 try:
-                    same = entry is not None and sha256_file(path) == entry[3]
-                except OSError:
-                    same = False
-                if not same:
-                    return kind, [f"required gate {gate}'s current receipt {path.name} is not the one staged for the "
-                                  "reviewer"]
+                    data = read_json(path)
+                    problems = self.receipt_problems(path, data, rnd["H"]) if isinstance(data, dict) else ["unreadable"]
+                    entry = needed.get(path.name)
+                    if entry is None or sha256_file(path) != entry[3]:
+                        problems.append("not the receipt staged for the reviewer")
+                except (OSError, ValueError) as exc:
+                    problems.append(f"unreadable ({type(exc).__name__})")
+                if problems:
+                    (scenario_problems if invocation in bound_inv else gate_problems).append(
+                        f"required gate {gate}'s receipt {path.name}: " + "; ".join(problems))
+        for sid, problem in self.scenario_evidence(rnd["H"], cp)[1]:  # every due scenario, required gate or not
+            scenario_problems.append(f"scenario {sid} ({problem})")
+        for ref in rnd.get("scenarios") or []:  # and the round's own references, staged byte for byte
+            entry = needed.get(ref.get("receipt"))
+            staged_receipt = staged.get("inbox") and staged["inbox"] / "evidence" / str(ref.get("receipt"))
+            try:
+                intact = bool(staged_receipt) and staged_receipt.is_file() and \
+                    sha256_file(staged_receipt) == ref.get("receipt_sha256") and \
+                    sha256_file(self.dir / "evidence" / ref["receipt"]) == ref.get("receipt_sha256")
+            except OSError:
+                intact = False
+            if not intact:
+                scenario_problems.append(f"scenario {ref.get('scenario')} (its bound receipt is not the one staged)")
+            del entry
+        if gate_problems:
+            return "gate", gate_problems + scenario_problems
+        if scenario_problems:
+            return "scenario", scenario_problems
         return None
 
     def round_checkpoint(self, rnd):
@@ -5971,7 +5995,9 @@ class Controller:
                             save=False)
         self.settle_publications()
         if gate_only:
-            raise Stop("PAUSED", reason + "; no reviewer was launched. Re-run the gates and submit a report for review")
+            raise Stop("PAUSED", reason + ("; the verdict was not accepted or charged" if verdict else
+                                           "; no reviewer was launched")
+                       + ". Re-run the gates and submit a report for review")
         if self.state["mode"] != "foreground":
             return "needs_report"
         raise UsageError(reason + ("; the verdict was not accepted or charged" if verdict else
@@ -5985,7 +6011,7 @@ class Controller:
         required gate stays named (it is taken out of the combined gate diagnostic)."""
         out = [r for r in reasons or [] if not r.startswith("required gates without a passing controller receipt")]
         ready = ready or self.state.get("ready_review")
-        if ready and any(r.startswith("required gates without a passing controller receipt") for r in reasons or []):
+        if ready:  # whatever the earlier readiness result said: the local gates are assessed now
             final_cp = self.state["plan"]["checkpoints"][-1]
             rounds = self.state["rounds"]
             reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else None
@@ -7805,6 +7831,8 @@ class Controller:
             self.invalidate_ready("; ".join(reasons))
         if reasons:
             self.retire_receipts("Not ready for owner review: " + "; ".join(reasons))
+            self.state["held_causes"] = ["not ready for owner review: " + "; ".join(reasons)]
+            self.save()  # structured: later stops and capped amendments carry it until the owner resumes
             raise Stop("BLOCKED", "not ready for owner review: " + "; ".join(reasons))
         summary = ready["summary"]
         open_nonblocking = sorted(fid for fid, e in self.state.get("findings", {}).items()
@@ -7978,7 +8006,7 @@ class Controller:
         status, reason = ("BLOCKED", f"handoff superseded ({moved}) and the review-round budget for "
                                      f"{self.checkpoint['id']} is exhausted; resume with a larger --max-rounds") \
             if exhausted else ("ACTIVE", f"handoff superseded: {moved}")
-        causes = list(held or []) + ([reason] if exhausted else [])  # at the cap, the cap reason itself is held
+        causes = ([moved] + list(held) if held else []) + ([reason] if exhausted else [])  # every cause, structured
         if held:
             status, reason = "BLOCKED", (reason if exhausted else f"handoff superseded: {moved}") + \
                 "; not ready for owner review: " + "; ".join(held)
@@ -8009,8 +8037,9 @@ class Controller:
             if not causes:
                 raise
             # recorded by the command guard as a new stop (its own notice), with every held cause attached
-            raise Stop("BLOCKED", f"its notices or PR status could not be published "
-                                  f"({getattr(exc, 'reason', None) or type(exc).__name__})") from exc
+            what = getattr(exc, "reason", None) or (type(exc).__name__ if isinstance(exc, OSError)
+                                                     else sanitize(str(exc)[:200], strict=False)[0])
+            raise Stop("BLOCKED", f"its notices or PR status could not be published ({what})") from exc
         if causes:
             raise Stop("BLOCKED", reason, persisted=True)
 
