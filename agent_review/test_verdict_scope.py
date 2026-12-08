@@ -123,6 +123,33 @@ class SprintChildScopeTests(unittest.TestCase):
         self.assertNotIn("#### Findings that block readiness", body)
         self.assertNotIn("UNASSIGNED-999", body)
 
+    def test_a_restated_follow_up_cannot_acquire_an_undeclared_id(self):  # R15-F1
+        """Round 1 records an open follow-up with no IDs; round 2's ready verdict restates it with UNASSIGNED-999: the
+        result is retried with the ledger entry intact, and the corrected restatement (same ID, empty list) reaches
+        readiness."""
+        env = self.env
+        real = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [real, follow_up("R1-F2")]}]
+        self.assertEqual("changes_required", self.submit(self.child_report()))
+        before = json.dumps(env.controller().state["findings"]["R1-F2"], sort_keys=True)
+        fix = env.commit("feature.txt", "v2\n", "repair A1")
+        env.push()
+        self.assertTrue(self.ctl.run_gate("unit")["passed"])
+        relabeled = {**follow_up("R1-F2"), "acceptance_ids": ["UNASSIGNED-999"]}
+        assessed = [("R1-F1", "fix_verified"), ("R1-F2", "still_open")]
+        env.reviewer.script = [
+            {"decision": "ready_for_owner_review", "findings": [relabeled], "assessments": assessed},
+            {"decision": "ready_for_owner_review", "findings": [follow_up("R1-F2")], "assessments": assessed}]
+        deferred = {"finding_id": "R1-F2", "disposition": "deferred_optional", "commits": [],
+                    "evidence": "an unrelated pre-existing follow-up"}
+        self.assertEqual("ready_for_owner_review", self.submit(self.child_report([t.fixed("R1-F1", fix), deferred])))
+        self.assertIn("R1-F2: acceptance IDs the contract does not enumerate: UNASSIGNED-999",
+                      env.reviewer.calls[-1]["prompt"])
+        stored = env.controller().state["findings"]["R1-F2"]
+        self.assertEqual([], stored["finding"]["acceptance_ids"])
+        self.assertEqual(json.loads(before)["finding"]["acceptance_ids"], stored["finding"]["acceptance_ids"])
+        self.assertNotIn("UNASSIGNED-999", json.dumps(env.gh.comments_list))
+
     def test_a_follow_up_defect_neither_blocks_readiness_nor_the_handoff(self):
         env = self.env
         real = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("acceptance_criterion", "A1"))

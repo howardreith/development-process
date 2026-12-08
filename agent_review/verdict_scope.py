@@ -385,7 +385,9 @@ def scope_problems(findings, ledger, owned, task_texts, rule_texts, changed_file
                 reasons.append(f"{fid}: this ID is (or was) a finding the candidate must resolve; it cannot be "
                                "restated or reused as a follow-up or a non-obligating finding (use a new ID for an "
                                "unrelated follow-up)")
-            elif not prior and [i for i in f["acceptance_ids"] if enumerated is None or i not in enumerated]:
+            elif f["acceptance_ids"] != (prior.get("finding") or {}).get("acceptance_ids", []) and \
+                    [i for i in f["acceptance_ids"] if enumerated is None or i not in enumerated]:
+                # a new finding, or a restatement that changes its IDs: every ID must be structured contract data
                 unknown = [i for i in f["acceptance_ids"] if enumerated is None or i not in enumerated]
                 reasons.append(f"{fid}: acceptance IDs the contract does not enumerate: {', '.join(unknown)} (every "
                                "finding's acceptance_ids come from structured contract data, owner amendment 1; give "
