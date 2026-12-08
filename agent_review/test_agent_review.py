@@ -9807,9 +9807,10 @@ class ForegroundTransferTests(CodexRolloutFixture, ForegroundFixture, unittest.T
         code, result = self.activate_cli()
         self.assertEqual(0, code, result)
         self.assertIn("session another-project", " ".join(result.get("runtime_lock_notes") or []))
-        superseded = {**legacy, "develop_context": "needs_report"}  # a report superseded by a later change
-        self.assertIsNone(ar.Controller(env.dir, github=env.gh, workflow_root=env.wf).__class__.legacy_runtime_declaration(
-            type("S", (), {"state": superseded})()))
+        ctl = env.controller()
+        bound = dict(legacy.get("last_report_instructions") or {})
+        ctl.state = {**legacy, "last_report_instructions": {**bound, "guidance_revision": 9, "guidance_sha256": "x"}}
+        self.assertIsNone(ctl.runtime_declaration())  # superseded by other owner instructions: no authority
         self.assertTrue(lock.is_file())
 
     def test_transfer_refuses_disagreeing_claims_after_normal_lookup(self):
@@ -15086,13 +15087,13 @@ class RuntimeLockContainmentTests(unittest.TestCase):
     def test_another_tasks_lock_does_not_stall_a_timed_out_gate(self):
         env, lock = self.env_with("import time; time.sleep(120)")
         lock.write_text("session=another-project\n", encoding="utf-8")  # held before the run: not the gate's
+        if ar.birth_ns(lock, lock.stat()) is None:  # decided before any payload starts: nothing is left running
+            self.skipTest("no file birth time on this host: the pre-existing lock cannot be ruled out")
         t0 = time.monotonic()
         receipt = env.controller().run_gate("runtime")
         self.assertLess(time.monotonic() - t0, 60)  # before: waited for the lock to disappear, indefinitely
         self.assertFalse(receipt["passed"])
         self.assertIn("timed out", receipt["output_tail"])
-        if ar.birth_ns(lock, lock.stat()) is None:  # a birthless identity deliberately holds the gate: conservative
-            self.skipTest("no file birth time on this host: the pre-existing lock cannot be ruled out")
         self.assertNotIn("left_running", receipt)
         identity = ar.lock_identity(lock)
         self.assertEqual(({str(lock): identity}, {str(lock): identity}, {}),
@@ -15134,7 +15135,8 @@ class RuntimeLockContainmentTests(unittest.TestCase):
         threading.Thread(target=take, daemon=True).start()
         receipt = env.controller().run_gate("runtime")
         event = receipt["runtime_locks"]["acquired"][str(lock)]
-        capable = ar.birth_ns(lock, lock.stat()) is not None and (os.name == "nt" or os.path.isdir("/proc/self"))
+        capable = ar.birth_ns(lock, lock.stat()) is not None and (os.name == "nt" or (
+            os.access("/proc/stat", os.R_OK) and os.access(f"/proc/{os.getpid()}/stat", os.R_OK)))
         if not capable:  # without birth or process-start evidence the owner cannot be shown: conservative
             self.assertEqual(("unknown", other.pid), (event["acquired_by"], event["owner_pid"]))
             return
@@ -15543,12 +15545,16 @@ class RuntimeLockRoundFourTests(unittest.TestCase):
                 lock.write_text("session=another-project\n", encoding="utf-8")  # after the helper's first look
             calls.append(1)
             return result
+        probe = lock.with_name("birth-probe")
+        probe.write_text("x", encoding="utf-8")
+        birthless = ar.birth_ns(probe, probe.stat()) is None
+        probe.unlink()
+        if birthless:  # decided before any payload starts: nothing is left running
+            self.skipTest("no file birth time on this host: the baseline lock deliberately holds the gate")
         with mock.patch.object(ar, "runtime_lock_inventory", side_effect=helper_snapshot_then_foreign_lock):
             t0 = time.monotonic()
             receipt = ctl.run_gate("runtime")
         self.assertLess(time.monotonic() - t0, 60)
-        if ar.birth_ns(lock, lock.stat()) is None:
-            self.skipTest("no file birth time on this host: the baseline lock deliberately holds the gate")
         self.assertNotIn("left_running", receipt)  # not held for a grace it never needed
         identity = ar.lock_identity(lock)
         self.assertEqual(identity, receipt["runtime_locks"]["before"][str(lock)])  # the supervisor's baseline
@@ -15845,10 +15851,17 @@ class RuntimeLockRoundSixTests(unittest.TestCase):
     def test_a_reused_pid_does_not_inherit_membership(self):  # R1-F2
         launcher = launcher_functions()
         launcher["seen"][4242] = 1000.0  # remembered: the run's process that started at t=1000
-        self.assertTrue(launcher["member"](4242, 1000.4, None))  # the same process
-        self.assertFalse(launcher["member"](4242, 5000.0, None))  # a later process with the recycled PID
-        self.assertTrue(launcher["member"](4242, 5000.0, {4242}))  # in the run's tree now
-        self.assertFalse(launcher["member"](77, 1.0, {4242}))
+        launcher["seen"][5151] = None  # remembered, start unknown
+        self.assertEqual("run", launcher["member"](4242, 1000.0, None))  # the same process
+        self.assertEqual("unknown", launcher["member"](4242, 1000.4, None))  # a distinguishably different start
+        self.assertEqual("unknown", launcher["member"](4242, 5000.0, None))  # a later process with the recycled PID
+        launcher["alive"] = lambda pid: True
+        self.assertEqual("unknown", launcher["member"](4242, None, None))  # alive, but its start cannot be read
+        launcher["alive"] = lambda pid: False
+        self.assertEqual("run", launcher["member"](4242, None, None))  # ended and not reused: its confirmed lifetime
+        self.assertEqual("unknown", launcher["member"](5151, 1000.0, None))  # nor could it then
+        self.assertEqual("run", launcher["member"](4242, 5000.0, {4242}))  # in the run's tree now
+        self.assertIsNone(launcher["member"](77, 1.0, {4242}))  # never part of the run
 
     def test_a_failed_process_listing_shows_nothing_about_a_group(self):  # R1-F6
         failed = subprocess.CompletedProcess(["ps"], 1, stdout="", stderr="ps: unknown output field")
@@ -16014,3 +16027,131 @@ class RuntimeLockRoundSixTests(unittest.TestCase):
             self.assertFalse(receipt["passed"], damage)
         env, _ = self.env_with("print('payload')", timeout_minutes=1)
         self.assertTrue(env.controller().run_gate("runtime")["passed"])  # intact evidence passes
+
+
+class RuntimeLockRoundSevenTests(unittest.TestCase):
+    """Round-6 findings of the runtime-lock change."""
+
+    env_with = RuntimeLockContainmentTests.env_with
+    wait_for = staticmethod(RuntimeLockContainmentTests.wait_for)
+
+    def test_the_baseline_is_taken_after_acknowledgement(self):  # R6-F2
+        """A lock another task takes while the supervisor waits for its acknowledgement is in the run's baseline:
+        it is not charged to the run (the controller's own launch path; the lock appears before 'go' is sent)."""
+        env, lock = self.env_with("print('ran')", timeout_minutes=1)
+        runs = env.dir / "evidence" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        run_id = uuid.uuid4().hex
+        spec = {"locks": [str(lock)], "status": str(runs / f"{run_id}.status.json"),
+                "completion": str(runs / f"{run_id}.complete.json"), "out": str(runs / f"{run_id}.stdout.log"),
+                "err": str(runs / f"{run_id}.stderr.log"), "redact": ar.redaction_spec()}
+
+        def before_acknowledging(pid):  # the supervisor is waiting for "go" while another task takes the lock
+            time.sleep(0.5)
+            lock.write_text("session=another-project\n", encoding="utf-8")
+        code, out, err, problem = ar.stream_process([sys.executable, "-c", "print('ran')"], str(env.root), 60,
+                                                    lambda row: None, on_start=before_acknowledging,
+                                                    supervision=spec)
+        self.assertEqual((0, None), (code, problem), err)
+        done = ar.read_json(Path(spec["completion"]))
+        self.assertEqual(ar.lock_identity(lock), done["before"][str(lock)])  # in the baseline
+        self.assertNotIn(str(lock), done["events"])  # never charged as a change during the run
+
+    def test_invalid_observations_certify_nothing(self):  # R6-F5
+        good = {"exit_code": 0, "before": {"L": None}, "after": {"L": None}, "events": {}, "failures": [],
+                "tree_complete": True}
+        self.assertTrue(ar.completion_valid(good, ["L"]))
+        self.assertFalse(ar.completion_valid({**good, "after": {"L": {}}}, ["L"]))  # an invalid observation
+        for tree in (None, "yes"):
+            self.assertFalse(ar.completion_valid({**good, "tree_complete": tree}))
+        missing = {k: v for k, v in good.items() if k != "tree_complete"}
+        self.assertFalse(ar.completion_valid(missing))
+        self.assertFalse(ar.completion_shows_end(missing))  # an absent tree result proves no exit
+
+    def test_an_incomplete_listing_keeps_later_acquisitions_possibly_the_runs(self):  # R6-F1
+        env, lock = self.env_with("print('ran')", timeout_minutes=1)
+        env.controller().run_gate("runtime")
+        receipt_path = sorted((env.dir / "evidence").glob("gate-runtime-*.json"))[-1]
+        receipt = ar.read_json(receipt_path)
+        completion = Path(receipt["runtime_locks"]["supervision"]["completion"])
+        done = ar.read_json(completion)
+        done.update(tree_complete=False, pgid=2 ** 30)  # SIMULATED: listing lost, then the group is gone
+        ar.atomic_write_json(completion, done)
+        receipt["left_unproven"] = True
+        ar.atomic_write_json(receipt_path, receipt)
+        lock.write_text("pid=999999\n", encoding="utf-8")  # a child's later acquisition, after the last inventory
+        ctl = env.controller()
+        ctl.state["runtime_declaration"] = {"value": "not_applicable", "at": ar.now_iso()}
+        self.assertIn(str(lock), ctl.locks_left_by_gates()[0])  # possibly the run's
+        self.assertTrue(ctl.runtime_lock_attribution()[0])  # refused, not admitted as foreign
+
+    def test_a_later_ordered_release_retires_an_older_wildcard(self):  # R6-F6
+        env, lock = self.env_with("print('ran')", timeout_minutes=1)
+        first = env.controller().run_gate("runtime")
+        path = sorted((env.dir / "evidence").glob("gate-runtime-*.json"))[-1]
+        data = ar.read_json(path)
+        data["runtime_locks"]["after"][str(lock)] = "unreadable:PermissionError"  # ended with an unreadable lock
+        ar.atomic_write_json(path, data)
+        completion = Path(data["runtime_locks"]["supervision"]["completion"])
+        done = ar.read_json(completion)
+        done["after"][str(lock)] = "unreadable:PermissionError"
+        ar.atomic_write_json(completion, done)
+        self.assertIn("*", env.controller().locks_left_by_gates()[0][str(lock)])
+        time.sleep(0.05)
+        env.controller().run_gate("runtime")  # a later, sequential run observes the path absent before and after
+        lock.write_text("session=another-project\n", encoding="utf-8")  # a distinct, readable lock afterwards
+        ctl = env.controller()
+        ctl.state["runtime_declaration"] = {"value": "not_applicable", "at": ar.now_iso()}
+        self.assertNotIn(str(lock), ctl.locks_left_by_gates()[0])
+        self.assertEqual([], ctl.runtime_lock_attribution()[0])  # admitted as another task's
+        self.assertTrue(first)
+
+    def test_a_listing_inside_the_grace_is_bounded_by_it(self):  # R6-F4
+        seen = {}
+
+        def run(argv, **kwargs):
+            seen["timeout"] = kwargs.get("timeout")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        with mock.patch.object(ar.subprocess, "run", side_effect=run):
+            ar.group_has_live_member(12345, timeout=2.5)
+        self.assertEqual(2.5, seen["timeout"])
+
+    def test_the_legacy_declaration_follows_its_instruction_bindings(self):  # R5-F2
+        env = Env("foreground")
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        state = {k: v for k, v in ctl.state.items() if k != "runtime_declaration"}  # the earlier state format
+        state.update(last_report={"status": "paused", "runtime_restoration": "not_applicable"},
+                     last_report_instructions={"guidance_revision": None, "guidance_sha256": None,
+                                               "amendment_revision": None, "amendment_sha256": None})
+        ctl.state = state
+        self.assertEqual("not_applicable", ctl.runtime_declaration())  # bound to the instructions in force
+        ctl.state = {**state, "last_report_instructions": {**state["last_report_instructions"],
+                                                           "guidance_revision": 3, "guidance_sha256": "x"}}
+        self.assertIsNone(ctl.runtime_declaration())  # accepted under other instructions: not used
+        ctl.state = {**state, "develop_context": "amended"}
+        self.assertEqual("not_applicable", ctl.runtime_declaration())  # a fresh stop after an amendment still counts
+        ctl.state = {k: v for k, v in state.items() if k != "last_report_instructions"}
+        self.assertIsNone(ctl.runtime_declaration())  # ambiguous: not used
+
+    def test_gate_evidence_invalidation_supersedes_the_declaration(self):  # R2-F3
+        gates = {"unit": {"argv": [sys.executable, "-c", "print('ok')"]}}
+        plan = {"schema_version": "agent-review.plan.v1", "mission_id": "fixture", "checkpoints": [
+            {"id": "final", "type": "final", "scope": "s", "exit_conditions": ["e"], "required_gates": ["unit"]}]}
+        env = Env("foreground", plan=plan, cfg_overrides={"gates": gates})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        receipt = ctl.run_gate("unit")
+        self.assertIsNone(ctl.accept_report(report(env, "final")))
+        self.assertEqual("not_applicable", ctl.runtime_declaration())
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        (ctl.dir / "evidence" / receipt["log"]).write_text("edited after acceptance\n", encoding="utf-8")
+        ctl.transition("review", "t")
+        with self.assertRaises(ar.Stop):
+            ctl.review_round()
+        fresh = env.controller()
+        self.assertIsNone(fresh.runtime_declaration())  # a fresh report is required: nothing is declared
+        lock = Path(fresh.cfg["runtime_lock_paths"][0])
+        lock.write_text("session=another-project\n", encoding="utf-8")
+        self.addCleanup(lambda: lock.unlink(missing_ok=True))
+        self.assertTrue(fresh.runtime_lock_attribution()[0])  # refused until a replacement no-use report
