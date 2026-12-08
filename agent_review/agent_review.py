@@ -640,7 +640,7 @@ def popen_contained(command, kill_on_close=False, **kwargs):
 
 def tree_ended(proc, wait_s=10):
     """Whether every process of a terminated run is verifiably gone: its job has no active process (Windows), or its
-    supervisor (which outlives every other member of its group) has exited (POSIX)."""
+    supervisor has exited and the process group it led has no member left (POSIX)."""
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
         job = getattr(proc, "_agent_review_job", None)
@@ -648,8 +648,32 @@ def tree_ended(proc, wait_s=10):
             if job.active_processes() == 0:
                 return True
         elif proc.poll() is not None:
-            return True
+            if not getattr(proc, "_agent_review_group", False):
+                return True
+            try:
+                os.killpg(proc.pid, 0)  # the group the run led: gone only when no member remains
+            except ProcessLookupError:
+                return True
+            except OSError:
+                pass
+            else:
+                if not group_has_live_member(proc.pid):
+                    return True  # only unreaped zombies are left (they run nothing)
         time.sleep(0.2)
+    return False
+
+
+def group_has_live_member(pgid):
+    """Whether a POSIX process group has a member that is not a zombie (True when it cannot be told)."""
+    try:
+        out = subprocess.run(["ps", "-eo", "pgid=,stat="], capture_output=True, text=True, timeout=30,
+                             start_new_session=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == str(pgid) and not parts[1].startswith("Z"):
+            return True
     return False
 
 
@@ -944,26 +968,60 @@ def identity(path):
     except OSError as exc:
         return head + "|unreadable:" + type(exc).__name__
 
-def owner_pid(path):
-    try:
-        with open(path, "rb") as f:
-            text = f.read(65536).decode("utf-8-sig", "replace")
-    except OSError:
-        return None
+STARTS = ("startedutc", "started", "starttime", "start_time", "createdutc", "created")
+
+def owner_of(data):
+    # (owner PID, recorded start in epoch seconds) from one read of a lock's bytes
+    text = data[:65536].decode("utf-8-sig", "replace")
     try:
         obj = json.loads(text)
     except ValueError:
         obj = None
+    fields = {}
     if isinstance(obj, dict):
-        for k, v in obj.items():
-            if str(k).lower() in KEYS and str(v).isdigit():
-                return int(v)
-        return None
-    for line in text.splitlines():
-        m = re.match(r"\s*([A-Za-z_]+)\s*[=:]\s*(\d+)\s*$", line)
-        if m and m.group(1).lower() in KEYS:
-            return int(m.group(2))
-    return None
+        fields = {str(k).lower(): str(v) for k, v in obj.items()}
+    else:
+        for line in text.splitlines():
+            m = re.match(r"\s*([A-Za-z_]+)\s*[=:]\s*(.*?)\s*$", line)
+            if m:
+                fields.setdefault(m.group(1).lower(), m.group(2))
+    pid = next((int(fields[k]) for k in KEYS if fields.get(k, "").isdigit()), None)
+    start = None
+    for k in STARTS:
+        if fields.get(k):
+            try:
+                start = datetime.datetime.fromisoformat(fields[k].replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                start = None
+            break
+    return pid, start
+
+def snapshot(path):
+    # (identity, owner PID, recorded start, last write) from one consistent read, or the identity alone
+    try:
+        first = os.stat(path)
+        if os.path.isdir(path):
+            return identity(path), None, None, first.st_mtime
+        with open(path, "rb") as f:
+            data = f.read()
+        second = os.stat(path)
+    except FileNotFoundError:
+        return None, None, None, None
+    except OSError:
+        return identity(path), None, None, None
+    if (first.st_mtime_ns, first.st_size, first.st_ino) != (second.st_mtime_ns, second.st_size, second.st_ino):
+        return identity(path), None, None, None  # changed while being read: nothing about its owner is known
+    b = birth(path, second)
+    ident = "%d:%s|sha256:%s" % (second.st_ino, b if b is not None else "-", hashlib.sha256(data).hexdigest())
+    pid, start = owner_of(data)
+    return ident, pid, start, second.st_mtime
+
+def zombie(pid):
+    try:
+        with open("/proc/%d/stat" % int(pid)) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
 
 def started_at(pid):
     # a process's start time in seconds since the epoch, or None when it cannot be read
@@ -990,7 +1048,7 @@ def started_at(pid):
         return None
 
 def alive(pid):
-    if int(pid) <= 0:
+    if int(pid) <= 0 or zombie(pid):
         return False
     if os.name == "nt":
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1059,36 +1117,33 @@ RANK = {"other": 0, "unknown": 1, "run": 2}
 def acquisition(ident):
     return ident.split("|", 1)[0] if ident and not ident.startswith("unreadable:") else None
 
+def indeterminate(ident):
+    return bool(ident) and ("unreadable" in ident or ident.split("|", 1)[0].endswith(":-"))
+
 def observe():
     changed = False
     for path in locks:
-        ident = identity(path)
-        if ident is None or ident == before.get(path):
+        ident, pid, recorded, written = snapshot(path)
+        if ident is None or (ident == before.get(path) and not indeterminate(ident)):
             continue
-        pid = owner_pid(path)
         pids, _ = tree()  # sampled after the lock was read: a descendant that wrote it is already in the tree
         if pids is not None:
             seen.update(pids)
         acq = acquisition(ident)
-        try:
-            written = os.stat(path).st_mtime
-        except OSError:
-            written = None
         start = started_at(pid) if pid is not None and pid > 0 else None
         if pid is not None and pid > 0 and (pid in seen or (pids is not None and pid in pids)):
             by = "run"
-        elif pid is not None and pid > 0 and pids is not None and acq is not None and \
-                "-" not in acq.split(":")[1:] and "unreadable" not in ident and alive(pid) and \
-                start is not None and written is not None and start <= written + 2:
-            by = "other"  # a live process outside the run that existed when the lock was last written
+        elif pid is not None and pid > 0 and pids is not None and not indeterminate(ident) and alive(pid) and \
+                start is not None and written is not None and start <= written + 2 and \
+                (recorded is None or start <= recorded + 2):
+            by = "other"  # a live process outside the run, older than its own record and the lock's last write
         else:
-            by = "unknown"  # no usable owner PID, an unreadable or birthless identity, or an unknown tree
+            by = "unknown"  # no usable owner PID, an indeterminate identity, an unknown tree or a reused PID
         old = events.get(path) or {}
-        same = old.get("acquisition") == acq and acq is not None
-        if same and old.get("acquired_by") == "run":
+        if old.get("acquisition") == acq and acq is not None and old.get("acquired_by") == "run":
             by = "run"  # once seen as the run's, always the run's within one acquisition
-        elif same and old.get("acquired_by") == "other" and by == "unknown":
-            by = "other"  # an established foreign owner that later exits keeps its verdict
+        elif old.get("identity") == ident and old.get("acquired_by") == "other" and by == "unknown":
+            by = "other"  # the exact contents already attributed to a live foreign owner that has since exited
         if old.get("identity") == ident and old.get("acquired_by") == by:
             continue
         events[path] = {"acquisition": acq, "identity": ident, "acquired_by": by, "owner_pid": pid}
@@ -1184,11 +1239,20 @@ for t in relays:
 code = proc.wait()
 for t in relays:
     t.join()
+tree_complete, unknown_since = True, None
 while True:  # members that closed their output still belong to the run (Windows: its job; POSIX: its group)
     count = tree()[1]
     if count is not None and count <= 1:
         break
-    time.sleep(0.5)  # an unknown count is waited out
+    if count is None:
+        unknown_since = unknown_since or time.monotonic()
+        if time.monotonic() - unknown_since > 30:
+            tree_complete = False  # the tree cannot be listed: recorded, not waited on forever
+            failures.append("the run's process tree could not be listed after the payload ended")
+            break
+    else:
+        unknown_since = None
+    time.sleep(0.5)
 done.set()
 watcher.join(timeout=5)
 try:
@@ -1197,6 +1261,7 @@ except Exception:
     pass
 write_json(spec["completion"], {"exit_code": code, "before": before, "after": {p: identity(p) for p in locks},
                                 "events": events, "pids_seen": sorted(seen)[:1000], "failures": failures,
+                                "tree_complete": tree_complete,
                                 "ended": datetime.datetime.now(datetime.timezone.utc).isoformat()})
 sys.exit(code)
 """
@@ -1262,6 +1327,24 @@ def lock_indeterminate(identity):
 
 def lock_acquisition(identity):
     return identity.split("|", 1)[0] if identity else None
+
+
+def completion_valid(record):
+    """Whether a supervisor's completion record holds what it must: an integer exit code, the before and after
+    inventories and the acquisition events as mappings, and the capture failures as a list."""
+    return isinstance(record, dict) and isinstance(record.get("exit_code"), int) and \
+        not isinstance(record.get("exit_code"), bool) and \
+        all(isinstance(record.get(k), dict) for k in ("before", "after", "events")) and \
+        isinstance(record.get("failures"), list)
+
+
+def read_completion(path):
+    """A valid completion record, or None (absent, unreadable or incomplete)."""
+    try:
+        record = read_json(path)
+    except (OSError, ValueError):
+        return None
+    return record if completion_valid(record) else None
 
 
 def held_lock_paths(before, now, events):
@@ -1417,12 +1500,13 @@ def unanswered_gate_markers(evidence):
     receipts = collections.Counter()
     runs_dir = evidence / "runs"
     for path in runs_dir.glob("*.complete.json") if runs_dir.is_dir() else []:
-        receipts[path.name[:-len(".complete.json")]] += 1  # the supervised run is over (receipt or not)
+        if read_completion(path) is not None:  # the supervised run is over (receipt or not); a damaged record is not
+            receipts[path.name[:-len(".complete.json")]] += 1
     for path in evidence.glob("gate-*.json"):
         with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
             record = read_json(path)
             if record.get("left_running") or (runs_dir / f"{record.get('run_id')}.complete.json").is_file():
-                continue  # a supervised run is over only when its completion record exists (counted above)
+                continue  # a supervised run is over only when its valid completion record exists (counted above)
             if (record.get("runtime_locks") or {}).get("supervision") and not record.get("tree_ended"):
                 continue  # its supervisor ended without a completion record: the payload is not shown to have ended
             receipts[key(record)] += 1
@@ -1479,7 +1563,7 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
                                stdin=subprocess.PIPE if on_start else subprocess.DEVNULL, text=True, encoding="utf-8",
                                errors="replace", start_new_session=bool(on_start) and os.name != "nt",
                                creationflags=flags)
-    except ContainmentError as exc:
+    except OSError as exc:  # containment refused, or the supervisor could not be created: nothing ran
         return None, "", "", f"not started: {exc}"
     proc._agent_review_group = bool(on_start) and os.name != "nt"
     proc._agent_review_outcome = outcome if outcome is not None else {}
@@ -4457,6 +4541,10 @@ class Controller:
         return rec
 
     def apply_amendment(self, rec):
+        self.state["runtime_declaration"] = None  # the amended task needs a fresh report and declaration
+        return self._apply_amendment(rec)
+
+    def _apply_amendment(self, rec):
         """The shared application path for every supported boundary (inside the caller's transaction): supersede the
         stopped round or validated result, the ready result and any owner-review handoff with the existing retirement
         and superseding mechanisms (their public corrections are queued, never sent here), clear the report binding and
@@ -4897,6 +4985,8 @@ class Controller:
         if report["status"] != "checkpoint_ready" or report["runtime_restoration"] == "pending":
             self.state["last_report"] = report  # stops are remembered; ready reports only once accepted
             self.state["last_report_declared_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            self.state["runtime_declaration"] = {"value": report["runtime_restoration"],
+                                                 "at": self.state["last_report_declared_at"]}
             self.state["last_report_for"] = None
             self.state["last_report_fix_commits"] = None  # resolved only for an accepted report
             self.state["last_report_instructions"] = bindings  # always the bindings of the report last_report names
@@ -4954,6 +5044,8 @@ class Controller:
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
                           last_report_declared_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                          runtime_declaration={"value": report["runtime_restoration"],
+                                               "at": dt.datetime.now(dt.timezone.utc).isoformat()},
                           last_report_fix_commits=fix_commits,
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
@@ -5694,6 +5786,7 @@ class Controller:
         return decision
 
     def make_historical(self, rnd, envelope, stale, correction=False):
+        self.state["runtime_declaration"] = None  # a fresh report (and declaration) is required
         why = "its comparison inputs changed before acceptance (" + "; ".join(stale) + ")"
         with self.txn():  # corrections, retirement and the historical transition persist together
             if correction:  # the verdict was just posted in full as current: a correction beside it
@@ -6096,10 +6189,7 @@ class Controller:
                                                  on_start=record_gate_process, restoration_grace_s=grace_s,
                                                  supervision=supervision, outcome=outcome)
         completion_path = Path(supervision["completion"])
-        try:
-            completion = read_json(completion_path)
-        except (OSError, ValueError):
-            completion = None
+        completion = read_completion(completion_path)
         baseline, status_events = baseline_and_events()
         if completion:  # the supervisor's own observations bracket the payload
             locks_before, locks_after = dict(completion.get("before") or baseline), dict(completion.get("after") or {})
@@ -6108,12 +6198,14 @@ class Controller:
         events = (completion or {}).get("events") or status_events
         capture_failures = list((completion or {}).get("failures") or [])
         if completion is None and completion_path.exists():
-            capture_failures.append("the completion record cannot be read")
+            capture_failures.append("the completion record cannot be read or is incomplete")
         elif completion is None and not problem:
             capture_failures.append("the run ended without a completion record")
         if capture_failures and not (problem or "").startswith(("timeout", "not started")):
             problem = "capture failed: " + "; ".join(capture_failures)[:500]
         left_running = None
+        if completion is not None and problem and "left running" in problem:
+            problem = "timeout: the run completed during its restoration grace"  # it finished as the helper returned
         if problem and problem.startswith("timeout: ") and "left running" in problem:
             pid = int(re.search(r"\(pid (\d+)\)", problem).group(1))
             held = sorted(holding_locks())
@@ -6145,6 +6237,7 @@ class Controller:
                    **({"capture_failures": capture_failures} if capture_failures else {}),
                    **({"tree_ended": True} if outcome.get("tree_ended") or (problem or "").startswith(
                        "not started") else {}),  # a run that never started (no "go") has no tree to outlive it
+                   **({"never_started": True} if (problem or "").startswith("not started") else {}),
                    **({"left_running": left_running} if left_running else {})}
         atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
         return receipt
@@ -6168,9 +6261,18 @@ class Controller:
         for path in sorted(evidence.glob("gate-*.json")) if evidence.is_dir() else []:
             try:
                 receipt = read_json(path)
-                locks = receipt["runtime_locks"]
-                records.append((receipt, dict(locks["before"]), dict(locks["after"]), dict(locks["acquired"])))
                 seen_runs.add(receipt.get("run_id"))
+                if receipt.get("never_started"):
+                    continue  # its payload never ran: it acquired nothing
+                locks = receipt["runtime_locks"]
+                before, after, events = dict(locks["before"]), dict(locks["after"]), dict(locks["acquired"])
+                if receipt.get("left_running"):
+                    done = read_completion(Path(receipt["left_running"].get("completion") or ""))
+                    if done is not None:  # the supervisor's definitive record of the whole run
+                        before, after, events = dict(done["before"]), dict(done["after"]), dict(done["events"])
+                    else:  # still running: anything that changed since it started may be its own
+                        after = {**after, **runtime_lock_inventory(cfg or self.cfg, self.state["repo_root"])}
+                records.append((receipt, before, after, events))
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 uncovered |= configured
         runs_dir = evidence / "runs"
@@ -6178,47 +6280,46 @@ class Controller:
             run_id = path.name[:-len(".complete.json")]
             if run_id in seen_runs:
                 continue  # its receipt is read above
-            try:  # a run whose helper died before its receipt: its completion record is its history
-                done = read_json(path)
-                records.append(({"run_id": run_id, "recorded_at": done.get("ended")}, dict(done["before"]),
-                                dict(done["after"]), dict(done.get("events") or {})))
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                uncovered |= configured
+            done = read_completion(path)
+            if done is None:
+                uncovered |= configured  # a damaged record: its history is unknown
+                continue
+            records.append(({"run_id": run_id, "recorded_at": done.get("ended")}, dict(done["before"]),
+                            dict(done["after"]), dict(done["events"])))
         for receipt, before, after, events in records:
             uncovered |= configured - (set(before) & set(after))
-            left_running = receipt.get("left_running") or {}
-            if left_running:
-                try:
-                    done = read_json(Path(left_running["completion"]))
-                    events, after = dict(done.get("events") or events), dict(done.get("after") or after)
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    after = {**after, **runtime_lock_inventory(self.cfg)}  # still running: anything may be its own
+            when = receipt.get("recorded_at")
             for lock, identity in after.items():
-                if not identity or identity == before.get(lock):
+                if not identity:
                     continue
+                if identity == before.get(lock) and not lock_indeterminate(identity):
+                    continue  # exactly as before the run, fully known
                 event = events.get(lock) or {}
                 if event.get("identity") == identity and event.get("acquired_by") == "other":
                     continue
-                left.setdefault(lock, {})[lock_acquisition(identity) or identity] = receipt.get("recorded_at")
+                key = "*" if lock_indeterminate(identity) else lock_acquisition(identity) or identity
+                left.setdefault(lock, {})[key] = when  # '*': any acquisition at this path may be the run's
             for lock, event in events.items():
                 if isinstance(event, dict) and event.get("acquired_by") != "other" and event.get("identity"):
-                    left.setdefault(lock, {})[lock_acquisition(event["identity"]) or event["identity"]] = \
-                        receipt.get("recorded_at")
+                    ident = event["identity"]
+                    key = "*" if lock_indeterminate(ident) else lock_acquisition(ident) or ident
+                    left.setdefault(lock, {})[key] = when
         return left, uncovered
 
     def runtime_declaration(self):
-        """The enrollment's current runtime declaration: the runtime_restoration of its last accepted report (a stop is
-        accepted when recorded, a ready report only once its candidate, gates and dispositions are), or None when there
-        is none, the current work requires a fresh report, or a foreground transfer came after it (exact times)."""
-        report = self.state.get("last_report")
-        if not report or self.state.get("develop_context") == "needs_report":
-            return None  # none accepted yet, or the current work requires a fresh report
+        """The enrollment's current runtime declaration: the runtime_restoration recorded when its last report was
+        accepted (a stop when recorded, a ready report only once its candidate, gates and dispositions are), or None
+        when there is none, it was superseded (an owner amendment, a historical review, a transfer) or a foreground
+        transfer came after it (exact times)."""
+        record = self.state.get("runtime_declaration")
+        if not isinstance(record, dict):
+            return None  # none accepted since the last supersession (amendment, historical review, transfer)
         transfers = self.state.get("foreground_transfers") or []
         if transfers:
-            at, moved = parse_iso(self.state.get("last_report_declared_at")), parse_iso(transfers[-1].get("at"))
+            at, moved = parse_iso(record.get("at")), parse_iso(transfers[-1].get("at"))
             if at is None or moved is None or moved >= at:
                 return None  # the incoming session has declared nothing yet
-        return report.get("runtime_restoration")
+        return record.get("value")
 
     def runtime_lock_attribution(self, cfg=None, declaration=...):
         """(blocking, notes) for the configured runtime locks that exist now; nothing is ever removed or changed. A
@@ -6242,7 +6343,8 @@ class Controller:
             if unfinished:
                 blocking.append(f"{what}: gate run(s) {[n for n, _ in unfinished]} of this enrollment have no completed "
                                 "receipt and may hold it")
-            elif (acquisition or identity) in left.get(lock, {}) or (lock_indeterminate(identity) and left.get(lock)):
+            elif (acquisition or identity) in left.get(lock, {}) or "*" in left.get(lock, {}) or \
+                    (lock_indeterminate(identity) and left.get(lock)):
                 when = left[lock].get(acquisition or identity) or next(iter(left[lock].values()))
                 blocking.append(f"{what}: acquired during this enrollment's gate run recorded {when} (its own, or not "
                                 "shown to be another process's)")
@@ -6696,6 +6798,7 @@ class Controller:
                 self.require_current_helper_lock(helper)
                 with self.txn():
                     state.setdefault("foreground_transfers", []).append(audit)
+                    state["runtime_declaration"] = None  # the incoming session has declared nothing yet
                     if policy_change:
                         state.setdefault("sprint_developer_policy", []).append(policy_change)
                     state.update(foreground_session=target, codex_developer=codex, claude_developer=claude_binding,
@@ -6752,7 +6855,7 @@ class Controller:
         if running:  # it may not hold its runtime lock yet (still starting) but can take it at any moment
             return (f"gate run(s) {running} of this enrollment have no completed receipt and their helper or gate "
                     "process is still running; let them finish first")
-        locks = [Path(expand(p)) for p in self.cfg.get("runtime_lock_paths", []) if Path(expand(p)).exists()]
+        locks = [p for p in runtime_lock_paths(self.cfg, self.state["repo_root"]) if lock_identity(p) is not None]
         if not locks:
             return None
         if unfinished:

@@ -737,9 +737,12 @@ blocks depends on whose it may be (owner decision 2026-12-07):
 Every refusal and note names the lock's recorded owner (`session`, `pid`,
 start time and purpose, read from `key=value` lines or a JSON object, with or
 without a UTF-8 byte-order mark), whether that process is still running (on
-Windows with its process start time; a live PID that started after the lock was
-acquired is reported as reused, and a process that cannot be inspected as
-`state unknown`), and when the lock was acquired and last modified.
+Windows with its process start time; a live PID whose process started after the
+owner's recorded start, or after the lock was last written, is reported as
+reused, while a process that took over an older lock file and wrote its own PID
+is the owner; a process that cannot be inspected is `state unknown`, and on POSIX
+a permission-denied probe means running), and when the lock was acquired and
+last modified.
 
 A lock's identity is its acquisition (file ID and creation time; on Linux the
 `statx` birth time, never `ctime`; `-` where a filesystem records none, in which
@@ -748,20 +751,26 @@ enrollment's) and its content digest. Each gate receipt records every configured
 path before and after the run (absent paths as `null`), the run's acquisitions
 (`runtime_locks.acquired`) and any capture failure; `verify` prints the
 acquisitions and, for a run left running, `left_running`. Configured paths are
-made absolute once, so the controller and a gate's supervisor inspect the same
+resolved against the enrolled repository root (never the caller's directory), so
+every command, cancellation included, and a gate's supervisor inspect the same
 file.
 
 Gates run under a supervisor (`GATE_LAUNCHER`) that relays the gate's output to
 the controller and always to durable logs next to the receipt, records the
-process IDs of the run's tree (its job object on Windows, its descendants on
-POSIX), classifies each lock state that appears during the run (an acquisition
-or an in-place change) as the run's own, another live process's or unknown from
-the lock's recorded owner PID, sampling the tree after reading the lock and
-re-evaluating on every observation (an unknown tree, owner or identity is
-`unknown`, never another's), keeps its durable logs redacted like the receipt
-log, fails the receipt when an output stream or log cannot be captured, ends only
-when the whole run has (the gate exited, both streams ended, and on Windows no
-other process remains in its job) and then writes a completion record. On
+process IDs of the run's tree (its job object on Windows; on POSIX the members of
+the process group the run leads, so an orphaned member stays in it), classifies
+each lock state that appears during the run (an acquisition or an in-place
+change) as the run's own, another live process's or unknown, from the owner PID
+and recorded start read in the same consistent read as the content, sampling the
+tree after reading the lock and re-evaluating on every observation (an unknown
+tree, owner or identity, an unreaped writer and a PID newer than the lock's last
+write are `unknown`, never another's; a foreign verdict applies only to the exact
+contents it was made on), keeps its durable logs redacted like the receipt log,
+fails the receipt when an output stream or log cannot be captured, ends only when
+the whole run has (the gate exited, both streams ended, and no other member of
+its job or group remains; a tree that cannot be listed for 30 s is recorded as
+incomplete rather than waited on forever) and then writes a completion record,
+which counts only when complete. On
 Windows, gates and the reviewer run in job objects created suspended, joined,
 verified and resumed; if Windows refuses, the launch fails visibly and nothing
 runs uncontained. The reviewer's job ends with the controller (it is
