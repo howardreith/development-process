@@ -367,19 +367,40 @@ How the controller checks a scenario:
 
 - **Evidence that counts.** It uses only the newest controller-written
   receipt, on the candidate, of that gate under its current definition and
-  with exactly those arguments. That receipt must pass and its log must show
-  every observation.
+  with exactly those arguments. That receipt must pass, must record that it ran
+  under the gate's current settings (command, argument policy, deadline and
+  every other declared field; a receipt from before this was recorded needs a
+  fresh run), and its log must show every observation.
 - **Evidence that does not count.** A prose claim, an unfiltered smoke run, a
   failed or interrupted run, a receipt for an older commit or a replaced
-  definition, and a run whose log lacks an observation are all refused at
-  `review --report`, before any reviewer is launched.
+  definition, a run under other gate settings, and a run whose log lacks an
+  observation are all refused at `review --report`, before any reviewer is
+  launched.
+- **Lines.** Observations are matched against the saved log's own lines, split
+  only at a newline (a form feed or other separator inside a line never starts
+  a new one; a trailing carriage return is ignored). Standard error always
+  starts on its own line, even after unterminated standard output. Gate names
+  may contain dots.
 - **Several claims from one run.** One run can satisfy several scenarios.
 - **Stable references.** A satisfied scenario becomes a reference: the
-  receipt and log names, the log digest, and each observation's line number
-  and line digest. The request publishes these references, and the reviewer
-  receives them in `request.json`, with the receipts in `evidence/`.
-- **Rechecks.** Acceptance and readiness check the references again, so
-  evidence altered after the request is not accepted.
+  receipt name, digest and run, the log name and digest, and each
+  observation's line number and the digest of that line's bytes. The request
+  publishes these references in full (and the archive keeps them), and the
+  reviewer receives them in `request.json`, with the receipts in `evidence/`.
+- **A round is bound to its evidence.** The complete set must resolve before
+  a request is recorded, and the round's own references must still verify
+  (the same receipt bytes, still valid, under the current settings, with every
+  observation at its line) before the request is published, before every
+  reviewer attempt (retries and resumed requests included), at acceptance and
+  at the handoff. Another run, even a passing one, cannot stand in for the one
+  the reviewer saw. When the evidence is missing or no longer verifies, no
+  reviewer is launched: the round is superseded, nothing is charged, and the
+  enrollment stays active in develop; run the scenario again and submit a
+  report.
+- **Sprint children.** A child's scenarios are read from the verified frozen
+  sprint plan, never from the enrollment's copy.
+- **Headless developers** are shown each due scenario's `verify` command and
+  observations with the required gates.
 
 Projects and plans that declare no scenario behave as before.
 

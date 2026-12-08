@@ -14,8 +14,10 @@ commit or a replaced gate definition, and a run whose log lacks an observation (
 exercised) are all unsatisfied. One run can satisfy several scenarios. A project or plan that declares no scenario
 behaves as before.
 
-A satisfied scenario resolves to a stable reference: the receipt and log file names, the log digest, and for each
-observation its line number and the digest of that line. Pure functions; the controller supplies receipts.
+A satisfied scenario resolves to a stable reference: the receipt and log file names and digests, the run, and for
+each observation its physical line number in the saved log and the digest of that line's bytes. Lines are the saved
+file's own: split only at "\n" (a form feed or other separator inside a line never starts a new one), with a trailing
+"\r" ignored for matching. Pure functions; the controller supplies receipts.
 """
 import hashlib
 import re
@@ -68,12 +70,51 @@ def command(spec):
     return " ".join([spec["gate"], *spec["args"]])
 
 
-def resolve(spec, runs, receipt_problems, read_log):
+def physical_lines(data):
+    """The saved log's lines as bytes, split only at b"\n" (the terminator is not part of a line)."""
+    lines = data.split(b"\n")
+    return lines[:-1] if lines and lines[-1] == b"" else lines
+
+
+def line_text(raw):
+    text = raw.decode("utf-8", errors="replace")
+    return text[:-1] if text.endswith("\r") else text
+
+
+def observe(spec, log_bytes):
+    """([{pattern, line, text_sha256}], None), or (None, the first pattern no line matches)."""
+    lines = physical_lines(log_bytes)
+    found = []
+    for pattern in spec["observations"]:
+        rx = re.compile(pattern)
+        hit = next((n for n, raw in enumerate(lines, 1) if rx.search(line_text(raw))), None)
+        if hit is None:
+            return None, pattern
+        found.append({"pattern": pattern, "line": hit, "text_sha256": hashlib.sha256(lines[hit - 1]).hexdigest()})
+    return found, None
+
+
+def observation_problem(ref, log_bytes):
+    """None when every observation of a reference is at its recorded line, with that line's digest and a match."""
+    lines = physical_lines(log_bytes)
+    for obs in ref.get("observations") or []:
+        n = obs.get("line")
+        if not isinstance(n, int) or not 1 <= n <= len(lines):
+            return f"its log has no line {n} for {obs.get('pattern')!r}"
+        raw = lines[n - 1]
+        if hashlib.sha256(raw).hexdigest() != obs.get("text_sha256") or \
+                not re.search(obs.get("pattern") or "(?!)", line_text(raw)):
+            return f"its log line {n} no longer shows {obs.get('pattern')!r}"
+    return None
+
+
+def resolve(spec, runs, receipt_problems, read_log, identity=lambda path, data: {}):
     """(reference, None) when the scenario is satisfied, else (None, problem).
 
     runs: [(path, data, stamp)] of this gate on the candidate, under its current definition, with exactly the
     scenario's argument list, in any order (run markers of unfinished runs included as data {"pending": True}).
-    receipt_problems(path, data) -> [str]; read_log(path, data) -> str."""
+    receipt_problems(path, data) -> [str]; read_log(path, data) -> bytes (the saved log); identity(path, data) ->
+    the receipt's own identity fields for the reference (digest, run)."""
     if not runs:
         return None, (f"no controller-run receipt of `{command(spec)}` on this candidate under the gate's current "
                       "definition (runs on other commits, of a replaced definition or with other arguments do not "
@@ -84,16 +125,11 @@ def resolve(spec, runs, receipt_problems, read_log):
     problems = ["its receipt is damaged"] if data.get("damaged") else receipt_problems(path, data)
     if problems:
         return None, f"the latest run of `{command(spec)}` is not valid evidence: " + "; ".join(problems)
-    lines = read_log(path, data).splitlines()
-    found = []
-    for pattern in spec["observations"]:
-        rx = re.compile(pattern)
-        hit = next((n for n, line in enumerate(lines, 1) if rx.search(line)), None)
-        if hit is None:
-            return None, (f"the latest run of `{command(spec)}` passed but its log does not show {pattern!r}: the "
-                          "scenario was skipped or not exercised")
-        found.append({"pattern": pattern, "line": hit,
-                      "text_sha256": hashlib.sha256(lines[hit - 1].encode("utf-8")).hexdigest()})
+    found, missing = observe(spec, read_log(path, data))
+    if missing is not None:
+        return None, (f"the latest run of `{command(spec)}` passed but its log does not show {missing!r}: the "
+                      "scenario was skipped or not exercised")
     return {"scenario": spec["id"], "gate": spec["gate"], "args": list(spec["args"]),
-            "acceptance_ids": list(spec.get("acceptance_ids", [])), "receipt": path.name, "log": data["log"],
-            "log_sha256": data["log_sha256"], "observations": found}, None
+            "acceptance_ids": list(spec.get("acceptance_ids", [])), "receipt": path.name,
+            **identity(path, data), "log": data["log"], "log_sha256": data["log_sha256"],
+            "observations": found}, None

@@ -4366,6 +4366,9 @@ class Controller:
                 raise Stop("BLOCKED", "the stored active review is a legacy record without a round number; it cannot "
                                       "be identified or reconciled automatically, and a new review would replace it. "
                                       "Repair it under supervision")
+            scenarios, unmet = self.scenario_evidence(candidate["H"], cp)  # the complete set, before anything is recorded
+            if unmet:
+                return self.scenario_stop(None, [f"scenario {sid} ({problem})" for sid, problem in unmet])
             number = len(self.state["rounds"]) + 1
             rnd = {"round": number, "request_id": f"{self.state['enrollment_id']}-r{number:02d}-{uuid.uuid4().hex[:6]}",
                    "checkpoint_id": cp["id"], "checkpoint_type": cp["type"], **candidate,
@@ -4375,7 +4378,6 @@ class Controller:
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
                    "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments")}
-            scenarios = self.scenario_evidence(candidate["H"], cp)[0]
             if scenarios:  # the stable references the request publishes and the reviewer receives
                 rnd["scenarios"] = scenarios
             self.state["rounds"].append(rnd)
@@ -4383,6 +4385,9 @@ class Controller:
             self.save()
         elif rnd["B"] != candidate["B"]:
             rnd.setdefault("B_observed", []).append({"B": candidate["B"], "at": now_iso()})  # request tuple stays fixed
+        unbound = self.round_scenario_problems(rnd, cp)  # a resumed request: its bound evidence, intact and complete
+        if unbound:
+            return self.scenario_stop(rnd, unbound)
         # the round's guidance and amendments are intact before its request is queued; once queued, the rendered body
         # (with its public renderings) is frozen in the outbox and retries send exactly that
         _, guidance_text = self.require_guidance(self.binding_of(rnd))
@@ -4403,6 +4408,9 @@ class Controller:
             self.require_sprint_time()
             if self.state["mode"] == "foreground":  # current provenance before EVERY fresh attempt, retries included
                 self.require_foreground_launcher()
+            unbound = self.round_scenario_problems(rnd, cp)  # the evidence the reviewer is about to receive
+            if unbound:
+                return self.scenario_stop(rnd, unbound)
             envelope = self.review_attempt(rnd, rnd_dir)
             if envelope["ok"]:
                 break
@@ -4974,8 +4982,8 @@ class Controller:
             self.make_historical(rnd, envelope, stale)
         cp_now = self.checkpoint
         if envelope["result"]["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
-                self.missing_gates(rnd["H"], cp_now):
-            missing = self.missing_gates(rnd["H"], cp_now)
+                self.missing_gates(rnd["H"], cp_now, rnd):
+            missing = self.missing_gates(rnd["H"], cp_now, rnd)
             with self.txn():  # retirement and invalidation persist together
                 self.retire_verdict(rnd, "required gate evidence for the candidate is no longer valid: " + ", ".join(missing))
                 rnd["status"] = "invalidated"  # not accepted and not charged
@@ -5003,8 +5011,9 @@ class Controller:
         stale = self.freshness(rnd)  # publication may have taken minutes of retries
         if stale:
             self.make_historical(rnd, envelope, stale, correction=True)
-        if result["decision"] in ("checkpoint_passed", "ready_for_owner_review") and self.missing_gates(rnd["H"], cp_now):
-            missing = self.missing_gates(rnd["H"], cp_now)  # re-checked immediately before acceptance
+        if result["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
+                self.missing_gates(rnd["H"], cp_now, rnd):
+            missing = self.missing_gates(rnd["H"], cp_now, rnd)  # re-checked immediately before acceptance
             with self.txn():
                 self.queue(f"r{rnd['round']:02d}-review-superseded",
                            f"### Workflow — correction — round {rnd['round']} review is not accepted\n\nRequired gate "
@@ -5182,9 +5191,11 @@ class Controller:
         if rnd.get("scenarios"):
             lines += ["", "**Required scenarios (controller-run receipts on this candidate)**"]
             for ref in rnd["scenarios"]:
-                seen = "; ".join(f"`{o['pattern']}` at line {o['line']}" for o in ref["observations"])
+                seen = "; ".join(f"`{o['pattern']}` at line {o['line']} (line sha256 `{o['text_sha256']}`)"
+                                 for o in ref["observations"])
                 lines.append(f"- `{ref['scenario']}` — `{' '.join([ref['gate'], *ref['args']])}`, receipt "
-                             f"`{ref['receipt']}`, log sha256 `{short(ref['log_sha256'])}`: {seen}")
+                             f"`{ref['receipt']}` (sha256 `{ref.get('receipt_sha256')}`, run `{ref.get('run_id')}`), "
+                             f"log `{ref['log']}` (sha256 `{ref['log_sha256']}`): {seen}")
         if rnd["pending_findings"]:
             lines += ["", "**Prior findings to assess:** " + ", ".join(f"`{f}`" for f in rnd["pending_findings"])]
         lines += self.amendments_public_section(rnd, amendments_text)
@@ -5545,25 +5556,64 @@ class Controller:
                 status[gate] = (False, status.get(gate, (False, []))[1])
         return status
 
-    def missing_gates(self, commit, checkpoint=None):
-        """Required gates and required scenarios not satisfied by controller-run receipts on commit."""
+    def missing_gates(self, commit, checkpoint=None, rnd=None):
+        """Required gates and required scenarios not satisfied by controller-run receipts on commit; with a review
+        round, also the evidence that round was bound to (the receipt the reviewer received, still intact)."""
         cp = checkpoint or self.checkpoint
         status = self.gate_status(commit)
         gates = [g for g in self.required_gates(cp) if not status.get(g, (False, []))[0]]
-        return gates + [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(commit, cp)[1]]
+        gates += [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(commit, cp)[1]]
+        if rnd is not None:
+            gates += [f"reviewed {p}" for p in self.round_scenario_problems(rnd, cp)]
+        return gates
 
     def required_scenarios(self, checkpoint=None):
         """Scenarios due at a checkpoint: its own, the plan's mission-wide list at the final checkpoint, and a sprint
-        child's (scenario_evidence)."""
+        child's, read from the verified frozen sprint plan (never from the enrollment's copy). Raises UsageError
+        when the frozen plan cannot be verified."""
         cp = checkpoint or self.checkpoint
         specs = list(cp.get("required_scenarios") or [])
         if cp["type"] == "final":
             specs += self.state["plan"].get("required_scenarios") or []
-        return specs + list((self.state.get("sprint") or {}).get("scenarios") or [])
+        if self.state.get("sprint"):
+            child = self.sprint_record()["children"][self.state["sprint"]["chunk"]]
+            specs += list(child.get("scenarios") or [])
+        return specs
+
+    def scenario_receipt_problems(self, spec, data):
+        """Scenario-only conditions on a receipt: it ran exactly the scenario's command under the gate's current
+        settings (an older receipt that does not record them cannot establish them)."""
+        gate = (self.cfg.get("gates") or {}).get(spec["gate"])
+        if not gate:
+            return [f"gate {spec['gate']} is no longer declared by the project"]
+        problems = []
+        if data.get("argv") != [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + spec["args"]:
+            problems.append("it ran another command")
+        if data.get("gate_settings_sha256") != gate_settings_id(gate):
+            problems.append("it ran under other gate settings than the current declaration (command, argument policy "
+                            "or deadline)" if data.get("gate_settings_sha256") else
+                            "it predates gate-settings binding, so the settings it ran under are unknown; run it again")
+        return problems
+
+    def scenario_instructions(self):
+        """The due scenarios for a developer prompt: the exact verify command and the lines its log must show."""
+        try:
+            specs = self.required_scenarios()
+        except UsageError as exc:
+            return f"; required scenarios cannot be read ({exc})"
+        if not specs:
+            return ""
+        verify = f"verify --enrollment {self.state['enrollment_id']} --gate"
+        return "; required scenarios (each needs its own passing run on the final committed candidate): " + "; ".join(
+            f"`{spec['id']}`: run `{verify} {spec['gate']}" + (f" -- {' '.join(spec['args'])}" if spec["args"] else "")
+            + "` and its log must show " + ", ".join(f"`{o}`" for o in spec["observations"]) for spec in specs)
 
     def scenario_evidence(self, commit, checkpoint=None):
         """([reference], [(scenario id, problem)]) for the required scenarios on commit."""
-        specs = self.required_scenarios(checkpoint)
+        try:
+            specs = self.required_scenarios(checkpoint)
+        except UsageError as exc:
+            return [], [("*", f"the sprint child's required scenarios cannot be read: {exc}")]
         if not specs:
             return [], []
         gates, receipts = self.cfg.get("gates") or {}, self.gate_receipts(commit)
@@ -5578,13 +5628,80 @@ class Controller:
                     if ident["gate"] == spec["gate"] and ident["definition"] == gate_definition_id(gate)
                     and ident["argv"] == want]
             ref, problem = scenario_evidence.resolve(
-                spec, runs, lambda path, data: self.receipt_problems(path, data, commit),
-                lambda path, data: path.with_name(data["log"]).read_text(encoding="utf-8", errors="replace"))
+                spec, runs,
+                lambda path, data, spec=spec: self.receipt_problems(path, data, commit)
+                + self.scenario_receipt_problems(spec, data),
+                lambda path, data: path.with_name(data["log"]).read_bytes(),
+                lambda path, data: {"receipt_sha256": sha256_file(path), "run_id": data.get("run_id"),
+                                    "candidate": data.get("candidate"),
+                                    "gate_settings_sha256": data.get("gate_settings_sha256")})
             if ref:
                 refs.append(ref)
             else:
                 problems.append((spec["id"], problem))
         return refs, problems
+
+    def scenario_reference_problem(self, ref, spec, commit):
+        """None when a round's bound reference still verifies: the same receipt bytes, valid on commit under the
+        current settings, its log, and every observation at its recorded line."""
+        if (ref.get("gate"), ref.get("args"), [o.get("pattern") for o in ref.get("observations") or []]) != \
+                (spec["gate"], spec["args"], spec["observations"]):
+            return "the round's evidence was bound under another declaration of it"
+        name = ref.get("receipt")
+        if not isinstance(name, str) or Path(name).name != name or not ref.get("receipt_sha256"):
+            return "the round's bound reference is incomplete"
+        path = self.dir / "evidence" / name
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return f"its bound receipt {name} is missing"
+        if sha256_bytes(raw) != ref["receipt_sha256"]:
+            return f"its bound receipt {name} was replaced or altered"
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return f"its bound receipt {name} is unreadable"
+        problems = self.receipt_problems(path, data, commit) + self.scenario_receipt_problems(spec, data)
+        if problems:
+            return f"its bound receipt {name} is not valid evidence: " + "; ".join(problems)
+        if data.get("log") != ref.get("log") or data.get("log_sha256") != ref.get("log_sha256"):
+            return f"its bound log does not match receipt {name}"
+        return scenario_evidence.observation_problem(ref, path.with_name(ref["log"]).read_bytes())
+
+    def round_scenario_problems(self, rnd, checkpoint=None):
+        """Problems with the evidence a round is bound to: every scenario now due must have a bound reference that
+        still verifies (scenario_reference_problem)."""
+        try:
+            specs = self.required_scenarios(checkpoint)
+        except UsageError as exc:
+            return [f"the sprint child's required scenarios cannot be read ({exc})"]
+        bound = {ref.get("scenario"): ref for ref in rnd.get("scenarios") or []}
+        out = []
+        for spec in specs:
+            ref = bound.get(spec["id"])
+            problem = "the round has no evidence bound for it" if ref is None else \
+                self.scenario_reference_problem(ref, spec, rnd["H"])
+            if problem:
+                out.append(f"scenario {spec['id']} ({problem})")
+        return out
+
+    def scenario_stop(self, rnd, problems):
+        """No reviewer is launched without the round's complete, verified scenario evidence: the round (if any) is
+        superseded, nothing is charged, and the enrollment stays ACTIVE in develop, so the developer recovers by
+        running the scenario and reporting again (headless: the developer is dispatched again; foreground: the
+        command is refused with the reason)."""
+        reason = "required scenario evidence is missing or no longer verifies: " + "; ".join(problems)
+        with self.txn():
+            if rnd is not None:
+                rnd["status"], rnd["superseded_reason"] = "superseded", reason
+                self.state["active_round"] = None
+            self.state["develop_context"] = "needs_report"
+            self.transition("develop", "review not launched: " + reason, save=False)
+        if self.state["mode"] != "foreground":
+            return "needs_report"
+        raise UsageError(reason + f"; no reviewer was launched. Run `verify --enrollment {self.state['enrollment_id']} "
+                                  "--gate <gate> -- <args>` for each scenario on the committed candidate, then submit "
+                                  "a report for review (`review --report`)")
 
     def required_gates(self, checkpoint=None):
         """The gates required at a checkpoint: the project's required gates (its own validation policy; by default
@@ -5635,21 +5752,24 @@ class Controller:
             output = f"timed out after {timeout_s}s"
         elif problem and problem.startswith("not started"):
             output = f"[agent-review: the gate was {problem}; this receipt cannot pass]\n"
-        else:
-            output = out + err + (f"\n[agent-review: output {problem}; this receipt cannot pass]\n" if problem else "")
+        else:  # stderr starts on its own line even when stdout ended without a terminator
+            output = out + ("\n" if out and err and not out.endswith("\n") else "") + err + \
+                (f"\n[agent-review: output {problem}; this receipt cannot pass]\n" if problem else "")
         clean_after = self.git.head() == head and self.git.clean()
         live.line(f"gate {gate_id} finished on {short(head)}: exit {code}, worktree unchanged {clean_after}, "
                   f"{round(time.monotonic() - t0, 1)} s")
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         base = self.dir / "evidence" / (f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}-{stamp}")
-        text, _ = sanitize(output, strict=False)
-        write_text(base.with_suffix(".log"), text)
+        log_path, receipt_path = base.with_name(base.name + ".log"), base.with_name(base.name + ".json")  # a dotted
+        text, _ = sanitize(output, strict=False)  # gate name is part of the name, never taken for its suffix
+        write_text(log_path, text)
         receipt = {"schema": "agent-review.gate-receipt.v1", "gate": gate_id, "argv": argv, "candidate": head,
                    "started": started, "run_id": run_id, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
-                   "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
+                   "log": log_path.name, "log_sha256": sha256_file(log_path),
+                   "gate_settings_sha256": gate_settings_id(gate),  # every declared setting, the deadline included
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
-        atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
+        atomic_write_json(receipt_path, receipt)  # the run marker stays: this newer receipt answers it
         return receipt
 
     def runtime_active(self, cfg=None):
@@ -5678,7 +5798,8 @@ class Controller:
                        .replace("{repo_root}", self.state["repo_root"]).replace("{branch}", self.state["branch"]),
                        "transcript_dir": self.cfg["transcript_dir"], "correction": "",
                        "enrollment_id": self.state["enrollment_id"], "allowed_commands": self.allowed_commands(),
-                       "required_gates": ", ".join(f"`{g}`" for g in self.required_gates()) or "none",
+                       "required_gates": (", ".join(f"`{g}`" for g in self.required_gates()) or "none")
+                       + self.scenario_instructions(),
                        "verify_command": f"python {Path(self.wf).resolve().as_posix()}/agent_review.py verify "
                                          f"--enrollment {self.state['enrollment_id']} --gate"})
         resume = self.developer.session_exists(dev["session_id"])
@@ -7201,7 +7322,9 @@ class Controller:
         if failing:
             reasons.append("required validation not passing: " + "; ".join(failing))
         final_cp = self.state["plan"]["checkpoints"][-1]
-        gates = self.missing_gates(ready["H"], final_cp)
+        rounds = self.state["rounds"]
+        reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
+        gates = self.missing_gates(ready["H"], final_cp, reviewed)
         if gates:
             reasons.append("required gates without a passing controller receipt on the reviewed source: " + ", ".join(gates))
         problem = self.mission_problem()
@@ -7711,7 +7834,9 @@ class Controller:
             source = review.get("H")
             out["readiness"] = {
                 "substantive_review": ({"candidate": source, "round": review["round"]} if source else None),
-                "verification": ({"candidate": source, "missing_gates": self.missing_gates(source)} if source else None),
+                "verification": ({"candidate": source, "missing_gates": self.missing_gates(
+                    source, None, s["rounds"][review["round"] - 1] if 0 < review.get("round", 0) <= len(s["rounds"])
+                    else None)} if source else None),
                 "administrative_handoff": s.get("handoff"),
                 "handoff_current": out.get("handoff_current"),
             }
@@ -7750,6 +7875,12 @@ def project_digest(cfg):
 def gate_definition_id(gate):
     """Identity of a gate's declared command and argument policy (independent of the receipt body)."""
     return sha256_text(json.dumps([gate["argv"], gate.get("extra_args_pattern")]))[:10]
+
+
+def gate_settings_id(gate):
+    """Identity of every setting a gate is declared with (command, argument policy, deadline and any other field):
+    required-scenario evidence must have run under exactly the current settings."""
+    return sha256_text(json.dumps(gate, sort_keys=True))
 
 
 def argv_id(argv):

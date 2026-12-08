@@ -5,7 +5,10 @@ state, locks and publication ledger. Only the Codex reviewer and GitHub are simu
 FakeReviewer/FakeGitHub). The audit case: the smoke gate passes while the mission requires save/load.
 """
 import argparse
+import hashlib
 import os
+import re
+import shutil
 import sys
 import unittest
 
@@ -18,10 +21,19 @@ ar = t.ar
 
 # A runner in the style of a game or application smoke command: one entry point, a scenario filter, and output lines
 # naming what it exercised. It reads the candidate's files, so its result depends on the source under test.
-RUNNER = """import pathlib, sys
+RUNNER = """import pathlib, sys, uuid
 root = pathlib.Path(__file__).resolve().parent
 print("smoke: boot ok")
+print("run", uuid.uuid4().hex)  # each run's log is its own
 args = sys.argv[1:]
+if args[:2] == ["--scenario", "formfeed"]:  # a diagnostic that embeds the success text after a form feed
+    print("diagnostic\\fsave/load round trip: ok")
+    sys.exit(0)
+if args[:2] == ["--scenario", "split"]:  # stdout ends without a terminator; the success line is on stderr
+    sys.stdout.write("partial")
+    sys.stdout.flush()
+    sys.stderr.write("save/load round trip: ok\\n")
+    sys.exit(0)
 if args[:2] == ["--scenario", "save_load"]:
     if (root / "skip-save-load").exists():
         print("save/load: SKIPPED (no save slot fixture)")
@@ -151,6 +163,9 @@ class ScenarioAdmissionTests(unittest.TestCase):
         self.assertTrue(ctl.run_gate("smoke")["passed"])
         self.assertIsNone(ctl.accept_report(t.report(env, "final")))
         self.assertEqual(([], []), ctl.scenario_evidence(t.git(env.work, "rev-parse", "HEAD")))
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = 4  # SIMULATED refresh: only the deadline
+        ctl.save()
+        self.assertIsNone(env.controller().accept_report(t.report(env, "final")))  # an ordinary gate is unaffected
 
     def test_invalid_declarations_are_refused_before_anything_is_created(self):
         for spec, why in (({**SAVE_LOAD, "gate": "undeclared"}, "does not declare"),
@@ -187,7 +202,243 @@ class SprintChildScenarioTests(unittest.TestCase):
         data = {**t.report(env, "final"), "self_review": "Checked the child diff.",
                 "criterion_evidence": {"E1": "save/load scenario receipt"}}
         self.assertIn("scenario save-load", ctl.admit_report(data, "simulated foreground submission"))
+        # a recovered enrollment whose copy of the child's scenarios is absent, then weaker (R1-F3): the frozen sprint
+        # plan still governs
+        for copy in (None, [BOOT]):
+            ctl = env.controller()
+            if copy is None:
+                ctl.state["sprint"].pop("scenarios", None)
+            else:
+                ctl.state["sprint"]["scenarios"] = copy
+            ctl.save()
+            ctl = env.controller()
+            self.assertIn("scenario save-load", ctl.admit_report(data, "simulated foreground submission"))
         self.assertEqual(0, len(env.reviewer.calls))
+
+
+class RoundEvidenceBindingTests(unittest.TestCase):
+    """A round is bound to the exact evidence its reviewer received (round-1 review findings R1-F1, R1-F2, R1-F7)."""
+
+    make = ScenarioAdmissionTests.make
+    review = ScenarioAdmissionTests.review
+
+    def fixed(self, *scenarios):
+        env = self.make(*scenarios or (SAVE_LOAD,))
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        return env
+
+    @staticmethod
+    def crash_after_request(env):
+        def crash(record):
+            if "review request" in record["body"]:
+                env.gh.on_post = None
+                raise KeyboardInterrupt("simulated controller crash after the request was stored, before launch")
+        env.gh.on_post = crash
+
+    @staticmethod
+    def receipt_path(ctl, receipt):
+        return ctl.dir / "evidence" / (receipt["log"][:-len(".log")] + ".json")
+
+    def test_a_resumed_request_never_launches_without_its_scenario(self):  # R1-F1
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.crash_after_request(env)
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        with self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        (ctl.dir / "evidence" / receipt["log"]).unlink()  # the required log is gone before the restart
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().review_round()
+        self.assertIn("scenario save-load", str(refused.exception))
+        self.assertIn("no reviewer was launched", str(refused.exception))
+        self.assertEqual(0, len(env.reviewer.calls))
+        state = env.controller().state
+        self.assertEqual("superseded", state["rounds"][0]["status"])
+        self.assertEqual("develop", state["phase"])
+        # the recovery path: run the scenario again and submit a report
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_a_retry_never_launches_without_its_bound_scenario(self):  # R1-F1
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.during_run = lambda: (ctl.dir / "evidence" / receipt["log"]).unlink()
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "exit_code": 1}]  # a failed, retryable attempt
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))  # the retry was refused before launch
+        self.assertIn("scenario save-load", str(out))
+        state = env.controller().state
+        self.assertEqual(("ACTIVE", "develop", "superseded"), (state["status"], state["phase"],
+                                                                state["rounds"][0]["status"]))
+
+    def test_another_passing_run_cannot_stand_in_for_the_reviewed_receipt(self):  # R1-F2
+        env = self.fixed()
+        ctl = env.controller()
+        earlier = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        later = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.assertNotEqual(earlier["log_sha256"], later["log_sha256"])  # two genuine passing runs, different logs
+        evidence = ctl.dir / "evidence"
+
+        def substitute():  # SIMULATED recovery: the earlier run's files under the later run's names
+            shutil.copyfile(evidence / earlier["log"], evidence / later["log"])
+            shutil.copyfile(self.receipt_path(ctl, earlier), self.receipt_path(ctl, later))
+        env.reviewer.during_run = substitute
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "exit_code": 1}]
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertIn("replaced or altered", str(out))
+
+    def test_an_old_verdict_cannot_establish_a_handoff_on_other_evidence(self):  # R1-F2
+        env = self.fixed()
+        ctl = env.controller()
+        earlier = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        later = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(self.receipt_path(ctl, later).name,
+                         env.reviewer.calls[0]["request"]["required_scenarios"][0]["receipt"])
+        evidence = ctl.dir / "evidence"
+        for path in [evidence / later["log"], self.receipt_path(ctl, later)] + \
+                [m for m in evidence.glob("*.pending") if ar.read_json(m).get("run_id") == later["run_id"]]:
+            path.unlink()  # SIMULATED recovery of an evidence directory holding only the earlier run
+        ctl = env.controller()
+        head = ctl.state["ready_review"]["H"]
+        self.assertEqual([], ctl.scenario_evidence(head)[1])  # the earlier run alone would satisfy the scenario
+        reviewed = ctl.state["rounds"][ctl.state["ready_review"]["round"] - 1]
+        verification = ctl.missing_gates(head, None, reviewed)
+        self.assertTrue(any("reviewed scenario save-load" in m and "missing" in m for m in verification), verification)
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.finalize()
+        self.assertIn("reviewed scenario save-load", stop.exception.reason)
+        self.assertTrue(evidence.joinpath(earlier["log"]).is_file())
+
+    def test_an_interrupted_request_is_replayed_and_archived_with_a_verifiable_reference(self):  # R1-F7
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.crash_after_request(env)
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        with self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        restarted = env.controller()  # a fresh instance reconciles the delivered request, reviews and archives
+        try:
+            restarted.review_round()
+        except ar.Stop:
+            pass
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().finalize())
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "review request — round 1" in c["body"]]))
+        self.assertEqual(1, len(env.reviewer.calls))
+        archived = sorted((env.work / "docs/agent-reviews/pr-7").glob("*-r01-request*"))
+        self.assertEqual(1, len(archived))
+        text = archived[0].read_text(encoding="utf-8")
+        m = re.search(r"receipt `([^`]+)` \(sha256 `([0-9a-f]{64})`, run `([0-9a-f]+)`\), log `([^`]+)` "
+                      r"\(sha256 `([0-9a-f]{64})`\): `[^`]+` at line (\d+) \(line sha256 `([0-9a-f]{64})`\)", text)
+        self.assertIsNotNone(m, text)
+        name, receipt_sha, run, log_name, log_sha, line, line_sha = m.groups()
+        evidence = env.controller().dir / "evidence"
+        self.assertEqual(self.receipt_path(ctl, receipt).name, name)
+        self.assertEqual(ar.sha256_file(evidence / name), receipt_sha)
+        self.assertEqual(receipt["run_id"], run)
+        self.assertEqual((receipt["log"], receipt["log_sha256"]), (log_name, log_sha))
+        self.assertEqual(ar.sha256_file(evidence / log_name), log_sha)
+        raw = (evidence / log_name).read_bytes().split(b"\n")[int(line) - 1]
+        self.assertEqual(b"save/load round trip: ok", raw)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), line_sha)
+
+
+class ReceiptIdentityTests(unittest.TestCase):
+    """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""
+
+    make = ScenarioAdmissionTests.make
+    review = ScenarioAdmissionTests.review
+
+    def test_a_scenario_receipt_must_have_run_under_the_current_gate_settings(self):  # R1-F4
+        env = self.make(SAVE_LOAD)
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = 0.001  # SIMULATED refresh: only the deadline,
+        ctl.save()  # now shorter than that run required
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("other gate settings", str(out))
+        ctl = env.controller()
+        self.assertFalse(ctl.run_gate("smoke", ["--scenario", "save_load"])["passed"])  # under the new deadline
+        self.assertIn("did not pass", ctl.accept_report(t.report(env, "final")))
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = 4
+        ctl.save()
+        ctl = env.controller()
+        latest = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))  # a qualifying run exists again
+        path = ctl.dir / "evidence" / (latest["log"][:-len(".log")] + ".json")
+        data = ar.read_json(path)
+        del data["gate_settings_sha256"]  # SIMULATED: a receipt from before gate-settings binding
+        ar.atomic_write_json(path, data)
+        self.assertIn("predates gate-settings binding", env.controller().accept_report(t.report(env, "final")))
+        self.assertEqual(0, len(env.reviewer.calls))
+        self.assertTrue(receipt["passed"])
+
+    def test_a_dotted_gate_name_keeps_each_run(self):  # R1-F5
+        spec = {**SAVE_LOAD, "gate": "smoke.save"}
+        env = self.make(spec, gates={"smoke.save": SMOKE})
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        first = ctl.run_gate("smoke.save", ["--scenario", "save_load"])
+        second = ctl.run_gate("smoke.save", ["--scenario", "save_load"])
+        self.assertNotEqual(first["log"], second["log"])
+        self.assertTrue(second["log"].startswith("gate-smoke.save-"))
+        self.assertEqual(2, len(list((ctl.dir / "evidence").glob("gate-smoke.save-*.json"))))
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(second["log"], env.reviewer.calls[0]["request"]["required_scenarios"][0]["log"])
+
+    def test_observations_use_the_saved_logs_physical_lines(self):  # R1-F6
+        formfeed = {**SAVE_LOAD, "args": ["--scenario", "formfeed"]}
+        env = self.make(formfeed)
+        ctl = env.controller()
+        self.assertTrue(ctl.run_gate("smoke", ["--scenario", "formfeed"])["passed"])
+        self.assertIn("does not show", ctl.accept_report(t.report(env, "final")))  # not a line of its own
+        split = {**SAVE_LOAD, "args": ["--scenario", "split"]}
+        env = self.make(split)
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "split"])
+        refs, problems = ctl.scenario_evidence(t.git(env.work, "rev-parse", "HEAD"))
+        self.assertEqual([], problems)
+        seen = refs[0]["observations"][0]
+        raw = (ctl.dir / "evidence" / receipt["log"]).read_bytes().split(b"\n")[seen["line"] - 1]
+        self.assertEqual(b"save/load round trip: ok", raw)  # stderr kept its own line
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), seen["text_sha256"])
+
+
+class HeadlessScenarioPromptTests(unittest.TestCase):
+    def test_the_headless_developer_is_shown_the_due_scenario(self):  # R1-F8
+        env = t.Env("headless", plan=plan(SAVE_LOAD), cfg_overrides={"gates": {"smoke": SMOKE}},
+                    extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        env.developer.script = []  # SIMULATED: the first invocation is only inspected
+        try:
+            env.controller().develop_step()
+        except (ar.Stop, IndexError):
+            pass
+        prompt = env.developer.calls[0]["prompt"]
+        self.assertIn("--gate smoke -- --scenario save_load", prompt)
+        self.assertIn("`^save/load round trip: ok$`", prompt)
 
 
 if __name__ == "__main__":
