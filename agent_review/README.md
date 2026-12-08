@@ -378,9 +378,13 @@ How the controller checks a scenario:
   stays outstanding; so does one without a start record). The reviewer's
   inputs stage each receipt together with its log, reading both before writing
   either: a supplemental pair that cannot be read is left out whole; a pair the
-  launch needs (a required gate's latest receipt or a bound scenario receipt)
-  that cannot be read stops the launch recoverably; a failure writing the
-  snapshot is a preparation failure. The last check before launch covers the
+  launch needs (a required gate's latest receipt under the same settings rule
+  as admission, or a bound scenario receipt) that cannot be read stops the
+  launch, and every such pair is verified inside the snapshot before dispatch;
+  a failure writing the snapshot is a preparation failure. Which recovery
+  applies is decided by invocation, never by wording: losing a scenario's own
+  run (even when its gate is also project-required) returns to development,
+  while an independent required-gate failure takes the gate stop. The last check before launch covers the
   required gates as well as the scenarios and the round's binding; invalid
   required-gate evidence there takes the established gate stop (paused, not
   charged; re-run the gates and report).

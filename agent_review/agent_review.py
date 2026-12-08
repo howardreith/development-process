@@ -211,9 +211,9 @@ class ScenarioEvidenceLost(Exception):
     """Required scenario evidence failed at the last check before a reviewer launch (the attempt is closed as never
     launched); the review path withdraws the round (scenario_stop)."""
 
-    def __init__(self, problems):
+    def __init__(self, problems, kind="scenario"):
         super().__init__("; ".join(problems))
-        self.problems = problems
+        self.problems, self.kind = problems, kind  # "gate": an independent required gate; else a scenario's own
 
 
 class NotDelivered(Exception):
@@ -4436,7 +4436,7 @@ class Controller:
             try:
                 envelope = self.review_attempt(rnd, rnd_dir)
             except ScenarioEvidenceLost as lost:  # failed after staging: nothing was launched
-                return self.scenario_stop(rnd, lost.problems)
+                return self.scenario_stop(rnd, lost.problems, kind=lost.kind)
             if envelope["ok"]:
                 break
             if envelope["fatal"]:
@@ -4528,9 +4528,9 @@ class Controller:
                                + "\n```\n\nReturn a complete result that satisfies the output contract. The assessment "
                                  "of the candidate remains yours.\n")
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
-                lost = self.missing_gates(rnd["H"], self.round_checkpoint(rnd), rnd)  # after staging, before launch:
-                if lost:  # required gates, the scenarios now, and the round's own binding
-                    raise ScenarioEvidenceLost(lost)
+                gates, scenarios = self.launch_problems(rnd)  # after staging, before launch: classified by invocation
+                if gates or scenarios:
+                    raise ScenarioEvidenceLost(gates + scenarios, "gate" if gates else "scenario")
             except ScenarioEvidenceLost:  # recoverable: the attempt closes as never launched; the round is withdrawn
                 attempt.update(ended=now_iso(), ok=False, fatal=False, launched=False,
                                reasons=["not launched: required scenario evidence failed while the reviewer's inputs "
@@ -4711,28 +4711,33 @@ class Controller:
                     {"revision": rnd.get("amendment_revision"), "sha256": amendments_sha}, "amendments"))
             (rnd_dir / "owner-amendments.md").write_bytes(data)
             names.append("owner-amendments.md")
-        receipts, required_pairs = [], set()
-        required = set(self.required_gates(self.round_checkpoint(rnd)))
-        for gate, (_, paths) in self.gate_status(rnd["H"]).items():  # latest receipts under the shared rule
+        receipts, needed = [], {}  # needed: receipt name -> (kind, log name, log digest), checked in the snapshot
+        cp = self.round_checkpoint(rnd)
+        required, bound_inv = set(self.required_gates(cp)), self.bound_invocations(rnd, cp)
+        idents = {path: ident for path, _, ident in self.gate_receipts(rnd["H"])}
+        for gate, (_, paths) in self.gate_status(rnd["H"], bound_inv).items():  # admission's settings rule
             for path in paths:
+                ident = idents.get(path) or {}
+                kind = None if gate not in required else \
+                    "scenario" if (gate, ident.get("argv")) in bound_inv else "gate"  # mandatory for this launch
                 try:
                     data = read_json(path)
+                    if not isinstance(data, dict) or not log_name_ok(data.get("log")):
+                        raise ValueError("not a receipt record")
                 except (OSError, ValueError):
-                    if gate in required:
-                        raise ScenarioEvidenceLost([f"required gate {gate}'s receipt could not be read while the "
-                                                    "reviewer's inputs were staged"])
+                    if kind:
+                        raise ScenarioEvidenceLost([f"required evidence {path.name} could not be read while the "
+                                                    "reviewer's inputs were staged"], kind)
                     continue  # a supplemental receipt that cannot be read is not supplied
-                if not log_name_ok(data.get("log")):
-                    continue  # a malformed log name: that receipt is not supplied (its gate already fails)
                 log = path.with_name(data["log"])
+                if kind:
+                    needed[path.name] = (kind, data["log"], data.get("log_sha256"))
                 try:
                     intact = log.is_file() and sha256_file(log) == data.get("log_sha256")
                 except OSError:
-                    intact = False  # unreadable: not supplied (its own gate fails; required evidence is re-checked)
+                    intact = False  # unreadable: not supplied (a mandatory pair is caught in the snapshot check)
                 if intact:  # pass or fail; never tampered
                     receipts += [path, log]
-                    if gate in required:
-                        required_pairs.add(path.name)
         if self.state["mode"] == "foreground":
             # An interactive session's log mixes unrelated work; only controller-run gate receipts are supplied.
             transcript = ("# Developer tool transcript\n\nForeground session: the whole-session log is withheld because "
@@ -4765,7 +4770,7 @@ class Controller:
                     bound.append(path)
         if receipts or bound:
             (inbox / "evidence").mkdir()
-            needed = {path.name for path in bound} | required_pairs
+            mandatory = {path.name for path in bound} | set(needed) | {v[1] for v in needed.values()}
             pairs = [receipts[i:i + 2] for i in range(0, len(receipts), 2)] + \
                 [[p for p in bound if p.name in (ref["receipt"], ref["log"])] for ref in rnd.get("scenarios") or []]
             for pair in pairs:  # a receipt and its log are staged together, or not at all
@@ -4773,12 +4778,19 @@ class Controller:
                 try:  # every source of the pair is read before anything is written
                     contents = [(path.name, path.read_bytes()) for path in pair]
                 except OSError:  # source unavailable: a supplemental pair is left out; required evidence stops
-                    if any(path.name in needed for path in pair):
+                    if any(path.name in mandatory for path in pair):
+                        gate_kinds = [needed[p.name][0] for p in pair if p.name in needed]
+                        bound_pair = any(p in bound for p in pair)
                         raise ScenarioEvidenceLost([f"required evidence ({', '.join(p.name for p in pair)}) could "
-                                                    "not be read while the reviewer's inputs were staged"])
+                                                    "not be read while the reviewer's inputs were staged"],
+                                                   "scenario" if bound_pair or "scenario" in gate_kinds else "gate")
                     continue
                 for name, data in contents:  # a write failure is a snapshot preparation failure (never launched)
                     (inbox / "evidence" / name).write_bytes(data)
+        for name, (kind, log_name, log_sha) in needed.items():  # every mandatory pair is in the snapshot, intact
+            staged, staged_log = inbox / "evidence" / name, inbox / "evidence" / log_name
+            if not staged.is_file() or not staged_log.is_file() or sha256_file(staged_log) != log_sha:
+                raise ScenarioEvidenceLost([f"required evidence {name} is not intact in the reviewer's snapshot"], kind)
         for ref in rnd.get("scenarios") or []:
             staged = inbox / "evidence" / ref["receipt"]
             log = inbox / "evidence" / ref["log"]
@@ -5822,6 +5834,31 @@ class Controller:
                 out.append(f"scenario {spec['id']} ({problem})")
         return out
 
+    def bound_invocations(self, rnd, checkpoint=None):
+        """{(gate, argument-list ID)} the due scenarios bind, plus those the round's own references record."""
+        gates = self.cfg.get("gates") or {}
+        out = set(self.scenario_invocations(checkpoint))
+        for ref in (rnd or {}).get("scenarios") or []:
+            gate = gates.get(ref.get("gate"))
+            if gate and isinstance(ref.get("args"), list):
+                out.add((ref["gate"], argv_id([a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]]
+                                              + ref["args"])))
+        return frozenset(out)
+
+    def independent_gate_failures(self, commit, checkpoint, bound):
+        """Required gates failing for a reason other than a scenario's own invocation: a failing invocation outside the
+        scenario-bound ones, or a gate with no run at all and no scenario-bound invocation."""
+        rest = self.gate_status(commit, bound, exclude=bound)
+        bound_gates = {gate for gate, _ in bound}
+        return [g for g in self.required_gates(checkpoint)
+                if (g in rest and not rest[g][0]) or (g not in rest and g not in bound_gates)]
+
+    def launch_problems(self, rnd, checkpoint=None):
+        """(independent required-gate failures, scenario problems) for a round about to launch."""
+        cp = checkpoint or self.round_checkpoint(rnd)
+        gates = self.independent_gate_failures(rnd["H"], cp, self.bound_invocations(rnd, cp))
+        return gates, self.launch_scenario_problems(rnd, cp)
+
     def round_checkpoint(self, rnd):
         return next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd.get("checkpoint_id")),
                     self.checkpoint)
@@ -5852,13 +5889,13 @@ class Controller:
                                   f"not confirmed) and will not receive a current verdict: {reason}. Any part not yet "
                                   "posted will not be sent.\n\n_Automated workflow status; not a human review._\n")
 
-    def scenario_stop(self, rnd, problems, envelope=None):
+    def scenario_stop(self, rnd, problems, envelope=None, kind="scenario"):
         """Required scenario evidence is missing or no longer verifies: no reviewer is launched and no verdict is
         accepted or charged. A round with a result has its verdict retired (corrected where visible, kept as history);
         a round without one has its request withdrawn (unsent parts are never sent; visible parts get a correction).
         The enrollment stays ACTIVE in develop: the developer runs the scenario again and reports (headless: the
         developer is dispatched again; foreground: the command is refused with the reason)."""
-        gate_only = not any("scenario" in p for p in problems)  # required gates only: the established gate stop
+        gate_only = kind == "gate"  # an independent required gate: the established gate stop
         reason = ("required gate evidence for the candidate is no longer valid: " if gate_only else
                   "required scenario evidence is missing or no longer verifies: ") + "; ".join(problems)
         pubs = self.state.get("publications", {})
@@ -5896,12 +5933,9 @@ class Controller:
         ready = ready or self.state.get("ready_review")
         if ready and any(r.startswith("required gates without a passing controller receipt") for r in reasons or []):
             final_cp = self.state["plan"]["checkpoints"][-1]
-            bound = self.scenario_invocations(final_cp)
-            full = self.gate_status(ready["H"], bound)
-            rest = self.gate_status(ready["H"], bound, exclude=bound)  # without the scenario-bound invocations
-            # independent: a failing invocation other than a scenario's own, or a required gate never run at all
-            gates = [g for g in self.required_gates(final_cp)
-                     if (g in rest and not rest[g][0]) or (g not in rest and g not in full)]
+            rounds = self.state["rounds"]
+            reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else None
+            gates = self.independent_gate_failures(ready["H"], final_cp, self.bound_invocations(reviewed, final_cp))
             if gates:
                 out.append("required gates without a passing controller receipt on the reviewed source: "
                            + ", ".join(gates))
@@ -7906,19 +7940,20 @@ class Controller:
             self.queue_public_op("pr_body", text=f"handoff superseded ({moved}); review reopened"
                                                  + ("; blocked: round budget exhausted." if exhausted else "."))
             self.transition("develop", f"handoff superseded: {moved}", save=False)
-            if blocked and not exhausted:  # an independent blocker found with the cause: durable in this same save
-                self.state.update(status="BLOCKED", status_reason=blocked)
-                self.queue_status("BLOCKED", blocked)
+            if blocked:  # an independent blocker found with the cause: durable, with its notice, in this same save
+                stopped = reason if exhausted else blocked  # at the cap, both causes
+                self.state.update(status="BLOCKED", status_reason=stopped)
+                self.queue_status("BLOCKED", stopped)
         if blocked:
+            stopped = reason if exhausted else blocked
             try:
                 self.settle_publications()
-            except Stop as stop:  # notices stay queued for reconciliation; the integrity stop is never displaced
-                stopped = reason if exhausted else blocked
+            except RECOVERY_FAILURES as exc:  # notices and PR edit stay queued; the stop is never displaced
                 self.state.update(status="BLOCKED", status_reason=stopped)
                 self.save()
-                raise Stop("BLOCKED", f"{stopped} (its notices are not yet published: {stop.reason})",
-                           persisted=True) from stop
-            raise Stop("BLOCKED", reason if exhausted else blocked, persisted=not exhausted)
+                raise Stop("BLOCKED", f"{stopped} (its notices are not yet published: "
+                                      f"{getattr(exc, 'reason', None) or type(exc).__name__})", persisted=True) from exc
+            raise Stop("BLOCKED", stopped, persisted=True)
         self.settle_publications()
         if exhausted:
             raise Stop("BLOCKED", reason)

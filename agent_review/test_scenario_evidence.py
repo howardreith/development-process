@@ -1220,6 +1220,202 @@ class RecoveryPathTests(unittest.TestCase):
         attempt = env.controller().state["rounds"][-1]["attempts"][-1]
         self.assertFalse(attempt.get("launched", True))
 
+    @staticmethod
+    def staging_hook(action):
+        """Patch the staging boundary: `action(controller)` runs right after gate_status returns inside
+        write_review_inputs (after enumeration, before the staging reread and copies)."""
+        real_status = ar.Controller.gate_status
+        real_inputs = ar.Controller.write_review_inputs
+        staging = {"on": False}
+
+        def status(controller, *args, **kwargs):
+            out = real_status(controller, *args, **kwargs)
+            if staging["on"]:
+                staging["on"] = False
+                action(controller)
+            return out
+
+        def inputs(controller, *args, **kwargs):
+            staging["on"] = True
+            try:
+                return real_inputs(controller, *args, **kwargs)
+            finally:
+                staging["on"] = False
+        return mock.patch.multiple(ar.Controller, gate_status=status, write_review_inputs=inputs)
+
+    def test_a_rejected_pr_edit_never_displaces_the_integrity_stop(self):  # R5-F1 (round 8)
+        env = self.finalize_with_altered_request_and_lost_log()
+        enrollment = env.controller().state["enrollment_id"]
+        real_edit = env.gh.edit_body
+
+        def rejected(number, body_file):  # SIMULATED: `gh pr edit` fails
+            raise ar.CommandError(["gh", "pr", "edit"], argparse.Namespace(stderr="HTTP 502", stdout="", returncode=1))
+        env.gh.edit_body = rejected
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        for command in (None, ["settle-publications", "--enrollment", enrollment]):
+            if command:
+                env.gh.edit_body = real_edit  # delivery restored
+                t.run_cli(env, command)
+            state = env.controller().state
+            self.assertEqual("BLOCKED", state["status"])
+            self.assertIn("missing or altered", state["status_reason"])
+
+    def test_at_the_cap_the_public_notice_names_both_causes(self):  # R5-F1 (round 8)
+        env = self.finalize_with_altered_request_and_lost_log(limit=1)
+        enrollment = env.controller().state["enrollment_id"]
+        real_post = env.gh.post_comment
+
+        def outage(number, body_file):
+            raise ar.NotDelivered("simulated outage")
+        env.gh.post_comment = outage
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        env.gh.post_comment = real_post
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        blocked = [c["body"] for c in env.gh.comments_list if "— blocked —" in c["body"]]
+        self.assertTrue(any("exhausted" in b and "missing or altered" in b for b in blocked), blocked)
+
+    def test_a_required_log_restored_before_dispatch_is_still_checked_in_the_snapshot(self):  # R7-F2 (round 8)
+        env = t.Env("headless", plan=plan(), cfg_overrides={"gates": {"smoke": SMOKE}},
+                    extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["smoke"]
+        ctl.save()
+        runs = []
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "a change")
+            e.push()
+            runs.append(e.controller().run_gate("smoke"))
+            return t.report(e, "final")
+
+        def reverify(e):
+            runs.append(e.controller().run_gate("smoke"))
+            return t.report(e, "final")
+        env.developer.script = [work, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        moved = {}
+
+        def aside_on_request(record):  # the required log is unavailable from the request onwards...
+            if "review request — round 1" in record["body"]:
+                env.gh.on_post = None
+                log = env.dir / "evidence" / runs[0]["log"]
+                moved["path"] = log.rename(log.with_name(log.name + ".aside"))
+        env.gh.on_post = aside_on_request
+        transcript = env.developer.tool_transcript
+
+        def read_transcript(session_id, since):  # ...and readable again before dispatch
+            if moved.get("path"):
+                moved.pop("path").rename(env.dir / "evidence" / runs[0]["log"])
+            return transcript(session_id, since)
+        env.developer.tool_transcript = read_transcript
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["run", "--enrollment", enrollment])
+        if env.reviewer.calls:  # an intact pair at the reviewer boundary
+            inbox = env.reviewer.calls[0]["inbox"]
+            self.assertIn(f"evidence/{runs[0]['log']}", inbox)
+        else:  # or zero calls, then a successful recovery
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "re-run the gate"])
+            self.assertEqual(0, code, out)
+            inbox = env.reviewer.calls[0]["inbox"]
+            self.assertIn(f"evidence/{runs[-1]['log']}", inbox)
+            self.assertIn(f"evidence/{runs[-1]['log'][:-len('.log')]}.json", inbox)
+
+    def test_complete_loss_of_the_scenario_run_is_not_an_independent_blocker(self):  # R7-F1 (round 8)
+        env = self.headless_env()
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["smoke"]
+        ctl.save()
+        runs = []
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+
+        def reverify(e):
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+        env.developer.script = [work, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}, {"decision": "ready_for_owner_review"}]
+
+        def lose_the_whole_run(record):  # receipt, log and start marker of the only save/load run
+            if "awaiting owner review" in record["body"]:
+                env.gh.on_post = None
+                evidence = env.dir / "evidence"
+                (evidence / runs[0]["log"]).unlink()
+                (evidence / (runs[0]["log"][:-len(".log")] + ".json")).unlink()
+                for marker in evidence.glob("*.pending"):
+                    if ar.read_json(marker).get("run_id") == runs[0]["run_id"]:
+                        marker.unlink()
+        env.gh.on_post = lose_the_whole_run
+        code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(0, code, out)
+        state = env.controller().state
+        self.assertEqual(("done", 2, 2), (state["phase"], len(env.developer.calls), len(env.reviewer.calls)))
+
+    def test_the_kind_of_lost_evidence_decides_recovery_not_its_wording(self):  # R8-F1
+        # a project-required gate bound to save/load: the scenario's own evidence, recovered in the same run
+        env = self.headless_env()
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["smoke"]
+        ctl.save()
+        runs = []
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+
+        def reverify(e):
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+        env.developer.script = [work, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        transcript = env.developer.tool_transcript
+        lost = {"done": False}
+
+        def read_transcript(session_id, since):
+            if not lost["done"]:
+                lost["done"] = True
+                (env.dir / "evidence" / runs[0]["log"]).unlink()
+            return transcript(session_id, since)
+        env.developer.tool_transcript = read_transcript
+        code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(0, code, out)
+        self.assertEqual((2, 1), (len(env.developer.calls), len(env.reviewer.calls)))
+        # an unfiltered gate whose name contains "scenario": an independent gate, paused before resume
+        gate = {"argv": [sys.executable, "-c", "print('checked')"], "timeout_minutes": 5}
+        env = t.Env("headless", plan=plan(), cfg_overrides={"gates": {"scenario-check": gate}},
+                    extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["scenario-check"]
+        ctl.save()
+        checks = []
+
+        def check(e):
+            e.commit("feature.txt", "changed\n", "a change")
+            e.push()
+            checks.append(e.controller().run_gate("scenario-check"))
+            return t.report(e, "final")
+        env.developer.script = [check]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        transcript2 = env.developer.tool_transcript
+
+        def read_transcript2(session_id, since):
+            (env.dir / "evidence" / checks[0]["log"]).unlink(missing_ok=True)
+            return transcript2(session_id, since)
+        env.developer.tool_transcript = read_transcript2
+        code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertEqual((1, 0), (len(env.developer.calls), len(env.reviewer.calls)))
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""
@@ -1338,6 +1534,50 @@ class ReceiptIdentityTests(unittest.TestCase):
         missing = ctl.missing_gates(t.git(env.work, "rev-parse", "HEAD"))
         self.assertIn("smoke", missing)
         self.assertTrue(any("scenario save-load" in m and "did not pass" in m for m in missing), missing)
+
+    def test_staging_never_makes_a_retired_run_mandatory(self):  # R8-F2
+        env = self.make(SAVE_LOAD, gates={"smoke": SMOKE})
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["smoke"]
+        ctl.save()
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.commit("slow-save-load", "x\n", "the scenario takes three seconds")
+        env.push()
+        ctl = env.controller()
+        under_a = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = 0.02  # deadline B
+        ctl.save()
+        retired = env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        ctl = env.controller()
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = SMOKE["timeout_minutes"]  # A restored
+        ctl.save()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        lose = lambda controller: (controller.dir / "evidence" / retired["log"]).unlink(missing_ok=True)
+        with RecoveryPathTests.staging_hook(lose):
+            code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        inbox = env.reviewer.calls[0]["inbox"]
+        self.assertIn(f"evidence/{under_a['log']}", inbox)
+        self.assertIn(f"evidence/{under_a['log'][:-len('.log')]}.json", inbox)
+
+    def test_a_non_object_supplemental_receipt_is_left_out(self):  # R8-F3
+        other = {"argv": [sys.executable, "-c", "print('other ok')"], "timeout_minutes": 5}
+        env = self.make(SAVE_LOAD, gates={"smoke": SMOKE, "other": other})
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        good = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        supplemental = ctl.run_gate("other")
+        receipt = ctl.dir / "evidence" / (supplemental["log"][:-len(".log")] + ".json")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        with RecoveryPathTests.staging_hook(lambda controller: receipt.write_text("null", encoding="utf-8")):
+            code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+        inbox = env.reviewer.calls[0]["inbox"]
+        self.assertIn(f"evidence/{good['log']}", inbox)
+        self.assertNotIn(f"evidence/{receipt.name}", inbox)
+        self.assertNotIn(f"evidence/{supplemental['log']}", inbox)
 
     def test_malformed_receipt_identity_fails_closed_and_stays_local(self):  # R3-F2
         other = {"argv": [sys.executable, "-c", "print('other ok')"], "timeout_minutes": 5}
