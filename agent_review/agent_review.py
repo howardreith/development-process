@@ -207,6 +207,15 @@ class ActivationCommitted(Exception):
         self.result = result
 
 
+class ScenarioEvidenceLost(Exception):
+    """Required scenario evidence failed at the last check before a reviewer launch (the attempt is closed as never
+    launched); the review path withdraws the round (scenario_stop)."""
+
+    def __init__(self, problems):
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
 class NotDelivered(Exception):
     """GitHub definitely did not store the request (rejected with 4xx, or no connection was made)."""
 
@@ -4000,12 +4009,12 @@ class Controller:
                                              "POST may have been stored but has not appeared. Check the PR; if it is "
                                              "absent, resume with --resend-undelivered (nothing is re-posted blindly)")
                     if not found and tentative is None:
-                        if self.request_held(key):  # re-checked before every new POST (retries, later parts)
-                            return record  # never posted; the review path withdraws it (scenario_stop)
                         if self.viewer() != self.cfg["expected_actor"]:  # checked at the mutation itself
                             raise Stop("BLOCKED", f"the gh login is {self._viewer}, not {self.cfg['expected_actor']}; "
                                                   "nothing was posted")
                         self.pr_view()  # the enrolled open draft PR, re-read immediately before writing to it
+                        if self.request_held(key):  # last, local check before every new POST (retries, later parts)
+                            return record  # never posted; the review path withdraws it (scenario_stop)
                         part["posting_since"] = now_iso()
                         self.save()  # an interrupted or lost POST leaves this record of uncertain delivery
                         try:
@@ -4397,7 +4406,15 @@ class Controller:
         # (with its public renderings) is frozen in the outbox and retries send exactly that
         _, guidance_text = self.require_guidance(self.binding_of(rnd))
         _, amendments_text = self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")
-        self.publish(f"r{rnd['round']:02d}-request", self.request_body(rnd, guidance_text, amendments_text))
+        record = self.publish(f"r{rnd['round']:02d}-request", self.request_body(rnd, guidance_text, amendments_text))
+        if record["state"] != "posted":  # held before a POST: withdrawn now, or completed once eligible again
+            unbound = self.launch_scenario_problems(rnd, cp)
+            if unbound:
+                return self.scenario_stop(rnd, unbound)
+            record = self.send(f"r{rnd['round']:02d}-request", record)
+            if record["state"] != "posted":
+                raise Stop("PAUSED", f"the round {rnd['round']} request could not be completely posted; nothing was "
+                                     "launched (retry the review)")
         rnd_dir = self.dir / "rounds" / f"r{rnd['round']:02d}"
         rnd_dir.mkdir(parents=True, exist_ok=True)
         rnd["status"] = "reviewing"
@@ -4416,7 +4433,10 @@ class Controller:
             unbound = self.launch_scenario_problems(rnd, cp)  # the evidence the reviewer is about to receive
             if unbound:
                 return self.scenario_stop(rnd, unbound)
-            envelope = self.review_attempt(rnd, rnd_dir)
+            try:
+                envelope = self.review_attempt(rnd, rnd_dir)
+            except ScenarioEvidenceLost as lost:  # failed after staging: nothing was launched
+                return self.scenario_stop(rnd, lost.problems)
             if envelope["ok"]:
                 break
             if envelope["fatal"]:
@@ -4508,6 +4528,13 @@ class Controller:
                                + "\n```\n\nReturn a complete result that satisfies the output contract. The assessment "
                                  "of the candidate remains yours.\n")
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
+                lost = self.launch_scenario_problems(rnd, self.round_checkpoint(rnd))  # after staging, before launch
+                if lost:
+                    attempt.update(ended=now_iso(), ok=False, fatal=False, launched=False,
+                                   reasons=["not launched: required scenario evidence failed at the last check before "
+                                            "launch"])
+                    self.save()
+                    raise ScenarioEvidenceLost(lost)
             except (Stop, CommandError, subprocess.TimeoutExpired, OSError) as exc:
                 not_launched(exc, "reviewer input preparation")
 
@@ -4689,7 +4716,11 @@ class Controller:
                 if not log_name_ok(data.get("log")):
                     continue  # a malformed log name: that receipt is not supplied (its gate already fails)
                 log = path.with_name(data["log"])
-                if log.is_file() and sha256_file(log) == data.get("log_sha256"):  # pass or fail; never tampered
+                try:
+                    intact = log.is_file() and sha256_file(log) == data.get("log_sha256")
+                except OSError:
+                    intact = False  # unreadable: not supplied (its own gate fails; required evidence is re-checked)
+                if intact:  # pass or fail; never tampered
                     receipts += [path, log]
         if self.state["mode"] == "foreground":
             # An interactive session's log mixes unrelated work; only controller-run gate receipts are supplied.
@@ -5002,7 +5033,7 @@ class Controller:
         if stale:
             self.make_historical(rnd, envelope, stale)
         cp_now = self.checkpoint
-        unbound = self.round_scenario_problems(rnd, cp_now)  # whatever the decision: the evidence it was made on
+        unbound = self.launch_scenario_problems(rnd, cp_now)  # whatever the decision: eligible now, binding intact
         if unbound:
             return self.scenario_stop(rnd, unbound, envelope=envelope)
         if envelope["result"]["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
@@ -5035,7 +5066,7 @@ class Controller:
         stale = self.freshness(rnd)  # publication may have taken minutes of retries
         if stale:
             self.make_historical(rnd, envelope, stale, correction=True)
-        unbound = self.round_scenario_problems(rnd, cp_now)  # re-checked immediately before acceptance
+        unbound = self.launch_scenario_problems(rnd, cp_now)  # re-checked immediately before acceptance
         if unbound:
             return self.scenario_stop(rnd, unbound, envelope=envelope)
         if result["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
@@ -5554,8 +5585,14 @@ class Controller:
             problems.append("did not pass")
         if log is None:
             problems.append("its log name is malformed")
-        elif not log.is_file() or sha256_file(log) != data.get("log_sha256"):
-            problems.append("log missing or altered")
+        else:
+            try:
+                intact = log.is_file() and sha256_file(log) == data.get("log_sha256")
+            except OSError as exc:  # unreadable: this receipt fails, nothing else
+                problems.append(f"its log cannot be read ({type(exc).__name__})")
+            else:
+                if not intact:
+                    problems.append("log missing or altered")
         return problems
 
     def gate_status(self, commit, strict=frozenset()):
@@ -5693,7 +5730,8 @@ class Controller:
                     # a run recorded (well formed) under other settings, e.g. a retired deadline, is history; an
                     # unfinished, damaged, older-format or malformed run may be the current settings' (fail closed)
                     and not under_other_settings(data, gate)]
-            ref, problem = scenario_evidence.resolve(
+            try:
+                ref, problem = scenario_evidence.resolve(
                 spec, runs,
                 lambda path, data, spec=spec: self.receipt_problems(path, data, commit)
                 + self.scenario_receipt_problems(spec, data),
@@ -5701,6 +5739,8 @@ class Controller:
                 lambda path, data: {"receipt_sha256": sha256_file(path), "run_id": run_id_of(data),
                                     "candidate": data.get("candidate"),
                                     "gate_settings_sha256": data.get("gate_settings_sha256")})
+            except OSError as exc:
+                ref, problem = None, f"its log cannot be read ({type(exc).__name__})"
             if ref:
                 refs.append(ref)
             else:
@@ -5734,7 +5774,11 @@ class Controller:
             return f"its bound log does not match receipt {name}"
         if ref.get("run_id") != run_id_of(data):
             return f"its bound run identity does not match receipt {name}"
-        return scenario_evidence.observation_problem(ref, path.with_name(ref["log"]).read_bytes())
+        try:
+            log_bytes = path.with_name(ref["log"]).read_bytes()
+        except OSError as exc:
+            return f"its bound log cannot be read ({type(exc).__name__})"
+        return scenario_evidence.observation_problem(ref, log_bytes)
 
     def round_scenario_problems(self, rnd, checkpoint=None):
         """Problems with the evidence a round is bound to: every scenario now due must have a bound reference that
@@ -5752,6 +5796,10 @@ class Controller:
             if problem:
                 out.append(f"scenario {spec['id']} ({problem})")
         return out
+
+    def round_checkpoint(self, rnd):
+        return next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd.get("checkpoint_id")),
+                    self.checkpoint)
 
     def launch_scenario_problems(self, rnd, checkpoint=None):
         """Before a request is published or a reviewer launched: the scenarios must be satisfied now (the newest run
@@ -5810,11 +5858,22 @@ class Controller:
                            "each scenario on the committed candidate, then submit a report for review "
                            "(`review --report`)")
 
-    def scenario_reopen(self, lost):
+    def independent_blockers(self, reasons):
+        """Readiness reasons other than the scenario and gate evidence the reopened review will replace."""
+        return [r for r in reasons or [] if not r.startswith("required gates without a passing controller receipt")]
+
+    def scenario_reopen(self, lost, blockers=()):
         """The ready review's scenario evidence is lost: its handoff receipts are retired (corrected where visible),
         the PR status updated and development reopened (reopen). Headless continues in its run loop; foreground is
-        told how to recover. An exhausted round allowance still stops (reopen raises BLOCKED)."""
+        told how to recover. An exhausted round allowance still stops (reopen raises BLOCKED), and so does any
+        independent readiness failure found with the loss (an integrity stop is never discarded)."""
         self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost))
+        if blockers:
+            reason = ("not ready for owner review: " + "; ".join(blockers) + "; also, the ready review's scenario "
+                      "evidence cannot be verified (development was reopened)")
+            self.state.update(status="BLOCKED", status_reason=reason)
+            self.save()
+            raise Stop("BLOCKED", reason, persisted=True)
         if self.state["mode"] != "foreground":
             return "REOPENED"
         raise UsageError("not ready for owner review: the ready review's scenario evidence cannot be verified ("
@@ -7605,12 +7664,10 @@ class Controller:
             self.retire_receipts(f"Handoff not current: {stop.reason}")
             raise
         lost = self.ready_scenario_problems(ready)
+        reasons, notes = self.readiness(archive_head)  # also with a loss: independent blockers are carried, not dropped
+        lost = lost or (self.ready_scenario_problems(ready) if reasons else None)  # or lost while readiness ran
         if lost:  # scenario evidence is gone or no longer satisfied: no retry makes this verdict current; a new review
-            return self.scenario_reopen(lost)
-        reasons, notes = self.readiness(archive_head)
-        lost = self.ready_scenario_problems(ready) if reasons else None  # lost while readiness was being checked
-        if lost:
-            return self.scenario_reopen(lost)
+            return self.scenario_reopen(lost, self.independent_blockers(reasons))
         if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
                for r in reasons):
             self.invalidate_ready("; ".join(reasons))
@@ -7643,9 +7700,9 @@ class Controller:
                              keep=f"final-status-{short(archive_head)}")  # never two current receipts
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
-        lost = self.ready_scenario_problems(ready) if after else None
+        lost = self.ready_scenario_problems(ready)
         if lost:  # lost during the receipt POST: the receipt is retired (corrected) and development reopens
-            return self.scenario_reopen(lost)
+            return self.scenario_reopen(lost, self.independent_blockers(after))
         if after:
             self.publish(f"final-status-{short(archive_head)}-superseded",
                          f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
@@ -7655,9 +7712,9 @@ class Controller:
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section)
-        lost = self.ready_scenario_problems(ready) if final else None
-        if lost:  # lost during the body edit: the receipt is retired, the index updated, development reopens
-            return self.scenario_reopen(lost)
+        lost = self.ready_scenario_problems(ready)  # the handoff decision itself: whatever the checks above returned
+        if lost:  # lost during the body edit or the hosted-check lookup: receipt retired, index updated, reopened
+            return self.scenario_reopen(lost, self.independent_blockers(final))
         if final:  # changed during the body edit: correct the index and receipt before recording anything
             self.update_pr_body(f"handoff for `{short(archive_head)}` superseded during publication ({'; '.join(final)}).")
             self.publish(f"final-status-{short(archive_head)}-superseded-late",
@@ -8056,18 +8113,20 @@ def under_other_settings(data, gate):
 
 
 def settle_markers(receipts):
-    """Drop run markers whose run wrote a valid receipt (matched by well-formed run ID): that receipt is the run,
-    whichever settings it ran under. A marker without such a receipt stays (an unfinished or interrupted run)."""
-    answered = {run_id_of(data) for _, data, _ in receipts if not data.get("pending")} - {None}
+    """Drop run markers whose run wrote a valid receipt: the same invocation (gate and argument list, from both file
+    names) and the same well-formed run ID. That receipt is the run, whichever settings it ran under. Any other marker
+    stays outstanding for the invocation its own file name identifies (an unfinished or interrupted run)."""
+    answered = {(ident["gate"], ident["argv"], run_id_of(data)) for _, data, ident in receipts
+                if not data.get("pending") and run_id_of(data)}
 
-    def settled(path, data):
+    def settled(path, data, ident):
         if not data.get("pending"):
             return False
         try:
-            return run_id_of(read_json(path)) in answered
+            return (ident["gate"], ident["argv"], run_id_of(read_json(path))) in answered
         except (OSError, ValueError):
             return False
-    return [item for item in receipts if not settled(item[0], item[1])]
+    return [item for item in receipts if not settled(*item)]
 
 
 def gate_settings_id(gate):

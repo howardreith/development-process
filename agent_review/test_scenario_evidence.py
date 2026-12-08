@@ -764,6 +764,135 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual(2, len(receipts))
         self.assertEqual(1, len([k for k in receipts if state["publications"][k]["state"] == "superseded"]))
 
+    def test_the_last_check_before_a_post_follows_the_github_reads(self):  # R2-F2 (round 5)
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        env.gh.fail_next = 1  # SIMULATED: GitHub rejects the first POST (nothing stored)
+        read = env.gh.pr
+        calls = {"n": 0}
+
+        def pr_lookup(number):  # the log is lost during the pre-POST draft-PR lookup of the retry
+            calls["n"] += 1
+            log = ctl.dir / "evidence" / receipt["log"]
+            if env.gh.fail_next == 0 and log.exists() and calls["n"] > 1:
+                log.unlink()
+            return read(number)
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        env.gh.pr = pr_lookup
+        with self.assertRaises(ar.UsageError):
+            ctl.review_round()
+        self.assertFalse((ctl.dir / "evidence" / receipt["log"]).exists())
+        self.assertEqual((0, 0), (self.count(env, "review request — round 1"), len(env.reviewer.calls)))
+        self.assertEqual("withdrawn", env.controller().state["publications"]["r01-request"]["state"])
+
+    def test_a_held_request_is_completed_before_any_launch(self):  # R5-F3
+        env = self.fixed()
+        ctl = env.controller()
+        ctl.run_gate("smoke", ["--scenario", "save_load"])
+        real_held = ar.Controller.request_held
+        transient = {"left": 1}
+
+        def held_once(controller, key):  # SIMULATED: the bound receipt is briefly unreadable at the send check
+            if key.endswith("-request") and transient["left"]:
+                transient["left"] -= 1
+                return True
+            return real_held(controller, key)
+        seen = {}
+
+        def at_boundary():
+            parts = env.controller().state["publications"]["r01-request"]["parts"]
+            seen["ids"] = [q.get("comment_id") for q in parts]
+        env.reviewer.during_run = at_boundary
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        with mock.patch.object(ar.Controller, "request_held", held_once):
+            try:
+                ctl.review_round()
+            except ar.Stop:
+                pass
+        self.assertEqual(0, transient["left"])
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertTrue(seen["ids"] and all(seen["ids"]), seen)  # every part authenticated before the launch
+
+    def test_a_newer_receipt_damaged_during_staging_stops_the_launch(self):  # R5-F2
+        env = self.fixed()
+        ctl = env.controller()
+        ctl.run_gate("smoke", ["--scenario", "save_load"])  # A, which the round cites
+        self.crash_after_request(env)
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        with self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        newer = env.controller().run_gate("smoke", ["--scenario", "save_load"])  # B, newer and passing
+        real_inputs = ar.Controller.write_review_inputs
+
+        def damage_then_stage(controller, *args, **kwargs):  # SIMULATED damage while the snapshot is prepared
+            path = controller.dir / "evidence" / (newer["log"][:-len(".log")] + ".json")
+            data = ar.read_json(path)
+            data["log"] = ""
+            ar.atomic_write_json(path, data)
+            return real_inputs(controller, *args, **kwargs)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1")]}]
+        with mock.patch.object(ar.Controller, "write_review_inputs", damage_then_stage):
+            code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(0, len(env.reviewer.calls))
+        state = env.controller().state
+        self.assertEqual({}, state["rounds_completed"])
+        self.assertFalse(state["rounds"][0]["attempts"][-1].get("launched", True))
+
+    def test_a_handoff_is_never_recorded_after_its_evidence_disappears(self):  # R5-F1
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        env.gh.required = ["ci/test"]
+        armed = {"on": False}
+        edit = env.gh.edit_body
+
+        def edit_then_arm(number, body_file):
+            edit(number, body_file)
+            if "awaiting owner review" in env.gh.body:
+                armed["on"] = True
+
+        def checks(sha):  # the final hosted-check lookup after the PR status edit loses the bound log
+            if armed["on"]:
+                log = ctl.dir / "evidence" / receipt["log"]
+                if log.exists():
+                    log.unlink()
+            return [{"name": "ci/test", "status": "completed", "conclusion": "success"}]
+        env.gh.edit_body = edit_then_arm
+        env.gh.commit_checks = checks
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        code, out = t.run_cli(env, ["finalize", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertTrue(armed["on"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        state = env.controller().state
+        self.assertEqual(("develop", None, None), (state["phase"], state["handoff"], state["ready_review"]))
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", state["status"])
+
+    def test_an_integrity_stop_survives_a_scenario_loss(self):  # R5-F1
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        request = next(c for c in env.gh.comments_list if "review request — round 1" in c["body"])
+        request["body"] += "\nedited on GitHub after it was posted"  # SIMULATED: an altered published record
+        (ctl.dir / "evidence" / receipt["log"]).unlink()
+        code, out = t.run_cli(env, ["finalize", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        state = env.controller().state
+        self.assertEqual("BLOCKED", state["status"])
+        self.assertIn("missing or altered", state["status_reason"])
+        self.assertIn("scenario evidence cannot be verified", state["status_reason"])
+        self.assertEqual(1, len(env.reviewer.calls))
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""
@@ -956,6 +1085,54 @@ class ReceiptIdentityTests(unittest.TestCase):
         ar.atomic_write_json(required, data)
         error = env.controller().accept_report(t.report(env, "final", [t.fixed("R1-F1", "HEAD")]))
         self.assertIn("its log name is malformed", error)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_a_marker_is_settled_only_by_its_own_invocation(self):  # R5-F4
+        other = {"argv": [sys.executable, "-c", "print('other ok')"], "timeout_minutes": 5}
+        env = self.make(SAVE_LOAD, gates={"smoke": SMOKE, "other": other})
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        passed = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        supplemental = ctl.run_gate("other")
+        evidence = ctl.dir / "evidence"
+        markers = {m: ar.read_json(m) for m in evidence.glob("*.pending")}
+        save_marker = next(m for m, d in markers.items() if d.get("run_id") == passed["run_id"])
+        other_marker = next(m for m, d in markers.items() if d.get("run_id") == supplemental["run_id"])
+        newer = save_marker.name.rsplit("-", 1)[0] + "-" + \
+            ar.dt.datetime.now(ar.dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + ".pending"
+        (evidence / newer).write_bytes(other_marker.read_bytes())  # SIMULATED recovery: misplaced marker contents
+        code, out = self.review(env)
+        self.assertEqual((ar.EXIT_USAGE, 0), (code, len(env.reviewer.calls)), out)
+        self.assertIn("has not completed", str(out))
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+
+    def test_an_unreadable_log_stays_with_its_own_receipt(self):  # R5-F5
+        other = {"argv": [sys.executable, "-c", "print('other ok')"], "timeout_minutes": 5}
+        env = self.make(SAVE_LOAD, gates={"smoke": SMOKE, "other": other})
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        good = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        unrelated = ctl.run_gate("other")
+        real_digest = ar.sha256_file
+        denied = {unrelated["log"]}
+
+        def digest(path):  # SIMULATED: the log is a visible regular file whose contents cannot be read
+            if Path(path).name in denied:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_digest(path)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1")]}]
+        with mock.patch.object(ar, "sha256_file", digest):
+            code, out = self.review(env)
+            self.assertEqual(0, code, out)
+            self.assertEqual(good["log"], env.reviewer.calls[0]["request"]["required_scenarios"][0]["log"])
+            denied.add(good["log"])  # the same condition on the required log
+            error = env.controller().accept_report(t.report(env, "final", [t.fixed("R1-F1", "HEAD")]))
+        self.assertIn("cannot be read", error)
         self.assertEqual(1, len(env.reviewer.calls))
 
     def test_ids_due_together_must_be_distinct(self):  # R2-F4
