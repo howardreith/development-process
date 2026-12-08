@@ -21,7 +21,7 @@ ar = t.ar
 
 # A runner in the style of a game or application smoke command: one entry point, a scenario filter, and output lines
 # naming what it exercised. It reads the candidate's files, so its result depends on the source under test.
-RUNNER = """import pathlib, sys, uuid
+RUNNER = """import pathlib, sys, time, uuid
 root = pathlib.Path(__file__).resolve().parent
 print("smoke: boot ok")
 print("run", uuid.uuid4().hex)  # each run's log is its own
@@ -35,6 +35,8 @@ if args[:2] == ["--scenario", "split"]:  # stdout ends without a terminator; the
     sys.stderr.write("save/load round trip: ok\\n")
     sys.exit(0)
 if args[:2] == ["--scenario", "save_load"]:
+    if (root / "slow-save-load").exists():  # a fixture that makes the scenario take three seconds
+        time.sleep(3)
     if (root / "skip-save-load").exists():
         print("save/load: SKIPPED (no save slot fixture)")
         sys.exit(0)
@@ -367,12 +369,14 @@ class ReceiptIdentityTests(unittest.TestCase):
     def test_a_scenario_receipt_must_have_run_under_the_current_gate_settings(self):  # R1-F4
         env = self.make(SAVE_LOAD)
         env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.commit("slow-save-load", "x\n", "the scenario takes three seconds")
         env.push()
         ctl = env.controller()
         receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.assertGreater(receipt["duration_s"], 2)
         self.assertIsNone(ctl.accept_report(t.report(env, "final")))
-        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = 0.001  # SIMULATED refresh: only the deadline,
-        ctl.save()  # now shorter than that run required
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = 0.02  # SIMULATED refresh: only the deadline,
+        ctl.save()  # now 1.2 s, shorter than that run required
         code, out = self.review(env)
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertIn("other gate settings", str(out))
