@@ -4530,11 +4530,13 @@ class Controller:
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
                 lost = self.launch_scenario_problems(rnd, self.round_checkpoint(rnd))  # after staging, before launch
                 if lost:
-                    attempt.update(ended=now_iso(), ok=False, fatal=False, launched=False,
-                                   reasons=["not launched: required scenario evidence failed at the last check before "
-                                            "launch"])
-                    self.save()
                     raise ScenarioEvidenceLost(lost)
+            except ScenarioEvidenceLost:  # recoverable: the attempt closes as never launched; the round is withdrawn
+                attempt.update(ended=now_iso(), ok=False, fatal=False, launched=False,
+                               reasons=["not launched: required scenario evidence failed while the reviewer's inputs "
+                                        "were prepared"])
+                self.save()
+                raise
             except (Stop, CommandError, subprocess.TimeoutExpired, OSError) as exc:
                 not_launched(exc, "reviewer input preparation")
 
@@ -4754,16 +4756,30 @@ class Controller:
                     bound.append(path)
         if receipts or bound:
             (inbox / "evidence").mkdir()
-            for path in receipts + bound:
-                shutil.copy2(path, inbox / "evidence" / path.name)
+            bound_names = {path.name for path in bound}
+            pairs = [receipts[i:i + 2] for i in range(0, len(receipts), 2)] + \
+                [[p for p in bound if p.name in (ref["receipt"], ref["log"])] for ref in rnd.get("scenarios") or []]
+            for pair in pairs:  # a receipt and its log are staged together, or not at all
+                copied = []
+                try:
+                    for path in pair:
+                        if not (inbox / "evidence" / path.name).exists():
+                            shutil.copy2(path, inbox / "evidence" / path.name)
+                            copied.append(inbox / "evidence" / path.name)
+                except OSError:
+                    for done in copied:
+                        done.unlink(missing_ok=True)
+                    if any(path.name in bound_names for path in pair):
+                        raise ScenarioEvidenceLost([f"a bound scenario receipt or log could not be read while the "
+                                                    "reviewer's inputs were staged"])
         for ref in rnd.get("scenarios") or []:
             staged = inbox / "evidence" / ref["receipt"]
             log = inbox / "evidence" / ref["log"]
             if not staged.is_file() or sha256_file(staged) != ref.get("receipt_sha256") or not log.is_file() or \
                     sha256_file(log) != ref["log_sha256"] or \
                     scenario_evidence.observation_problem(ref, log.read_bytes()):
-                raise Stop("BLOCKED", f"the reviewer's copy of scenario {ref['scenario']}'s receipt or log does not "
-                                      "match the request; no reviewer was launched")
+                raise ScenarioEvidenceLost([f"the reviewer's copy of scenario {ref['scenario']}'s receipt or log does "
+                                            "not match the request"])
         mission_copy = inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix)
         mission_bytes = Path(self.state["mission"]["snapshot"]).read_bytes()
         if sha256_bytes(mission_bytes) != self.state["mission"]["sha256"]:
@@ -5858,22 +5874,28 @@ class Controller:
                            "each scenario on the committed candidate, then submit a report for review "
                            "(`review --report`)")
 
-    def independent_blockers(self, reasons):
-        """Readiness reasons other than the scenario and gate evidence the reopened review will replace."""
-        return [r for r in reasons or [] if not r.startswith("required gates without a passing controller receipt")]
+    def independent_blockers(self, reasons, ready=None):
+        """Readiness reasons other than the scenario evidence the reopened review will replace. A separately failing
+        required gate stays named (it is taken out of the combined gate diagnostic)."""
+        out = [r for r in reasons or [] if not r.startswith("required gates without a passing controller receipt")]
+        ready = ready or self.state.get("ready_review")
+        if ready and any(r.startswith("required gates without a passing controller receipt") for r in reasons or []):
+            final_cp = self.state["plan"]["checkpoints"][-1]
+            status = self.gate_status(ready["H"], self.scenario_invocations(final_cp))
+            gates = [g for g in self.required_gates(final_cp) if not status.get(g, (False, []))[0]]
+            if gates:
+                out.append("required gates without a passing controller receipt on the reviewed source: "
+                           + ", ".join(gates))
+        return out
 
     def scenario_reopen(self, lost, blockers=()):
         """The ready review's scenario evidence is lost: its handoff receipts are retired (corrected where visible),
         the PR status updated and development reopened (reopen). Headless continues in its run loop; foreground is
         told how to recover. An exhausted round allowance still stops (reopen raises BLOCKED), and so does any
         independent readiness failure found with the loss (an integrity stop is never discarded)."""
-        self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost))
-        if blockers:
-            reason = ("not ready for owner review: " + "; ".join(blockers) + "; also, the ready review's scenario "
-                      "evidence cannot be verified (development was reopened)")
-            self.state.update(status="BLOCKED", status_reason=reason)
-            self.save()
-            raise Stop("BLOCKED", reason, persisted=True)
+        blocked = ("not ready for owner review: " + "; ".join(blockers) + "; also, the ready review's scenario "
+                   "evidence cannot be verified (development was reopened)") if blockers else None
+        self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost), blocked=blocked)
         if self.state["mode"] != "foreground":
             return "REOPENED"
         raise UsageError("not ready for owner review: the ready review's scenario evidence cannot be verified ("
@@ -7834,9 +7856,12 @@ class Controller:
                                         status_section=handoff.get("status_section"))
         except Stop as stop:
             return stop.reason
+        ready = self.state.get("ready_review")
+        if ready:  # last: the evidence may vanish during the hosted-check lookup readiness just made
+            reasons += [r for r in self.ready_scenario_problems(ready) if r not in reasons]
         return "; ".join(reasons) or None
 
-    def reopen(self, moved, limit=None, extend_to=None):
+    def reopen(self, moved, limit=None, extend_to=None, blocked=None):
         """Retire the handoff. Receipt corrections, the cleared handoff, the develop phase, the resulting status
         (BLOCKED when the round budget is exhausted) and the queued public updates persist in one save."""
         exhausted = self.budget_exhausted(limit)
@@ -7860,9 +7885,14 @@ class Controller:
             self.queue_public_op("pr_body", text=f"handoff superseded ({moved}); review reopened"
                                                  + ("; blocked: round budget exhausted." if exhausted else "."))
             self.transition("develop", f"handoff superseded: {moved}", save=False)
+            if blocked and not exhausted:  # an independent blocker found with the cause: durable in this same save
+                self.state.update(status="BLOCKED", status_reason=blocked)
+                self.queue_status("BLOCKED", blocked)
         self.settle_publications()
         if exhausted:
             raise Stop("BLOCKED", reason)
+        if blocked:
+            raise Stop("BLOCKED", blocked, persisted=True)
 
     def update_pr_body(self, text, expected_head=None):
         pr = self.pr_view()
@@ -8114,18 +8144,28 @@ def under_other_settings(data, gate):
 
 def settle_markers(receipts):
     """Drop run markers whose run wrote a valid receipt: the same invocation (gate and argument list, from both file
-    names) and the same well-formed run ID. That receipt is the run, whichever settings it ran under. Any other marker
-    stays outstanding for the invocation its own file name identifies (an unfinished or interrupted run)."""
-    answered = {(ident["gate"], ident["argv"], run_id_of(data)) for _, data, ident in receipts
-                if not data.get("pending") and run_id_of(data)}
+    names), the same well-formed run ID and the same start (the marker body's start time is the receipt's, and its
+    file name records that start, which precedes the receipt's completion). That receipt is the run, whichever
+    settings it ran under. Any other marker stays outstanding for the invocation its own file name identifies."""
+    answered = {(ident["gate"], ident["argv"], run_id_of(data)): (data.get("started"), ident["stamp"])
+                for _, data, ident in receipts if not data.get("pending") and run_id_of(data)}
 
     def settled(path, data, ident):
         if not data.get("pending"):
             return False
         try:
-            return (ident["gate"], ident["argv"], run_id_of(read_json(path))) in answered
+            body = read_json(path)
         except (OSError, ValueError):
             return False
+        match = answered.get((ident["gate"], ident["argv"], run_id_of(body)))
+        if not match or not isinstance(body, dict) or body.get("started") != match[0]:
+            return False
+        try:  # the file name's start stamp (microseconds) is the body's start (seconds), and precedes completion
+            stamp = dt.datetime.strptime(ident["stamp"], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=dt.timezone.utc)
+            started = parse_iso(body["started"])
+        except (TypeError, ValueError):
+            return False
+        return started is not None and abs((stamp - started).total_seconds()) < 2 and ident["stamp"] < match[1]
     return [item for item in receipts if not settled(*item)]
 
 

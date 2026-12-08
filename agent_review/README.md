@@ -374,7 +374,10 @@ How the controller checks a scenario:
   and blocks (damage stays local to its own receipt and invocation; a
   supplemental gate's damaged or unreadable receipt never blocks another
   gate's scenario). A run's start marker is settled only by the receipt of the
-  same invocation and run.
+  same invocation, run and start (a marker restored under another start's name
+  stays outstanding). The reviewer's inputs stage each receipt together with
+  its log: a supplemental pair that cannot be read is left out whole, and a
+  bound pair that cannot be read stops the launch recoverably.
   A qualifying receipt needs a well-formed run identity, which its reference
   records. When a required scenario
   binds an invocation of a project-required gate, that gate's status for the
@@ -432,8 +435,11 @@ How the controller checks a scenario:
   hosted-check lookup; if they fail at any of these points, the handoff is
   retired (corrected where visible) and development reopens for a new review
   (a headless enrollment continues in its `run` loop). An independent
-  readiness failure found together with the loss (an altered published record,
-  for example) still stops the enrollment.
+  readiness failure found together with the loss (an altered published record
+  or a separately failing required gate, for example) still stops the
+  enrollment: the stop and its notice are saved in the same transaction as the
+  reopening, before anything is published. Re-verifying an existing handoff
+  (`status --remote`, `resume`) applies the same scenario check last.
 - **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at
   the final checkpoint, a sprint child's) need distinct IDs; enrollment
   refuses a collision before anything is created.

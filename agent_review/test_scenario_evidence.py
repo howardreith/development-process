@@ -787,17 +787,25 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual((0, 0), (self.count(env, "review request — round 1"), len(env.reviewer.calls)))
         self.assertEqual("withdrawn", env.controller().state["publications"]["r01-request"]["state"])
 
-    def test_a_held_request_is_completed_before_any_launch(self):  # R5-F3
+    def test_a_held_request_is_completed_before_any_launch(self):  # R5-F3, R6-F3
         env = self.fixed()
         ctl = env.controller()
-        ctl.run_gate("smoke", ["--scenario", "save_load"])
+        passed = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        receipt_name = self.receipt_path(ctl, passed).name
+        real_read = Path.read_bytes
         real_held = ar.Controller.request_held
-        transient = {"left": 1}
+        failure = {"armed": False, "hit": 0}
 
-        def held_once(controller, key):  # SIMULATED: the bound receipt is briefly unreadable at the send check
-            if key.endswith("-request") and transient["left"]:
-                transient["left"] -= 1
-                return True
+        def read_bytes(path):  # a real read of the bound receipt fails once (SIMULATED transient OS error)
+            if failure["armed"] and path.name == receipt_name:
+                failure["armed"] = False
+                failure["hit"] += 1
+                raise PermissionError(13, "Permission denied (simulated transient)", str(path))
+            return real_read(path)
+
+        def first_send_check(controller, key):  # arms the failure for the production check inside send, once
+            if key.endswith("-request") and not failure["hit"]:
+                failure["armed"] = True
             return real_held(controller, key)
         seen = {}
 
@@ -806,16 +814,15 @@ class RecoveryPathTests(unittest.TestCase):
             seen["ids"] = [q.get("comment_id") for q in parts]
         env.reviewer.during_run = at_boundary
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
-        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
-        ctl.transition("review", "t")
-        with mock.patch.object(ar.Controller, "request_held", held_once):
-            try:
-                ctl.review_round()
-            except ar.Stop:
-                pass
-        self.assertEqual(0, transient["left"])
-        self.assertEqual(1, len(env.reviewer.calls))
-        self.assertTrue(seen["ids"] and all(seen["ids"]), seen)  # every part authenticated before the launch
+        with mock.patch.object(Path, "read_bytes", read_bytes), \
+                mock.patch.object(ar.Controller, "request_held", first_send_check):
+            code, out = self.review(env)
+        self.assertEqual(1, failure["hit"])  # the production check met the read failure and held the request
+        if env.reviewer.calls:  # completed once eligible again: every part authenticated before the launch
+            self.assertEqual(0, code, out)
+            self.assertTrue(seen["ids"] and all(seen["ids"]), seen)
+        else:  # or withdrawn without any launch
+            self.assertEqual("withdrawn", env.controller().state["publications"]["r01-request"]["state"])
 
     def test_a_newer_receipt_damaged_during_staging_stops_the_launch(self):  # R5-F2
         env = self.fixed()
@@ -892,6 +899,157 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertIn("missing or altered", state["status_reason"])
         self.assertIn("scenario evidence cannot be verified", state["status_reason"])
         self.assertEqual(1, len(env.reviewer.calls))
+
+    def headless_env(self, extra_gates=None):
+        gates = {"smoke": SMOKE, **(extra_gates or {})}
+        env = t.Env("headless", plan=plan(SAVE_LOAD), cfg_overrides={"gates": gates},
+                    extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        return env
+
+    def test_an_independent_stop_is_durable_with_the_reopen(self):  # R5-F1 (round 6)
+        flag = None
+        env = None
+
+        def make():
+            nonlocal flag, env
+            env = self.headless_env()
+            flag = env.root / "fail-other"
+            other = {"argv": [sys.executable, "-c",
+                              f"import os, sys; sys.exit(1 if os.path.exists({str(flag)!r}) else 0)"],
+                     "timeout_minutes": 5}
+            ctl = env.controller()
+            ctl.state["project"]["gates"]["other"] = other
+            ctl.state["project"]["required_gates"] = ["other"]  # a separately required gate
+            ctl.save()
+        make()
+        runs = []
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            ctl = e.controller()
+            runs.append(ctl.run_gate("smoke", ["--scenario", "save_load"]))
+            self.assertTrue(ctl.run_gate("other")["passed"])
+            return t.report(e, "final")
+        env.developer.script = [work]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        real_finalize = ar.Controller.finalize
+
+        def damage_then_finalize(controller):
+            flag.write_text("x", encoding="utf-8")
+            self.assertFalse(controller.run_gate("other")["passed"])  # the required gate now fails on its own
+            request = next(c for c in env.gh.comments_list if "review request — round 1" in c["body"])
+            request["body"] += "\nedited on GitHub after it was posted"  # SIMULATED: an altered published record
+            (controller.dir / "evidence" / runs[0]["log"]).unlink()
+
+            def interrupt(record):  # the reopen notice is stored, then the controller is interrupted
+                if "reopened" in record["body"].lower().split("\n", 2)[1]:
+                    env.gh.on_post = None
+                    raise KeyboardInterrupt("simulated interruption while publishing the reopen notice")
+            env.gh.on_post = interrupt
+            return real_finalize(controller)
+        enrollment = env.controller().state["enrollment_id"]
+        with mock.patch.object(ar.Controller, "finalize", damage_then_finalize), self.assertRaises(KeyboardInterrupt):
+            t.run_cli(env, ["run", "--enrollment", enrollment])
+        state = env.controller().state  # reloaded: the blocker is already durable
+        self.assertEqual("BLOCKED", state["status"])
+        self.assertIn("missing or altered", state["status_reason"])
+        self.assertIn("other", state["status_reason"])
+        pending = [k for k, v in state["publications"].items() if k.endswith("-blocked") and v["state"] == "pending"]
+        self.assertTrue(pending, sorted(state["publications"]))
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(0, code, out)
+        self.assertTrue([c for c in env.gh.comments_list if c["body"].startswith("<!--") and "— blocked —" in c["body"]])
+        code, out = t.run_cli(env, ["run", "--enrollment", enrollment])
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(1, len(env.developer.calls))  # no further developer was dispatched
+
+    def test_an_unreadable_supplemental_pair_is_not_staged(self):  # R5-F5 (round 6)
+        other = {"argv": [sys.executable, "-c", "print('other ok')"], "timeout_minutes": 5}
+        env = self.headless_env({"other": other})
+        runs = {}
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            ctl = e.controller()
+            runs["save"] = ctl.run_gate("smoke", ["--scenario", "save_load"])
+            runs["other"] = ctl.run_gate("other")
+            return t.report(e, "final")
+        env.developer.script = [work]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        transcript = env.developer.tool_transcript
+
+        def read_transcript(session_id, since):  # after hashing, before copying: the supplemental log is lost
+            (env.dir / "evidence" / runs["other"]["log"]).unlink(missing_ok=True)
+            return transcript(session_id, since)
+        env.developer.tool_transcript = read_transcript
+        code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(0, code, out)
+        inbox = env.reviewer.calls[0]["inbox"]
+        save_receipt = runs["save"]["log"][:-len(".log")] + ".json"
+        other_receipt = runs["other"]["log"][:-len(".log")] + ".json"
+        self.assertIn(f"evidence/{save_receipt}", inbox)
+        self.assertIn(f"evidence/{runs['save']['log']}", inbox)
+        self.assertNotIn(f"evidence/{other_receipt}", inbox)  # no partial supplemental pair
+        self.assertNotIn(f"evidence/{runs['other']['log']}", inbox)
+
+    def test_a_bound_log_lost_while_staging_returns_to_development(self):  # R5-F5 (round 6)
+        env = self.headless_env()
+        runs = []
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+
+        def reverify(e):
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+        env.developer.script = [work, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        transcript = env.developer.tool_transcript
+        lost = {"done": False}
+
+        def read_transcript(session_id, since):
+            if not lost["done"]:
+                lost["done"] = True
+                (env.dir / "evidence" / runs[0]["log"]).unlink()
+            return transcript(session_id, since)
+        env.developer.tool_transcript = read_transcript
+        code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(0, code, out)
+        state = env.controller().state
+        self.assertEqual(("done", 2, 1), (state["phase"], len(env.developer.calls), len(env.reviewer.calls)))
+        self.assertEqual("superseded", state["rounds"][0]["status"])
+        self.assertFalse(state["rounds"][0]["attempts"][-1].get("launched", True))
+
+    def test_a_current_handoff_is_rechecked_after_the_hosted_check_lookup(self):  # R6-F2
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        env.gh.required = ["ci/test"]
+        armed = {"on": False}
+
+        def checks(sha):
+            if armed["on"]:
+                (ctl.dir / "evidence" / receipt["log"]).unlink(missing_ok=True)
+            return [{"name": "ci/test", "status": "completed", "conclusion": "success"}]
+        env.gh.commit_checks = checks
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(0, code, out)
+        armed["on"] = True  # the bound log disappears during the next hosted-check lookup
+        code, out = t.run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        self.assertFalse(out.get("handoff_current"), out)
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check the handoff"])
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state["handoff"]))
 
 
 class ReceiptIdentityTests(unittest.TestCase):
@@ -1102,6 +1260,25 @@ class ReceiptIdentityTests(unittest.TestCase):
         newer = save_marker.name.rsplit("-", 1)[0] + "-" + \
             ar.dt.datetime.now(ar.dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + ".pending"
         (evidence / newer).write_bytes(other_marker.read_bytes())  # SIMULATED recovery: misplaced marker contents
+        code, out = self.review(env)
+        self.assertEqual((ar.EXIT_USAGE, 0), (code, len(env.reviewer.calls)), out)
+        self.assertIn("has not completed", str(out))
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+
+    def test_an_older_completion_cannot_settle_a_later_start(self):  # R6-F1
+        env = self.make(SAVE_LOAD)
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        passed = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        evidence = ctl.dir / "evidence"
+        marker = next(m for m in evidence.glob("*.pending") if ar.read_json(m).get("run_id") == passed["run_id"])
+        newer = marker.name.rsplit("-", 1)[0] + "-" + \
+            ar.dt.datetime.now(ar.dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + ".pending"
+        (evidence / newer).write_bytes(marker.read_bytes())  # SIMULATED recovery: the earlier start, a later name
         code, out = self.review(env)
         self.assertEqual((ar.EXIT_USAGE, 0), (code, len(env.reviewer.calls)), out)
         self.assertIn("has not completed", str(out))
