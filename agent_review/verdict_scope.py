@@ -339,6 +339,9 @@ def _basis_problem(f, enumerated, owned, task_texts, rule_texts, changed_files, 
         if child:
             return (f"{fid}: this candidate's criteria are its assigned acceptance IDs ({', '.join(owned)}); cite one "
                     "of them, a standing repository rule or a regression")
+        if f["acceptance_ids"]:
+            return (f"{fid}: a mission_passage cites prose, which declares no acceptance IDs (owner amendment 1): give "
+                    "it empty acceptance_ids, or cite an owned ID with an acceptance_criterion basis")
         if not quotes_from(basis["reference"], task_texts):
             where = "the effective task" if enumerated is None else \
                 "this checkpoint's effective task (at an intermediate checkpoint of a plan with acceptance IDs: its " \

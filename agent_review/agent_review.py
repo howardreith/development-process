@@ -4318,6 +4318,9 @@ class Controller:
         self.require_sprint_time()
         if "sprint" not in self.state:  # a known input error is surfaced before dispatch, not after a review
             self.plan_scope(cp["id"])
+        selected = self.current_binding("amendments")
+        if selected[0]:  # likewise an amendments document that does not split into the selected revision's messages
+            self.amendment_messages(self.require_guidance(selected, "amendments")[1], selected[0])
         completed = self.state["rounds_completed"].get(cp["id"], 0)
         if self.budget_exhausted():
             raise Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
@@ -5323,7 +5326,7 @@ class Controller:
         boundary. The entries must be exactly revisions 1..revision, the revision selected for the review. Anything
         else (a revision without a complete record, a missing or extra entry, trailing bytes, an earlier revision's
         complete document under a later selection) is a Stop: the scope of the verdict cannot be established."""
-        if not document:
+        if not document and not revision:
             return []
 
         def refuse(why):

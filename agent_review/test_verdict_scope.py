@@ -1233,6 +1233,7 @@ class RoundNineScopeTests(unittest.TestCase):
             ctl.review_round()
         self.assertIn("owner amendment 1 has no complete recorded message length and digest", stop.exception.reason)
         self.assertEqual({}, env.controller().state.get("findings") or {})
+        self.assertEqual([], env.reviewer.calls)  # R11-F2: a known input error dispatches no reviewer
 
 class AmendedContractScopeTests(unittest.TestCase):
     """Owner amendment 1 (2026-12-07): acceptance IDs come only from structured contract data, prose declares none,
@@ -1357,6 +1358,50 @@ class AmendedContractScopeTests(unittest.TestCase):
             ctl.review_round()
         self.assertIn("it holds 1 owner message(s) but owner amendment revision 2 is selected", stop.exception.reason)
         self.assertEqual({}, env.controller().state.get("findings") or {})
+        self.assertEqual([], env.reviewer.calls)
+
+    def test_an_empty_document_cannot_satisfy_a_selected_revision(self):  # R9-F1
+        """Revision 1 is selected but its record now names an empty document (SIMULATED state damage: its digest and
+        an empty content-addressed file): the selected revision's message is missing, so nothing is reviewed."""
+        env = t.Env(plan=self.FINAL)
+        self.addCleanup(env.cleanup)
+        self.amend(env, env.controller(), "Keep logs.\n")
+        state = ar.read_json(env.dir / "state.json")
+        empty = ar.sha256_bytes(b"")
+        state["amendments"]["revisions"][0].update(sha256=empty, bytes=0)
+        ar.atomic_write_json(env.dir / "state.json", state)
+        (env.dir / "amendments" / f"{empty}.md").write_bytes(b"")
+        with contextlib.redirect_stdout(io.StringIO()) as shown:  # the selection as it now reads, shown and cited
+            ar.main(["status", "--enrollment", state["enrollment_id"], "--instructions"], root=env.wf)
+        env.developer.show(shown.getvalue())
+        citation = json.loads(shown.getvalue())["effective_task"]["amendments"]["report_citation"]
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1")]}]
+        report = t.report(env, "final")
+        report["evidence_refs"] = [citation]
+        self.assertIsNone(ctl.accept_report(report))
+        ctl.transition("review", "test")
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.review_round()
+        self.assertIn("the bound owner amendments cannot be split into their recorded messages", stop.exception.reason)
+        self.assertEqual([], env.reviewer.calls)
+        self.assertEqual({}, env.controller().state.get("findings") or {})
+
+    def test_a_prose_quotation_carries_no_acceptance_id(self):  # R11-F1
+        """Owner amendment 1: a criterion stated only in prose is quoted with no acceptance ID, also where the plan
+        owns structured IDs; an owned ID is cited with an acceptance_criterion basis."""
+        env = t.Env(plan=plan_of(("final", "final", ("A1",), ("e",))),
+                    mission_text="# Exporter\n\nRecords end with a checksum.\n")
+        self.addCleanup(env.cleanup)
+        labeled = t.finding("R1-F1", acceptance_ids=["A1"], basis=basis("mission_passage",
+                                                                        "Records end with a checksum."))
+        plain = {**labeled, "acceptance_ids": []}
+        self.assertEqual("changes_required", self.review(env, env.controller(), "final", [
+            {"decision": "changes_required", "findings": [labeled]},
+            {"decision": "changes_required", "findings": [plain]}]))
+        self.assertIn("R1-F1: a mission_passage cites prose, which declares no acceptance IDs",
+                      env.reviewer.calls[1]["prompt"])
+        self.assertEqual([], env.controller().state["findings"]["R1-F1"]["finding"]["acceptance_ids"])
 
 
 class QuotationMatchingTests(unittest.TestCase):
