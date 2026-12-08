@@ -385,7 +385,10 @@ How the controller checks a scenario:
   receipt bytes and log alike; at the final check before dispatch, every
   required gate must pass and every due scenario (on a required or a
   supplemental gate) must be satisfied by exactly the staged receipts, each
-  failure classified by its own invocation;
+  failure classified by its own invocation (a failed sibling invocation is
+  found even when only its start marker remains), and the request's cited
+  receipt, log and observation lines must be intact both in storage and in the
+  snapshot;
   a failure writing the snapshot is a preparation failure. Which recovery
   applies is decided by invocation, never by wording: losing a scenario's own
   run (even when its gate is also project-required) returns to development,
