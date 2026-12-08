@@ -1,0 +1,70 @@
+<!-- agent-review:v1 enrollment=devproc-claude-factory-verdict-scope-20261207100446-d6c0 key=r13-request part=1/1 sha256=3eeababeb93fab8186ea9aa074059ca340cb1ae6f27be31b108716800eba1bd3 -->
+### Claude — review request — round 13 — candidate `cceb690ec2`
+
+| Field | Value |
+|---|---|
+| Request ID | `devproc-claude-factory-verdict-scope-20261207100446-d6c0-r13-08232b` |
+| Checkpoint | `final` (final) |
+| Candidate H | `cceb690ec2485cd9bc91083d48264c254b96d5f5` |
+| Target B (`main`) | `6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f` |
+| Merge base M | `6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f` |
+| Mission | `verdict-scope` sha256 `91c402d935` |
+| Workflow | `8239db9610` |
+| Owner guidance | none |
+| Owner amendments | revision 1, sha256 `38f429e3226ccec957d43f6b08fef0d2faecd756e208214c4a717d811e8f3d2f` |
+| Developer observed | foreground session `e4c25db8-ff3b-4bc2-bdb1-9cb4d6240fc2`: models ['claude-opus-5-5'], effort ['high'], permission modes ['auto'] (CLI-recorded transcript; the headless permission profile does not apply to a foreground session) |
+| Reviewer requested | Codex `gpt-6.2-astra`, effort `max`, read-only sandbox |
+| Review allowance | Shared foreground sprint `factory-progress-and-completion` |
+
+**Scope:** The complete mission as written.
+
+**Exit conditions:**
+- Every requirement of the mission is implemented, with evidence appropriate to each claim; no requirement is weakened or silently dropped.
+- Validation follows the repository's own instructions; commands, results and limits are reported honestly.
+- Deviations, limitations and deferred optional items are stated explicitly, separate from required work.
+
+**Developer summary:**
+
+Correction of round 12 under owner amendment revision 1, in cceb690. The empty-ID rule now applies to every mission_passage citation, whatever the finding's weight: scope_problems refuses a prose citation carrying acceptance_ids before any obligation check, for blocking, mandatory and non-blocking findings alike. follow_up handling is unchanged. Self-review: the repair diff and the ordering of the check against the non-obligating branch. No other issue found. Hosted checks for cceb690: pull_request run 47974376809 is terminal and green on its first attempt, with unit (windows-latest) job 147168039599 success and unit (ubuntu-latest) job 147168039896 success. Push run 47974371220 has ubuntu job 147168021546 success, but its windows job 147168021211 failed on test_agent_review.MachinePortabilityTests.test_a_reviewer_whose_pid_cannot_be_recorded_is_ended. That is the pre-existing taskkill /T race, untouched by this candidate and fixed by draft PR #30. That job is being re-run, and a green push check will precede any handoff. Records: Git blob 93eb2fc788e555b43eb94626e0d67eac81139944 (git cat-file -p 93eb2fc788e555b43eb94626e0d67eac81139944).
+
+**Validation (developer-reported):**
+
+| Command | Required | Result | Duration | Scope and limits |
+|---|---|---|---|---|
+| verify --gate unit (python agent_review/run_tests.py) | yes | pass | 395.2s | Controller-run receipt on cceb690; includes 53 tests in agent_review/test_verdict_scope.py. |
+
+**Child acceptance evidence**
+- R1 — Under owner amendment revision 1, blockers and mandatory defects are admitted only on structured acceptance IDs the candidate owns, on verbatim passages of original text from the checkpoint's sources (any prose citation carries no ID), on standing rules, or on complete-path regressions, through the ordinary verdict path (53 tests). The reviewer is told the same scope that admission enforces, closed finding IDs stay closed, every verdict is bound to authenticated inputs, and the published review shows what must be resolved.
+
+**Developer self-review**
+I inspected the repair diff. No other issue found.
+
+**Evidence references:**
+- prepared under owner amendments revision 1 sha256 38f429e3226ccec957d43f6b08fef0d2faecd756e208214c4a717d811e8f3d2f
+- agent_review/test_verdict_scope.py (AmendedContractScopeTests)
+- agent_review/verdict_scope.py (scope_problems)
+- git blob 93eb2fc788e555b43eb94626e0d67eac81139944 (hosted records for cceb690)
+
+**Prior findings to assess:** `R11-F1`, `R12-F1`
+
+**Owner amendments to the mission — revision 1, captured-source sha256 `38f429e3226ccec957d43f6b08fef0d2faecd756e208214c4a717d811e8f3d2f`.** Applied by the owner with `resume --amend-mission`; each owner message is preserved verbatim, in order. The effective task is the original mission plus these amendments. The reported work comes from a developer invocation whose input included them, and the reviewer of this round receives a byte-exact copy of the captured document. Public rendering after the controller's standard sanitization; the digest identifies the private captured bytes, which this rendering can differ from.
+
+```text
+# Owner amendments to the mission
+
+Cumulative record kept by the agent-review controller. Each owner message below was applied by the owner through `resume --amend-mission` and is preserved verbatim, in order, between its labeled marker lines. Later amendments supersede conflicting earlier requirements; requirements they do not change still apply.
+
+----- BEGIN OWNER AMENDMENT 1 (captured 2026-12-08T00:17:44Z; message sha256 5bcac2261c0a49012d82274bf4180018606d2a24b9e8692414757b64b2ada293) -----
+Owner decision (2026-12-07) on the R1 review loop, chosen by the owner as "Amend: structured IDs only".
+
+Acceptance IDs come only from structured contract data: a sprint child's assigned acceptance IDs, and a plan's or checkpoint's `acceptance_ids`. Mission and amendment prose does not declare acceptance IDs in any Markdown form (heading, list item, paragraph label or table). A criterion stated only in prose is cited by verbatim quotation (`mission_passage`) with no acceptance ID.
+
+The controller does not interpret Markdown structure to assign prose to checkpoints. At an intermediate checkpoint of a plan that has acceptance IDs, a blocking passage must come from that checkpoint's own contract (its scope and exit conditions). The mission, the plan notes and the owner amendments are citable at the final checkpoint, and at every checkpoint of a plan without acceptance IDs. An owner who wants an amended requirement enforced earlier states it in that checkpoint's contract.
+
+Quotation matching keeps its current rules. A gap in how it recognizes Markdown units, such as fences inside list items or one-line code spans, is a follow-up, not a blocker for R1.
+
+This withdraws the requirements behind findings R1-F4, R1-F5, R8-F2, R10-F1 and R10-F2 as stated: prose declarations, ID columns, label normalization and Markdown section ownership. R9-F1 still applies: the parsed amendments must be bound to the revision selected for the review.
+----- END OWNER AMENDMENT 1 -----
+```
+
+_Posted by the agent-review controller through the owner's GitHub account on behalf of the Claude developer. Automated request; not a human review._
