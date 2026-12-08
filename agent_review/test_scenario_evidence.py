@@ -657,6 +657,113 @@ class RecoveryPathTests(unittest.TestCase):
         state = env.controller().state
         self.assertEqual(("done", 2, 2), (state["phase"], len(env.developer.calls), len(env.reviewer.calls)))
 
+    def test_a_request_retry_rechecks_its_evidence_before_posting(self):  # R2-F2 (round 4)
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        env.gh.fail_next = 1  # SIMULATED: GitHub rejects the first POST (nothing stored)
+
+        def backoff(_seconds):  # the log is lost during the retry backoff
+            log = ctl.dir / "evidence" / receipt["log"]
+            if log.exists():
+                log.unlink()
+        ctl.sleep = backoff
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        with self.assertRaises(ar.UsageError):
+            ctl.review_round()
+        self.assertEqual((0, 0), (self.count(env, "review request — round 1"), len(env.reviewer.calls)))
+        self.assertEqual("withdrawn", env.controller().state["publications"]["r01-request"]["state"])
+
+    def test_a_superseded_round_reconciles_its_stored_request_before_withdrawal(self):  # R2-F2 (round 4)
+        env = self.fixed()
+        receipt = self.interrupted(env, stored=True)  # stored on GitHub, never acknowledged locally
+        (env.controller().dir / "evidence" / receipt["log"]).unlink()
+        env.commit("feature.txt", "fixed, moved\n", "the candidate moves before recovery")
+        env.push()
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "recover"])
+        self.assertIn(code, (0, ar.EXIT_USAGE), out)
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, self.count(env, "review request — round 1"))
+        self.assertEqual(1, self.count(env, "round 1 review request is withdrawn"))
+        self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_late_confirmed_parts_of_a_withdrawn_request_reach_the_archive(self):  # R4-F1
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        long_report = {**t.report(env, "final"), "summary": "simulated long developer summary line\n" * 1800}
+
+        def crash_on_part_two(record):
+            if "_Part 2 of 2._" in record["body"]:
+                env.gh.on_post = None
+                raise KeyboardInterrupt("simulated crash after GitHub stored part two, before acknowledgement")
+        env.gh.on_post = crash_on_part_two
+        self.assertIsNone(ctl.accept_report(long_report))
+        ctl.transition("review", "t")
+        with self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        request = env.controller().state["publications"]["r01-request"]
+        self.assertEqual(2, len(request["parts"]))
+        self.assertIn("**Required scenarios", Path(request["parts"][1]["body_file"]).read_text(encoding="utf-8"))
+        (ctl.dir / "evidence" / receipt["log"]).unlink()
+        listing = env.gh.comments
+        hidden = {"on": True}  # SIMULATED listing lag for the stored part two
+        env.gh.comments = lambda number: [c for c in listing(number)
+                                          if not (hidden["on"] and "_Part 2 of 2._" in c["body"])]
+        with self.assertRaises(ar.UsageError):
+            env.controller().review_round()  # withdrawn: part one delivered, part two unconfirmed
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])  # the first archive: part two unresolved
+        self.assertNotEqual(0, code, out)
+        hidden["on"] = False
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "part two is visible"])
+        self.assertEqual(0, code, out)
+        self.assertEqual("done", env.controller().state["phase"])
+        folder = env.work / "docs/agent-reviews/pr-7"
+        records = "".join(t.git(env.work, "show", f"HEAD:docs/agent-reviews/pr-7/{p.name}")
+                          for p in folder.iterdir() if "-r01-request" in p.name and not p.name.endswith("withdrawn.md"))
+        for part in request["parts"]:
+            self.assertIn(part["marker"], records)  # both parts are in the committed records
+        self.assertIn(f"receipt `{self.receipt_path(ctl, receipt).name}`", records)
+
+    def test_evidence_lost_during_the_handoff_post_reopens_a_headless_run(self):  # R4-F2
+        env = t.Env("headless", plan=plan(SAVE_LOAD), cfg_overrides={"gates": {"smoke": SMOKE}},
+                    extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        runs = []
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+
+        def reverify(e):
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+        env.developer.script = [work, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}, {"decision": "ready_for_owner_review"}]
+
+        def lose_on_first_receipt(record):  # SIMULATED: the bound log is lost while the first receipt is stored
+            if "awaiting owner review" in record["body"]:
+                env.gh.on_post = None
+                (env.dir / "evidence" / runs[0]["log"]).unlink()
+        env.gh.on_post = lose_on_first_receipt
+        code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(0, code, out)
+        state = env.controller().state
+        self.assertEqual(("done", 2, 2), (state["phase"], len(env.developer.calls), len(env.reviewer.calls)))
+        receipts = [k for k in state["publications"] if k.startswith("final-status-") and ar.VERDICT_KEY_RE.match(k)]
+        self.assertEqual(2, len(receipts))
+        self.assertEqual(1, len([k for k in receipts if state["publications"][k]["state"] == "superseded"]))
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""
@@ -804,6 +911,51 @@ class ReceiptIdentityTests(unittest.TestCase):
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         code, out = self.review(env)
         self.assertEqual(0, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_a_scenario_receipt_needs_a_valid_run_identity(self):  # R3-F2 (round 4)
+        env = self.make(SAVE_LOAD)
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        damaged = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        path = ctl.dir / "evidence" / (damaged["log"][:-len(".log")] + ".json")
+        for bad in (damaged["run_id"][:8], [damaged["run_id"]]):
+            data = ar.read_json(path)
+            data["run_id"] = bad  # SIMULATED damage on the newest passing receipt; its start marker stays
+            ar.atomic_write_json(path, data)
+            code, out = self.review(env)
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("run identity", str(out))
+            self.assertEqual(0, len(env.reviewer.calls))
+        fresh = env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(fresh["run_id"], env.reviewer.calls[0]["request"]["required_scenarios"][0]["run_id"])
+
+    def test_a_malformed_log_name_stays_with_its_own_receipt(self):  # R4-F3
+        other = {"argv": [sys.executable, "-c", "print('other ok')"], "timeout_minutes": 5}
+        env = self.make(SAVE_LOAD, gates={"smoke": SMOKE, "other": other})
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        good = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        unrelated = ctl.run_gate("other")
+        path = ctl.dir / "evidence" / (unrelated["log"][:-len(".log")] + ".json")
+        data = ar.read_json(path)
+        data["log"] = ""  # SIMULATED damage on a supplemental gate's receipt
+        ar.atomic_write_json(path, data)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1")]}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(good["log"], env.reviewer.calls[0]["request"]["required_scenarios"][0]["log"])
+        required = ctl.dir / "evidence" / (good["log"][:-len(".log")] + ".json")
+        data = ar.read_json(required)
+        data["log"] = ""  # the same damage on the required receipt
+        ar.atomic_write_json(required, data)
+        error = env.controller().accept_report(t.report(env, "final", [t.fixed("R1-F1", "HEAD")]))
+        self.assertIn("its log name is malformed", error)
         self.assertEqual(1, len(env.reviewer.calls))
 
     def test_ids_due_together_must_be_distinct(self):  # R2-F4

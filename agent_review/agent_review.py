@@ -4000,6 +4000,8 @@ class Controller:
                                              "POST may have been stored but has not appeared. Check the PR; if it is "
                                              "absent, resume with --resend-undelivered (nothing is re-posted blindly)")
                     if not found and tentative is None:
+                        if self.request_held(key):  # re-checked before every new POST (retries, later parts)
+                            return record  # never posted; the review path withdraws it (scenario_stop)
                         if self.viewer() != self.cfg["expected_actor"]:  # checked at the mutation itself
                             raise Stop("BLOCKED", f"the gh login is {self._viewer}, not {self.cfg['expected_actor']}; "
                                                   "nothing was posted")
@@ -4345,8 +4347,8 @@ class Controller:
                  and self.binding_of(rnd, "amendments") == amendments)  # nor under another amended task
         if not reuse:
             if rnd:
-                if self.request_held(f"r{rnd['round']:02d}-request"):  # never sent: withdrawn, not left pending
-                    self.retire_request(rnd, "its round was superseded and its scenario evidence no longer verifies")
+                if self.request_held(f"r{rnd['round']:02d}-request"):  # withdrawn (reconciled first), not left pending
+                    self.withdraw_request(rnd, "its round was superseded and its scenario evidence no longer verifies")
                 rnd["status"] = "superseded"
                 self.state["active_round"] = None
             if self.state.get("last_report_for") != candidate["H"]:
@@ -4684,7 +4686,9 @@ class Controller:
         for gate, (_, paths) in self.gate_status(rnd["H"]).items():  # latest receipts under the shared rule
             for path in paths:
                 data = read_json(path)
-                log = path.with_name(str(data.get("log")))
+                if not log_name_ok(data.get("log")):
+                    continue  # a malformed log name: that receipt is not supplied (its gate already fails)
+                log = path.with_name(data["log"])
                 if log.is_file() and sha256_file(log) == data.get("log_sha256"):  # pass or fail; never tampered
                     receipts += [path, log]
         if self.state["mode"] == "foreground":
@@ -5534,7 +5538,7 @@ class Controller:
 
     def receipt_problems(self, path, data, commit):
         gate = (self.cfg.get("gates") or {}).get(data.get("gate"))
-        log = path.with_name(str(data.get("log")))
+        log = path.with_name(data["log"]) if log_name_ok(data.get("log")) else None  # damage stays this receipt's
         problems = ["receipt is damaged or unreadable"] if data.get("damaged") else []
         if not gate:
             problems.append("gate is not declared by the project")
@@ -5548,7 +5552,9 @@ class Controller:
             problems.append("bound to another commit")
         if data.get("exit_code") != 0 or data.get("worktree_unchanged") is not True or data.get("passed") is not True:
             problems.append("did not pass")
-        if not log.is_file() or sha256_file(log) != data.get("log_sha256"):
+        if log is None:
+            problems.append("its log name is malformed")
+        elif not log.is_file() or sha256_file(log) != data.get("log_sha256"):
             problems.append("log missing or altered")
         return problems
 
@@ -5630,6 +5636,8 @@ class Controller:
         problems = []
         if data.get("argv") != [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + spec["args"]:
             problems.append("it ran another command")
+        if run_id_of(data) is None:
+            problems.append("its run identity is missing or malformed")
         recorded = data.get("gate_settings_sha256")
         if recorded is None:
             problems.append("it predates gate-settings binding, so the settings it ran under are unknown; run it again")
@@ -5724,6 +5732,8 @@ class Controller:
             return f"its bound receipt {name} is not valid evidence: " + "; ".join(problems)
         if data.get("log") != ref.get("log") or data.get("log_sha256") != ref.get("log_sha256"):
             return f"its bound log does not match receipt {name}"
+        if ref.get("run_id") != run_id_of(data):
+            return f"its bound run identity does not match receipt {name}"
         return scenario_evidence.observation_problem(ref, path.with_name(ref["log"]).read_bytes())
 
     def round_scenario_problems(self, rnd, checkpoint=None):
@@ -5749,6 +5759,26 @@ class Controller:
         current = [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(rnd["H"], checkpoint)[1]]
         return current + [p for p in self.round_scenario_problems(rnd, checkpoint) if p not in current]
 
+    def withdraw_request(self, rnd, reason):
+        """Withdraw a scenario round's request: its parts are first reconciled with the PR (a stored POST whose
+        response was lost is found); unsent parts are never sent; delivered parts get one correction, and a part whose
+        delivery is still unconfirmed is corrected in advance; a request found fully delivered is settled."""
+        key = f"r{rnd['round']:02d}-request"
+        request = self.state.get("publications", {}).get(key)
+        if not request or request["state"] in ("superseded", "withdrawn"):
+            return
+        self.visible_parts(key, request)
+        uncertain = any(q.get("posting_since") and not q.get("comment_id") for q in request["parts"])
+        self.retire_request(rnd, reason)
+        if request["state"] == "pending" and all(q.get("comment_id") for q in request["parts"]):
+            request["state"] = "posted"  # delivered in full (found on the PR): settled, corrected by retire_request
+        withdrawn = f"{key}-withdrawn"
+        if uncertain and withdrawn not in self.state.get("publications", {}):
+            self.queue(withdrawn, f"### Workflow — correction — round {rnd['round']} review request is withdrawn\n\n"
+                                  f"The review request for `{short(rnd['H'])}` may have been posted (its delivery was "
+                                  f"not confirmed) and will not receive a current verdict: {reason}. Any part not yet "
+                                  "posted will not be sent.\n\n_Automated workflow status; not a human review._\n")
+
     def scenario_stop(self, rnd, problems, envelope=None):
         """Required scenario evidence is missing or no longer verifies: no reviewer is launched and no verdict is
         accepted or charged. A round with a result has its verdict retired (corrected where visible, kept as history);
@@ -5757,14 +5787,6 @@ class Controller:
         developer is dispatched again; foreground: the command is refused with the reason)."""
         reason = "required scenario evidence is missing or no longer verifies: " + "; ".join(problems)
         pubs = self.state.get("publications", {})
-        uncertain = False
-        if rnd is not None:
-            key = f"r{rnd['round']:02d}-request"
-            request = pubs.get(key)
-            if request and request["state"] not in ("superseded", "withdrawn"):
-                self.visible_parts(key, request)  # a stored POST whose response was lost is found first
-                # a POST whose outcome is still unknown may appear later: it is corrected in advance
-                uncertain = any(q.get("posting_since") and not q.get("comment_id") for q in request["parts"])
         verdict = rnd is not None and (envelope is not None or f"r{rnd['round']:02d}-review" in pubs)
         with self.txn():
             if rnd is not None:
@@ -5772,17 +5794,7 @@ class Controller:
                     self.retire_verdict(rnd, reason, envelope=envelope, historical_if_unsent=True)
                     rnd["status"] = "invalidated"  # not accepted and not charged
                 else:
-                    self.retire_request(rnd, reason)
-                    request = self.state.get("publications", {}).get(f"r{rnd['round']:02d}-request")
-                    if request and request["state"] == "pending" and all(q.get("comment_id") for q in request["parts"]):
-                        request["state"] = "posted"  # delivered in full (found on the PR): settled, corrected above
-                    withdrawn = f"r{rnd['round']:02d}-request-withdrawn"
-                    if uncertain and withdrawn not in self.state.get("publications", {}):
-                        self.queue(withdrawn, f"### Workflow — correction — round {rnd['round']} review request is "
-                                              f"withdrawn\n\nThe review request for `{short(rnd['H'])}` may have been "
-                                              f"posted (its delivery was not confirmed) and will not receive a current "
-                                              f"verdict: {reason}. Any part not yet posted will not be sent.\n\n"
-                                              "_Automated workflow status; not a human review._\n")
+                    self.withdraw_request(rnd, reason)
                     rnd["status"] = "superseded"
                 rnd["superseded_reason"] = reason
                 self.state["active_round"] = None
@@ -5797,6 +5809,18 @@ class Controller:
                          + f". Run `verify --enrollment {self.state['enrollment_id']} --gate <gate> -- <args>` for "
                            "each scenario on the committed candidate, then submit a report for review "
                            "(`review --report`)")
+
+    def scenario_reopen(self, lost):
+        """The ready review's scenario evidence is lost: its handoff receipts are retired (corrected where visible),
+        the PR status updated and development reopened (reopen). Headless continues in its run loop; foreground is
+        told how to recover. An exhausted round allowance still stops (reopen raises BLOCKED)."""
+        self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost))
+        if self.state["mode"] != "foreground":
+            return "REOPENED"
+        raise UsageError("not ready for owner review: the ready review's scenario evidence cannot be verified ("
+                         + "; ".join(lost) + "). The handoff was retired and development reopened: run "
+                         f"`verify --enrollment {self.state['enrollment_id']} --gate <gate> -- <args>` for each "
+                         "scenario, then submit a report for a new review (`review --report`)")
 
     def ready_scenario_problems(self, ready):
         """The ready review's scenario conditions, checked directly: the scenarios are satisfied now on its candidate,
@@ -7170,7 +7194,8 @@ class Controller:
         for pub in sorted(self.state.get("publications", {}).values(), key=lambda p: p["seq"]):
             if pub["key"] in archived_keys or (pub["key"].startswith("final-status-") and VERDICT_KEY_RE.match(pub["key"])):
                 continue  # receipts describe the archive head; their corrections are substantive records
-            if pub["state"] == "superseded" and any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
+            if pub["state"] in ("superseded", "withdrawn") and \
+                    any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
                 self.visible_parts(pub["key"], pub)  # resolve uncertain deliveries before recording what was public
                 if any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
                     continue  # still unresolved: archived once resolved; the handoff is blocked meanwhile
@@ -7212,7 +7237,7 @@ class Controller:
                                   f"{pub['key']}-envelope"))
                     seq += 1
         for pub in sorted(self.state.get("publications", {}).values(), key=lambda p: p["seq"]):
-            if pub["key"] not in archived_keys or pub["state"] != "superseded":
+            if pub["key"] not in archived_keys or pub["state"] not in ("superseded", "withdrawn"):
                 continue  # posted publications are archived only once complete
             if any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
                 self.visible_parts(pub["key"], pub)
@@ -7357,7 +7382,7 @@ class Controller:
         unresolved = sorted(k for k, p in self.state.get("publications", {}).items()
                             if any(part.get("posting_since") and not part.get("comment_id") for part in p["parts"]))
         uncovered = sorted(k for k, p in self.state.get("publications", {}).items()
-                           if k in set(self.state.get("archived_keys", [])) and p["state"] == "superseded"
+                           if k in set(self.state.get("archived_keys", [])) and p["state"] in ("superseded", "withdrawn")
                            and self.unarchived_parts(p))
         if uncovered:
             reasons.append("committed records lack delivered parts of " + ", ".join(uncovered))
@@ -7581,14 +7606,11 @@ class Controller:
             raise
         lost = self.ready_scenario_problems(ready)
         if lost:  # scenario evidence is gone or no longer satisfied: no retry makes this verdict current; a new review
-            self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost))
-            if self.state["mode"] != "foreground":
-                return "REOPENED"  # the headless loop continues: the developer re-runs the scenario and reports
-            raise UsageError("not ready for owner review: the ready review's scenario evidence cannot be verified ("
-                             + "; ".join(lost) + "). The handoff was retired and development reopened: run "
-                             f"`verify --enrollment {self.state['enrollment_id']} --gate <gate> -- <args>` for each "
-                             "scenario, then submit a report for a new review (`review --report`)")
+            return self.scenario_reopen(lost)
         reasons, notes = self.readiness(archive_head)
+        lost = self.ready_scenario_problems(ready) if reasons else None  # lost while readiness was being checked
+        if lost:
+            return self.scenario_reopen(lost)
         if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
                for r in reasons):
             self.invalidate_ready("; ".join(reasons))
@@ -7621,6 +7643,9 @@ class Controller:
                              keep=f"final-status-{short(archive_head)}")  # never two current receipts
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
+        lost = self.ready_scenario_problems(ready) if after else None
+        if lost:  # lost during the receipt POST: the receipt is retired (corrected) and development reopens
+            return self.scenario_reopen(lost)
         if after:
             self.publish(f"final-status-{short(archive_head)}-superseded",
                          f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
@@ -7630,6 +7655,9 @@ class Controller:
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section)
+        lost = self.ready_scenario_problems(ready) if final else None
+        if lost:  # lost during the body edit: the receipt is retired, the index updated, development reopens
+            return self.scenario_reopen(lost)
         if final:  # changed during the body edit: correct the index and receipt before recording anything
             self.update_pr_body(f"handoff for `{short(archive_head)}` superseded during publication ({'; '.join(final)}).")
             self.publish(f"final-status-{short(archive_head)}-superseded-late",
@@ -8006,6 +8034,12 @@ def gate_definition_id(gate):
 
 RUN_ID_RE = re.compile(r"[0-9a-f]{32}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def log_name_ok(name):
+    """A receipt's log name is a plain file name in the evidence folder (no separators, not empty, not . or ..)."""
+    return isinstance(name, str) and name not in ("", ".", "..") and Path(name).name == name and \
+        PureWindowsPath(name).name == name
 
 
 def run_id_of(data):
