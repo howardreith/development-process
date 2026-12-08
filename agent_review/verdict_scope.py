@@ -339,9 +339,6 @@ def _basis_problem(f, enumerated, owned, task_texts, rule_texts, changed_files, 
         if child:
             return (f"{fid}: this candidate's criteria are its assigned acceptance IDs ({', '.join(owned)}); cite one "
                     "of them, a standing repository rule or a regression")
-        if f["acceptance_ids"]:
-            return (f"{fid}: a mission_passage cites prose, which declares no acceptance IDs (owner amendment 1): give "
-                    "it empty acceptance_ids, or cite an owned ID with an acceptance_criterion basis")
         if not quotes_from(basis["reference"], task_texts):
             where = "the effective task" if enumerated is None else \
                 "this checkpoint's effective task (at an intermediate checkpoint of a plan with acceptance IDs: its " \
@@ -379,6 +376,10 @@ def scope_problems(findings, ledger, owned, task_texts, rule_texts, changed_file
             reasons.append(f"{fid}: optional polish cannot block readiness; report it with blocks_readiness false "
                            "as a follow-up")
         prior = ledger.get(fid) or {}
+        if kind == "mission_passage" and f["acceptance_ids"]:  # whatever the finding's weight (owner amendment 1)
+            reasons.append(f"{fid}: a mission_passage cites prose, which declares no acceptance IDs (owner amendment "
+                           "1): give it empty acceptance_ids, or cite an owned ID with an acceptance_criterion basis")
+            continue
         if not imposes_obligation(f):
             if prior and entry_obligation(prior) and not polish_released(prior, f):
                 reasons.append(f"{fid}: this ID is (or was) a finding the candidate must resolve; it cannot be "

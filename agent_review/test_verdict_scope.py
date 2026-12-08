@@ -1266,8 +1266,7 @@ class AmendedContractScopeTests(unittest.TestCase):
         retry = env.reviewer.calls[1]["prompt"]
         for fid in ("R1-F1", "R1-F2", "R1-F3"):
             self.assertIn(f"{fid}: this contract enumerates no acceptance IDs", retry)
-        self.assertIn("R1-F4: acceptance_ids must be empty or owned by this candidate (the contract enumerates none)",
-                      retry)
+        self.assertIn("R1-F4: a mission_passage cites prose, which declares no acceptance IDs", retry)
         ledger = env.controller().state["findings"]
         self.assertEqual({"R1-F1": [], "R1-F2": [], "R1-F3": []},
                          {f: e["finding"]["acceptance_ids"] for f, e in ledger.items()})
@@ -1386,6 +1385,31 @@ class AmendedContractScopeTests(unittest.TestCase):
         self.assertIn("the bound owner amendments cannot be split into their recorded messages", stop.exception.reason)
         self.assertEqual([], env.reviewer.calls)
         self.assertEqual({}, env.controller().state.get("findings") or {})
+
+    def test_a_nonblocking_prose_question_carries_no_acceptance_id(self):  # R11-F1
+        """The empty-ID rule applies to every prose citation, whatever the finding's weight: a non-blocking question
+        quoting prose with an owned ID is refused before publication, and the corrected citation is recorded and
+        published with no acceptance ID. A follow_up keeps its ordinary handling."""
+        env = t.Env(plan=plan_of(("final", "final", ("A1",), ("e",))),
+                    mission_text="# Exporter\n\nRecords end with a checksum.\n")
+        self.addCleanup(env.cleanup)
+        question = {**t.finding("R1-F2", blocks=False, category="question", acceptance_ids=["A1"],
+                                basis=basis("mission_passage", "Records end with a checksum.")),
+                    "title": "Does the trailer count as a record?"}
+        follow_up = t.finding("R1-F3", blocks=False, category="optional_polish",
+                              basis=basis("follow_up", "a wording preference"))
+        blocker = t.finding("R1-F1")
+        self.assertEqual("changes_required", self.review(env, env.controller(), "final", [
+            {"decision": "changes_required", "findings": [blocker, question, follow_up]},
+            {"decision": "changes_required", "findings": [blocker, {**question, "acceptance_ids": []}, follow_up]}]))
+        self.assertIn("R1-F2: a mission_passage cites prose, which declares no acceptance IDs",
+                      env.reviewer.calls[1]["prompt"])
+        ledger = env.controller().state["findings"]
+        self.assertEqual(([], "follow_up"), (ledger["R1-F2"]["finding"]["acceptance_ids"],
+                                             ledger["R1-F3"]["finding"]["scope_basis"]["kind"]))
+        published = json.dumps(env.gh.comments_list)
+        self.assertIn("Does the trailer count as a record?", published)
+        self.assertNotIn("acceptance: A1", published)
 
     def test_a_prose_quotation_carries_no_acceptance_id(self):  # R11-F1
         """Owner amendment 1: a criterion stated only in prose is quoted with no acceptance ID, also where the plan
