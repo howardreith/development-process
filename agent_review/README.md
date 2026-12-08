@@ -770,7 +770,20 @@ fails the receipt when an output stream or log cannot be captured, ends only whe
 the whole run has (the gate exited, both streams ended, and no other member of
 its job or group remains; a tree that cannot be listed for 30 s is recorded as
 incomplete rather than waited on forever) and then writes a completion record,
-which counts only when complete. On
+which counts only when complete: it covers every configured lock path, its exit
+code agrees with the supervisor's, and it shows the whole tree ended (a tree that
+could not be listed to the end leaves the run unfinished until its group is shown
+to be gone). A supervisor that cannot list its tree refuses before the payload
+starts, and one that is never acknowledged, or whose payload cannot be launched,
+records a never-started outcome that answers the run and is charged no lock.
+Recorded starts without an offset are UTC, and a remembered PID counts as the
+run's only while it is the same process (same start time). Lock identities are
+read through one handle; a file replaced during the read is indeterminate. An
+uncertain observation of a lock that is gone by the end of the run leaves no
+history. The runtime declaration is superseded whenever a fresh report is
+required (a guidance revision, a candidate change, an invalidated ready result, a
+reopened handoff), and an enrollment from before the explicit record uses its
+last accepted report when that is unambiguous. On
 Windows, gates and the reviewer run in job objects created suspended, joined,
 verified and resumed; if Windows refuses, the launch fails visibly and nothing
 runs uncontained. The reviewer's job ends with the controller (it is
