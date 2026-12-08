@@ -593,12 +593,17 @@ or PAUSED report. Avoid automatic model downgrades and open-ended review loops.
 - Runtime locks (owner decision 2026-12-07): the controller never removes or
   changes one. A lock refuses a handoff, amendment, guidance update, activation
   or transfer while it is, or cannot be ruled out as, the enrollment's own: a
-  gate run is unfinished; a gate run acquired it, or acquired it without its
-  recorded owner being shown to be another live process; a restoration is
-  declared pending; there is no current report declaring no runtime use; or a
-  gate receipt predates acquisition records. Any other lock is another task's
-  and is reported with its recorded owner (session, PID and whether that
-  process runs, with its start time), never refused. A gate runs under a
+  gate run is unfinished; a gate run left it in a state the lock did not have
+  before the run (by the supervisor's events or the before and after
+  inventories) without that state being attributed to another live process; a
+  gate receipt did not inventory the path; the lock cannot be inspected; the
+  latest report declares a pending restoration or runtime use; or no current
+  report declares no runtime use (none yet, or a transfer came after it). Each
+  gate receipt records the identity (acquisition and content) of every
+  configured path before and after the run, absent paths included. Any other lock is another task's
+  and is reported with its recorded owner (session, purpose, PID and whether
+  that process runs, with its start time) and when the lock was acquired and
+  last modified, never refused. A gate runs under a
   supervisor that relays its output to durable logs, records the process IDs
   of its tree and each lock acquisition during the run, ends only when the
   whole tree has, and writes a completion record. On Windows, gates and the

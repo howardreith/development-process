@@ -721,15 +721,18 @@ blocks depends on whose it may be (owner decision 2026-12-07):
 
 - **The enrollment's own, or not ruled out** (refuses a handoff, an amendment,
   a guidance update, an activation or a transfer): a gate run of the enrollment
-  has no completed receipt; one of its gate runs acquired the lock, or acquired
-  it while the lock's recorded owner could not be shown to be another live
-  process; its last report declares a pending restoration; there is no current
-  report declaring no runtime use (none yet, one cleared by a transfer, or one
-  declaring `restored_confirmed`); or a gate receipt predates acquisition
-  records. A timestamp alone never decides.
+  is unfinished; one of its gate runs left the lock in a state it did not have
+  before the run (by its supervisor's events or its before and after
+  inventories) and that state was not attributed to another live process; a
+  gate receipt did not inventory the path (recorded before acquisitions were,
+  or before the path was configured); the lock cannot be inspected; the latest
+  report declares a pending restoration or runtime use (`restored_confirmed`);
+  or there is no current declaration (no report yet, or a foreground transfer
+  came after the latest report). A timestamp alone never decides.
 - **Another task's** (for example another project's session on a shared game
-  lane): reported, never refused, in `status` (`runtime_locks.reported`), the
-  readiness notes and the `runtime_lock_notes` of a transfer or activation.
+  lane): reported, never refused, in `status` (`runtime_locks.reported`; the
+  notes a command was admitted with appear as `runtime_lock_notes`), the
+  readiness notes, a mixed refusal, and the result of a transfer or activation.
 
 Every refusal and note names the lock's recorded owner (`session`, `pid`,
 start time and purpose, read from `key=value` lines or a JSON object, with or
@@ -738,29 +741,42 @@ Windows with its process start time; a live PID that started after the lock was
 acquired is reported as reused, and a process that cannot be inspected as
 `state unknown`), and when the lock was acquired and last modified.
 
-A lock's identity is its acquisition (file ID and creation stamp) and its
-content digest, so a lock released and taken again is a new acquisition even
-with identical bytes, and a content update keeps its acquisition. Each gate
-receipt records every configured path before and after the run (absent paths as
-`null`) and the run's acquisitions (`runtime_locks.acquired`).
+A lock's identity is its acquisition (file ID and creation time; on Linux the
+`statx` birth time, never `ctime`; `-` where a filesystem records none, in which
+case reacquisition cannot be told apart and the lock counts as possibly the
+enrollment's) and its content digest. Each gate receipt records every configured
+path before and after the run (absent paths as `null`), the run's acquisitions
+(`runtime_locks.acquired`) and any capture failure; `verify` prints the
+acquisitions and, for a run left running, `left_running`. Configured paths are
+made absolute once, so the controller and a gate's supervisor inspect the same
+file.
 
 Gates run under a supervisor (`GATE_LAUNCHER`) that relays the gate's output to
 the controller and always to durable logs next to the receipt, records the
 process IDs of the run's tree (its job object on Windows, its descendants on
-POSIX), classifies each lock acquisition during the run as the run's own,
-another live process's or unknown from the lock's recorded owner PID, ends only
+POSIX), classifies each lock state that appears during the run (an acquisition
+or an in-place change) as the run's own, another live process's or unknown from
+the lock's recorded owner PID, sampling the tree after reading the lock and
+re-evaluating on every observation (an unknown tree, owner or identity is
+`unknown`, never another's), keeps its durable logs redacted like the receipt
+log, fails the receipt when an output stream or log cannot be captured, ends only
 when the whole run has (the gate exited, both streams ended, and on Windows no
 other process remains in its job) and then writes a completion record. On
 Windows, gates and the reviewer run in job objects created suspended, joined,
 verified and resumed; if Windows refuses, the launch fails visibly and nothing
 runs uncontained. The reviewer's job ends with the controller (it is
 read-only); a gate's does not. On a timeout the gate's tree is terminated only
-when none of its own or unknown acquisitions is still held, and the wait for
+when no lock state that changed during the run is still held (unless that exact
+state was attributed to another live process), and the wait for
 them lasts at most `runtime_restoration_grace_minutes` (project config, a
 number above 0 and at most 1440, default 30, validated before the run starts).
 Past it the run is left running, uninterrupted, its receipt records
 `left_running` (supervisor PID, completion record, logs) and the run stays
-unfinished until its completion record exists. A developer is still terminated
+unfinished until its completion record exists; a completion record also answers
+a run whose `verify` helper died before writing the receipt. A run that finishes
+during the grace is a timeout, not a run left running. On POSIX a gate's run
+leads its own process group, so a timeout reaches the gate and a console
+interrupt aimed at the helper does not. A developer is still terminated
 at its deadline only while no configured runtime lock exists: its own runtime
 work can be in progress without gate evidence.
 
@@ -971,7 +987,9 @@ published and nothing is launched.
 python $ar stop   --enrollment <id> --reason "owner update pending"
 # 3. Wait for the background `run` task to exit, then confirm the safe boundary:
 python $ar status --enrollment <id>   # status BLOCKED/PAUSED (or AWAITING_OWNER_REVIEW), developer_running false,
-                                      # lock_holder null, no runtime lock; phase develop, review, finalize or done
+                                      # lock_holder null, runtime_locks.refusing empty (another task's lock, under
+                                      # runtime_locks.reported, does not hold it back); phase develop, review,
+                                      # finalize or done
 # 4. Apply it; the same command continues the same enrollment (run it as a background task again)
 python $ar resume --enrollment <id> --reason "owner update of <date>" --amend-mission <saved-file>
 # 5. Check the delivery evidence (below) before telling the owner the agents received it
