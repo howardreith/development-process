@@ -369,9 +369,12 @@ How the controller checks a scenario:
   receipt, on the candidate, of that gate under its current settings (command,
   argument policy, deadline and every other declared field) and with exactly
   those arguments; a run recorded under other settings is history, while an
-  unfinished or damaged run, or one from before settings were recorded, still
-  counts as newest and blocks. That receipt must pass and its log must show
-  every observation.
+  unfinished or damaged run, one from before settings were recorded, or one
+  whose settings or run identity is malformed still counts as newest and
+  blocks (damage stays local to its own invocation). When a required scenario
+  binds an invocation of a project-required gate, that gate's status for the
+  invocation follows the same settings rule. That receipt must pass and its
+  log must show every observation.
 - **Evidence that does not count.** A prose claim, an unfiltered smoke run, a
   failed or interrupted run, a receipt for an older commit or a replaced
   definition, a run under other gate settings, and a run whose log lacks an
@@ -400,12 +403,18 @@ How the controller checks a scenario:
   again. Another run, even a passing one, cannot stand in for the one the
   reviewer saw.
 - **When evidence is missing or no longer verifies.** No reviewer is launched
-  and no verdict is accepted or charged. A request is withdrawn (unsent parts
-  are never sent; a visible request gets one correction); a verdict is retired
-  and kept as history. The enrollment stays active in develop: run the
-  scenario again and submit a report. If a ready review's evidence is lost
-  before the handoff, `finalize` retires the handoff and reopens development
-  for a new review.
+  and no verdict is accepted or charged. No replay path (`review`, `resume`,
+  `run`) sends a request whose evidence fails; the review path withdraws it
+  (unsent parts are never sent; a visible request gets one correction, and a
+  request whose delivery is still unconfirmed is corrected in advance). A
+  reviewer attempt that may still be running is reconciled first: while its
+  process lives, the round is kept and nothing new launches. A verdict is
+  retired and kept as history. The enrollment stays active in develop: run the
+  scenario again and submit a report. At `finalize`, the ready review's
+  scenario conditions are checked directly (satisfied now, and its bound
+  receipts intact); if either fails, the handoff is retired and development
+  reopens for a new review (a headless enrollment continues in its `run`
+  loop). Other readiness failures keep their usual handling.
 - **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at
   the final checkpoint, a sprint child's) need distinct IDs; enrollment
   refuses a collision before anything is created.
