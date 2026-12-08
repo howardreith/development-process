@@ -385,6 +385,12 @@ def scope_problems(findings, ledger, owned, task_texts, rule_texts, changed_file
                 reasons.append(f"{fid}: this ID is (or was) a finding the candidate must resolve; it cannot be "
                                "restated or reused as a follow-up or a non-obligating finding (use a new ID for an "
                                "unrelated follow-up)")
+            elif kind in ("acceptance_criterion", "mission_passage"):  # a published citation must exist as cited
+                problem = _basis_problem(f, enumerated, list(owned or ()), task_texts, rule_texts, changed_files,
+                                         child)
+                if problem:
+                    reasons.append(problem + " (a non-blocking finding that cites the contract must cite it "
+                                             "accurately)")
             continue
         if kind == "follow_up":
             reasons.append(f"{fid}: a follow_up cannot block readiness; give the blocking basis or set "

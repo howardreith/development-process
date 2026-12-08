@@ -1411,6 +1411,38 @@ class AmendedContractScopeTests(unittest.TestCase):
         self.assertIn("Does the trailer count as a record?", published)
         self.assertNotIn("acceptance: A1", published)
 
+    def test_a_nonblocking_question_cites_the_contract_accurately(self):  # R13-F1
+        """A non-blocking question that cites the contract is checked like any other citation: an acceptance ID must
+        be enumerated (and owned), a prose passage must be quoted verbatim. Both are refused before publication and
+        the accurate retry is recorded; a follow_up keeps its ordinary handling."""
+        env = t.Env(plan=plan_of(("final", "final", ("A1",), ("e",))),
+                    mission_text="# Exporter\n\nRecords end with a checksum.\n")
+        self.addCleanup(env.cleanup)
+        invented = {**t.finding("R1-F2", blocks=False, category="question", acceptance_ids=["Z9"],
+                                basis=basis("acceptance_criterion", "Z9")), "title": "Is Z9 covered?"}
+        misquoted = {**t.finding("R1-F3", blocks=False, category="question",
+                                 basis=basis("mission_passage", "Records must end with a signed checksum.")),
+                     "title": "Is a signature required?"}
+        follow_up = t.finding("R1-F4", blocks=False, category="optional_polish",
+                              basis=basis("follow_up", "a wording preference"))
+        accurate = [{**invented, "acceptance_ids": ["A1"], "scope_basis": basis("acceptance_criterion", "A1")},
+                    {**misquoted, "scope_basis": basis("mission_passage", "Records end with a checksum.")}]
+        blocker = t.finding("R1-F1")
+        self.assertEqual("changes_required", self.review(env, env.controller(), "final", [
+            {"decision": "changes_required", "findings": [blocker, invented, misquoted, follow_up]},
+            {"decision": "changes_required", "findings": [blocker, *accurate, follow_up]}]))
+        retry = env.reviewer.calls[1]["prompt"]
+        self.assertIn("R1-F2: acceptance IDs the contract does not enumerate: Z9", retry)
+        self.assertIn("R1-F3: scope_basis.reference must quote the governing passage", retry)
+        self.assertNotIn("R1-F4:", retry)
+        ledger = env.controller().state["findings"]
+        self.assertEqual((["A1"], "Records end with a checksum."),
+                         (ledger["R1-F2"]["finding"]["acceptance_ids"],
+                          ledger["R1-F3"]["finding"]["scope_basis"]["reference"]))
+        published = json.dumps(env.gh.comments_list)
+        self.assertNotIn("acceptance: Z9", published)
+        self.assertIn("acceptance: A1", published)
+
     def test_a_prose_quotation_carries_no_acceptance_id(self):  # R11-F1
         """Owner amendment 1: a criterion stated only in prose is quoted with no acceptance ID, also where the plan
         owns structured IDs; an owned ID is cited with an acceptance_criterion basis."""
