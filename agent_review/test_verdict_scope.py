@@ -104,19 +104,24 @@ class SprintChildScopeTests(unittest.TestCase):
         env = self.env
         blocking = t.finding("R1-F1", category="optional_polish", acceptance_ids=["A1"],
                              basis=basis("acceptance_criterion", "A1"))
-        polish = t.finding("R1-F1", blocks=False, category="optional_polish", acceptance_ids=["UNASSIGNED-999"],
-                           basis=basis("follow_up", "naming preference"))
+        labeled = t.finding("R1-F1", blocks=False, category="optional_polish", acceptance_ids=["UNASSIGNED-999"],
+                            basis=basis("follow_up", "naming preference"))
+        polish = {**labeled, "acceptance_ids": []}
         contradictory = t.finding("R1-F2", basis=basis("follow_up", "pre-existing defect in another module"))
         env.reviewer.script = [{"decision": "changes_required", "findings": [blocking]},
-                               {"decision": "changes_required", "findings": [contradictory]},
+                               {"decision": "changes_required", "findings": [labeled, contradictory]},
                                {"decision": "ready_for_owner_review", "findings": [polish]}]
         self.assertEqual("ready_for_owner_review", self.submit(self.child_report()))
         self.assertEqual(3, len(env.reviewer.calls))
-        self.assertIn("a follow_up cannot block readiness", env.reviewer.calls[2]["prompt"])
-        self.assertFalse(env.controller().state["findings"]["R1-F1"]["blocks_readiness"])
+        retry = env.reviewer.calls[2]["prompt"]
+        self.assertIn("a follow_up cannot block readiness", retry)
+        self.assertIn("R1-F1: acceptance IDs the contract does not enumerate: UNASSIGNED-999", retry)  # R14-F1
+        stored = env.controller().state["findings"]["R1-F1"]
+        self.assertEqual((False, []), (stored["blocks_readiness"], stored["finding"]["acceptance_ids"]))
         body = env.gh.comments(7)[-1]["body"]
         self.assertIn("#### Follow-up (does not block readiness)", body)
         self.assertNotIn("#### Findings that block readiness", body)
+        self.assertNotIn("UNASSIGNED-999", body)
 
     def test_a_follow_up_defect_neither_blocks_readiness_nor_the_handoff(self):
         env = self.env

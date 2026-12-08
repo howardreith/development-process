@@ -385,6 +385,11 @@ def scope_problems(findings, ledger, owned, task_texts, rule_texts, changed_file
                 reasons.append(f"{fid}: this ID is (or was) a finding the candidate must resolve; it cannot be "
                                "restated or reused as a follow-up or a non-obligating finding (use a new ID for an "
                                "unrelated follow-up)")
+            elif not prior and [i for i in f["acceptance_ids"] if enumerated is None or i not in enumerated]:
+                unknown = [i for i in f["acceptance_ids"] if enumerated is None or i not in enumerated]
+                reasons.append(f"{fid}: acceptance IDs the contract does not enumerate: {', '.join(unknown)} (every "
+                               "finding's acceptance_ids come from structured contract data, owner amendment 1; give "
+                               "a non-blocking finding empty acceptance_ids or an enumerated ID)")
             elif kind in ("acceptance_criterion", "mission_passage"):  # a published citation must exist as cited
                 problem = _basis_problem(f, enumerated, list(owned or ()), task_texts, rule_texts, changed_files,
                                          child)
