@@ -375,9 +375,15 @@ How the controller checks a scenario:
   supplemental gate's damaged or unreadable receipt never blocks another
   gate's scenario). A run's start marker is settled only by the receipt of the
   same invocation, run and start (a marker restored under another start's name
-  stays outstanding). The reviewer's inputs stage each receipt together with
-  its log: a supplemental pair that cannot be read is left out whole, and a
-  bound pair that cannot be read stops the launch recoverably.
+  stays outstanding; so does one without a start record). The reviewer's
+  inputs stage each receipt together with its log, reading both before writing
+  either: a supplemental pair that cannot be read is left out whole; a pair the
+  launch needs (a required gate's latest receipt or a bound scenario receipt)
+  that cannot be read stops the launch recoverably; a failure writing the
+  snapshot is a preparation failure. The last check before launch covers the
+  required gates as well as the scenarios and the round's binding; invalid
+  required-gate evidence there takes the established gate stop (paused, not
+  charged; re-run the gates and report).
   A qualifying receipt needs a well-formed run identity, which its reference
   records. When a required scenario
   binds an invocation of a project-required gate, that gate's status for the
@@ -436,9 +442,11 @@ How the controller checks a scenario:
   retired (corrected where visible) and development reopens for a new review
   (a headless enrollment continues in its `run` loop). An independent
   readiness failure found together with the loss (an altered published record
-  or a separately failing required gate, for example) still stops the
-  enrollment: the stop and its notice are saved in the same transaction as the
-  reopening, before anything is published. Re-verifying an existing handoff
+  or a separately failing gate invocation, for example; the scenario's own run
+  is not one) still stops the enrollment: the stop and its notice are saved in
+  the same transaction as the reopening, before anything is published, and a
+  failure to publish them never replaces the stop. With an exhausted round
+  allowance, both the cap and the independent failure are named. Re-verifying an existing handoff
   (`status --remote`, `resume`) applies the same scenario check last.
 - **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at
   the final checkpoint, a sprint child's) need distinct IDs; enrollment

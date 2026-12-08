@@ -4528,8 +4528,8 @@ class Controller:
                                + "\n```\n\nReturn a complete result that satisfies the output contract. The assessment "
                                  "of the candidate remains yours.\n")
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
-                lost = self.launch_scenario_problems(rnd, self.round_checkpoint(rnd))  # after staging, before launch
-                if lost:
+                lost = self.missing_gates(rnd["H"], self.round_checkpoint(rnd), rnd)  # after staging, before launch:
+                if lost:  # required gates, the scenarios now, and the round's own binding
                     raise ScenarioEvidenceLost(lost)
             except ScenarioEvidenceLost:  # recoverable: the attempt closes as never launched; the round is withdrawn
                 attempt.update(ended=now_iso(), ok=False, fatal=False, launched=False,
@@ -4711,10 +4711,17 @@ class Controller:
                     {"revision": rnd.get("amendment_revision"), "sha256": amendments_sha}, "amendments"))
             (rnd_dir / "owner-amendments.md").write_bytes(data)
             names.append("owner-amendments.md")
-        receipts = []
+        receipts, required_pairs = [], set()
+        required = set(self.required_gates(self.round_checkpoint(rnd)))
         for gate, (_, paths) in self.gate_status(rnd["H"]).items():  # latest receipts under the shared rule
             for path in paths:
-                data = read_json(path)
+                try:
+                    data = read_json(path)
+                except (OSError, ValueError):
+                    if gate in required:
+                        raise ScenarioEvidenceLost([f"required gate {gate}'s receipt could not be read while the "
+                                                    "reviewer's inputs were staged"])
+                    continue  # a supplemental receipt that cannot be read is not supplied
                 if not log_name_ok(data.get("log")):
                     continue  # a malformed log name: that receipt is not supplied (its gate already fails)
                 log = path.with_name(data["log"])
@@ -4724,6 +4731,8 @@ class Controller:
                     intact = False  # unreadable: not supplied (its own gate fails; required evidence is re-checked)
                 if intact:  # pass or fail; never tampered
                     receipts += [path, log]
+                    if gate in required:
+                        required_pairs.add(path.name)
         if self.state["mode"] == "foreground":
             # An interactive session's log mixes unrelated work; only controller-run gate receipts are supplied.
             transcript = ("# Developer tool transcript\n\nForeground session: the whole-session log is withheld because "
@@ -4756,22 +4765,20 @@ class Controller:
                     bound.append(path)
         if receipts or bound:
             (inbox / "evidence").mkdir()
-            bound_names = {path.name for path in bound}
+            needed = {path.name for path in bound} | required_pairs
             pairs = [receipts[i:i + 2] for i in range(0, len(receipts), 2)] + \
                 [[p for p in bound if p.name in (ref["receipt"], ref["log"])] for ref in rnd.get("scenarios") or []]
             for pair in pairs:  # a receipt and its log are staged together, or not at all
-                copied = []
-                try:
-                    for path in pair:
-                        if not (inbox / "evidence" / path.name).exists():
-                            shutil.copy2(path, inbox / "evidence" / path.name)
-                            copied.append(inbox / "evidence" / path.name)
-                except OSError:
-                    for done in copied:
-                        done.unlink(missing_ok=True)
-                    if any(path.name in bound_names for path in pair):
-                        raise ScenarioEvidenceLost([f"a bound scenario receipt or log could not be read while the "
-                                                    "reviewer's inputs were staged"])
+                pair = [path for path in pair if not (inbox / "evidence" / path.name).exists()]
+                try:  # every source of the pair is read before anything is written
+                    contents = [(path.name, path.read_bytes()) for path in pair]
+                except OSError:  # source unavailable: a supplemental pair is left out; required evidence stops
+                    if any(path.name in needed for path in pair):
+                        raise ScenarioEvidenceLost([f"required evidence ({', '.join(p.name for p in pair)}) could "
+                                                    "not be read while the reviewer's inputs were staged"])
+                    continue
+                for name, data in contents:  # a write failure is a snapshot preparation failure (never launched)
+                    (inbox / "evidence" / name).write_bytes(data)
         for ref in rnd.get("scenarios") or []:
             staged = inbox / "evidence" / ref["receipt"]
             log = inbox / "evidence" / ref["log"]
@@ -5611,7 +5618,7 @@ class Controller:
                     problems.append("log missing or altered")
         return problems
 
-    def gate_status(self, commit, strict=frozenset()):
+    def gate_status(self, commit, strict=frozenset(), exclude=frozenset()):
         """{gate: (passed, [latest receipt paths])}. Only runs of the gate's current definition count; runs of a
         replaced definition are history. Within it, the newest run of each argument list supersedes older ones. A
         damaged run fails its gate until a newer valid run of the same argument list exists; a damaged run whose
@@ -5628,6 +5635,8 @@ class Controller:
                 continue  # evidence for a replaced (or undeclared) definition: history only
             if (ident["gate"], ident["argv"]) in strict and under_other_settings(data, gate):
                 continue  # an invocation a required scenario binds: a run under retired settings is history
+            if (ident["gate"], ident["argv"]) in exclude:
+                continue  # left out by the caller (classification of failures by invocation)
             if data.get("damaged"):
                 damage.append((ident["gate"], ident["argv"], ident["stamp"]))
                 continue
@@ -5849,7 +5858,9 @@ class Controller:
         a round without one has its request withdrawn (unsent parts are never sent; visible parts get a correction).
         The enrollment stays ACTIVE in develop: the developer runs the scenario again and reports (headless: the
         developer is dispatched again; foreground: the command is refused with the reason)."""
-        reason = "required scenario evidence is missing or no longer verifies: " + "; ".join(problems)
+        gate_only = not any("scenario" in p for p in problems)  # required gates only: the established gate stop
+        reason = ("required gate evidence for the candidate is no longer valid: " if gate_only else
+                  "required scenario evidence is missing or no longer verifies: ") + "; ".join(problems)
         pubs = self.state.get("publications", {})
         verdict = rnd is not None and (envelope is not None or f"r{rnd['round']:02d}-review" in pubs)
         with self.txn():
@@ -5863,9 +5874,13 @@ class Controller:
                 rnd["superseded_reason"] = reason
                 self.state["active_round"] = None
             self.state["develop_context"] = "needs_report"
+            if gate_only:  # as before for invalid gate evidence: paused, not charged, resumed after re-running gates
+                self.state.update(status="PAUSED", status_reason="required gate evidence invalid: " + "; ".join(problems))
             self.transition("develop", ("verdict not accepted: " if verdict else "review not launched: ") + reason,
                             save=False)
         self.settle_publications()
+        if gate_only:
+            raise Stop("PAUSED", reason + "; no reviewer was launched. Re-run the gates and submit a report for review")
         if self.state["mode"] != "foreground":
             return "needs_report"
         raise UsageError(reason + ("; the verdict was not accepted or charged" if verdict else
@@ -5881,8 +5896,12 @@ class Controller:
         ready = ready or self.state.get("ready_review")
         if ready and any(r.startswith("required gates without a passing controller receipt") for r in reasons or []):
             final_cp = self.state["plan"]["checkpoints"][-1]
-            status = self.gate_status(ready["H"], self.scenario_invocations(final_cp))
-            gates = [g for g in self.required_gates(final_cp) if not status.get(g, (False, []))[0]]
+            bound = self.scenario_invocations(final_cp)
+            full = self.gate_status(ready["H"], bound)
+            rest = self.gate_status(ready["H"], bound, exclude=bound)  # without the scenario-bound invocations
+            # independent: a failing invocation other than a scenario's own, or a required gate never run at all
+            gates = [g for g in self.required_gates(final_cp)
+                     if (g in rest and not rest[g][0]) or (g not in rest and g not in full)]
             if gates:
                 out.append("required gates without a passing controller receipt on the reviewed source: "
                            + ", ".join(gates))
@@ -7868,6 +7887,8 @@ class Controller:
         status, reason = ("BLOCKED", f"handoff superseded ({moved}) and the review-round budget for "
                                      f"{self.checkpoint['id']} is exhausted; resume with a larger --max-rounds") \
             if exhausted else ("ACTIVE", f"handoff superseded: {moved}")
+        if exhausted and blocked:
+            reason = f"{reason}; {blocked}"  # both the cap and the independent failure are named
         with self.txn():
             if extend_to is not None:  # the owner-authorized limit persists in the same save as the status it justifies
                 self.state["limits"]["max_review_rounds_per_checkpoint"] = int(extend_to)
@@ -7888,11 +7909,19 @@ class Controller:
             if blocked and not exhausted:  # an independent blocker found with the cause: durable in this same save
                 self.state.update(status="BLOCKED", status_reason=blocked)
                 self.queue_status("BLOCKED", blocked)
+        if blocked:
+            try:
+                self.settle_publications()
+            except Stop as stop:  # notices stay queued for reconciliation; the integrity stop is never displaced
+                stopped = reason if exhausted else blocked
+                self.state.update(status="BLOCKED", status_reason=stopped)
+                self.save()
+                raise Stop("BLOCKED", f"{stopped} (its notices are not yet published: {stop.reason})",
+                           persisted=True) from stop
+            raise Stop("BLOCKED", reason if exhausted else blocked, persisted=not exhausted)
         self.settle_publications()
         if exhausted:
             raise Stop("BLOCKED", reason)
-        if blocked:
-            raise Stop("BLOCKED", blocked, persisted=True)
 
     def update_pr_body(self, text, expected_head=None):
         pr = self.pr_view()
@@ -8158,8 +8187,9 @@ def settle_markers(receipts):
         except (OSError, ValueError):
             return False
         match = answered.get((ident["gate"], ident["argv"], run_id_of(body)))
-        if not match or not isinstance(body, dict) or body.get("started") != match[0]:
-            return False
+        if not match or not isinstance(body, dict) or not isinstance(body.get("started"), str) or \
+                body.get("started") != match[0]:
+            return False  # an absent or different start: unverified, outstanding for this invocation only
         try:  # the file name's start stamp (microseconds) is the body's start (seconds), and precedes completion
             stamp = dt.datetime.strptime(ident["stamp"], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=dt.timezone.utc)
             started = parse_iso(body["started"])
