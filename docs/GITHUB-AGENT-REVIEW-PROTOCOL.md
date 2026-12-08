@@ -603,7 +603,13 @@ or PAUSED report. Avoid automatic model downgrades and open-ended review loops.
   configured path before and after the run, absent paths included. Any other lock is another task's
   and is reported with its recorded owner (session, purpose, PID and whether
   that process runs, with its start time) and when the lock was acquired and
-  last modified, never refused. A gate runs under a
+  last modified, never refused. On Windows each gate and reviewer process is
+  created suspended, assigned to its job object, verified to be a member and
+  only then resumed; if any step fails, the suspended process is ended before
+  it ran and the launch fails visibly. A developer is terminated at its
+  deadline only while no configured runtime lock exists at all (an
+  inaccessible lock counts as present): its own runtime work can be in
+  progress without gate evidence. A gate runs under a
   supervisor that relays its output to durable logs, records the process IDs
   of its tree and each lock acquisition during the run, ends only when the
   whole tree has, and writes a completion record. On Windows, gates and the
