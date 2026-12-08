@@ -161,7 +161,8 @@ is adopted only if it contains exactly the intended records. Readiness at A
 requires every commit in H..A to be a non-merge pure addition of plain files
 the controller wrote for this PR, with matching hashes; every substantive
 publication sent and still intact on the PR; required gates and hosted checks
-(per provider) passing on H; no runtime lock; an unchanged merge base. The
+(per provider) passing on H; no runtime lock that may be its own (see
+[Runtime locks](#runtime-locks)); an unchanged merge base. The
 handoff is re-checked after posting the receipt and after editing the PR body;
 `status --remote` re-runs the same checks (including the receipt) to tell
 whether a handoff is still current, and `resume` reopens a superseded one.
@@ -642,7 +643,8 @@ Under the writer and helper locks, transfer verifies these conditions before any
   with nothing requested: a report admitted but not yet reviewed, or a review an activation retired.
 - The worktree is clean, and the workflow, mission and draft PR all check out.
 - Review, archive and publication work is settled; a recorded active-round reference refuses even without its record.
-- No developer or helper command is running, and no runtime lock is held.
+- No developer or helper command is running, and no runtime lock that may be the enrollment's own is held
+  (another task's is reported in `runtime_lock_notes`; see [Runtime locks](#runtime-locks)).
 - The last report does not declare a runtime restoration pending.
 - The incoming session satisfies its policy.
 
@@ -715,43 +717,61 @@ command runs in the background; the owner can watch it directly:
 
 A runtime lock (a file in the project's `runtime_lock_paths`, such as a game
 lab's transaction lock) is never removed or changed by the controller. What it
-blocks depends on whose it may be:
+blocks depends on whose it may be (owner decision 2026-12-07):
 
-- **This enrollment's, or not ruled out** (refuses a handoff, an amendment, a
-  guidance update, an activation or a transfer): a gate run of this enrollment
-  has no completed receipt; one of its gate runs left the lock (each gate
-  receipt records `runtime_locks.before` and `.after`, the identity of every
-  configured lock around the run); its last report declares a pending
-  restoration; or it declared runtime use outside its gates
-  (`restored_confirmed`), has no report yet, or has gate receipts from before
-  lock snapshots, and the lock is not newer than its last recorded activity.
+- **The enrollment's own, or not ruled out** (refuses a handoff, an amendment,
+  a guidance update, an activation or a transfer): a gate run of the enrollment
+  has no completed receipt; one of its gate runs acquired the lock, or acquired
+  it while the lock's recorded owner could not be shown to be another live
+  process; its last report declares a pending restoration; there is no current
+  report declaring no runtime use (none yet, one cleared by a transfer, or one
+  declaring `restored_confirmed`); or a gate receipt predates acquisition
+  records. A timestamp alone never decides.
 - **Another task's** (for example another project's session on a shared game
-  lane): reported, not refused.
+  lane): reported, never refused, in `status` (`runtime_locks.reported`), the
+  readiness notes and the `runtime_lock_notes` of a transfer or activation.
 
-Every refusal and note names the lock's recorded owner (`session`, `pid`, start
-time and purpose, read from `key=value` lines or a JSON object), whether that
-process is still running (on Windows with its process start time, to match a
-journal's recorded identity) and the lock's age, so a lock left by a dead
-runner is identified at once for the owner's recovery procedure.
+Every refusal and note names the lock's recorded owner (`session`, `pid`,
+start time and purpose, read from `key=value` lines or a JSON object, with or
+without a UTF-8 byte-order mark), whether that process is still running (on
+Windows with its process start time; a live PID that started after the lock was
+acquired is reported as reused, and a process that cannot be inspected as
+`state unknown`), and when the lock was acquired and last modified.
 
-Gates and the reviewer run inside a Windows job object (created suspended,
-joined to the job, verified, then resumed), so ending a gate's tree also ends a
-descendant whose parent already exited, such as a game left behind by its
-runner; `taskkill /T` alone cannot reach such a process. The reviewer's job is
-kill-on-close (it is read-only); a gate's is not, so a gate left running after
-the restoration grace keeps running. A developer is still terminated at its
-deadline only while no configured runtime lock exists: its own runtime work can
-be in progress without gate evidence.
+A lock's identity is its acquisition (file ID and creation stamp) and its
+content digest, so a lock released and taken again is a new acquisition even
+with identical bytes, and a content update keeps its acquisition. Each gate
+receipt records every configured path before and after the run (absent paths as
+`null`) and the run's acquisitions (`runtime_locks.acquired`).
+
+Gates run under a supervisor (`GATE_LAUNCHER`) that relays the gate's output to
+the controller and always to durable logs next to the receipt, records the
+process IDs of the run's tree (its job object on Windows, its descendants on
+POSIX), classifies each lock acquisition during the run as the run's own,
+another live process's or unknown from the lock's recorded owner PID, ends only
+when the whole run has (the gate exited, both streams ended, and on Windows no
+other process remains in its job) and then writes a completion record. On
+Windows, gates and the reviewer run in job objects created suspended, joined,
+verified and resumed; if Windows refuses, the launch fails visibly and nothing
+runs uncontained. The reviewer's job ends with the controller (it is
+read-only); a gate's does not. On a timeout the gate's tree is terminated only
+when none of its own or unknown acquisitions is still held, and the wait for
+them lasts at most `runtime_restoration_grace_minutes` (project config, a
+number above 0 and at most 1440, default 30, validated before the run starts).
+Past it the run is left running, uninterrupted, its receipt records
+`left_running` (supervisor PID, completion record, logs) and the run stays
+unfinished until its completion record exists. A developer is still terminated
+at its deadline only while no configured runtime lock exists: its own runtime
+work can be in progress without gate evidence.
 
 Gate streaming keeps the evidence rules: a receipt passes only when the gate
 process has exited and both of its output streams reached their end within the
 gate's deadline (a descendant still holding a pipe is waited for; otherwise the
 receipt is a nonpassing timeout); on a timeout nothing is terminated while a
-runtime lock that the run itself created or changed exists, so its restoration
-reaches its safe boundary first, but only for `runtime_restoration_grace_minutes`
-(project config, default 30): past it the gate is left running, uninterrupted,
-its receipt records `left_running`, the run stays unfinished while that process
-lives, and the command returns; and each stream is redacted before it is shown, so a multiline private
+lock acquisition of the run itself (or one it cannot attribute) is held, so its
+restoration reaches its safe boundary first, but only for
+`runtime_restoration_grace_minutes`: past it the run is left running (see
+[Runtime locks](#runtime-locks)) and the command returns; and each stream is redacted before it is shown, so a multiline private
 key block never reaches the live log or terminal (the receipt log is redacted
 as a whole, as before).
 
@@ -1211,7 +1231,8 @@ does not become a second implementation writer in an enrolled worktree.
   headless enrollment that is `BLOCKED` or `PAUSED` in the `develop` phase,
   with no active review round or reviewer attempt, a returned last developer
   launch (or none yet), no live developer process, no push/verify helper
-  holding the helper lock, no configured runtime lock, and no pending or
+  holding the helper lock, no runtime lock that may be its own (see
+  [Runtime locks](#runtime-locks)), and no pending or
   uncertain publication, queued public operation or pending archive commit.
   Neither the round budget nor the developer invocation budget may be
   exhausted. `--max-rounds` (a budget change) and `--resend-undelivered`

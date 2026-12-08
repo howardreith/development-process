@@ -452,7 +452,8 @@ activation runs under the writer and helper locks on the requested physical enro
 into that directory (through its descriptor on POSIX). It refuses, unchanged and with a parseable result,
 while a request it would retire has a part that an authenticated read cannot confirm, a reviewer of the
 round is alive under any spelling of the enrollment path, restoration is pending, or a runtime lock of the
-original or refreshed project appears. It retires superseded public requests and ready decisions visibly;
+original or refreshed project that may be this enrollment's appears (another task's lock is reported with its
+owner, never a reason to refuse; see the runtime lock rules below). It retires superseded public requests and ready decisions visibly;
 only a receipt confirmed on the PR counts as a public handoff, and a receipt whose POST outcome is unknown
 is kept for reconciliation while the ready decision is corrected. It preserves an existing pause or blocker
 until an owner resume, and an unidentifiable legacy round survives every ordinary save. A failure after the
@@ -589,6 +590,23 @@ or PAUSED report. Avoid automatic model downgrades and open-ended review loops.
   required assets/evidence links are available.
 - Any runtime transaction has restored its captured installation/saves, with
   the required confirmation.
+- Runtime locks (owner decision 2026-12-07): the controller never removes or
+  changes one. A lock refuses a handoff, amendment, guidance update, activation
+  or transfer while it is, or cannot be ruled out as, the enrollment's own: a
+  gate run is unfinished; a gate run acquired it, or acquired it without its
+  recorded owner being shown to be another live process; a restoration is
+  declared pending; there is no current report declaring no runtime use; or a
+  gate receipt predates acquisition records. Any other lock is another task's
+  and is reported with its recorded owner (session, PID and whether that
+  process runs, with its start time), never refused. A gate runs under a
+  supervisor that relays its output to durable logs, records the process IDs
+  of its tree and each lock acquisition during the run, ends only when the
+  whole tree has, and writes a completion record. On Windows, gates and the
+  reviewer run in job objects (the reviewer's ends with the controller; a
+  gate's does not). A timed-out gate waits only for its own (or
+  unattributable) acquisitions, for at most the project's restoration grace;
+  past it the run is left running, uninterrupted, and stays unfinished until
+  its completion record exists.
 - Owner-only visual judgment and release qualification remain accurately
   described.
 

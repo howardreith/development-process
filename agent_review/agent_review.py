@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -583,48 +584,46 @@ class WindowsJob:
             self.close()
 
 
+class ContainmentError(OSError):
+    """A Windows process tree could not be contained; the process (created suspended) was ended before it ran."""
+
+
 def popen_contained(command, kill_on_close=False, **kwargs):
     """subprocess.Popen, with the process tree held in a Windows job object (WindowsJob) from before its first
     instruction: the process is created suspended, put in the job, confirmed a member, then resumed, so none of its
-    descendants can escape. Elsewhere, and if Windows refuses the job, it is an ordinary Popen and kill_tree keeps its
-    previous means (a process created suspended that could not join its job is ended before it ever ran, then
-    launched normally). proc.contained tells which."""
+    descendants can escape. If Windows refuses any step, the suspended process is ended before it ever ran and
+    ContainmentError is raised: nothing runs uncontained. Elsewhere it is an ordinary Popen (process groups)."""
     if os.name != "nt":
         proc = subprocess.Popen(command, **kwargs)
         proc.contained = False
         return proc
     try:
         job = WindowsJob(kill_on_close)
-    except OSError:
-        job = None
-    if job is not None:
+    except OSError as exc:
+        raise ContainmentError(f"the job object could not be created ({exc})") from exc
+    try:
         proc = subprocess.Popen(command, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) |
                                             CREATE_SUSPENDED})
-        try:
-            job.adopt(proc)
-        except BaseException as exc:
+    except BaseException:
+        job.close()
+        raise
+    try:
+        job.adopt(proc)
+    except BaseException as exc:
+        with contextlib.suppress(Exception):
+            proc.kill()  # suspended since creation: it never ran
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=30)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             with contextlib.suppress(Exception):
-                proc.kill()  # suspended since creation: it never ran
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=30)
-            job.close()
-            if not isinstance(exc, Exception):
-                raise
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                with contextlib.suppress(Exception):
-                    if stream:
-                        stream.close()
-            job = None
-            stdin = kwargs.get("stdin")
-            with contextlib.suppress(Exception):
-                if hasattr(stdin, "seek"):
-                    stdin.seek(0)  # a prepared input file is handed over again from its start
-        else:
-            proc._agent_review_job = job
-            proc.contained = True
-            return proc
-    proc = subprocess.Popen(command, **kwargs)
-    proc.contained = False
+                if stream:
+                    stream.close()
+        job.close()
+        if not isinstance(exc, Exception):
+            raise
+        raise ContainmentError(f"the process could not be contained ({exc}); it was ended before it ran") from exc
+    proc._agent_review_job = job
+    proc.contained = True
     return proc
 
 
@@ -859,21 +858,187 @@ class StreamRedactor:
 # Runs a gate only once the controller acknowledged that it recorded the gate's process: started first, this launcher
 # waits on its standard input for "go". A controller that stops before acknowledging (interrupted, killed, or unable
 # to record the PID) closes the pipe, and the gate never starts. The gate itself reads nothing (standard input is the
-# null device, as before). POSIX replaces the launcher with the gate (same PID); Windows has no such exec, so the
-# launcher waits for the gate and passes its exit code on, staying alive exactly as long as the gate.
-GATE_LAUNCHER = """
-import os, subprocess, sys
+# null device). The launcher then supervises the run, so the run does not depend on the controller command that
+# started it: it relays the gate's output line by line to its own output (while the controller reads it) and always to
+# durable log files, so a gate left running after its controller command returned never loses its pipes; it records
+# the process IDs of the run's tree (on Windows its job object, on POSIX its descendants) and, for each runtime lock
+# acquired during the run, whether the lock's recorded owner PID belongs to the run ("run"), to another live process
+# ("other") or cannot be shown either way ("unknown"); and it ends only when the whole run has: the gate exited, both
+# of its output streams reached their end, and (Windows) no other process remains in its job. It then writes the
+# completion record and exits with the gate's exit code.
+GATE_LAUNCHER = r"""
+import ctypes, datetime, hashlib, json, os, re, subprocess, sys, threading, time
 if sys.stdin.buffer.read(2) != b"go":
     sys.exit(125)
-argv = sys.argv[1:]
+spec, argv = json.loads(sys.argv[1]), sys.argv[2:]
 os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
-try:
+KEYS = ("pid", "processid", "process_id", "ownerpid", "owner_pid")
+
+def write_json(path, value):
+    tmp = path + ".tmp-%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
+def identity(path):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return "unreadable:" + type(exc).__name__
+    head = "%d:%d" % (st.st_ino, getattr(st, "st_birthtime_ns", None) or st.st_ctime_ns)
+    if os.path.isdir(path):
+        return head + "|directory"
+    try:
+        with open(path, "rb") as f:
+            return head + "|sha256:" + hashlib.sha256(f.read()).hexdigest()
+    except OSError as exc:
+        return head + "|unreadable:" + type(exc).__name__
+
+def owner_pid(path):
+    try:
+        with open(path, "rb") as f:
+            text = f.read(65536).decode("utf-8-sig", "replace")
+    except OSError:
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() in KEYS and str(v).isdigit():
+                return int(v)
+        return None
+    for line in text.splitlines():
+        m = re.match(r"\s*([A-Za-z_]+)\s*[=:]\s*(\d+)\s*$", line)
+        if m and m.group(1).lower() in KEYS:
+            return int(m.group(2))
+    return None
+
+def alive(pid):
     if os.name == "nt":
-        sys.exit(subprocess.call(argv, stdin=subprocess.DEVNULL))
-    os.execvp(argv[0], argv)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ctypes.get_last_error() == 5
+        code = ctypes.c_ulong()
+        ok = k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return bool(ok) and code.value == 259
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+def tree():
+    if os.name == "nt":
+        class Ids(ctypes.Structure):
+            _fields_ = [("assigned", ctypes.c_uint32), ("listed", ctypes.c_uint32), ("ids", ctypes.c_size_t * 4096)]
+        info = Ids()
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if k32.QueryInformationJobObject(None, 3, ctypes.byref(info), ctypes.sizeof(info), None):
+            return set(int(x) for x in info.ids[:info.listed]), int(info.assigned)
+        return {os.getpid()}, None
+    out = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True).stdout
+    children = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    seen, todo = set(), [os.getpid()]
+    while todo:
+        pid = todo.pop()
+        if pid not in seen:
+            seen.add(pid)
+            todo.extend(children.get(pid, []))
+    return seen, len(seen)
+
+locks = spec["locks"]
+before = {p: identity(p) for p in locks}
+events, seen, done = {}, set(), threading.Event()
+
+def acquisition(ident):
+    return ident.split("|", 1)[0] if ident else None
+
+def observe():
+    pids, _ = tree()
+    seen.update(pids)
+    changed = False
+    for path in locks:
+        ident = identity(path)
+        acq = acquisition(ident)
+        if ident is None or acq == acquisition(before.get(path)) or (events.get(path) or {}).get("acquisition") == acq:
+            continue
+        pid = owner_pid(path)
+        if pid is not None and (pid in pids or pid in seen):
+            by = "run"
+        elif pid is not None and alive(pid):
+            by = "other"
+        else:
+            by = "unknown"
+        events[path] = {"acquisition": acq, "identity": ident, "acquired_by": by, "owner_pid": pid}
+        changed = True
+    if changed:
+        write_json(spec["status"], {"events": events})
+
+def watch():
+    while not done.wait(0.5):
+        try:
+            observe()
+        except Exception:
+            pass
+
+def relay(src, dest, log_path):
+    live = True
+    with open(log_path, "ab") as log:
+        for line in iter(src.readline, b""):
+            log.write(line)
+            log.flush()
+            if live:
+                try:
+                    dest.write(line)
+                    dest.flush()
+                except Exception:
+                    live = False  # the controller command returned: the log keeps the output
+    src.close()
+
+write_json(spec["status"], {"events": {}})
+try:
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 except OSError as exc:
-    sys.stderr.write("agent-review: the gate could not be started: %s\\n" % exc)
+    sys.stderr.write("agent-review: the gate could not be started: %s\n" % exc)
+    write_json(spec["completion"], {"exit_code": 127, "before": before, "after": before, "events": {},
+                                    "ended": datetime.datetime.now(datetime.timezone.utc).isoformat()})
     sys.exit(127)
+seen.add(proc.pid)  # the gate itself, even if it ends before the first observation
+watcher = threading.Thread(target=watch, daemon=True)
+watcher.start()
+relays = [threading.Thread(target=relay, args=(proc.stdout, sys.stdout.buffer, spec["out"])),
+          threading.Thread(target=relay, args=(proc.stderr, sys.stderr.buffer, spec["err"]))]
+for t in relays:
+    t.start()
+code = proc.wait()
+for t in relays:
+    t.join()
+if os.name == "nt":
+    while (tree()[1] or 1) > 1:  # descendants that closed their output still belong to the run
+        time.sleep(0.5)
+done.set()
+watcher.join(timeout=5)
+try:
+    observe()
+except Exception:
+    pass
+write_json(spec["completion"], {"exit_code": code, "before": before, "after": {p: identity(p) for p in locks},
+                                "events": events, "pids_seen": sorted(seen)[:1000],
+                                "ended": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+sys.exit(code)
 """
 
 
@@ -882,26 +1047,37 @@ def runtime_lock_paths(cfg):
 
 
 def lock_identity(path):
-    """A runtime lock's identity, for comparing snapshots: its content digest (a directory: its modification stamp);
-    None when it does not exist."""
+    """A runtime lock's identity: '<acquisition>|<content>', where the acquisition is the file's ID and creation stamp
+    (a lock released and taken again, even with identical bytes, is a new acquisition) and the content is its digest
+    ('directory' for a directory, 'unreadable:<error>' when it cannot be read). None when it does not exist; an
+    unreadable stat is 'unreadable:<error>'. GATE_LAUNCHER computes the same identity."""
     try:
-        if path.is_dir():
-            return f"directory:{path.stat().st_mtime_ns}"
-        return "sha256:" + sha256_file(path)
+        st = os.stat(path)
     except FileNotFoundError:
         return None
     except OSError as exc:
         return f"unreadable:{type(exc).__name__}"
+    head = "%d:%d" % (st.st_ino, getattr(st, "st_birthtime_ns", None) or st.st_ctime_ns)
+    if os.path.isdir(path):
+        return head + "|directory"
+    try:
+        return head + "|sha256:" + sha256_file(path)
+    except OSError as exc:
+        return head + f"|unreadable:{type(exc).__name__}"
+
+
+def lock_acquisition(identity):
+    return identity.split("|", 1)[0] if identity else None
+
+
+def runtime_lock_inventory(cfg):
+    """{lock path: identity or None} for every configured runtime lock path (an absent path is recorded as None)."""
+    return {str(path): lock_identity(path) for path in runtime_lock_paths(cfg)}
 
 
 def runtime_lock_snapshot(cfg):
     """{lock path: identity} for the configured runtime locks that exist now."""
-    out = {}
-    for path in runtime_lock_paths(cfg):
-        identity = lock_identity(path)
-        if identity is not None:
-            out[str(path)] = identity
-    return out
+    return {path: identity for path, identity in runtime_lock_inventory(cfg).items() if identity is not None}
 
 
 LOCK_OWNER_KEYS = {"session": ("session", "sessionid", "session_id", "owner"),
@@ -914,7 +1090,7 @@ def lock_owner(path):
     """The owner a lock file records, read-only: `key=value` lines (or `key: value`) or a JSON object, matched by
     common field names (session, pid, start time, purpose). {} when it records none or cannot be read."""
     try:
-        text = path.read_bytes()[:65536].decode("utf-8", "replace") if path.is_file() else ""
+        text = path.read_bytes()[:65536].decode("utf-8-sig", "replace") if path.is_file() else ""
     except OSError:
         return {}
     fields = {}
@@ -936,12 +1112,16 @@ def lock_owner(path):
 
 
 def process_started(pid):
-    """(running, start time) for a PID: running True/False, or None when it cannot be determined; the start time
-    (UTC ISO 8601, Windows only) lets an owner match a journal's recorded process identity."""
-    if not pid_alive(pid):
-        return False, None
+    """(state, start time) for a PID: state 'running', 'not running' or 'unknown' (it cannot be inspected); the start
+    time (UTC, Windows) lets an owner match a journal's recorded process identity and exposes a reused PID."""
     if os.name != "nt":
-        return True, None
+        try:
+            os.kill(int(pid), 0)
+            return "running", None
+        except PermissionError:
+            return "running", None
+        except (OSError, ValueError, OverflowError):
+            return "not running", None
     try:
         import ctypes
         from ctypes import wintypes
@@ -949,36 +1129,58 @@ def process_started(pid):
         k32.OpenProcess.restype = wintypes.HANDLE
         handle = k32.OpenProcess(0x1000, False, int(pid))
         if not handle:
-            return True, None
+            return ("unknown", None) if ctypes.get_last_error() == 5 else ("not running", None)
         try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return "unknown", None
+            if code.value != 259:
+                return "not running", None
             times = [wintypes.FILETIME() for _ in range(4)]
             if not k32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
-                return True, None
+                return "running", None
             ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
-            started = dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(microseconds=ticks // 10)
-            return True, started.isoformat().replace("+00:00", "Z")
+            return "running", dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(microseconds=ticks // 10)
         finally:
             k32.CloseHandle(handle)
-    except (OSError, AttributeError, ValueError):
-        return True, None
+    except (OSError, AttributeError, ValueError, OverflowError):
+        return "unknown", None
 
 
 def describe_lock(path):
-    """A runtime lock, as a refusal or note names it: its path, recorded owner, whether that process is still running
-    (with its start time), and its age. Read-only."""
+    """A runtime lock, as a refusal or note names it: its path, recorded owner (session, purpose, PID, recorded start),
+    whether that process is still running (with its start time; a live PID that started after the lock was acquired
+    is a reused PID, not the owner; a process that cannot be inspected is 'state unknown'), when the lock was
+    acquired and last modified. Read-only."""
     owner, parts = lock_owner(path), []
     if owner.get("session"):
         parts.append(f"session {owner['session']}")
     if owner.get("purpose"):
         parts.append(f"purpose {owner['purpose']}")
+    try:
+        st = path.stat()
+        acquired = getattr(st, "st_birthtime", None) or st.st_ctime
+        modified = st.st_mtime
+    except OSError:
+        acquired = modified = None
     if str(owner.get("pid", "")).isdigit():
-        running, started = process_started(int(owner["pid"]))
-        parts.append(f"pid {owner['pid']} " + ("not running" if running is False else "running" + (
-            f" (process started {started})" if started else "")))
+        state, started = process_started(int(owner["pid"]))
+        if state == "running" and started is not None and acquired is not None and \
+                started.timestamp() > acquired + 2:
+            parts.append(f"pid {owner['pid']} not running (that PID now belongs to a process started "
+                         f"{started.isoformat().replace('+00:00', 'Z')}, after the lock was acquired)")
+        elif state == "running":
+            parts.append(f"pid {owner['pid']} running" + (
+                f" (process started {started.isoformat().replace('+00:00', 'Z')})" if started else ""))
+        else:
+            parts.append(f"pid {owner['pid']} {'not running' if state == 'not running' else 'state unknown'}")
     if owner.get("started"):
         parts.append(f"recorded start {owner['started']}")
-    with contextlib.suppress(OSError):
-        parts.append(f"modified {max(0, int((time.time() - path.stat().st_mtime) // 60))} min ago")
+    now = time.time()
+    if acquired is not None:
+        parts.append(f"acquired {max(0, int((now - acquired) // 60))} min ago")
+    if modified is not None:
+        parts.append(f"modified {max(0, int((now - modified) // 60))} min ago")
     return f"{path} ({'; '.join(parts) or 'no owner recorded'})"
 
 
@@ -996,8 +1198,9 @@ def unanswered_gate_markers(evidence):
     for path in evidence.glob("gate-*.json"):
         with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
             record = read_json(path)
-            if pid_alive((record.get("left_running") or {}).get("pid")):
-                continue  # its gate was left running after a timeout: the run is not over while it lives
+            left = record.get("left_running")
+            if left and not Path(left.get("completion") or "").is_file():
+                continue  # its run was left running after a timeout: not over until its completion record exists
             receipts[key(record)] += 1
     runs = []
     for path in sorted(evidence.glob("gate-*.pending")):
@@ -1019,7 +1222,7 @@ def unanswered_gate_markers(evidence):
 
 
 def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None,
-                   restoration_grace_s=None):
+                   restoration_grace_s=None, supervision=None):
     """Run argv with stdout and stderr read concurrently; on_line(text) receives each line as it arrives, redacted per
     stream (StreamRedactor). Returns (exit code, stdout text, stderr text, problem): the same separate, unredacted
     streams `run` captures, so a receipt built from them is unchanged, and problem None, "timeout" or "capture failed:
@@ -1039,10 +1242,15 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
     deadline = time.monotonic() + timeout_s
     command = [str(a) for a in argv]
     if on_start:
-        command = [sys.executable, "-I", "-c", GATE_LAUNCHER, *command]
-    proc = popen_contained(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           stdin=subprocess.PIPE if on_start else subprocess.DEVNULL, text=True, encoding="utf-8",
-                           errors="replace")
+        command = [sys.executable, "-I", "-c", GATE_LAUNCHER, json.dumps(supervision or {
+            "locks": [], "status": os.devnull, "completion": os.devnull, "out": os.devnull, "err": os.devnull}),
+                   *command]
+    try:
+        proc = popen_contained(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               stdin=subprocess.PIPE if on_start else subprocess.DEVNULL, text=True, encoding="utf-8",
+                               errors="replace")
+    except ContainmentError as exc:
+        return None, "", "", f"not started: {exc}"
     try:
         return _stream_contained(proc, deadline, on_line, may_terminate, on_start, restoration_grace_s)
     finally:
@@ -1112,7 +1320,9 @@ def _stream_contained(proc, deadline, on_line, may_terminate, on_start, restorat
                 f"timeout: its runtime restoration had not finished {int(restoration_grace_s)} s after the deadline, "
                 f"so the gate was left running (pid {proc.pid}) and not interrupted")
         time.sleep(2)
-    kill_tree(proc)  # the whole tree, also when the gate itself already exited but a descendant still runs
+    if getattr(proc, "contained", False) or proc.poll() is None:
+        kill_tree(proc)  # Windows: its job, also when the gate exited but a descendant still runs; POSIX: only while
+        # the gate itself has not been reaped (it leads no group of its own, so a reused PID is never signalled)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=30)
     for reader in readers:
@@ -5586,6 +5796,11 @@ class Controller:
         if not gate:
             raise UsageError(f"project {self.cfg['project_id']} declares no gate '{gate_id}'")
         extra = [a for a in extra if a != "--"]
+        grace = self.cfg.get("runtime_restoration_grace_minutes", 30)
+        if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not math.isfinite(grace) or \
+                not 0 < grace <= 1440:
+            raise UsageError(f"project {self.cfg['project_id']}: runtime_restoration_grace_minutes must be a number of "
+                             f"minutes greater than 0 and at most 1440 (got {grace!r}); nothing was started")
         if extra and not (gate.get("extra_args_pattern") and re.fullmatch(gate["extra_args_pattern"], " ".join(extra))):
             raise UsageError(f"extra arguments {extra} are not permitted for gate {gate_id}")
         if not self.git.clean():
@@ -5608,23 +5823,51 @@ class Controller:
             # It starts only after this returns: a failure here (or this helper ending first) means it never runs
             atomic_write_json(pending, {**marker, "gate_pid": pid})
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
-        grace_s = float(self.cfg.get("runtime_restoration_grace_minutes", 30)) * 60
-        locks_before = runtime_lock_snapshot(self.cfg)
+        grace_s = float(grace) * 60
+        locks_before = runtime_lock_inventory(self.cfg)
+        runs = self.dir / "evidence" / "runs"  # outside the receipt names (gate-*.json, gate-*.pending)
+        runs.mkdir(parents=True, exist_ok=True)
+        supervision = {"locks": list(locks_before), "status": str(runs / f"{run_id}.status.json"),
+                       "completion": str(runs / f"{run_id}.complete.json"), "out": str(runs / f"{run_id}.stdout.log"),
+                       "err": str(runs / f"{run_id}.stderr.log")}
 
-        def own_locks():  # locks this run created or changed: only those can be its restoration in progress
-            return {p: i for p, i in runtime_lock_snapshot(self.cfg).items() if locks_before.get(p) != i}
+        def holding_locks():  # acquisitions during this run that are its own or cannot be shown to be another's
+            try:
+                events = read_json(Path(supervision["status"])).get("events") or {}
+            except (OSError, ValueError, AttributeError):
+                events = {}
+            now = runtime_lock_inventory(self.cfg)
+            held = {p for p, e in events.items() if e.get("acquired_by") != "other"
+                    and lock_acquisition(now.get(p)) == e.get("acquisition")}
+            # an acquisition the run has not reported yet (it writes its status within a second) holds as well
+            unreported = {p for p, i in now.items() if i and lock_acquisition(i) != lock_acquisition(locks_before.get(p))
+                          and p not in events}
+            return held | unreported
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
         code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
-                                                 may_terminate=lambda: not own_locks(),
-                                                 on_start=record_gate_process, restoration_grace_s=grace_s)
-        locks_after = runtime_lock_snapshot(self.cfg)
+                                                 may_terminate=lambda: not holding_locks(),
+                                                 on_start=record_gate_process, restoration_grace_s=grace_s,
+                                                 supervision=supervision)
+        locks_after = runtime_lock_inventory(self.cfg)
+        try:
+            completion = read_json(Path(supervision["completion"]))
+        except (OSError, ValueError):
+            completion = None
+        try:
+            status_events = read_json(Path(supervision["status"])).get("events") or {}
+        except (OSError, ValueError, AttributeError):
+            status_events = {}
+        events = (completion or {}).get("events") or status_events
         left_running = None
         if problem and problem.startswith("timeout: ") and "left running" in problem:
             pid = int(re.search(r"\(pid (\d+)\)", problem).group(1))
-            left_running = {"pid": pid, "reason": problem[len("timeout: "):]}
+            held = sorted(holding_locks())
+            left_running = {"pid": pid, "reason": problem[len("timeout: "):] + (
+                "; its lock(s): " + "; ".join(describe_lock(Path(h)) for h in held) if held else ""),
+                "completion": supervision["completion"], "logs": [supervision["out"], supervision["err"]]}
         if problem and problem.startswith("timeout"):
             output = f"timed out after {timeout_s}s" + (f"; {left_running['reason']}" if left_running else "")
         elif problem and problem.startswith("not started"):
@@ -5643,7 +5886,8 @@ class Controller:
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
                    "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)",
-                   "runtime_locks": {"before": locks_before, "after": locks_after},
+                   "runtime_locks": {"before": locks_before, "after": locks_after, "acquired": events,
+                                     "supervision": supervision},
                    **({"left_running": left_running} if left_running else {})}
         atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
         return receipt
@@ -5652,71 +5896,82 @@ class Controller:
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
 
     def locks_left_by_gates(self):
-        """({lock path: {identity: receipt time}} for the runtime locks this enrollment's gate runs left behind (present
-        after the run with an identity they did not have before it), legacy): legacy is True when a gate receipt
-        predates lock snapshots, so what that run left is unknown."""
+        """({lock path: {acquisition: receipt time}} for the runtime lock acquisitions this enrollment's gate runs made
+        or could not attribute to another process (their supervisor recorded each acquisition during the run; a run
+        left running contributes its completion record once written, otherwise every lock acquisition that appeared
+        since it started), legacy): legacy is True when a gate receipt predates acquisition records."""
         left, legacy = {}, False
         evidence = self.dir / "evidence"
         for path in sorted(evidence.glob("gate-*.json")) if evidence.is_dir() else []:
             try:
                 receipt = read_json(path)
                 locks = receipt["runtime_locks"]
-                before, after = dict(locks["before"]), dict(locks["after"])
-            except (OSError, ValueError, KeyError, TypeError):
+                events = dict(locks["acquired"])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 legacy = True
                 continue
-            for lock, identity in after.items():
-                if before.get(lock) != identity:
-                    left.setdefault(lock, {})[identity] = receipt.get("recorded_at")
+            left_running = receipt.get("left_running") or {}
+            if left_running:
+                try:
+                    events = dict(read_json(Path(left_running["completion"])).get("events") or events)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    now = runtime_lock_inventory(self.cfg)  # still running: any new acquisition may be its own
+                    before = dict(locks.get("before") or {})
+                    events = {**{p: {"acquisition": lock_acquisition(i), "acquired_by": "unknown"}
+                                 for p, i in now.items()
+                                 if i and lock_acquisition(i) != lock_acquisition(before.get(p))}, **events}
+            for lock, event in events.items():
+                if isinstance(event, dict) and event.get("acquired_by") != "other" and event.get("acquisition"):
+                    left.setdefault(lock, {})[event["acquisition"]] = receipt.get("recorded_at")
         return left, legacy
 
-    def runtime_lock_attribution(self, cfg=None):
+    def runtime_lock_attribution(self, cfg=None, as_of=None):
         """(blocking, notes) for the configured runtime locks that exist now; nothing is ever removed or changed. A
-        lock blocks when it is, or cannot be ruled out as, this enrollment's: a gate run of this enrollment is
-        unfinished; one of its gate runs left it (same identity); the last report declares a pending restoration; or
-        this enrollment declared runtime use outside its gates (restored_confirmed), has no report yet, or has a gate
-        receipt from before lock snapshots, and the lock is not newer than its last recorded activity. Any other lock
-        is another task's (for example another project's game session on a shared lane): it is noted with its owner,
-        not a reason to refuse. Each entry names the lock's recorded owner and whether that process still runs."""
-        snapshot = runtime_lock_snapshot(cfg or self.cfg)
-        if not snapshot:
+        lock refuses when it is, or cannot be ruled out as, this enrollment's: a gate run of this enrollment is
+        unfinished; one of its gate runs acquired it, or acquired it without the owner being shown to be another
+        process (same acquisition); the last report declares a pending restoration; or there is no current report
+        declaring no runtime use (none yet, one cleared by a transfer, or one declaring runtime use), or a gate
+        receipt predates acquisition records. Only a lock that passes all of these is another task's (for example
+        another project's session on a shared lane): it is reported with its owner, never a reason to refuse. A
+        timestamp alone never decides. Each entry names the lock's recorded owner and whether that process runs."""
+        inventory = runtime_lock_snapshot(cfg or self.cfg)
+        if not inventory:
             return [], []
-        report = self.state.get("last_report") or {}
-        declared = report.get("runtime_restoration")
+        recorded = as_of if as_of is not None else self.state  # as_of: the report state an operation was admitted on
+        report = recorded.get("last_report") or {}
+        current = bool(recorded.get("last_report_for")) and bool(report)
+        declared = report.get("runtime_restoration") if current else None
         unfinished = self.unfinished_gate_runs()
         left, legacy = self.locks_left_by_gates()
-        since = self.last_local_activity()
         blocking, notes = [], []
-        for lock, identity in snapshot.items():
-            path, what = Path(lock), describe_lock(Path(lock))
+        for lock, identity in inventory.items():
+            what = describe_lock(Path(lock))
+            acquisition = lock_acquisition(identity)
             if unfinished:
                 blocking.append(f"{what}: gate run(s) {[n for n, _ in unfinished]} of this enrollment have no completed "
                                 "receipt and may hold it")
-            elif identity in left.get(lock, {}):
-                blocking.append(f"{what}: left by this enrollment's gate run recorded {left[lock][identity]}")
-            elif declared == "pending":
+            elif acquisition in left.get(lock, {}):
+                blocking.append(f"{what}: acquired during this enrollment's gate run recorded "
+                                f"{left[lock][acquisition]} (its own, or not shown to be another process's)")
+            elif report.get("runtime_restoration") == "pending":
                 blocking.append(f"{what}: this enrollment's last report declares a pending runtime restoration")
-            elif declared != "not_applicable" or legacy:
-                try:
-                    st = path.stat()
-                    created = getattr(st, "st_birthtime", st.st_mtime)
-                except OSError:
-                    created = None
-                if since is None or created is None or created <= since:
-                    why = ("this enrollment reported runtime use" if declared == "restored_confirmed" else
-                           "this enrollment has no report yet" if not report else
-                           "this enrollment has gate receipts recorded before runtime lock snapshots")
-                    blocking.append(f"{what}: {why}, and the lock is not newer than its last recorded activity")
-                else:
-                    notes.append(f"{what}: created after this enrollment's last recorded activity; another task's")
+            elif legacy:
+                blocking.append(f"{what}: this enrollment has gate receipts recorded before runtime lock acquisitions "
+                                "were, so the lock cannot be ruled out as its own")
+            elif declared != "not_applicable":
+                why = ("its current report declares runtime use" if declared == "restored_confirmed" else
+                       "it has no current report declaring no runtime use")
+                blocking.append(f"{what}: {why}, so the lock cannot be ruled out as its own")
             else:
-                notes.append(f"{what}: another task's (none of this enrollment's gate runs left it, and its report "
-                             "declares no runtime use)")
+                notes.append(f"{what}: another task's (no gate run of this enrollment acquired it, none is unfinished, "
+                             "and its current report declares no runtime use); not a reason to refuse")
         return blocking, notes
 
-    def runtime_lock_refusal(self, cfg=None):
-        """A refusal naming the locks that may be this enrollment's, or None (another task's locks never refuse)."""
-        blocking, _ = self.runtime_lock_attribution(cfg)
+    def runtime_lock_refusal(self, cfg=None, as_of=None):
+        """A refusal naming the locks that may be this enrollment's, or None (another task's locks never refuse). The
+        notes on another task's locks are kept in runtime_lock_notes for the command's result."""
+        blocking, notes = self.runtime_lock_attribution(cfg, as_of)
+        self.runtime_lock_notes = list(dict.fromkeys([*getattr(self, "runtime_lock_notes", []), *notes]))
         return ("a runtime transaction lock may be this enrollment's: " + "; ".join(blocking)) if blocking else None
 
     def develop_step(self, correction=None):
@@ -6194,7 +6449,7 @@ class Controller:
         if not locks:
             return None
         if unfinished:
-            return (f"runtime lock(s) {[str(p) for p in locks]} exist while gate run(s) {[n for n, _ in unfinished]} of "
+            return (f"runtime lock(s) {[describe_lock(p) for p in locks]} exist while gate run(s) {[n for n, _ in unfinished]} of "
                     "this enrollment have no completed receipt, so a lock may be that gate's; let it restore first")
         since = self.last_local_activity()
         own = []
@@ -6207,10 +6462,10 @@ class Controller:
             if since is None or created is None or created <= since:
                 own.append(lock)
         if own:
-            return (f"runtime lock(s) {[str(p) for p in own]} existed before this enrollment last recorded activity, "
+            return (f"runtime lock(s) {[describe_lock(p) for p in own]} existed before this enrollment last recorded activity, "
                     "so they may be its own unfinished transaction; let it restore first")
         self.state.setdefault("notes", []).append(
-            f"{now_iso()} cancel: runtime lock(s) {[str(p) for p in locks]} were created after this enrollment's last "
+            f"{now_iso()} cancel: runtime lock(s) {[describe_lock(p) for p in locks]} were created after this enrollment's last "
             "recorded activity and belong to another task")
         return None
 
@@ -6617,7 +6872,8 @@ class Controller:
         self.transition(self.state["phase"], f"workflow activated {short(old)} -> {short(new)}"
                         + (f"; invalidated {', '.join(invalidated)}" if invalidated else ""))
         self.seed_records_ledger()
-        return {"activated": new, "previous": old, "invalidated": invalidated}
+        return {"activated": new, "previous": old, "invalidated": invalidated,
+                **({"runtime_lock_notes": self.runtime_lock_notes} if getattr(self, "runtime_lock_notes", None) else {})}
 
     def classify_receipts(self):
         """(confirmed, uncertain) unsuperseded handoff receipt keys. Confirmed: a part is recorded on the PR, or an
@@ -6818,11 +7074,13 @@ class Controller:
             with self.txn():
                 self.rebind_settings_if_needed()
                 self.record_confirmed_deliveries(admission.get("confirmed") or [])
+                report_before = {"last_report": self.state.get("last_report"),
+                                 "last_report_for": self.state.get("last_report_for")}  # applying clears it
                 rec = self.select_amendment(document, reason)
                 invalidated = self.apply_amendment(rec)
                 # last, after the retirement observations (which may read the PR) and immediately before the commit:
                 # runtime lock files can be shared with other projects' enrollments
-                refusal = self.runtime_lock_refusal()
+                refusal = self.runtime_lock_refusal(as_of=report_before)  # locks now, report as admitted
                 if refusal:
                     raise RefusedUnchanged(f"--amend-mission refused: a runtime transaction lock appeared ({refusal}); "
                                            "let it restore first. Nothing was selected or changed")
@@ -7226,6 +7484,7 @@ class Controller:
         refusal = self.runtime_lock_refusal()
         if refusal:
             reasons.append(f"{refusal}; the developer reported restoration '{report.get('runtime_restoration')}'")
+        notes += [f"runtime lock {note}" for note in self.runtime_lock_attribution()[1]]
         missing = self.missing_publications(include_receipt=receipt)
         try:
             self.verify_transcripts(archive_head)  # every recorded record present and intact at the handoff head
@@ -7784,6 +8043,12 @@ class Controller:
                 "administrative_handoff": s.get("handoff"),
                 "handoff_current": out.get("handoff_current"),
             }
+        try:
+            refusing, reported = self.runtime_lock_attribution()
+        except (OSError, ValueError) as exc:
+            refusing, reported = [f"runtime locks could not be inspected ({type(exc).__name__}: {exc})"], []
+        if refusing or reported:  # each present lock with its recorded owner; another task's never refuses
+            out["runtime_locks"] = {"refusing": refusing, "reported": reported}
         return out
 
 
@@ -9591,9 +9856,11 @@ def transfer_foreground_command(args, root):
     except (Stop, UsageError, CommandError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         problem = getattr(exc, "reason", exc)
     else:
+        notes = getattr(controller, "runtime_lock_notes", None)
         print(json.dumps({"result": "transferred", "enrollment": args.enrollment, "foreground_transfer": record,
                           "status": controller.state["status"], "phase": controller.state["phase"],
-                          "report_transfer_citation": controller.transfer_citation()}, indent=2))
+                          "report_transfer_citation": controller.transfer_citation(),
+                          **({"runtime_lock_notes": notes} if notes else {})}, indent=2))
         return EXIT_OK
     print(json.dumps({"result": "refused", "enrollment": args.enrollment,
                       "refused": f"transfer-foreground refused: {problem}; enrollment unchanged"}, indent=2),

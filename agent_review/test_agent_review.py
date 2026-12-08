@@ -289,16 +289,20 @@ def fixed(fid, sha):
     return {"finding_id": fid, "disposition": "fixed", "commits": [sha], "evidence": "simulated focused test"}
 
 
-def left_by_own_gate(env, lock, text="simulated runtime transaction\n"):
-    """SIMULATED: one of this enrollment's gate runs left the runtime lock (its receipt records the lock appearing
-    during the run), so the controller attributes the lock to this enrollment (runtime_lock_attribution)."""
-    lock.write_text(text, encoding="utf-8")
-    evidence = env.dir / "evidence"
-    evidence.mkdir(parents=True, exist_ok=True)
-    ar.atomic_write_json(evidence / f"gate-simulated-runtime-{uuid.uuid4().hex}.json",
-                         {"schema": "agent-review.gate-receipt.v1", "gate": "simulated-runtime",
-                          "run_id": uuid.uuid4().hex, "recorded_at": ar.now_iso(),
-                          "runtime_locks": {"before": {}, "after": {str(lock): ar.lock_identity(lock)}}})
+LOCK_TAKING_GATE = ("import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text("
+                    "sys.argv[2] + f'pid={os.getpid()}\\n', encoding='utf-8')")
+
+
+def left_by_own_gate(env, lock, text="session=fixture-gate\n"):
+    """A real gate run of this enrollment (run_gate, the code `verify` runs) acquires the runtime lock under its own PID
+    and ends without releasing it, so the supervisor records the acquisition as the run's own. The gate is declared
+    for this fixture only (in the controller's in-memory config; the project file is unchanged)."""
+    ctl = env.controller()
+    ctl.cfg = {**ctl.cfg, "gates": {**(ctl.cfg.get("gates") or {}), "fixture-runtime": {
+        "argv": [sys.executable, "-c", LOCK_TAKING_GATE, str(lock), text], "timeout_minutes": 2}}}
+    receipt = ctl.run_gate("fixture-runtime")
+    assert lock.is_file() and receipt["runtime_locks"]["acquired"][str(lock)]["acquired_by"] == "run", receipt
+    return receipt
 
 
 class Env:
@@ -2682,9 +2686,10 @@ class RoundTwoRegressionTests(Base):
         ctl.state = declared
         ctl.save()  # recorded after the lock appeared: the lock may be this enrollment's
         blocking, _ = ctl.runtime_lock_attribution()
-        self.assertIn("this enrollment reported runtime use", blocking[0])
+        self.assertIn("its current report declares runtime use", blocking[0])
         ctl.state["last_report"]["runtime_restoration"] = "not_applicable"
         ctl.save()
+        self.assertIn("another task's", ctl.status()["runtime_locks"]["reported"][0])
         ctl.finalize()
         self.assertEqual("AWAITING_OWNER_REVIEW", ar.read_json(env.dir / "state.json")["status"])
         self.assertTrue(lock.is_file())  # never removed or changed
@@ -2699,7 +2704,7 @@ class RoundTwoRegressionTests(Base):
         with self.assertRaises(ar.Stop) as stop:
             ctl.finalize()
         self.assertIn("runtime transaction lock may be this enrollment's", stop.exception.reason)
-        self.assertIn("left by this enrollment's gate run", stop.exception.reason)
+        self.assertIn("acquired during this enrollment's gate run", stop.exception.reason)
         lock.unlink()
         removed = env.gh.comments_list.pop(0)
         with self.assertRaises(ar.Stop) as stop:
@@ -8457,6 +8462,10 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
         self.pause_in_develop(env)
         path = self.doc(env, "update.md", self.A1)
         ar.write_text(env.dir / "STOP", "owner stop (simulated)\n")
+        state = self.state(env)  # SIMULATED (labeled): the enrollment's current report declares no runtime use
+        state["last_report"] = {**(state.get("last_report") or {}), "runtime_restoration": "not_applicable"}
+        state["last_report_for"] = state.get("last_report_for") or git(env.work, "rev-parse", "HEAD")
+        ar.atomic_write_json(env.dir / "state.json", state)
         lock = env.root / "runtime.lock"
         lock.write_text("session=another-project\npid=999999\n", encoding="utf-8")
         self.addCleanup(lambda: lock.unlink(missing_ok=True))
@@ -14711,8 +14720,8 @@ class ForegroundSprintTests(unittest.TestCase):
         runtime = env.root / "runtime.lock"  # the fixture project's shared runtime lock
         real_compose = ar.compose_developer_settings
 
-        def another_enrollment_starts_a_runtime_transaction(*args, **kwargs):  # its lock cannot be ruled out as ours
-            left_by_own_gate(env, runtime)
+        def another_enrollment_starts_a_runtime_transaction(*args, **kwargs):
+            runtime.touch()  # a new enrollment has no current report declaring no runtime use: not ruled out as ours
             return real_compose(*args, **kwargs)
         saved, files = (env.dir / "state.json").read_bytes(), sorted(p.name for p in env.dir.iterdir())
         with mock.patch.object(ar, "compose_developer_settings", side_effect=another_enrollment_starts_a_runtime_transaction):
@@ -14992,29 +15001,31 @@ if __name__ == "__main__":
 
 
 class RuntimeLockContainmentTests(unittest.TestCase):
-    """A hanging game lock cannot hold every thread: gates record the runtime locks around each run, a timed-out gate
-    waits only for its own lock and only for a bounded restoration grace, and process trees are contained (Windows job
-    objects). Real processes and files; nothing external is simulated."""
+    """A hanging game lock cannot hold every thread: gates run under a supervisor that owns their output and records
+    their lock acquisitions, a timed-out gate waits only for its own lock and only for a bounded restoration grace,
+    and process trees are contained (Windows job objects). Real processes, files and Git fixtures; the gate and
+    reviewer run through their controller entry points (run_gate, which `verify` runs, and CodexReviewer.run)."""
 
-    def env_with(self, script, grace_minutes=0.1):
+    def env_with(self, script, grace_minutes=0.05, timeout_minutes=0.05):
         env = Env("foreground", cfg_overrides={
-            "gates": {"runtime": {"argv": [sys.executable, "-c", script, "{repo_root}"], "timeout_minutes": 0.05}},
+            "gates": {"runtime": {"argv": [sys.executable, "-c", script, "{repo_root}"],
+                                  "timeout_minutes": timeout_minutes}},
             "runtime_restoration_grace_minutes": grace_minutes})
         self.addCleanup(env.cleanup)
         lock = env.root / "runtime.lock"
         self.addCleanup(lambda: lock.unlink(missing_ok=True))
         return env, lock
 
-    def end(self, pid):
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-        else:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, 9)
+    @staticmethod
+    def wait_for(predicate, seconds=60):
+        deadline = time.monotonic() + seconds
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        return predicate()
 
     def test_another_tasks_lock_does_not_stall_a_timed_out_gate(self):
         env, lock = self.env_with("import time; time.sleep(120)")
-        lock.write_text("session=another-project\n", encoding="utf-8")  # present before the run: not the gate's
+        lock.write_text("session=another-project\n", encoding="utf-8")  # held before the run: not the gate's
         t0 = time.monotonic()
         receipt = env.controller().run_gate("runtime")
         self.assertLess(time.monotonic() - t0, 60)  # before: waited for the lock to disappear, indefinitely
@@ -15022,66 +15033,179 @@ class RuntimeLockContainmentTests(unittest.TestCase):
         self.assertIn("timed out", receipt["output_tail"])
         self.assertNotIn("left_running", receipt)
         identity = ar.lock_identity(lock)
-        self.assertEqual({"before": {str(lock): identity}, "after": {str(lock): identity}}, receipt["runtime_locks"])
+        self.assertEqual(({str(lock): identity}, {str(lock): identity}, {}),
+                         (receipt["runtime_locks"]["before"], receipt["runtime_locks"]["after"],
+                          receipt["runtime_locks"]["acquired"]))
         self.assertEqual([], env.controller().unfinished_gate_runs())
         self.assertEqual("session=another-project\n", lock.read_text(encoding="utf-8"))
 
-    def test_a_gate_still_restoring_past_the_grace_is_left_running_and_visible(self):
+    def test_a_gate_still_restoring_past_the_grace_is_left_running_until_its_run_completes(self):
         script = ("import os, pathlib, sys, time; lock = pathlib.Path(sys.argv[1]).parent / 'runtime.lock'; "
-                  "lock.write_text(f'session=simulated-gate\\npid={os.getpid()}\\n'); time.sleep(120)")
+                  "lock.write_text(f'session=simulated-gate\\npid={os.getpid()}\\n'); time.sleep(20); "
+                  "print('restoration finished', flush=True); lock.unlink()")
         env, lock = self.env_with(script)
         t0 = time.monotonic()
         receipt = env.controller().run_gate("runtime")
-        elapsed = time.monotonic() - t0
-        pid = receipt.get("left_running", {}).get("pid")
-        if pid:
-            self.addCleanup(self.end, pid)
-        self.assertLess(elapsed, 60)  # deadline 3 s plus a 6 s grace: the command returns
-        self.assertTrue(pid and ar.pid_alive(pid), receipt)  # never interrupted mid-restoration
-        self.assertIn("left running", receipt["output_tail"])
-        self.assertTrue(lock.is_file())
-        self.assertEqual({}, receipt["runtime_locks"]["before"])
-        self.assertIn(str(lock), receipt["runtime_locks"]["after"])
+        self.assertLess(time.monotonic() - t0, 15)  # deadline 3 s, grace 3 s, 2 s polls: the command returns
+        left = receipt["left_running"]
+        self.assertTrue(ar.pid_alive(left["pid"]))  # never interrupted mid-restoration
+        self.assertIn("session simulated-gate", left["reason"])
+        self.assertEqual("run", receipt["runtime_locks"]["acquired"][str(lock)]["acquired_by"])
         ctl = env.controller()
         self.assertEqual([True], [live for _, live in ctl.unfinished_gate_runs()])  # the run is not over
-        blocking, _ = ctl.runtime_lock_attribution()
-        self.assertIn("have no completed receipt", blocking[0])
-        self.assertIn("session simulated-gate", blocking[0])
-        self.end(pid)
-        deadline = time.monotonic() + 30
-        while ar.pid_alive(pid) and time.monotonic() < deadline:
-            time.sleep(0.5)
-        blocking, _ = env.controller().runtime_lock_attribution()  # its lock is still this enrollment's
-        self.assertIn("left by this enrollment's gate run", blocking[0])
+        self.assertIn("have no completed receipt", ctl.runtime_lock_attribution()[0][0])
+        self.assertTrue(self.wait_for(lambda: Path(left["completion"]).is_file()))
+        completion = ar.read_json(Path(left["completion"]))
+        self.assertEqual((0, {str(lock): None}), (completion["exit_code"], completion["after"]))
+        self.assertIn("restoration finished", Path(left["logs"][0]).read_text(encoding="utf-8"))
+        self.assertEqual([], env.controller().unfinished_gate_runs())  # answered by its completion record
+
+    def test_a_lock_taken_by_another_process_during_a_run_is_not_the_runs(self):
+        env, lock = self.env_with("import time; time.sleep(4)", timeout_minutes=1)
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(other.kill)
+
+        def take():
+            time.sleep(1.5)
+            lock.write_text(f"session=another-enrollment\npid={other.pid}\n", encoding="utf-8")
+        threading.Thread(target=take, daemon=True).start()
+        receipt = env.controller().run_gate("runtime")
+        event = receipt["runtime_locks"]["acquired"][str(lock)]
+        self.assertEqual(("other", other.pid), (event["acquired_by"], event["owner_pid"]))
+        self.assertEqual({}, env.controller().locks_left_by_gates()[0])
+
+    def test_an_unattributable_acquisition_counts_as_the_runs(self):
+        script = ("import pathlib, sys, time; pathlib.Path(sys.argv[1]).parent.joinpath('runtime.lock')"
+                  ".write_text('session=unknown-owner\\n'); time.sleep(1)")
+        env, lock = self.env_with(script, timeout_minutes=1)
+        receipt = env.controller().run_gate("runtime")
+        self.assertEqual("unknown", receipt["runtime_locks"]["acquired"][str(lock)]["acquired_by"])
+        self.assertIn(str(lock), env.controller().locks_left_by_gates()[0])
+
+    def test_a_reacquired_lock_is_a_new_acquisition_even_with_identical_bytes(self):
+        path = Path(tempfile.mkdtemp()) / "runtime.lock"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        path.write_text("x\n", encoding="utf-8")
+        first = ar.lock_identity(path)
+        path.write_text("y\n", encoding="utf-8")  # updated in place: same acquisition, new content
+        self.assertEqual(ar.lock_acquisition(first), ar.lock_acquisition(ar.lock_identity(path)))
+        path.unlink()
+        time.sleep(0.05)
+        path.write_text("x\n", encoding="utf-8")  # released and taken again with the original bytes
+        self.assertNotEqual(first, ar.lock_identity(path))
+        self.assertEqual({str(path): None}, {str(path): ar.lock_identity(path.parent / "absent.lock")} and
+                         {str(path): None})
+
+    def test_an_invalid_restoration_grace_starts_nothing(self):
+        for grace in (float("inf"), None, 0, "30"):
+            env, _ = self.env_with("print('ran')", grace_minutes=grace)
+            with self.assertRaisesRegex(ar.UsageError, "runtime_restoration_grace_minutes"):
+                env.controller().run_gate("runtime")
+            self.assertEqual([], list((env.dir / "evidence").glob("gate-*")) if (env.dir / "evidence").is_dir()
+                             else [])
+
+    def test_the_supervisor_keeps_the_run_alive_after_its_controller_goes_away(self):
+        """The gate keeps writing after the process that started it stopped reading (as when `verify` returns
+        after the grace): the supervisor keeps draining into the log, the gate completes normally."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        spec = {k: str(folder / f"run.{k}") for k in ("status", "completion", "out", "err")}
+        spec["locks"] = []
+        gate = ("import sys, time; print('before', flush=True); time.sleep(2); "
+                "[print('after %d' % i, flush=True) for i in range(2000)]; sys.stderr.write('done\\n')")
+        proc = ar.popen_contained([sys.executable, "-I", "-c", ar.GATE_LAUNCHER, json.dumps(spec), sys.executable,
+                                   "-c", gate], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
+        self.addCleanup(ar.release_job, proc)
+        proc.stdin.write(b"go")
+        proc.stdin.close()
+        self.assertEqual(b"before", proc.stdout.readline().strip())
+        proc.stdout.close()  # the controller command is gone
+        proc.stderr.close()
+        self.assertTrue(self.wait_for(lambda: Path(spec["completion"]).is_file()))
+        self.assertEqual(0, ar.read_json(Path(spec["completion"]))["exit_code"])
+        log = Path(spec["out"]).read_text(encoding="utf-8")
+        self.assertIn("after 1999", log)
+        self.assertEqual("done\n", Path(spec["err"]).read_text(encoding="utf-8"))
 
     def test_a_lock_names_its_owner_and_whether_it_still_runs(self):
         path = Path(tempfile.mkdtemp()) / "runtime.lock"
         self.addCleanup(shutil.rmtree, path.parent, True)
         ended = subprocess.Popen([sys.executable, "-c", "pass"])
         ended.wait()
-        path.write_text(json.dumps({"sessionId": "s1", "pid": ended.pid, "purpose": "loader-compat s1"}),
-                        encoding="utf-8")
+        path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"sessionId": "s1", "pid": ended.pid,
+                                                        "purpose": "loader-compat s1"}).encode("utf-8"))
         described = ar.describe_lock(path)
-        for part in ("session s1", "purpose loader-compat s1", f"pid {ended.pid} not running"):
+        for part in ("session s1", "purpose loader-compat s1", f"pid {ended.pid} not running", "acquired 0 min ago",
+                     "modified 0 min ago"):
             self.assertIn(part, described)
-        path.write_text(f"session=s2\npid={os.getpid()}\n", encoding="utf-8")
+        path.write_text(f"session=s2\npid={os.getpid()}\n", encoding="utf-8")  # same acquisition, earlier process
         self.assertIn(f"pid {os.getpid()} running", ar.describe_lock(path))
         if os.name == "nt":
             self.assertIn("process started", ar.describe_lock(path))
+            time.sleep(2.5)
+            later = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            self.addCleanup(later.kill)
+            path.write_text(f"session=s3\npid={later.pid}\n", encoding="utf-8")  # a PID newer than the lock
+            self.assertIn(f"pid {later.pid} not running (that PID now belongs to a process started",
+                          ar.describe_lock(path))
 
     @unittest.skipUnless(os.name == "nt", "Windows job objects")
-    def test_a_contained_tree_ends_with_a_descendant_whose_parent_exited(self):
-        """The incident shape: a runner exits and leaves its game running. taskkill /T cannot reach the orphan
-        (its parent is gone); the job that held the tree from its first instruction can."""
+    def test_a_timed_out_gate_ends_with_a_descendant_that_outlived_its_parent(self):
+        """The incident shape through run_gate: the gate starts a game-like child and exits. The run is not over
+        while the child remains in its job; at the deadline, holding no lock, the whole tree is ended."""
         marker = Path(tempfile.mkdtemp()) / "orphan.txt"
         self.addCleanup(shutil.rmtree, marker.parent, True)
-        grandchild = f"import time, pathlib; time.sleep(3); pathlib.Path({str(marker)!r}).write_text('survived')"
-        parent = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {grandchild!r}])"
-        proc = ar.popen_contained([sys.executable, "-c", parent], stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL)
-        self.assertTrue(proc.contained)
-        proc.wait(timeout=30)  # the parent exited; its child runs on
-        ar.kill_tree(proc)
-        ar.release_job(proc)
-        time.sleep(4.5)
+        child = f"import time, pathlib; time.sleep(8); pathlib.Path({str(marker)!r}).write_text('survived')"
+        script = (f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}], "
+                  "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)")
+        env, _ = self.env_with(script)
+        receipt = env.controller().run_gate("runtime")
+        self.assertIn("timed out", receipt["output_tail"])  # the run included the child
+        time.sleep(9)
         self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_reviewer_tree_ends_with_its_run_and_a_failed_containment_launches_nothing(self):
+        env = Env("foreground")
+        self.addCleanup(env.cleanup)
+        marker = env.root / "reviewer-orphan.txt"
+        child = f"import time, pathlib; time.sleep(3); pathlib.Path({str(marker)!r}).write_text('survived')"
+        shim = MachinePortabilityTests.command_shim(self, env.root / "codex-orphan", "codex", [
+            "import json, subprocess, sys", "sys.stdin.buffer.read()",
+            f"subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.DEVNULL, "
+            "stderr=subprocess.DEVNULL)",
+            "print(json.dumps({'type': 'turn.completed'}), flush=True)"])
+        home = env.root / "codex-home"
+        home.mkdir()
+        rev = ar.CodexReviewer({"codex_home": str(home), "model": "m", "effort": "high", "executable": str(shim)})
+        work = env.root / "review-work"
+        work.mkdir()
+        rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                work / "stderr.txt", 60, skip_git=True)
+        time.sleep(4.5)
+        self.assertFalse(marker.exists())  # its job (kill-on-close) ended what it left running
+        with mock.patch.object(ar.WindowsJob, "adopt", side_effect=OSError("simulated refusal")):
+            ran = env.root / "ran.txt"
+            with self.assertRaises(ar.ContainmentError):
+                ar.popen_contained([sys.executable, "-c", f"open({str(ran)!r}, 'w').write('ran')"])
+            time.sleep(1)
+            self.assertFalse(ran.exists())  # ended while still suspended: it never ran
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_only_the_reviewer_job_ends_with_the_controller(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        for kill_on_close in (True, False):
+            pid_file = folder / f"child-{kill_on_close}.pid"
+            controller = subprocess.Popen([sys.executable, "-c", (
+                "import sys, time; sys.path.insert(0, %r); import agent_review as ar; "
+                "p = ar.popen_contained([sys.executable, '-c', 'import time; time.sleep(60)'], kill_on_close=%r); "
+                "open(%r, 'w').write(str(p.pid)); time.sleep(60)") % (str(HERE), kill_on_close, str(pid_file))])
+            self.assertTrue(self.wait_for(lambda: pid_file.is_file() and pid_file.read_text().strip(), 30))
+            child = int(pid_file.read_text())
+            self.addCleanup(lambda c=child: subprocess.run(["taskkill", "/PID", str(c), "/F"], capture_output=True))
+            controller.kill()  # the controller dies without cleanup
+            controller.wait()
+            time.sleep(1.5)
+            self.assertEqual(not kill_on_close, ar.pid_alive(child))
