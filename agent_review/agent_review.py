@@ -4435,7 +4435,11 @@ class Controller:
                 return self.scenario_stop(rnd, unbound)
             try:
                 envelope = self.review_attempt(rnd, rnd_dir)
-            except ScenarioEvidenceLost as lost:  # failed after staging: nothing was launched
+            except ScenarioEvidenceLost as lost:  # failed while staging: nothing was launched
+                gates, _ = self.launch_problems(rnd)  # an independent required gate decides, whichever pair failed first
+                if gates:
+                    return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates]
+                                              + lost.problems, kind="gate")
                 return self.scenario_stop(rnd, lost.problems, kind=lost.kind)
             if envelope["ok"]:
                 break
@@ -4715,13 +4719,20 @@ class Controller:
         cp = self.round_checkpoint(rnd)
         required, bound_inv = set(self.required_gates(cp)), self.bound_invocations(rnd, cp)
         idents = {path: ident for path, _, ident in self.gate_receipts(rnd["H"])}
-        for gate, (_, paths) in self.gate_status(rnd["H"], bound_inv).items():  # admission's settings rule
+        status = self.gate_status(rnd["H"], bound_inv)  # admission's settings rule
+        bound_gates = {gate for gate, _ in bound_inv}
+        for gate in sorted(required):  # a required gate with no receipt to stage stops the launch, whatever else
+            if not status.get(gate, (False, []))[1]:
+                raise ScenarioEvidenceLost([f"required gate {gate} has no receipt that can be staged"],
+                                           "scenario" if gate in bound_gates else "gate")
+        for gate, (_, paths) in status.items():
             for path in paths:
                 ident = idents.get(path) or {}
                 kind = None if gate not in required else \
                     "scenario" if (gate, ident.get("argv")) in bound_inv else "gate"  # mandatory for this launch
                 try:
-                    data = read_json(path)
+                    raw = path.read_bytes()
+                    data = json.loads(raw)
                     if not isinstance(data, dict) or not log_name_ok(data.get("log")):
                         raise ValueError("not a receipt record")
                 except (OSError, ValueError):
@@ -4730,8 +4741,8 @@ class Controller:
                                                     "reviewer's inputs were staged"], kind)
                     continue  # a supplemental receipt that cannot be read is not supplied
                 log = path.with_name(data["log"])
-                if kind:
-                    needed[path.name] = (kind, data["log"], data.get("log_sha256"))
+                if kind:  # the exact receipt bytes read here are what the snapshot must hold
+                    needed[path.name] = (kind, data["log"], data.get("log_sha256"), sha256_bytes(raw))
                 try:
                     intact = log.is_file() and sha256_file(log) == data.get("log_sha256")
                 except OSError:
@@ -4787,9 +4798,10 @@ class Controller:
                     continue
                 for name, data in contents:  # a write failure is a snapshot preparation failure (never launched)
                     (inbox / "evidence" / name).write_bytes(data)
-        for name, (kind, log_name, log_sha) in needed.items():  # every mandatory pair is in the snapshot, intact
+        for name, (kind, log_name, log_sha, receipt_sha) in needed.items():  # every mandatory pair, intact
             staged, staged_log = inbox / "evidence" / name, inbox / "evidence" / log_name
-            if not staged.is_file() or not staged_log.is_file() or sha256_file(staged_log) != log_sha:
+            if not staged.is_file() or not staged_log.is_file() or sha256_file(staged) != receipt_sha or \
+                    sha256_file(staged_log) != log_sha:
                 raise ScenarioEvidenceLost([f"required evidence {name} is not intact in the reviewer's snapshot"], kind)
         for ref in rnd.get("scenarios") or []:
             staged = inbox / "evidence" / ref["receipt"]
@@ -7288,6 +7300,8 @@ class Controller:
         if max_rounds is not None:
             self.state["limits"]["max_review_rounds_per_checkpoint"] = int(max_rounds)
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
+        if self.state.get("integrity_stop") and not self.budget_exhausted():
+            self.state.pop("integrity_stop")  # the owner resumes with allowance left: the stop has been addressed
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
                 entry["rounds_open"] = entry["stalled_rounds"] = 0  # the owner reviewed it; counting restarts
@@ -7942,13 +7956,14 @@ class Controller:
             self.transition("develop", f"handoff superseded: {moved}", save=False)
             if blocked:  # an independent blocker found with the cause: durable, with its notice, in this same save
                 stopped = reason if exhausted else blocked  # at the cap, both causes
-                self.state.update(status="BLOCKED", status_reason=stopped)
+                self.state.update(status="BLOCKED", status_reason=stopped,
+                                  integrity_stop={"reason": stopped, "at": now_iso()})
                 self.queue_status("BLOCKED", stopped)
         if blocked:
             stopped = reason if exhausted else blocked
             try:
                 self.settle_publications()
-            except RECOVERY_FAILURES as exc:  # notices and PR edit stay queued; the stop is never displaced
+            except RECOVERY_FAILURES + (ValueError,) as exc:  # notices and PR edit stay queued; never displaced
                 self.state.update(status="BLOCKED", status_reason=stopped)
                 self.save()
                 raise Stop("BLOCKED", f"{stopped} (its notices are not yet published: "
@@ -9953,7 +9968,18 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
                 public = (f"operational failure during {command}: {type(exc).__name__}"
                           + (f" (errno {exc.errno})" if exc.errno is not None else "")
                           + "; the local `status` reason names the affected path")
-            if getattr(stop, "persisted", False):  # saved, with its notice queued, by the transaction that caused it
+            integrity = (controller.state.get("integrity_stop") or {}).get("reason")
+            if integrity and not getattr(stop, "persisted", False):
+                # a committed integrity stop stays the status: a later failure (a publication or PR-edit retry, a cap)
+                # is reported beside it, never in its place
+                controller.state.update(status="BLOCKED", status_reason=integrity,
+                                        last_operational_failure={"at": now_iso(), "reason": stop.reason})
+                controller.save()
+                if stop.reason not in integrity:
+                    with contextlib.suppress(*RECOVERY_FAILURES, ValueError):
+                        controller.publish_status("BLOCKED", f"{integrity} (also: {public})")
+                stop = Stop("BLOCKED", integrity + (f" (also: {stop.reason})" if stop.reason not in integrity else ""))
+            elif getattr(stop, "persisted", False):  # saved, with its notice queued, by the transaction that caused it
                 controller.reload()
             else:
                 controller.note_displaced_capped_blocker()  # in the same save as the stop that displaces it

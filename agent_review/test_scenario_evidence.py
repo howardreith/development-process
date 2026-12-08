@@ -1416,6 +1416,125 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual(ar.EXIT_PAUSED, code, out)
         self.assertEqual((1, 0), (len(env.developer.calls), len(env.reviewer.calls)))
 
+    def test_a_required_receipt_unavailable_while_staging_never_leaves_an_empty_snapshot(self):  # R7-F2 (round 9)
+        env = t.Env("headless", plan=plan(), cfg_overrides={"gates": {"smoke": SMOKE}},
+                    extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["smoke"]
+        ctl.save()
+        runs = []
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "a change")
+            e.push()
+            runs.append(e.controller().run_gate("smoke"))
+            return t.report(e, "final")
+
+        def reverify(e):
+            runs.append(e.controller().run_gate("smoke"))
+            return t.report(e, "final")
+        env.developer.script = [work, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        moved = {}
+
+        def receipt_aside_on_request(record):  # only the JSON receipt; its marker and log stay
+            if "review request — round 1" in record["body"]:
+                env.gh.on_post = None
+                receipt = env.dir / "evidence" / (runs[0]["log"][:-len(".log")] + ".json")
+                moved["path"] = receipt.rename(receipt.with_name(receipt.name + ".aside"))
+        env.gh.on_post = receipt_aside_on_request
+        transcript = env.developer.tool_transcript
+
+        def read_transcript(session_id, since):  # restored before dispatch
+            if moved.get("path"):
+                moved.pop("path").rename(env.dir / "evidence" / (runs[0]["log"][:-len(".log")] + ".json"))
+            return transcript(session_id, since)
+        env.developer.tool_transcript = read_transcript
+        enrollment = env.controller().state["enrollment_id"]
+        seen = {}
+
+        def at_boundary():
+            inbox = Path(env.reviewer.calls[-1]["workdir"]) / ".agent-review-inputs" / "evidence"
+            seen["files"] = sorted(p.name for p in inbox.iterdir()) if inbox.is_dir() else []
+        env.reviewer.during_run = at_boundary
+        code, out = t.run_cli(env, ["run", "--enrollment", enrollment])
+        if not env.reviewer.calls:  # zero calls, then a successful reverify and resume
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "re-run the gate"])
+            self.assertEqual(0, code, out)
+        last = runs[-1]
+        self.assertIn(last["log"], seen["files"])
+        self.assertIn(last["log"][:-len(".log")] + ".json", seen["files"])  # both matching files at dispatch
+
+    def test_an_independent_gate_decides_recovery_whichever_log_fails_first(self):  # R9-F1
+        check = {"argv": [sys.executable, "-c", "print('checked')"], "timeout_minutes": 5}
+        for check_first in (False, True):
+            env = self.headless_env({"check": check})
+            ctl = env.controller()
+            ctl.state["project"]["required_gates"] = ["smoke", "check"]
+            ctl.save()
+            runs = {}
+
+            def work(e, check_first=check_first, runs=runs):
+                e.commit("feature.txt", "fixed\n", "repair save/load")
+                e.push()
+                ctl = e.controller()
+                order = [("check", []), ("smoke", ["--scenario", "save_load"])]
+                for gate, args in (order if check_first else order[::-1]):
+                    runs[gate] = ctl.run_gate(gate, args)
+                return t.report(e, "final")
+            env.developer.script = [work]
+            env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+            transcript = env.developer.tool_transcript
+
+            def read_transcript(session_id, since, env=env, runs=runs, transcript=transcript):  # both logs lost
+                for run in runs.values():
+                    (env.dir / "evidence" / run["log"]).unlink(missing_ok=True)
+                return transcript(session_id, since)
+            env.developer.tool_transcript = read_transcript
+            code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            self.assertIn("required gate check", str(out))
+            self.assertEqual((1, 0), (len(env.developer.calls), len(env.reviewer.calls)))
+
+    def test_the_integrity_stop_survives_capped_replay_and_decoding_failures(self):  # R5-F1 (round 9)
+        env = self.finalize_with_altered_request_and_lost_log(limit=1)
+        enrollment = env.controller().state["enrollment_id"]
+        real_edit = env.gh.edit_body
+
+        def rejected(number, body_file):
+            raise ar.CommandError(["gh", "pr", "edit"], argparse.Namespace(stderr="HTTP 502", stdout="", returncode=1))
+        env.gh.edit_body = rejected
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])  # no extension
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        for state in (env.controller().state,):
+            self.assertEqual("BLOCKED", state["status"])
+            self.assertIn("exhausted", state["status_reason"])
+            self.assertIn("missing or altered", state["status_reason"])
+        env.gh.edit_body = real_edit
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual("BLOCKED", state["status"])
+        self.assertIn("missing or altered", state["status_reason"])
+        notices = [c["body"] for c in env.gh.comments_list if "— blocked —" in c["body"]]
+        self.assertTrue(notices and "exhausted" in notices[-1] and "missing or altered" in notices[-1], notices[-1:])
+        # a decoding failure of the PR response while the queued edit is first attempted
+        env = self.finalize_with_altered_request_and_lost_log()
+        real_update = ar.Controller.update_pr_body
+
+        def undecodable(controller, *args, **kwargs):
+            raise json.JSONDecodeError("unexpected response", "<html>", 0)
+        with mock.patch.object(ar.Controller, "update_pr_body", undecodable):
+            code, out = t.run_cli(env, ["finalize", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        state = env.controller().state
+        self.assertEqual("BLOCKED", state["status"])
+        self.assertIn("missing or altered", state["status_reason"])
+        self.assertTrue(real_update)
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""
