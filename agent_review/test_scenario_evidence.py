@@ -6,11 +6,14 @@ FakeReviewer/FakeGitHub). The audit case: the smoke gate passes while the missio
 """
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
 import sys
 import unittest
+from pathlib import Path
+from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -35,6 +38,9 @@ if args[:2] == ["--scenario", "split"]:  # stdout ends without a terminator; the
     sys.stderr.write("save/load round trip: ok\\n")
     sys.exit(0)
 if args[:2] == ["--scenario", "save_load"]:
+    if (root.parent / "fail-save-load").exists():  # outside the repository: a later failing run, same commit
+        print("save/load round trip: FAIL (simulated regression)")
+        sys.exit(1)
     if (root / "slow-save-load").exists():  # a fixture that makes the scenario take three seconds
         time.sleep(3)
     if (root / "skip-save-load").exists():
@@ -151,10 +157,13 @@ class ScenarioAdmissionTests(unittest.TestCase):
         env.reviewer.during_run = tamper
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         code, out = self.review(env)
-        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("scenario save-load", str(out))
+        self.assertIn("the verdict was not accepted or charged", str(out))
         state = env.controller().state
-        self.assertIn("scenario save-load", state["status_reason"])
-        self.assertEqual("invalidated", state["rounds"][0]["status"])
+        self.assertEqual(("ACTIVE", "develop", "invalidated"), (state["status"], state["phase"],
+                                                                state["rounds"][0]["status"]))
+        self.assertEqual({}, state["rounds_completed"])
         self.assertEqual("save-load", state["rounds"][0]["scenarios"][0]["scenario"])  # the binding is persisted
 
     def test_a_project_without_scenarios_keeps_its_unconstrained_gate(self):
@@ -319,10 +328,24 @@ class RoundEvidenceBindingTests(unittest.TestCase):
         reviewed = ctl.state["rounds"][ctl.state["ready_review"]["round"] - 1]
         verification = ctl.missing_gates(head, None, reviewed)
         self.assertTrue(any("reviewed scenario save-load" in m and "missing" in m for m in verification), verification)
-        with self.assertRaises(ar.Stop) as stop:
-            ctl.finalize()
-        self.assertIn("reviewed scenario save-load", stop.exception.reason)
+        enrollment = ctl.state["enrollment_id"]
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("reviewed scenario save-load", str(out))
+        state = env.controller().state
+        self.assertEqual(("develop", None, None), (state["phase"], state["ready_review"], state["handoff"]))
         self.assertTrue(evidence.joinpath(earlier["log"]).is_file())
+        # recovery through the public commands: a fresh scenario run and an independent review reach a handoff
+        code, out = t.run_cli(env, ["verify", "--enrollment", enrollment, "--gate", "smoke", "--",
+                                    "--scenario", "save_load"])
+        self.assertEqual(0, code, out)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(0, code, out)
+        self.assertEqual("done", env.controller().state["phase"])
 
     def test_an_interrupted_request_is_replayed_and_archived_with_a_verifiable_reference(self):  # R1-F7
         env = self.fixed()
@@ -358,6 +381,107 @@ class RoundEvidenceBindingTests(unittest.TestCase):
         raw = (evidence / log_name).read_bytes().split(b"\n")[int(line) - 1]
         self.assertEqual(b"save/load round trip: ok", raw)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), line_sha)
+
+    def test_a_newer_failing_run_blocks_a_resumed_request(self):  # R1-F1 (round 2)
+        env = self.fixed()
+        ctl = env.controller()
+        ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.crash_after_request(env)
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        with self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        flag = env.root / "fail-save-load"
+        flag.write_text("x", encoding="utf-8")
+        self.assertFalse(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])  # newer, failing
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().review_round()  # the round's own passing files are intact
+        self.assertIn("scenario save-load", str(refused.exception))
+        self.assertIn("did not pass", str(refused.exception))
+        self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_the_reviewer_receives_the_exact_bound_receipt(self):  # R1-F2 (round 2)
+        env = self.fixed()
+        ctl = env.controller()
+        bound = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.crash_after_request(env)
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        with self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        newer = env.controller().run_gate("smoke", ["--scenario", "save_load"])  # a later passing run, other log
+        self.assertNotEqual(bound["log_sha256"], newer["log_sha256"])
+        seen = {}
+
+        def at_boundary():  # SIMULATED reviewer: open what the snapshot's own request names
+            inbox = Path(env.reviewer.calls[-1]["workdir"]) / ".agent-review-inputs"
+            request = env.reviewer.calls[-1]["request"]  # the snapshot's own request.json
+            ref = request["required_scenarios"][0]
+            receipt = inbox / "evidence" / ref["receipt"]
+            log = inbox / "evidence" / ref["log"]
+            raw = log.read_bytes().split(b"\n")[ref["observations"][0]["line"] - 1]
+            seen.update(receipt=ref["receipt"], receipt_ok=ar.sha256_file(receipt) == ref["receipt_sha256"],
+                        log_ok=ar.sha256_file(log) == ref["log_sha256"],
+                        line_ok=hashlib.sha256(raw).hexdigest() == ref["observations"][0]["text_sha256"], raw=raw)
+        env.reviewer.during_run = at_boundary
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        try:
+            env.controller().review_round()
+        except ar.Stop:
+            pass
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertEqual(self.receipt_path(ctl, bound).name, seen["receipt"])  # the earlier, bound run
+        self.assertEqual((True, True, True, b"save/load round trip: ok"),
+                         (seen["receipt_ok"], seen["log_ok"], seen["line_ok"], seen["raw"]))
+
+    def test_a_nonpassing_verdict_on_lost_evidence_is_not_accepted(self):  # R2-F1
+        env = self.fixed()
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.during_run = lambda: (ctl.dir / "evidence" / receipt["log"]).unlink()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1")]}]
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("the verdict was not accepted or charged", str(out))
+        state = env.controller().state
+        self.assertEqual("invalidated", state["rounds"][0]["status"])
+        self.assertEqual({}, state["rounds_completed"])  # not charged
+        self.assertNotIn("R1-F1", state.get("findings", {}))  # its findings were not recorded as current
+        headings = env.gh.headings()
+        self.assertFalse([h for h in headings if "review — round 1" in h and "HISTORICAL" not in h
+                          and "correction" not in h])
+        self.assertTrue([h for h in headings if "HISTORICAL" in h])  # preserved as history
+
+    def test_a_superseded_request_is_never_replayed_and_a_visible_one_is_corrected(self):  # R2-F2
+        for stored in (False, True):
+            env = self.fixed()
+            ctl = env.controller()
+            receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+            real_send = ar.Controller.send
+
+            def crash_before(controller, key, record, real_send=real_send):
+                if key.endswith("-request"):
+                    raise KeyboardInterrupt("simulated crash after the request was queued, before delivery")
+                return real_send(controller, key, record)
+            if stored:
+                self.crash_after_request(env)
+            self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+            ctl.transition("review", "t")
+            with self.assertRaises(KeyboardInterrupt), mock.patch.object(
+                    ar.Controller, "send", crash_before if not stored else real_send):
+                ctl.review_round()
+            (ctl.dir / "evidence" / receipt["log"]).unlink()
+            with self.assertRaises(ar.UsageError):
+                env.controller().review_round()
+            bodies = [c["body"] for c in env.gh.comments_list]
+            requests = [b for b in bodies if "review request — round 1" in b]
+            corrections = [b for b in bodies if "round 1 review request is withdrawn" in b]
+            self.assertEqual((1, 1) if stored else (0, 0), (len(requests), len(corrections)), bodies)
+            self.assertEqual(0, len(env.reviewer.calls))
+            ctl = env.controller()
+            ctl.settle_publications()  # nothing withdrawn is ever sent later
+            self.assertEqual(len(bodies), len(env.gh.comments_list))
+            self.assertIn(ctl.state["publications"]["r01-request"]["state"], ("withdrawn", "posted"))
 
 
 class ReceiptIdentityTests(unittest.TestCase):
@@ -429,6 +553,38 @@ class ReceiptIdentityTests(unittest.TestCase):
         self.assertEqual(b"save/load round trip: ok", raw)  # stderr kept its own line
         self.assertEqual(hashlib.sha256(raw).hexdigest(), seen["text_sha256"])
 
+    def test_runs_are_selected_under_the_current_settings(self):  # R2-F5
+        env = self.make(SAVE_LOAD)
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        under_a = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = 4  # SIMULATED refresh to deadline B
+        ctl.save()
+        ctl = env.controller()
+        self.assertTrue(ctl.run_gate("smoke", ["--scenario", "save_load"])["passed"])
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = SMOKE["timeout_minutes"]  # A restored
+        ctl.save()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(under_a["log"], env.reviewer.calls[0]["request"]["required_scenarios"][0]["log"])
+        (env.root / "fail-save-load").write_text("x", encoding="utf-8")
+        ctl = env.controller()
+        self.assertFalse(ctl.run_gate("smoke", ["--scenario", "save_load"])["passed"])  # a later failure under A
+        problems = ctl.scenario_evidence(t.git(env.work, "rev-parse", "HEAD"))[1]
+        self.assertTrue(problems and "did not pass" in problems[0][1], problems)
+
+    def test_ids_due_together_must_be_distinct(self):  # R2-F4
+        at_plan = {**BOOT, "id": "save-load"}
+        fixture = plan(SAVE_LOAD)
+        fixture["required_scenarios"] = [at_plan]
+        env = t.Env(plan=fixture, cfg_overrides={"gates": {"smoke": SMOKE}}, extra_files={"runner.py": RUNNER},
+                    auto_enroll=False)
+        self.addCleanup(env.cleanup)
+        with self.assertRaisesRegex(ar.UsageError, "duplicate scenario ID 'save-load'"):
+            ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+
 
 class HeadlessScenarioPromptTests(unittest.TestCase):
     def test_the_headless_developer_is_shown_the_due_scenario(self):  # R1-F8
@@ -443,6 +599,24 @@ class HeadlessScenarioPromptTests(unittest.TestCase):
         prompt = env.developer.calls[0]["prompt"]
         self.assertIn("--gate smoke -- --scenario save_load", prompt)
         self.assertIn("`^save/load round trip: ok$`", prompt)
+
+    def test_a_shared_invocation_is_shown_once_with_exact_arguments(self):  # R2-F6
+        gate = {**SMOKE, "extra_args_pattern": "--scenario [a-z_ ]+"}
+        first = {"id": "loads", "gate": "smoke", "args": ["--scenario", "save load"], "observations": ["^a$"]}
+        second = {"id": "boots", "gate": "smoke", "args": ["--scenario", "save load"], "observations": ["^b$"]}
+        env = t.Env("headless", plan=plan(first, second), cfg_overrides={"gates": {"smoke": gate}},
+                    extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        env.developer.script = []
+        try:
+            env.controller().develop_step()
+        except (ar.Stop, IndexError):
+            pass
+        prompt = env.developer.calls[0]["prompt"]
+        self.assertEqual(1, prompt.count("--gate smoke --"))
+        self.assertIn("--gate smoke -- --scenario 'save load'", prompt)
+        self.assertIn('["--scenario", "save load"]', prompt)
+        self.assertIn("for `loads`: `^a$`; for `boots`: `^b$`", prompt)
 
 
 if __name__ == "__main__":

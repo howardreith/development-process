@@ -366,11 +366,12 @@ A scenario names:
 How the controller checks a scenario:
 
 - **Evidence that counts.** It uses only the newest controller-written
-  receipt, on the candidate, of that gate under its current definition and
-  with exactly those arguments. That receipt must pass, must record that it ran
-  under the gate's current settings (command, argument policy, deadline and
-  every other declared field; a receipt from before this was recorded needs a
-  fresh run), and its log must show every observation.
+  receipt, on the candidate, of that gate under its current settings (command,
+  argument policy, deadline and every other declared field) and with exactly
+  those arguments; a run recorded under other settings is history, while an
+  unfinished or damaged run, or one from before settings were recorded, still
+  counts as newest and blocks. That receipt must pass and its log must show
+  every observation.
 - **Evidence that does not count.** A prose claim, an unfiltered smoke run, a
   failed or interrupted run, a receipt for an older commit or a replaced
   definition, a run under other gate settings, and a run whose log lacks an
@@ -388,19 +389,31 @@ How the controller checks a scenario:
   publishes these references in full (and the archive keeps them), and the
   reviewer receives them in `request.json`, with the receipts in `evidence/`.
 - **A round is bound to its evidence.** The complete set must resolve before
-  a request is recorded, and the round's own references must still verify
-  (the same receipt bytes, still valid, under the current settings, with every
-  observation at its line) before the request is published, before every
-  reviewer attempt (retries and resumed requests included), at acceptance and
-  at the handoff. Another run, even a passing one, cannot stand in for the one
-  the reviewer saw. When the evidence is missing or no longer verifies, no
-  reviewer is launched: the round is superseded, nothing is charged, and the
-  enrollment stays active in develop; run the scenario again and submit a
-  report.
+  a request is recorded. Before a request is replayed or published and before
+  every reviewer attempt (retries and resumed requests included), the
+  scenarios must still be satisfied now (a newer failing or unfinished run
+  blocks) and the round's own references must verify: the same receipt bytes,
+  still valid, under the current settings, with every observation at its line.
+  The reviewer's snapshot receives exactly the receipt and log the request
+  names, checked again after staging. Every verdict, whatever its decision, is
+  accepted only if that binding still verifies, and the handoff checks it
+  again. Another run, even a passing one, cannot stand in for the one the
+  reviewer saw.
+- **When evidence is missing or no longer verifies.** No reviewer is launched
+  and no verdict is accepted or charged. A request is withdrawn (unsent parts
+  are never sent; a visible request gets one correction); a verdict is retired
+  and kept as history. The enrollment stays active in develop: run the
+  scenario again and submit a report. If a ready review's evidence is lost
+  before the handoff, `finalize` retires the handoff and reopens development
+  for a new review.
+- **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at
+  the final checkpoint, a sprint child's) need distinct IDs; enrollment
+  refuses a collision before anything is created.
 - **Sprint children.** A child's scenarios are read from the verified frozen
   sprint plan, never from the enrollment's copy.
-- **Headless developers** are shown each due scenario's `verify` command and
-  observations with the required gates.
+- **Headless developers** are shown, with the required gates, each distinct
+  invocation once: its shell-quoted `verify` command, its exact argument list
+  and the observations every scenario it serves must show.
 
 Projects and plans that declare no scenario behave as before.
 

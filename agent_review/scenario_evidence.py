@@ -117,8 +117,8 @@ def resolve(spec, runs, receipt_problems, read_log, identity=lambda path, data: 
     the receipt's own identity fields for the reference (digest, run)."""
     if not runs:
         return None, (f"no controller-run receipt of `{command(spec)}` on this candidate under the gate's current "
-                      "definition (runs on other commits, of a replaced definition or with other arguments do not "
-                      "count)")
+                      "definition (runs on other commits, of a replaced definition, under other gate settings (command, "
+                      "argument policy or deadline) or with other arguments do not count)")
     path, data, _ = max(runs, key=lambda run: run[2])
     if data.get("pending"):
         return None, f"the latest run of `{command(spec)}` has not completed (still running or interrupted)"

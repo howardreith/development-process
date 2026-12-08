@@ -23,6 +23,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -4310,9 +4311,13 @@ class Controller:
     def review_round(self):
         """Run (or resume) one review round. Returns the decision, or 'needs_report'."""
         self.check_stop_request()
-        self.settle_publications()
         cp = self.checkpoint
         rnd = self.active()
+        if rnd and rnd["status"] in ("requested", "reviewing") and rnd["checkpoint_id"] == cp["id"]:
+            unbound = self.launch_scenario_problems(rnd, cp)  # before its request is replayed or anything launched
+            if unbound:
+                return self.scenario_stop(rnd, unbound)
+        self.settle_publications()
         if rnd and rnd["status"] == "validated":
             return self.finish_round(rnd)  # publish a preserved result without rerunning a successful review
         if self.state["mode"] == "foreground":  # anything past here can record a request or launch a reviewer
@@ -4385,7 +4390,7 @@ class Controller:
             self.save()
         elif rnd["B"] != candidate["B"]:
             rnd.setdefault("B_observed", []).append({"B": candidate["B"], "at": now_iso()})  # request tuple stays fixed
-        unbound = self.round_scenario_problems(rnd, cp)  # a resumed request: its bound evidence, intact and complete
+        unbound = self.launch_scenario_problems(rnd, cp)  # a resumed request: eligible now, and its binding intact
         if unbound:
             return self.scenario_stop(rnd, unbound)
         # the round's guidance and amendments are intact before its request is queued; once queued, the rendered body
@@ -4408,7 +4413,7 @@ class Controller:
             self.require_sprint_time()
             if self.state["mode"] == "foreground":  # current provenance before EVERY fresh attempt, retries included
                 self.require_foreground_launcher()
-            unbound = self.round_scenario_problems(rnd, cp)  # the evidence the reviewer is about to receive
+            unbound = self.launch_scenario_problems(rnd, cp)  # the evidence the reviewer is about to receive
             if unbound:
                 return self.scenario_stop(rnd, unbound)
             envelope = self.review_attempt(rnd, rnd_dir)
@@ -4708,10 +4713,24 @@ class Controller:
             raise Stop("BLOCKED", "the reviewer's copy of the owner guidance does not match its digest")
         if amendments_sha and sha256_file(inbox / "owner-amendments.md") != amendments_sha:
             raise Stop("BLOCKED", "the reviewer's copy of the owner amendments does not match its digest")
-        if receipts:
+        bound = []
+        for ref in rnd.get("scenarios") or []:  # the exact receipts and logs the request names
+            for name in (ref["receipt"], ref["log"]):
+                path = self.dir / "evidence" / name
+                if path not in receipts and path not in bound:
+                    bound.append(path)
+        if receipts or bound:
             (inbox / "evidence").mkdir()
-            for path in receipts:
+            for path in receipts + bound:
                 shutil.copy2(path, inbox / "evidence" / path.name)
+        for ref in rnd.get("scenarios") or []:
+            staged = inbox / "evidence" / ref["receipt"]
+            log = inbox / "evidence" / ref["log"]
+            if not staged.is_file() or sha256_file(staged) != ref.get("receipt_sha256") or not log.is_file() or \
+                    sha256_file(log) != ref["log_sha256"] or \
+                    scenario_evidence.observation_problem(ref, log.read_bytes()):
+                raise Stop("BLOCKED", f"the reviewer's copy of scenario {ref['scenario']}'s receipt or log does not "
+                                      "match the request; no reviewer was launched")
         mission_copy = inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix)
         mission_bytes = Path(self.state["mission"]["snapshot"]).read_bytes()
         if sha256_bytes(mission_bytes) != self.state["mission"]["sha256"]:
@@ -4981,6 +5000,9 @@ class Controller:
         if stale:
             self.make_historical(rnd, envelope, stale)
         cp_now = self.checkpoint
+        unbound = self.round_scenario_problems(rnd, cp_now)  # whatever the decision: the evidence it was made on
+        if unbound:
+            return self.scenario_stop(rnd, unbound, envelope=envelope)
         if envelope["result"]["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
                 self.missing_gates(rnd["H"], cp_now, rnd):
             missing = self.missing_gates(rnd["H"], cp_now, rnd)
@@ -5011,6 +5033,9 @@ class Controller:
         stale = self.freshness(rnd)  # publication may have taken minutes of retries
         if stale:
             self.make_historical(rnd, envelope, stale, correction=True)
+        unbound = self.round_scenario_problems(rnd, cp_now)  # re-checked immediately before acceptance
+        if unbound:
+            return self.scenario_stop(rnd, unbound, envelope=envelope)
         if result["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
                 self.missing_gates(rnd["H"], cp_now, rnd):
             missing = self.missing_gates(rnd["H"], cp_now, rnd)  # re-checked immediately before acceptance
@@ -5578,6 +5603,10 @@ class Controller:
         if self.state.get("sprint"):
             child = self.sprint_record()["children"][self.state["sprint"]["chunk"]]
             specs += list(child.get("scenarios") or [])
+        ids = [spec["id"] for spec in specs]
+        if len(set(ids)) != len(ids):
+            raise UsageError("the scenarios due at this checkpoint repeat an ID (" + ", ".join(
+                sorted({i for i in ids if ids.count(i) > 1})) + "); each needs its own")
         return specs
 
     def scenario_receipt_problems(self, spec, data):
@@ -5596,17 +5625,26 @@ class Controller:
         return problems
 
     def scenario_instructions(self):
-        """The due scenarios for a developer prompt: the exact verify command and the lines its log must show."""
+        """The due scenarios for a developer prompt: each distinct invocation once (its exact argument list and a
+        shell-quoted command), with the lines its log must show for every scenario it serves."""
         try:
             specs = self.required_scenarios()
         except UsageError as exc:
             return f"; required scenarios cannot be read ({exc})"
         if not specs:
             return ""
+        groups = {}
+        for spec in specs:
+            groups.setdefault((spec["gate"], tuple(spec["args"])), []).append(spec)
         verify = f"verify --enrollment {self.state['enrollment_id']} --gate"
-        return "; required scenarios (each needs its own passing run on the final committed candidate): " + "; ".join(
-            f"`{spec['id']}`: run `{verify} {spec['gate']}" + (f" -- {' '.join(spec['args'])}" if spec["args"] else "")
-            + "` and its log must show " + ", ".join(f"`{o}`" for o in spec["observations"]) for spec in specs)
+        lines = []
+        for (gate, args), group in groups.items():
+            command = f"{verify} {gate}" + (f" -- {shlex.join(args)}" if args else "")
+            lines.append(f"run `{command}` (gate `{gate}`, extra arguments exactly {json.dumps(list(args))}); its log "
+                         "must show " + "; ".join(f"for `{spec['id']}`: " + ", ".join(f"`{o}`" for o in spec["observations"])
+                                                  for spec in group))
+        return ("; required scenarios (one passing run per invocation, on the final committed candidate): "
+                + " | ".join(lines))
 
     def scenario_evidence(self, commit, checkpoint=None):
         """([reference], [(scenario id, problem)]) for the required scenarios on commit."""
@@ -5617,6 +5655,17 @@ class Controller:
         if not specs:
             return [], []
         gates, receipts = self.cfg.get("gates") or {}, self.gate_receipts(commit)
+        answered = {data.get("run_id") for _, data, _ in receipts if not data.get("pending") and data.get("run_id")}
+
+        def settled(path, data):
+            """A run marker whose run wrote its receipt: that receipt (under whatever settings) is the run."""
+            if not data.get("pending"):
+                return False
+            try:
+                return read_json(path).get("run_id") in answered
+            except (OSError, ValueError, AttributeError):
+                return False
+        receipts = [item for item in receipts if not settled(item[0], item[1])]
         refs, problems = [], []
         for spec in specs:
             gate = gates.get(spec["gate"])
@@ -5624,9 +5673,13 @@ class Controller:
                 problems.append((spec["id"], f"gate {spec['gate']} is no longer declared by the project"))
                 continue
             want = argv_id([a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + spec["args"])
+            settings = gate_settings_id(gate)
             runs = [(path, data, ident["stamp"]) for path, data, ident in receipts
                     if ident["gate"] == spec["gate"] and ident["definition"] == gate_definition_id(gate)
-                    and ident["argv"] == want]
+                    and ident["argv"] == want
+                    # a run recorded under other settings (e.g. a retired deadline) is history; an unfinished,
+                    # damaged or older-format run may be the current settings' and still counts (fail closed)
+                    and data.get("gate_settings_sha256") in (None, settings)]
             ref, problem = scenario_evidence.resolve(
                 spec, runs,
                 lambda path, data, spec=spec: self.receipt_problems(path, data, commit)
@@ -5685,23 +5738,51 @@ class Controller:
                 out.append(f"scenario {spec['id']} ({problem})")
         return out
 
-    def scenario_stop(self, rnd, problems):
-        """No reviewer is launched without the round's complete, verified scenario evidence: the round (if any) is
-        superseded, nothing is charged, and the enrollment stays ACTIVE in develop, so the developer recovers by
-        running the scenario and reporting again (headless: the developer is dispatched again; foreground: the
-        command is refused with the reason)."""
+    def launch_scenario_problems(self, rnd, checkpoint=None):
+        """Before a request is published or a reviewer launched: the scenarios must be satisfied now (the newest run
+        of each, so a later failed, skipped or unfinished run blocks) and the round's own binding must verify."""
+        current = [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(rnd["H"], checkpoint)[1]]
+        return current + [p for p in self.round_scenario_problems(rnd, checkpoint) if p not in current]
+
+    def scenario_stop(self, rnd, problems, envelope=None):
+        """Required scenario evidence is missing or no longer verifies: no reviewer is launched and no verdict is
+        accepted or charged. A round with a result has its verdict retired (corrected where visible, kept as history);
+        a round without one has its request withdrawn (unsent parts are never sent; visible parts get a correction).
+        The enrollment stays ACTIVE in develop: the developer runs the scenario again and reports (headless: the
+        developer is dispatched again; foreground: the command is refused with the reason)."""
         reason = "required scenario evidence is missing or no longer verifies: " + "; ".join(problems)
+        pubs = self.state.get("publications", {})
+        if rnd is not None:
+            key = f"r{rnd['round']:02d}-request"
+            request = pubs.get(key)
+            if request and request["state"] not in ("superseded", "withdrawn"):
+                self.visible_parts(key, request)  # a stored POST whose response was lost is found first
+        verdict = rnd is not None and (envelope is not None or f"r{rnd['round']:02d}-review" in pubs)
         with self.txn():
             if rnd is not None:
-                rnd["status"], rnd["superseded_reason"] = "superseded", reason
+                if verdict:
+                    self.retire_verdict(rnd, reason, envelope=envelope, historical_if_unsent=True)
+                    rnd["status"] = "invalidated"  # not accepted and not charged
+                else:
+                    self.retire_request(rnd, reason)
+                    rnd["status"] = "superseded"
+                rnd["superseded_reason"] = reason
                 self.state["active_round"] = None
             self.state["develop_context"] = "needs_report"
-            self.transition("develop", "review not launched: " + reason, save=False)
+            self.transition("develop", ("verdict not accepted: " if verdict else "review not launched: ") + reason,
+                            save=False)
+        self.settle_publications()
         if self.state["mode"] != "foreground":
             return "needs_report"
-        raise UsageError(reason + f"; no reviewer was launched. Run `verify --enrollment {self.state['enrollment_id']} "
-                                  "--gate <gate> -- <args>` for each scenario on the committed candidate, then submit "
-                                  "a report for review (`review --report`)")
+        raise UsageError(reason + ("; the verdict was not accepted or charged" if verdict else
+                                   "; no reviewer was launched")
+                         + f". Run `verify --enrollment {self.state['enrollment_id']} --gate <gate> -- <args>` for "
+                           "each scenario on the committed candidate, then submit a report for review "
+                           "(`review --report`)")
+
+    def unbound_ready_review(self, reasons):
+        """Readiness reasons that say the ready review's own scenario evidence is lost: only a new review can help."""
+        return [r for r in reasons if "reviewed scenario " in r]
 
     def required_gates(self, checkpoint=None):
         """The gates required at a checkpoint: the project's required gates (its own validation policy; by default
@@ -7473,6 +7554,13 @@ class Controller:
             self.retire_receipts(f"Handoff not current: {stop.reason}")
             raise
         reasons, notes = self.readiness(archive_head)
+        lost = self.unbound_ready_review(reasons)
+        if lost:  # the verdict's own evidence is gone: no retry can make it current; a new review can
+            self.reopen("the scenario evidence the ready review was bound to cannot be verified: " + "; ".join(lost))
+            raise UsageError("not ready for owner review: the scenario evidence the ready review was bound to cannot be "
+                             "verified (" + "; ".join(lost) + "). The handoff was retired and development reopened: "
+                             f"run `verify --enrollment {self.state['enrollment_id']} --gate <gate> -- <args>` for "
+                             "each scenario, then submit a report for a new review (`review --report`)")
         if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
                for r in reasons):
             self.invalidate_ready("; ".join(reasons))
@@ -8540,6 +8628,10 @@ def enroll(args, github=None, root=HERE, developer=None):
         scenario_evidence.validate_specs(plan.get("required_scenarios"), cfg.get("gates"), "plan")
         for cp in plan["checkpoints"]:
             scenario_evidence.validate_specs(cp.get("required_scenarios"), cfg.get("gates"), f"checkpoint {cp['id']}")
+            # the scenarios due together at a checkpoint (its own and, at the final one, the plan's) need distinct IDs
+            scenario_evidence.validate_specs(list(cp.get("required_scenarios") or []) + list(
+                (plan.get("required_scenarios") or []) if cp["type"] == "final" else []), cfg.get("gates"),
+                f"the scenarios due together at checkpoint {cp['id']}")
     except ValueError as exc:
         raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
     git = Git(args.worktree)
@@ -8568,6 +8660,15 @@ def enroll(args, github=None, root=HERE, developer=None):
             raise UsageError("foreground enrollment refused; nothing was created: " + "; ".join(problems))
     with writer_lock(cfg["repository"], branch, top, "enroll"):
         sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh)
+        if sprint and sprint.get("scenarios"):  # a child's scenarios are due with the plan's final ones
+            final_cp = plan["checkpoints"][-1]
+            try:
+                scenario_evidence.validate_specs(list(final_cp.get("required_scenarios") or [])
+                                                 + list(plan.get("required_scenarios") or [])
+                                                 + list(sprint["scenarios"]), cfg.get("gates"),
+                                                 "the scenarios due together at the final checkpoint")
+            except ValueError as exc:
+                raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
         mission = Path(args.mission).resolve() if args.mission else None
         if sprint is None and (mission is None or not mission.is_file()):
             raise UsageError(f"mission not found: {mission}; pass --mission or enroll a declared sprint child")
