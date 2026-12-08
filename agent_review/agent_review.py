@@ -880,6 +880,20 @@ def write_json(path, value):
         json.dump(value, f)
     os.replace(tmp, path)
 
+def birth(path, st):
+    value = getattr(st, "st_birthtime_ns", None)
+    if value:
+        return value
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            buf = ctypes.create_string_buffer(256)
+            if libc.statx(-100, os.fsencode(path), 0, 0x800, buf) == 0 and                     int.from_bytes(buf.raw[0:4], "little") & 0x800:
+                return int.from_bytes(buf.raw[80:88], "little", signed=True) * 1000000000 +                     int.from_bytes(buf.raw[88:92], "little")
+        except (OSError, AttributeError, ValueError):
+            pass
+    return None
+
 def identity(path):
     try:
         st = os.stat(path)
@@ -887,7 +901,8 @@ def identity(path):
         return None
     except OSError as exc:
         return "unreadable:" + type(exc).__name__
-    head = "%d:%d" % (st.st_ino, getattr(st, "st_birthtime_ns", None) or st.st_ctime_ns)
+    b = birth(path, st)
+    head = "%d:%s" % (st.st_ino, b if b is not None else "-")
     if os.path.isdir(path):
         return head + "|directory"
     try:
@@ -1046,9 +1061,31 @@ def runtime_lock_paths(cfg):
     return [Path(expand(p)) for p in (cfg or {}).get("runtime_lock_paths", [])]
 
 
+def birth_ns(path, st):
+    """A file's creation time in nanoseconds: st_birthtime (Windows, macOS), or on Linux the statx birth time; None
+    where the filesystem does not record one (the lock's acquisition is then its file ID alone)."""
+    birth = getattr(st, "st_birthtime_ns", None)
+    if birth:
+        return birth
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            buf = ctypes.create_string_buffer(256)
+            if libc.statx(-100, os.fsencode(str(path)), 0, 0x800, buf) == 0:
+                mask = int.from_bytes(buf.raw[0:4], "little")
+                if mask & 0x800:
+                    sec = int.from_bytes(buf.raw[80:88], "little", signed=True)
+                    return sec * 1_000_000_000 + int.from_bytes(buf.raw[88:92], "little")
+        except (OSError, AttributeError, ValueError):
+            pass
+    return None
+
+
 def lock_identity(path):
-    """A runtime lock's identity: '<acquisition>|<content>', where the acquisition is the file's ID and creation stamp
-    (a lock released and taken again, even with identical bytes, is a new acquisition) and the content is its digest
+    """A runtime lock's identity: '<acquisition>|<content>', where the acquisition is the file's ID and creation time
+    (birth_ns; '-' where the filesystem records none) so a lock released and taken again, even with identical bytes,
+    is a new acquisition, while a content update keeps it; the content is its digest
     ('directory' for a directory, 'unreadable:<error>' when it cannot be read). None when it does not exist; an
     unreadable stat is 'unreadable:<error>'. GATE_LAUNCHER computes the same identity."""
     try:
@@ -1057,7 +1094,8 @@ def lock_identity(path):
         return None
     except OSError as exc:
         return f"unreadable:{type(exc).__name__}"
-    head = "%d:%d" % (st.st_ino, getattr(st, "st_birthtime_ns", None) or st.st_ctime_ns)
+    birth = birth_ns(path, st)
+    head = f"{st.st_ino}:{birth if birth is not None else '-'}"
     if os.path.isdir(path):
         return head + "|directory"
     try:
