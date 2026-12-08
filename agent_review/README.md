@@ -451,13 +451,15 @@ How the controller checks a scenario:
   (a headless enrollment continues in its `run` loop). An independent
   readiness failure found together with the loss (an altered published record
   or a separately failing gate invocation, for example; the scenario's own run
-  is not one) takes the established not-ready stop instead, naming every cause:
-  nothing is reopened, and the next finalization after the owner resolves it
-  checks again. A stop that reopening saves at an exhausted round allowance
-  stays the status when its notices or PR edit cannot be published (they stay
-  queued for `settle-publications`, which treats an undecodable PR response as
-  a retryable failure), and a capped amendment keeps an earlier not-ready
-  reason beside its own. Re-verifying an existing handoff (`status --remote`,
+  is not one) reopens development but holds the enrollment BLOCKED, naming
+  every cause: the handoff is retired and the PR status corrected (queued in
+  the same save, before anything is published), and the owner's resume lets
+  the developer re-verify and report for a new review. Such causes, and the cap
+  reason when reopening exhausts the allowance, are kept as structured state:
+  every later stop (a failed notice or PR edit, a capped resume, a capped
+  amendment) names them beside its own reason, with its own notice, until the
+  owner resumes with allowance left. `settle-publications` treats an
+  undecodable PR response as a retryable failure. Re-verifying an existing handoff (`status --remote`,
   `resume`) applies the same scenario check last.
 - **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at
   the final checkpoint, a sprint child's) need distinct IDs; enrollment

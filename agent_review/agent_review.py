@@ -4382,7 +4382,10 @@ class Controller:
                                       "Repair it under supervision")
             scenarios, unmet = self.scenario_evidence(candidate["H"], cp)  # the complete set, before anything is recorded
             if unmet:
-                return self.scenario_stop(None, [f"scenario {sid} ({problem})" for sid, problem in unmet])
+                gates = self.independent_gate_failures(candidate["H"], cp, self.bound_invocations(None, cp))
+                return self.scenario_stop(None, [f"required gate {g} has no valid receipt" for g in gates]
+                                          + [f"scenario {sid} ({problem})" for sid, problem in unmet],
+                                          kind="gate" if gates else "scenario")
             number = len(self.state["rounds"]) + 1
             rnd = {"round": number, "request_id": f"{self.state['enrollment_id']}-r{number:02d}-{uuid.uuid4().hex[:6]}",
                    "checkpoint_id": cp["id"], "checkpoint_type": cp["type"], **candidate,
@@ -4409,9 +4412,10 @@ class Controller:
         _, amendments_text = self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")
         record = self.publish(f"r{rnd['round']:02d}-request", self.request_body(rnd, guidance_text, amendments_text))
         if record["state"] != "posted":  # held before a POST: withdrawn now, or completed once eligible again
-            unbound = self.launch_scenario_problems(rnd, cp)
-            if unbound:
-                return self.scenario_stop(rnd, unbound)
+            gates, unbound = self.launch_problems(rnd, cp)
+            if gates or unbound:
+                return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates] + unbound,
+                                          kind="gate" if gates else "scenario")
             record = self.send(f"r{rnd['round']:02d}-request", record)
             if record["state"] != "posted":
                 raise Stop("PAUSED", f"the round {rnd['round']} request could not be completely posted; nothing was "
@@ -5089,7 +5093,9 @@ class Controller:
         cp_now = self.checkpoint
         unbound = self.launch_scenario_problems(rnd, cp_now)  # whatever the decision: eligible now, binding intact
         if unbound:
-            return self.scenario_stop(rnd, unbound, envelope=envelope)
+            gates = self.independent_gate_failures(rnd["H"], cp_now, self.bound_invocations(rnd, cp_now))
+            return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates] + unbound,
+                                      envelope=envelope, kind="gate" if gates else "scenario")
         if envelope["result"]["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
                 self.missing_gates(rnd["H"], cp_now, rnd):
             missing = self.missing_gates(rnd["H"], cp_now, rnd)
@@ -5122,7 +5128,9 @@ class Controller:
             self.make_historical(rnd, envelope, stale, correction=True)
         unbound = self.launch_scenario_problems(rnd, cp_now)  # re-checked immediately before acceptance
         if unbound:
-            return self.scenario_stop(rnd, unbound, envelope=envelope)
+            gates = self.independent_gate_failures(rnd["H"], cp_now, self.bound_invocations(rnd, cp_now))
+            return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates] + unbound,
+                                      envelope=envelope, kind="gate" if gates else "scenario")
         if result["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
                 self.missing_gates(rnd["H"], cp_now, rnd):
             missing = self.missing_gates(rnd["H"], cp_now, rnd)  # re-checked immediately before acceptance
@@ -5885,11 +5893,16 @@ class Controller:
         needed = staged.get("needed") or {}
         cp = self.round_checkpoint(rnd)
         bound_inv = self.bound_invocations(rnd, cp)
-        bound_gates = {gate for gate, _ in bound_inv}
         status = self.gate_status(rnd["H"], bound_inv)
+        idents = {path: ident for path, _, ident in self.gate_receipts(rnd["H"])}
         for gate in self.required_gates(cp):
-            kind = "scenario" if gate in bound_gates else "gate"
-            for path in status.get(gate, (False, []))[1]:
+            ok, listed = status.get(gate, (False, []))
+            if not ok or not listed:
+                invocations = {(gate, (idents.get(path) or {}).get("argv")) for path in listed}
+                kind = "scenario" if invocations and invocations <= set(bound_inv) else "gate"
+                return kind, [f"required gate {gate} is not passing at the final check before dispatch"]
+            for path in listed:
+                kind = "scenario" if (gate, (idents.get(path) or {}).get("argv")) in bound_inv else "gate"
                 entry = needed.get(path.name)
                 try:
                     same = entry is not None and sha256_file(path) == entry[3]
@@ -5988,12 +6001,8 @@ class Controller:
         told how to recover. An exhausted round allowance still stops (reopen raises BLOCKED). An independent
         readiness failure found with the loss takes the established not-ready stop instead, naming both: nothing is
         reopened until the owner resolves it, and the next finalization checks again."""
-        if blockers:  # an independent failure: the established not-ready stop, naming every cause; nothing reopens
-            reason = ("not ready for owner review: " + "; ".join(blockers) + "; also, the ready review's scenario "
-                      "evidence cannot be verified (" + "; ".join(lost) + "), so a new review will be needed")
-            self.retire_receipts("Not ready for owner review: " + reason)
-            raise Stop("BLOCKED", reason)
-        self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost))
+        self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost),
+                    held=list(blockers))  # independent causes stay held (BLOCKED) until the owner resumes
         if self.state["mode"] != "foreground":
             return "REOPENED"
         raise UsageError("not ready for owner review: the ready review's scenario evidence cannot be verified ("
@@ -7189,16 +7198,14 @@ class Controller:
                     raise RefusedUnchanged("--amend-mission refused: a runtime transaction lock appeared ("
                                            + ", ".join(self.cfg.get("runtime_lock_paths", [])) + "); let it restore "
                                            "first. Nothing was selected or changed")
-                prior = self.state.get("status_reason") or ""
-                independent = prior if self.state.get("status") == "BLOCKED" and prior.startswith(
-                    "not ready for owner review") else None  # e.g. an altered published record: kept, never hidden
+                independent = "; ".join(self.state.get("held_causes") or []) or None  # structured, never hidden
                 self._resume_updates(reason, None, f"; owner amendment {rec['revision']} applied (amendments sha256 "
                                      f"{short(rec['sha256'])}" + (f"; invalidated {', '.join(invalidated)}"
                                                                     if invalidated else "") + ")")
                 if self.state["mode"] == "foreground" and self.budget_exhausted():
                     # decided in the same save that reopens development: no window in which the enrollment is
                     # ACTIVE in develop with its round budget spent (helpers and report admission stay closed)
-                    blocked = self.budget_block_reason() + (f"; still {independent}" if independent else "")
+                    blocked = self.budget_block_reason() + (f"; outstanding: {independent}" if independent else "")
                     self.state.update(status="BLOCKED", status_reason=blocked)
                     self.transition(self.state["phase"], f"BLOCKED: {blocked}", save=False)
                     notice = self.queue_status("BLOCKED", blocked)  # durable; sent with the amendment's corrections
@@ -7336,6 +7343,8 @@ class Controller:
         if max_rounds is not None:
             self.state["limits"]["max_review_rounds_per_checkpoint"] = int(max_rounds)
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
+        if self.state.get("held_causes") and not self.budget_exhausted():
+            self.state.pop("held_causes")  # the owner resumes with allowance left: development reverifies
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
                 entry["rounds_open"] = entry["stalled_rounds"] = 0  # the owner reviewed it; counting restarts
@@ -7962,13 +7971,17 @@ class Controller:
             reasons += [r for r in self.ready_scenario_problems(ready) if r not in reasons]
         return "; ".join(reasons) or None
 
-    def reopen(self, moved, limit=None, extend_to=None):
+    def reopen(self, moved, limit=None, extend_to=None, held=None):
         """Retire the handoff. Receipt corrections, the cleared handoff, the develop phase, the resulting status
         (BLOCKED when the round budget is exhausted) and the queued public updates persist in one save."""
         exhausted = self.budget_exhausted(limit)
         status, reason = ("BLOCKED", f"handoff superseded ({moved}) and the review-round budget for "
                                      f"{self.checkpoint['id']} is exhausted; resume with a larger --max-rounds") \
             if exhausted else ("ACTIVE", f"handoff superseded: {moved}")
+        causes = list(held or []) + ([reason] if exhausted else [])  # at the cap, the cap reason itself is held
+        if held:
+            status, reason = "BLOCKED", (reason if exhausted else f"handoff superseded: {moved}") + \
+                "; not ready for owner review: " + "; ".join(held)
         with self.txn():
             if extend_to is not None:  # the owner-authorized limit persists in the same save as the status it justifies
                 self.state["limits"]["max_review_rounds_per_checkpoint"] = int(extend_to)
@@ -7986,15 +7999,19 @@ class Controller:
             self.queue_public_op("pr_body", text=f"handoff superseded ({moved}); review reopened"
                                                  + ("; blocked: round budget exhausted." if exhausted else "."))
             self.transition("develop", f"handoff superseded: {moved}", save=False)
+            if causes:  # structured, durable with the reopening: carried through later stops until the owner resumes
+                self.state.update(status="BLOCKED", status_reason=reason, held_causes=causes)
+                if held:
+                    self.queue_status("BLOCKED", reason)
         try:
             self.settle_publications()
         except RECOVERY_FAILURES as exc:
-            if not exhausted:
+            if not causes:
                 raise
-            # the BLOCKED status saved above stays authoritative; its notices and PR edit stay queued for settlement
-            raise Stop("BLOCKED", f"{reason} (its notices are not yet published: "
-                                  f"{getattr(exc, 'reason', None) or type(exc).__name__})", persisted=True) from exc
-        if exhausted:
+            # recorded by the command guard as a new stop (its own notice), with every held cause attached
+            raise Stop("BLOCKED", f"its notices or PR status could not be published "
+                                  f"({getattr(exc, 'reason', None) or type(exc).__name__})") from exc
+        if causes:
             raise Stop("BLOCKED", reason, persisted=True)
 
     def update_pr_body(self, text, expected_head=None):
@@ -9992,6 +10009,10 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
                 public = (f"operational failure during {command}: {type(exc).__name__}"
                           + (f" (errno {exc.errno})" if exc.errno is not None else "")
                           + "; the local `status` reason names the affected path")
+            held = [c for c in (controller.state.get("held_causes") or []) if c not in stop.reason]
+            if held and not getattr(stop, "persisted", False):  # outstanding causes are never displaced by a later stop
+                stop = Stop("BLOCKED", f"{stop.reason}; outstanding: " + "; ".join(held))
+                public = f"{public}; outstanding: " + "; ".join(held)
             if getattr(stop, "persisted", False):  # saved, with its notice queued, by the transaction that caused it
                 controller.reload()
             else:
