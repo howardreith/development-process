@@ -4317,7 +4317,7 @@ class Controller:
             self.require_foreground_launcher()
         self.require_sprint_time()
         if "sprint" not in self.state:  # a known input error is surfaced before dispatch, not after a review
-            self.plan_scope(cp["id"], ())
+            self.plan_scope(cp["id"])
         completed = self.state["rounds_completed"].get(cp["id"], 0)
         if self.budget_exhausted():
             raise Stop("BLOCKED", f"review-round cap reached for {cp['id']} "
@@ -4903,12 +4903,11 @@ class Controller:
             owned = list(sprint["acceptance_ids"])
             enumerated = sorted({i for child in frozen["children"].values() for i in child["acceptance_ids"]})
         mission_text = data.decode("utf-8", "replace").removeprefix("\ufeff")
-        messages = self.amendment_messages(amendments)
-        if not sprint:  # the plan and the task's explicit declarations (mission, each amendment) enumerate IDs
-            owned, enumerated = self.plan_scope(rnd["checkpoint_id"], (mission_text, *messages))
-        task = verdict_scope.passage_sources(cp, None if sprint else enumerated, owned, mission_text,
-                                             self.state["plan"].get("notes", ""), messages,
-                                             [] if sprint else verdict_scope.plan_ids(self.state["plan"]))
+        messages = self.amendment_messages(amendments, self.binding_of(rnd, "amendments")[0])
+        if not sprint:  # structured contract data only (owner amendment 1)
+            owned, enumerated = self.plan_scope(rnd["checkpoint_id"])
+        task = verdict_scope.passage_sources(cp, None if sprint else enumerated, mission_text,
+                                             self.state["plan"].get("notes", ""), messages)
         rules = [self.git.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
                  for path in self.cfg.get("instructions", [])]
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
@@ -5307,22 +5306,23 @@ class Controller:
         return ("Review the full feature diff against this checkpoint's effective contract, including "
                 "important failure paths and any pending findings.")
 
-    def plan_scope(self, checkpoint_id, task_texts):
+    def plan_scope(self, checkpoint_id):
         """(owned, enumerated) for an ordinary enrollment; a malformed stored declaration is an input-integrity
         failure (Stop)."""
         try:
-            return verdict_scope.plan_scope(self.state["plan"], checkpoint_id, task_texts)
+            return verdict_scope.plan_scope(self.state["plan"], checkpoint_id)
         except ValueError as exc:
             raise Stop("BLOCKED", f"the enrolled plan's acceptance declaration is malformed ({exc}); the verdict "
                                   "cannot be checked against it") from exc
 
-    def amendment_messages(self, document):
+    def amendment_messages(self, document, revision=None):
         """The owner messages of a bound cumulative amendments document, each exactly as the owner wrote it (a leading
         byte-order mark removed). The document must consist of exactly the controller's header followed by one entry
         per revision, in order, each message located by its recorded length and checked against its recorded digest
         (both in its BEGIN line and in the revision record), so a marker-like line inside a message cannot move a
-        boundary. Anything else (a revision without a complete record, a missing or extra entry, trailing bytes) is
-        a Stop: the scope of the verdict cannot be established."""
+        boundary. The entries must be exactly revisions 1..revision, the revision selected for the review. Anything
+        else (a revision without a complete record, a missing or extra entry, trailing bytes, an earlier revision's
+        complete document under a later selection) is a Stop: the scope of the verdict cannot be established."""
         if not document:
             return []
 
@@ -5362,44 +5362,37 @@ class Controller:
             position += len(end)
             messages.append(message.decode("utf-8", "replace").removeprefix("\ufeff"))
             n += 1
+        if revision is not None and len(messages) != int(revision):
+            refuse(f"it holds {len(messages)} owner message(s) but owner amendment revision {revision} is selected")
         return messages
 
-    def mission_text(self):
-        """The enrolled mission as authenticated text (Stop when missing or altered)."""
-        path = Path(self.state["mission"]["snapshot"])
-        data = path.read_bytes() if path.is_file() else None
-        if data is None or sha256_bytes(data) != self.state["mission"]["sha256"]:
-            raise Stop("BLOCKED", "the enrolled mission snapshot is missing or altered")
-        return data.decode("utf-8", "replace")
-
-    def acceptance_scope(self, checkpoint, amendments=""):
+    def acceptance_scope(self, checkpoint):
         """The criteria the reviewer may block on, stated exactly as admission will check them."""
         sprint = self.state.get("sprint")
         if sprint:
             return (f"Acceptance IDs this candidate owns: {', '.join(sprint['acceptance_ids'])}. Other children's IDs "
                     "and anything outside these are not this candidate's criteria; a blocking finding cites one of "
                     "these IDs, a standing rule or a regression.")
-        owned, enumerated = self.plan_scope(checkpoint["id"], (self.mission_text(),
-                                                               *self.amendment_messages(amendments)))
+        owned, enumerated = self.plan_scope(checkpoint["id"])
         if enumerated is None:
-            return ("Acceptance IDs: none are enumerated; a blocking finding quotes the governing passage of the task "
-                    "(mission_passage), a standing rule, or a regression.")
+            return ("Acceptance IDs: none are enumerated (only a plan or a sprint contract enumerates them; mission and "
+                    "amendment prose declares none). A blocking finding quotes the governing passage of the effective "
+                    "task (mission_passage) with empty acceptance_ids, cites a standing rule, or a regression.")
         if checkpoint["type"] == "final":
             return (f"Acceptance IDs this checkpoint owns: {', '.join(owned)}. The final checkpoint answers for the "
-                    "whole mission: every enumerated ID (from the plan, the mission's explicit declarations and the "
-                    "owner's amendments) is owned here, and a mission_passage may quote any part of the effective "
-                    "task. A finding's acceptance_ids lists only owned IDs.")
+                    "whole mission: every ID the plan declares is owned here, and a mission_passage may quote any part "
+                    "of the effective task (mission, plan notes, owner amendments, this contract). Prose declares no "
+                    "IDs. A finding's acceptance_ids lists only owned IDs.")
         return (f"Acceptance IDs this checkpoint owns: {', '.join(owned) or 'none'}. The plan's other IDs "
                 f"({', '.join(i for i in enumerated if i not in owned) or 'none'}) belong to other checkpoints; their "
                 "requirements cannot block this one. A mission_passage may quote only this checkpoint's contract "
-                "(scope and exit conditions above) or the owner's amendments outside sections declared for another "
-                "checkpoint's ID. A finding's acceptance_ids lists only owned IDs.")
+                "(scope and exit conditions above); the mission, notes and owner amendments govern at the final "
+                "checkpoint. A finding's acceptance_ids lists only owned IDs.")
 
     def reviewer_fields(self, rnd, inputs, snapshot):
         fields = self.common_fields()
         fields["acceptance_scope"] = self.acceptance_scope(
-            next(c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]),
-            self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")[1])
+            next(c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]))
         fields.update(developer_label=self.developer_name, developer_name=self.developer_name)
         fields.update({"request_id": rnd["request_id"], "round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
                        "M": rnd["M"], "review_scope": self.review_scope(rnd),
@@ -8356,7 +8349,7 @@ def enroll(args, github=None, root=HERE, developer=None):
         raise UsageError(f"project {cfg['project_id']} does not allow enrollment: {cfg.get('enrollment_blocked_reason')}")
     plan = load_plan(args.plan, root)
     try:
-        verdict_scope.plan_scope(plan, plan["checkpoints"][0]["id"])  # declared acceptance IDs are well formed
+        verdict_scope.plan_ids(plan)  # declared acceptance IDs are well formed
     except ValueError as exc:
         raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
     git = Git(args.worktree)

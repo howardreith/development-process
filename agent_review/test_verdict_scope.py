@@ -945,32 +945,6 @@ class RoundSixScopeTests(unittest.TestCase):
         ctl.transition("review", "test")
         return ctl.review_round()
 
-    def test_the_mission_declares_criteria_explicitly(self):  # R1-F4
-        """Under a generic single-checkpoint plan, the mission's own declarations are its criteria: a standalone
-        heading and a labeled item wrapped onto the next line. Incidental text declares nothing."""
-        mission = ("# Exporter\n\nConnect to node2:8080 before exporting.\n\n### EX7\n\nRecords end with a "
-                   "checksum.\n\n- **EX8**\n  the importer verifies every checksum.\n\nRecords are encoded as UTF8 "
-                   "text; see `| UTF8 | sample |`.\n")
-        env = t.Env(plan=plan_of(("final", "final", (), ("e",))), mission_text=mission)
-        self.addCleanup(env.cleanup)
-        ctl = env.controller()
-        incidental = [t.finding("R1-F1", acceptance_ids=["UTF8"], basis=basis("acceptance_criterion", "UTF8")),
-                      t.finding("R1-F2", acceptance_ids=["node2"], basis=basis("acceptance_criterion", "node2"))]
-        declared = [t.finding("R1-F1", acceptance_ids=["EX7"], basis=basis("acceptance_criterion", "EX7",
-                                                                           "the last record has no checksum")),
-                    t.finding("R1-F2", acceptance_ids=["EX8"],
-                              basis=basis("mission_passage", "the importer verifies every checksum"))]
-        self.assertEqual("changes_required", self.review(env, ctl, "final", [
-            {"decision": "changes_required", "findings": incidental},
-            {"decision": "changes_required", "findings": declared}]))
-        self.assertIn("Acceptance IDs this checkpoint owns: EX7, EX8.", env.reviewer.calls[0]["prompt"])
-        retry = env.reviewer.calls[1]["prompt"]
-        self.assertIn("R1-F1: acceptance IDs the contract does not enumerate: UTF8", retry)
-        self.assertIn("R1-F2: acceptance IDs the contract does not enumerate: node2", retry)
-        ledger = env.controller().state["findings"]
-        self.assertEqual({"R1-F1": ["EX7"], "R1-F2": ["EX8"]},
-                         {f: e["finding"]["acceptance_ids"] for f, e in ledger.items()})
-
     def test_a_prose_checkpoint_enforces_its_own_exit_condition(self):  # R6-F1
         """An intermediate checkpoint without IDs, B1 declared only on the final one: the first checkpoint's own exit
         condition can block; B1's requirement cannot, and the reviewer is told so."""
@@ -1150,32 +1124,6 @@ class RoundSevenScopeTests(unittest.TestCase):
                       env.reviewer.calls[-1]["prompt"])
         self.assertEqual(["A1"], env.controller().state["findings"]["R2-F1"]["finding"]["acceptance_ids"])
 
-    def test_amendments_declare_criteria_and_keep_their_sections(self):  # R7-F2
-        """An authenticated amendment adds ### EX8 and revises B1's requirement (B1 belongs to phase-2): at phase-1
-        the B1 section cannot be quoted to block; at the final checkpoint EX8 is owned and kept on the finding."""
-        plan = plan_of(("phase-1", "intermediate", (), ("e",)), ("phase-2", "intermediate", ("B1",), ("e",)),
-                       ("final", "final", (), ("e",)))
-        env = t.Env(plan=plan, mission_text="# Exporter\n\n### B1\n\nExports resume.\n")
-        self.addCleanup(env.cleanup)
-        ctl = self.amend(env, env.controller(), "### EX8\n\nThe importer logs every checksum it verifies.\n\n"
-                                                "### B1\n\nExports resume after an interruption and report progress.\n")
-        b1 = t.finding("R1-F1", basis=basis("mission_passage",
-                                            "Exports resume after an interruption and report progress."))
-        self.assertEqual("checkpoint_passed", self.cited_review(env, ctl, "phase-1", [
-            {"decision": "changes_required", "findings": [b1]},
-            {"decision": "checkpoint_passed", "findings": []}]))
-        self.assertIn("R1-F1: scope_basis.reference must quote the governing passage of this checkpoint's",
-                      env.reviewer.calls[1]["prompt"])
-        self.assertEqual({}, env.controller().state.get("findings") or {})
-        self.assertEqual("checkpoint_passed", self.cited_review(env, ctl, "phase-2", [
-            {"decision": "checkpoint_passed", "findings": []}]))
-        ex8 = t.finding("R3-F1", acceptance_ids=["EX8"],
-                        basis=basis("mission_passage", "The importer logs every checksum it verifies."))
-        self.assertEqual("changes_required", self.cited_review(env, ctl, "final", [
-            {"decision": "changes_required", "findings": [ex8]}]))
-        self.assertIn("Acceptance IDs this checkpoint owns: B1, EX8.", env.reviewer.calls[-1]["prompt"])
-        self.assertEqual(["EX8"], env.controller().state["findings"]["R3-F1"]["finding"]["acceptance_ids"])
-
     def test_a_promoted_prose_finding_is_checked_against_the_current_checkpoint(self):  # R7-F3
         plan = plan_of(("phase-1", "intermediate", (), ("A baseline receipt is recorded before any change.",)),
                        ("phase-2", "intermediate", ("B1",), ("e",)), ("final", "final", (), ("e",)))
@@ -1201,30 +1149,6 @@ class RoundSevenScopeTests(unittest.TestCase):
         ledger = env.controller().state["findings"]
         self.assertEqual((False, "open", True), (ledger["R1-F1"]["blocks_readiness"], ledger["R1-F1"]["status"],
                                                  ledger["R2-F1"]["blocks_readiness"]))
-
-    def test_round_seven_declaration_and_fence_cases(self):  # R1-F4, R1-F5
-        mission = ("# Exporter\n\n| ID | Required demonstration |\n|---|---|\n| EX7 | Records end with a checksum. |\n\n"
-                   "### A1_2\n\nIndexes are rebuilt.\n\nRecords are encoded as UTF8 text; see `| UTF8 | sample |`.\n\n"
-                   "> ```\n> ### SAMPLE9\n> ```\n\n~~~~text\n~~~\n~~~~\n## Rules\nKeep logs.\n")
-        env = t.Env(plan=plan_of(("final", "final", (), ("e",))), mission_text=mission)
-        self.addCleanup(env.cleanup)
-        ctl = env.controller()
-        wrong = [t.finding("R1-F1", acceptance_ids=["A12"], basis=basis("acceptance_criterion", "A12")),
-                 t.finding("R1-F2", acceptance_ids=["SAMPLE9"], basis=basis("acceptance_criterion", "SAMPLE9")),
-                 t.finding("R1-F3", acceptance_ids=["UTF8"], basis=basis("acceptance_criterion", "UTF8"))]
-        right = [t.finding("R1-F1", acceptance_ids=["EX7"], basis=basis("acceptance_criterion", "EX7")),
-                 t.finding("R1-F2", acceptance_ids=["A1_2"], basis=basis("acceptance_criterion", "A1_2")),
-                 t.finding("R1-F3", basis=basis("mission_passage", "Keep logs."))]
-        self.assertEqual("changes_required", self.review(env, ctl, "final", [
-            {"decision": "changes_required", "findings": wrong},
-            {"decision": "changes_required", "findings": right}]))
-        self.assertIn("Acceptance IDs this checkpoint owns: A1_2, EX7.", env.reviewer.calls[0]["prompt"])
-        retry = env.reviewer.calls[1]["prompt"]
-        for fid, bad in (("R1-F1", "A12"), ("R1-F2", "SAMPLE9"), ("R1-F3", "UTF8")):
-            self.assertIn(f"{fid}: acceptance IDs the contract does not enumerate: {bad}", retry)
-        ledger = env.controller().state["findings"]
-        self.assertEqual({"R1-F1": ["EX7"], "R1-F2": ["A1_2"], "R1-F3": []},
-                         {f: e["finding"]["acceptance_ids"] for f, e in ledger.items()})
 
     def test_an_apostrophe_inside_a_quoted_filename_keeps_the_whole_path(self):  # R6-F3
         reference = "The loader reads 'owner's settings.json'."
@@ -1255,99 +1179,6 @@ class RoundEightScopeTests(unittest.TestCase):
     STAGED = plan_of(("phase-1", "intermediate", ("A1",), ("e",)), ("phase-2", "intermediate", ("B1",), ("e",)),
                      ("final", "final", (), ("e",)))
 
-    def test_each_amendment_message_is_read_on_its_own(self):  # R7-F2
-        """A first-line B1 declaration belongs to B1 (not hidden by the controller's BEGIN line); a B1 heading at the
-        end of one amendment does not carry into the next owner message, whose general instruction stays citable."""
-        env = t.Env(plan=self.STAGED)
-        self.addCleanup(env.cleanup)
-        ctl = self.amend(env, env.controller(), "B1: Exports must resume after interruption.\n")
-        ctl = self.amend(env, ctl, "Keep receipts small.\n\n### B1\n\nExports report progress while resuming.\n")
-        ctl = self.amend(env, ctl, "Keep the receipt after copying it.\n")
-        later = [t.finding("R1-F1", basis=basis("mission_passage", "Exports must resume after interruption.")),
-                 t.finding("R1-F2", basis=basis("mission_passage", "Exports report progress while resuming."))]
-        general = t.finding("R1-F1", basis=basis("mission_passage", "Keep the receipt after copying it."))
-        self.assertEqual("changes_required", self.cited_review(env, ctl, "phase-1", [
-            {"decision": "changes_required", "findings": later},
-            {"decision": "changes_required", "findings": [general]}]))
-        retry = env.reviewer.calls[1]["prompt"]
-        for fid in ("R1-F1", "R1-F2"):
-            self.assertIn(f"{fid}: scope_basis.reference must quote the governing passage of this checkpoint's", retry)
-        ledger = env.controller().state["findings"]
-        self.assertEqual({"R1-F1": "Keep the receipt after copying it."},
-                         {f: e["finding"]["scope_basis"]["reference"] for f, e in ledger.items()})
-
-    def test_a_first_line_amendment_declaration_is_owned_at_final(self):  # R7-F2
-        env = t.Env(plan=plan_of(("final", "final", (), ("e",))))
-        self.addCleanup(env.cleanup)
-        ctl = self.amend(env, env.controller(), "EX8: The importer logs every checksum it verifies.\n")
-        ex8 = t.finding("R1-F1", acceptance_ids=["EX8"], basis=basis("acceptance_criterion", "EX8",
-                                                                     "no checksum is logged"))
-        self.assertEqual("changes_required", self.cited_review(env, ctl, "final", [
-            {"decision": "changes_required", "findings": [ex8]}]))
-        self.assertIn("Acceptance IDs this checkpoint owns: EX8.", env.reviewer.calls[-1]["prompt"])
-        self.assertEqual(["EX8"], env.controller().state["findings"]["R1-F1"]["finding"]["acceptance_ids"])
-
-    def test_filtering_never_joins_text_around_a_removed_section(self):  # R8-F1
-        env = t.Env(plan=self.STAGED)
-        self.addCleanup(env.cleanup)
-        ctl = self.amend(env, env.controller(), "Do not:\n- B1: overwrite the receipt.\n\n"
-                                                "Delete temporary files after copying them.\n")
-        invented = t.finding("R1-F1", basis=basis("mission_passage",
-                                                  "Do not: Delete temporary files after copying them."))
-        actual = t.finding("R1-F1", basis=basis("mission_passage", "Delete temporary files after copying them."))
-        self.assertEqual("changes_required", self.cited_review(env, ctl, "phase-1", [
-            {"decision": "changes_required", "findings": [invented]},
-            {"decision": "changes_required", "findings": [actual]}]))
-        self.assertIn("R1-F1: scope_basis.reference must quote the governing passage of this checkpoint's",
-                      env.reviewer.calls[1]["prompt"])
-        self.assertEqual("Delete temporary files after copying them.",
-                         env.controller().state["findings"]["R1-F1"]["finding"]["scope_basis"]["reference"])
-
-    def test_a_plan_declared_id_owns_its_amendment_section(self):  # R8-F2
-        plan = plan_of(("phase-1", "intermediate", (), ("e",)), ("phase-2", "intermediate", ("export-v2",), ("e",)),
-                       ("final", "final", (), ("e",)))
-        env = t.Env(plan=plan)
-        self.addCleanup(env.cleanup)
-        ctl = self.amend(env, env.controller(), "### export-v2\n\nThe export records a v2 manifest for every batch.\n")
-        manifest = t.finding("R1-F1", basis=basis("mission_passage", "The export records a v2 manifest for every batch."))
-        self.assertEqual("checkpoint_passed", self.cited_review(env, ctl, "phase-1", [
-            {"decision": "changes_required", "findings": [manifest]},
-            {"decision": "checkpoint_passed", "findings": []}]))
-        self.assertIn("R1-F1: scope_basis.reference must quote the governing passage of this checkpoint's",
-                      env.reviewer.calls[1]["prompt"])
-        owned = {**manifest, "id": "R2-F1", "acceptance_ids": ["export-v2"]}
-        self.assertEqual("changes_required", self.cited_review(env, ctl, "phase-2", [
-            {"decision": "changes_required", "findings": [owned]}]))
-        self.assertIn("Acceptance IDs this checkpoint owns: export-v2.", env.reviewer.calls[-1]["prompt"])
-        self.assertEqual(["export-v2"], env.controller().state["findings"]["R2-F1"]["finding"]["acceptance_ids"])
-
-    def test_round_eight_table_and_fence_cases(self):  # R1-F4, R1-F5
-        ids = "| ID | Required demonstration |\n|---|---|\n| EX7 | Records end with a checksum. |\n"
-        encodings = "| Name | Encoding |\n|---|---|\n| sample | UTF8 |\n"
-        plain = "Note \\| pipe | ID\n--- | ---\na \\| b | EX9\n"
-        fence = "~~~text\n> ~~~\n### SAMPLE9\n~~~\n## Rules\nKeep logs.\n"
-        for first, second in ((ids, encodings), (encodings, ids)):
-            env = t.Env(plan=plan_of(("final", "final", (), ("e",))),
-                        mission_text=f"# Exporter\n\n{first}\n{second}\n{plain}\n{fence}")
-            self.addCleanup(env.cleanup)
-            ctl = env.controller()
-            wrong = [t.finding("R1-F1", acceptance_ids=["UTF8"], basis=basis("acceptance_criterion", "UTF8")),
-                     t.finding("R1-F2", acceptance_ids=["SAMPLE9"], basis=basis("acceptance_criterion", "SAMPLE9"))]
-            right = [t.finding("R1-F1", acceptance_ids=["EX7"], basis=basis("acceptance_criterion", "EX7")),
-                     t.finding("R1-F2", acceptance_ids=["EX9"], basis=basis("acceptance_criterion", "EX9")),
-                     t.finding("R1-F3", basis=basis("mission_passage", "Keep logs."))]
-            self.assertEqual("changes_required", self.review(env, ctl, "final", [
-                {"decision": "changes_required", "findings": wrong},
-                {"decision": "changes_required", "findings": right}]))
-            self.assertIn("Acceptance IDs this checkpoint owns: EX7, EX9.", env.reviewer.calls[0]["prompt"])
-            retry = env.reviewer.calls[1]["prompt"]
-            self.assertIn("R1-F1: acceptance IDs the contract does not enumerate: UTF8", retry)
-            self.assertIn("R1-F2: acceptance IDs the contract does not enumerate: SAMPLE9", retry)
-            ledger = env.controller().state["findings"]
-            self.assertEqual({"R1-F1": ["EX7"], "R1-F2": ["EX9"], "R1-F3": []},
-                             {f: e["finding"]["acceptance_ids"] for f, e in ledger.items()})
-
-
 class RoundNineScopeTests(unittest.TestCase):
     """Round-9 findings through the ordinary verdict path."""
 
@@ -1371,52 +1202,18 @@ class RoundNineScopeTests(unittest.TestCase):
         self.assertEqual("Keep logs.",
                          env.controller().state["findings"]["R1-F1"]["finding"]["scope_basis"]["reference"])
 
-    def test_a_heading_ends_a_table(self):  # R1-F4
-        mission = "# Exporter\n\nName | ID\n--- | ---\nExport | EX7\n## Encoding | UTF8\n"
-        env = t.Env(plan=self.FINAL, mission_text=mission)
-        self.addCleanup(env.cleanup)
-        utf8 = t.finding("R1-F1", acceptance_ids=["UTF8"], basis=basis("acceptance_criterion", "UTF8"))
-        ex7 = t.finding("R1-F1", acceptance_ids=["EX7"], basis=basis("acceptance_criterion", "EX7"))
-        self.assertEqual("changes_required", self.review(env, env.controller(), "final", [
-            {"decision": "changes_required", "findings": [utf8]},
-            {"decision": "changes_required", "findings": [ex7]}]))
-        self.assertIn("Acceptance IDs this checkpoint owns: EX7.", env.reviewer.calls[0]["prompt"])
-        self.assertIn("R1-F1: acceptance IDs the contract does not enumerate: UTF8", env.reviewer.calls[1]["prompt"])
-        self.assertEqual(["EX7"], env.controller().state["findings"]["R1-F1"]["finding"]["acceptance_ids"])
-
     def test_a_fence_closes_only_at_its_own_depth_and_indentation(self):  # R1-F5
         for example in ("> ~~~text\n> > ~~~\n> ### SAMPLE9\n> ~~~\n", "~~~text\n    ~~~\n### SAMPLE9\n~~~\n"):
-            env = t.Env(plan=self.FINAL, mission_text=f"# Fixture\n\n### EX1\n\nx\n\n{example}\nKeep logs.\n")
+            env = t.Env(plan=self.FINAL, mission_text=f"# Fixture\n\n{example}\nKeep logs.\n")
             self.addCleanup(env.cleanup)
             sample = t.finding("R1-F1", acceptance_ids=["SAMPLE9"], basis=basis("acceptance_criterion", "SAMPLE9"))
             directive = t.finding("R1-F1", basis=basis("mission_passage", "Keep logs."))
             self.assertEqual("changes_required", self.review(env, env.controller(), "final", [
                 {"decision": "changes_required", "findings": [sample]},
                 {"decision": "changes_required", "findings": [directive]}]))
-            self.assertIn("Acceptance IDs this checkpoint owns: EX1.", env.reviewer.calls[0]["prompt"])
-            self.assertIn("R1-F1: acceptance IDs the contract does not enumerate: SAMPLE9",
-                          env.reviewer.calls[1]["prompt"])
+            self.assertIn("R1-F1: this contract enumerates no acceptance IDs", env.reviewer.calls[1]["prompt"])
             self.assertEqual("Keep logs.",
                              env.controller().state["findings"]["R1-F1"]["finding"]["scope_basis"]["reference"])
-
-    def test_an_exact_plan_id_owns_its_section(self):  # R8-F2
-        for heading in ("### `A1_`", "### A1_ ###", "A1_\n---"):
-            plan = plan_of(("phase-1", "intermediate", ("A1",), ("e",)), ("phase-2", "intermediate", ("A1_",), ("e",)),
-                           ("final", "final", (), ("e",)))
-            env = t.Env(plan=plan)
-            self.addCleanup(env.cleanup)
-            ctl = self.amend(env, env.controller(), f"{heading}\n\nThe export records a v2 manifest for every batch.\n")
-            manifest = t.finding("R1-F1", basis=basis("mission_passage",
-                                                      "The export records a v2 manifest for every batch."))
-            self.assertEqual("checkpoint_passed", self.cited_review(env, ctl, "phase-1", [
-                {"decision": "changes_required", "findings": [manifest]},
-                {"decision": "checkpoint_passed", "findings": []}]))
-            self.assertIn("R1-F1: scope_basis.reference must quote the governing passage of this checkpoint's",
-                          env.reviewer.calls[1]["prompt"])
-            owned = {**manifest, "id": "R2-F1", "acceptance_ids": ["A1_"]}
-            self.assertEqual("changes_required", self.cited_review(env, ctl, "phase-2", [
-                {"decision": "changes_required", "findings": [owned]}]))
-            self.assertEqual(["A1_"], env.controller().state["findings"]["R2-F1"]["finding"]["acceptance_ids"])
 
     def test_an_incomplete_revision_record_refuses_the_verdict(self):  # R9-F1
         env = t.Env(plan=self.FINAL)
@@ -1437,44 +1234,129 @@ class RoundNineScopeTests(unittest.TestCase):
         self.assertIn("owner amendment 1 has no complete recorded message length and digest", stop.exception.reason)
         self.assertEqual({}, env.controller().state.get("findings") or {})
 
-    def test_filtered_sources_are_original_text(self):  # R9-F2
-        env = t.Env(plan=self.STAGED)
+class AmendedContractScopeTests(unittest.TestCase):
+    """Owner amendment 1 (2026-12-07): acceptance IDs come only from structured contract data, prose declares none,
+    and Markdown structure is never interpreted to assign prose to checkpoints. Through the ordinary verdict path."""
+
+    review = RoundSixScopeTests.review
+    amend = RoundSevenScopeTests.amend
+    cited_review = RoundSevenScopeTests.cited_review
+    FINAL = plan_of(("final", "final", (), ("e",)))
+
+    def test_prose_declares_no_acceptance_ids(self):
+        """A heading, a table's ID column and a labeled amendment line are prose: their IDs are not criteria; the
+        requirements they state are cited by quotation with empty acceptance_ids."""
+        mission = ("# Exporter\n\n### EX7\n\nRecords end with a checksum.\n\n| ID | Required demonstration |\n"
+                   "|---|---|\n| EX9 | Indexes are rebuilt after every import. |\n")
+        env = t.Env(plan=self.FINAL, mission_text=mission)
+        self.addCleanup(env.cleanup)
+        ctl = self.amend(env, env.controller(), "EX8: The importer logs every checksum it verifies.\n")
+        criteria = [t.finding(f"R1-F{n}", acceptance_ids=[i], basis=basis("acceptance_criterion", i))
+                    for n, i in ((1, "EX7"), (2, "EX8"), (3, "EX9"))]
+        labeled = t.finding("R1-F4", acceptance_ids=["EX7"],
+                            basis=basis("mission_passage", "Records end with a checksum."))
+        quoted = [t.finding("R1-F1", basis=basis("mission_passage", "Records end with a checksum.")),
+                  t.finding("R1-F2", basis=basis("mission_passage", "The importer logs every checksum it verifies.")),
+                  t.finding("R1-F3", basis=basis("mission_passage", "Indexes are rebuilt after every import."))]
+        self.assertEqual("changes_required", self.cited_review(env, ctl, "final", [
+            {"decision": "changes_required", "findings": [*criteria, labeled]},
+            {"decision": "changes_required", "findings": quoted}]))
+        self.assertIn("Acceptance IDs: none are enumerated", env.reviewer.calls[0]["prompt"])
+        retry = env.reviewer.calls[1]["prompt"]
+        for fid in ("R1-F1", "R1-F2", "R1-F3"):
+            self.assertIn(f"{fid}: this contract enumerates no acceptance IDs", retry)
+        self.assertIn("R1-F4: acceptance_ids must be empty or owned by this candidate (the contract enumerates none)",
+                      retry)
+        ledger = env.controller().state["findings"]
+        self.assertEqual({"R1-F1": [], "R1-F2": [], "R1-F3": []},
+                         {f: e["finding"]["acceptance_ids"] for f, e in ledger.items()})
+
+    def test_an_intermediate_checkpoint_answers_for_its_own_contract_only(self):
+        """With acceptance IDs in the plan, an intermediate checkpoint blocks only on its own contract: neither the
+        mission nor any owner amendment (labeled or general, signed UTF-8 or not) is quoted there. The final checkpoint
+        answers for the whole effective task, amendments included."""
+        plan = plan_of(("phase-1", "intermediate", ("A1",), ("A baseline receipt is recorded before any change.",)),
+                       ("phase-2", "intermediate", ("B1",), ("e",)), ("final", "final", (), ("e",)))
+        env = t.Env(plan=plan, mission_text="# Exporter\n\nExports are resumable after an interruption.\n")
+        self.addCleanup(env.cleanup)
+        ctl = self.amend(env, env.controller(), "\ufeffB1: Exports must resume after interruption.\n")
+        ctl = self.amend(env, ctl, "Keep the receipt after copying it.\n")
+        elsewhere = [t.finding("R1-F1", basis=basis("mission_passage", "Exports must resume after interruption.")),
+                     t.finding("R1-F2", basis=basis("mission_passage", "Keep the receipt after copying it.")),
+                     t.finding("R1-F3", basis=basis("mission_passage", "Exports are resumable after an interruption."))]
+        own = t.finding("R1-F1", blocks=False, basis=basis(
+            "mission_passage", "A baseline receipt is recorded before any change.", "no baseline receipt"))
+        self.assertEqual("checkpoint_passed", self.cited_review(env, ctl, "phase-1", [
+            {"decision": "changes_required", "findings": elsewhere},
+            {"decision": "checkpoint_passed", "findings": [own]}]))
+        self.assertIn("A mission_passage may quote only this checkpoint's contract", env.reviewer.calls[0]["prompt"])
+        retry = env.reviewer.calls[1]["prompt"]
+        for fid in ("R1-F1", "R1-F2", "R1-F3"):
+            self.assertIn(f"{fid}: scope_basis.reference must quote the governing passage of this checkpoint's", retry)
+        carried = [{"finding_id": "R1-F1", "disposition": "rebutted", "commits": [],
+                    "evidence": "simulated: carried to a later checkpoint"}]
+        open_ = [("R1-F1", "still_open")]
+        env.reviewer.script = [{"decision": "checkpoint_passed", "findings": [own], "assessments": open_}]
+        report = t.report(env, "phase-2", carried)
+        report["evidence_refs"] = [self.citation]
+        self.assertIsNone(ctl.accept_report(report))
+        ctl.transition("review", "test")
+        self.assertEqual("checkpoint_passed", ctl.review_round())
+        amended = [t.finding("R3-F1", basis=basis("mission_passage", "Exports must resume after interruption.")),
+                   t.finding("R3-F2", basis=basis("mission_passage", "Keep the receipt after copying it."))]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [own, *amended], "assessments": open_}]
+        report = t.report(env, "final", carried)
+        report["evidence_refs"] = [self.citation]
+        self.assertIsNone(ctl.accept_report(report))
+        ctl.transition("review", "test")
+        self.assertEqual("changes_required", ctl.review_round())
+        ledger = env.controller().state["findings"]
+        self.assertEqual({"R3-F1": "Exports must resume after interruption.",
+                          "R3-F2": "Keep the receipt after copying it."},
+                         {f: ledger[f]["finding"]["scope_basis"]["reference"] for f in ("R3-F1", "R3-F2")})
+
+    def test_a_quotation_never_joins_text_the_owner_did_not_write_contiguously(self):
+        env = t.Env(plan=self.FINAL)
         self.addCleanup(env.cleanup)
         ctl = self.amend(env, env.controller(), "~~~console\nDo not:\n~~~\n~~~text\n"
                                                 "Delete temporary files after copying them.\n~~~\n")
         invented = t.finding("R1-F1", basis=basis("mission_passage",
                                                   "Do not: Delete temporary files after copying them."))
         genuine = t.finding("R1-F1", basis=basis("mission_passage", "Delete temporary files after copying them."))
-        self.assertEqual("changes_required", self.cited_review(env, ctl, "phase-1", [
+        self.assertEqual("changes_required", self.cited_review(env, ctl, "final", [
             {"decision": "changes_required", "findings": [invented]},
             {"decision": "changes_required", "findings": [genuine]}]))
-        self.assertIn("R1-F1: scope_basis.reference must quote the governing passage of this checkpoint's",
-                      env.reviewer.calls[1]["prompt"])
+        self.assertIn("R1-F1: scope_basis.reference must quote the governing passage", env.reviewer.calls[1]["prompt"])
         self.assertEqual("Delete temporary files after copying them.",
                          env.controller().state["findings"]["R1-F1"]["finding"]["scope_basis"]["reference"])
 
-    def test_a_byte_order_mark_does_not_hide_a_declaration(self):  # R9-F3
-        for signature in (b"", b"\xef\xbb\xbf"):
-            env = t.Env(plan=self.STAGED)
-            self.addCleanup(env.cleanup)
-            folder = env.root / "owner-updates"
-            folder.mkdir(exist_ok=True)
-            path = folder / "amendment.md"
-            path.write_bytes(signature + b"B1: Exports must resume after interruption.\n")
-            with contextlib.redirect_stdout(io.StringIO()):
-                ar.resume_command(env.controller(), "owner amends the task", guidance_file=None,
-                                  amendment_file=str(path))
-            enrollment = ar.read_json(env.dir / "state.json")["enrollment_id"]
-            with contextlib.redirect_stdout(io.StringIO()) as shown:
-                ar.main(["status", "--enrollment", enrollment, "--instructions"], root=env.wf)
-            env.developer.show(shown.getvalue())
-            self.citation = json.loads(shown.getvalue())["effective_task"]["amendments"]["report_citation"]
-            b1 = t.finding("R1-F1", basis=basis("mission_passage", "Exports must resume after interruption."))
-            self.assertEqual("changes_required", self.cited_review(env, env.controller(), "phase-1", [
-                {"decision": "changes_required", "findings": [b1]},
-                {"decision": "changes_required", "findings": [t.finding("R1-F1")]}]))
-            self.assertIn("R1-F1: scope_basis.reference must quote the governing passage of this checkpoint's",
-                          env.reviewer.calls[1]["prompt"])
+    def test_the_parsed_amendments_must_be_the_selected_revision(self):  # R9-F1
+        """The selected revision-2 record restored with revision 1's valid cumulative digest (SIMULATED state
+        damage): the document authenticates, but it holds one message where revision 2 is selected, so the verdict is
+        refused with the ledger intact."""
+        env = t.Env(plan=self.FINAL)
+        self.addCleanup(env.cleanup)
+        ctl = self.amend(env, env.controller(), "Keep logs.\n")
+        ctl = self.amend(env, ctl, "Keep receipts small.\n")
+        state = ar.read_json(env.dir / "state.json")
+        revisions = state["amendments"]["revisions"]
+        revisions[1].update(sha256=revisions[0]["sha256"], bytes=revisions[0]["bytes"])
+        ar.atomic_write_json(env.dir / "state.json", state)
+        enrollment = state["enrollment_id"]
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            ar.main(["status", "--enrollment", enrollment, "--instructions"], root=env.wf)
+        env.developer.show(shown.getvalue())
+        citation = json.loads(shown.getvalue())["effective_task"]["amendments"]["report_citation"]
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [t.finding("R1-F1")]}]
+        report = t.report(env, "final")
+        report["evidence_refs"] = [citation]
+        self.assertIsNone(ctl.accept_report(report))
+        ctl.transition("review", "test")
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.review_round()
+        self.assertIn("it holds 1 owner message(s) but owner amendment revision 2 is selected", stop.exception.reason)
+        self.assertEqual({}, env.controller().state.get("findings") or {})
 
 
 class QuotationMatchingTests(unittest.TestCase):

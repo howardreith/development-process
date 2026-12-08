@@ -5,11 +5,12 @@ A finding that blocks readiness, or that would become a correctness obligation o
 contract:
 - `acceptance_criterion`: structured. `acceptance_ids` names the criteria the finding fails and the basis `reference`
   lists exactly those IDs (comma- or space-separated, nothing else); the description belongs in `evidence`. The IDs
-  must be owned by the candidate: a sprint child's frozen assigned IDs, or an intermediate checkpoint's declared IDs
-  (the final checkpoint owns every enumerated ID, including the explicit declarations of the mission and the owner's
-  amendments, see declared_units);
+  come only from structured contract data (owner amendment 1) and must be owned by the candidate: a sprint child's
+  frozen assigned IDs, an intermediate checkpoint's `acceptance_ids`, or at the final checkpoint every ID the plan
+  declares. Prose declares nothing;
 - `mission_passage` (not for a sprint child): a verbatim passage of the sources passage_sources gives for the
-  checkpoint (the whole effective task at the final checkpoint);
+  checkpoint (the whole effective task at the final checkpoint; only its own contract at an intermediate checkpoint of
+  a plan with acceptance IDs);
 - `repository_rule`: a verbatim passage of a standing repository instruction file, read at the merge base, so a rule
   the candidate itself adds cannot be cited;
 - `regression`: behavior the change broke, including an unchanged caller, at a named location, attributed to a file
@@ -230,85 +231,6 @@ def declared_ids(value, where):
     return list(value)
 
 
-_ID = r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*(?:[.-][A-Z0-9]+(?:_[A-Z0-9]+)*)*"
-_LABEL = re.compile(rf"[*_`]*({_ID})[*_`]*(?:[:.)]?[*_`]*\s*$|[:.)][*_`]*\s|\s+[-—–]\s)")
-_CELL_ID = re.compile(rf"[*_`]*({_ID})[*_`]*")
-_ID_HEADERS = ("id", "acceptance id", "criterion id", "criterion")
-
-
-_WRAPPERS = ("**", "__", "*", "_", "`")
-
-
-def _label(text, known=(), cell=False):
-    """The ID that a block's first line (or an ID-column cell) declares, or None. The first token is normalized by
-    removing a trailing ':', '.' or ')' and wrappers in matched pairs (`**EX7**:`, `` `A1_` ``); characters of the ID
-    itself are never trimmed. It declares when it is exactly an ID the plan declares (tried first) or a capital-letter
-    label with a digit (EX7, A1.2, A1_2), and it stands alone, ends with one of those separators, or is followed by a
-    dash. A cell must hold the label alone."""
-    tokens = text.split()
-    if not tokens:
-        return None
-    token, separated = tokens[0], False
-    while True:
-        before = token
-        if token[-1:] in ":.)" and len(token) > 1:
-            token, separated = token[:-1], True
-        for wrapper in _WRAPPERS:
-            if len(token) > 2 * len(wrapper) and token.startswith(wrapper) and token.endswith(wrapper):
-                token = token[len(wrapper):-len(wrapper)]
-                break
-        if token == before:
-            break
-    rest = tokens[1:]
-    standing = (not rest and not cell) or (cell and not rest) or (not cell and (separated or rest[0] in "-—–"))
-    if not standing:
-        return None
-    if token in known:
-        return token
-    if re.fullmatch(_ID, token) and re.search(r"\d", token):
-        return token
-    return None
-
-
-def declared_units(text, known=()):
-    """[(unit text, owning ID or None, start line, end line)] for the text's blocks. A declaration is a label of capital letters and
-    digits (EX7, A1.2, A1_2, kept literally), or exactly an ID the plan declares (known), that opens a heading, list
-    item or paragraph and stands alone on its first line or is followed by ':', '.', ')' or a dash (`### EX7`,
-    `- EX7: ...`, `- **EX8**` with the requirement on the next line), or a body cell of a GFM table's designated ID
-    column (a header named ID, Acceptance ID or Criterion; each table has its own header). A heading's declaration
-    owns the units under it until a heading of the same or a higher level. An ID inside a sentence, an ordinary table
-    or a fenced block declares nothing (UTF8 in prose, node2:8080). Give each owner message its own call, so a
-    section never crosses a message boundary."""
-    out, sections, id_column = [], [], None  # entries: (unit text, owner, first line, end line)
-    for block in _blocks(text):
-        kind, declared = block["kind"], None
-        if kind == "table" and block.get("table") is not None:
-            cells = table_cells(block["text"])
-            if block["row"] == 0:
-                names = [re.sub(r"[*_`]", "", c).strip().casefold() for c in cells]
-                id_column = next((i for i, n in enumerate(names) if n in _ID_HEADERS), None)
-            elif block["row"] >= 2 and id_column is not None and id_column < len(cells):
-                declared = _label(cells[id_column], known, cell=True)
-        elif kind == "heading":
-            sections = [sec for sec in sections if sec[0] < block["level"]]
-            declared = _label(block["title"], known)
-            if declared:
-                sections.append((block["level"], declared))
-        elif kind in ("item", "para"):
-            declared = _label(re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", block["first"]), known)
-        out.append((block["text"], declared or (sections[-1][1] if sections else None), block["start"], block["end"]))
-    return out
-
-
-def mission_ids(text, known=()):
-    """The acceptance IDs a task text explicitly declares, in order (see declared_units)."""
-    ids = []
-    for unit, owner, _, _ in declared_units(text, known):
-        if owner and owner not in ids:
-            ids.append(owner)
-    return ids
-
-
 def plan_ids(plan):
     """Every acceptance ID the plan declares (plan level and checkpoints), validated."""
     ids = declared_ids(plan.get("acceptance_ids"), "plan")
@@ -317,47 +239,29 @@ def plan_ids(plan):
     return sorted(set(ids))
 
 
-def plan_scope(plan, checkpoint_id, task_texts=()):
-    """(owned, enumerated) for an ordinary plan. Enumerated: the plan's IDs, every checkpoint's and the explicit
-    declarations of the task texts (the mission and each owner amendment message, separately). An intermediate
-    checkpoint owns its declared IDs; the final checkpoint answers for the whole mission and owns every enumerated ID.
-    (None, None) when nothing is enumerated."""
-    known = plan_ids(plan)
-    declared = [i for text in task_texts for i in mission_ids(text, known)]
-    enumerated = sorted(set(known) | set(declared))
+def plan_scope(plan, checkpoint_id):
+    """(owned, enumerated) for an ordinary plan, from structured contract data only (owner amendment 1): enumerated
+    are the plan's and every checkpoint's `acceptance_ids`; an intermediate checkpoint owns its declared IDs and the
+    final checkpoint, which answers for the whole mission, owns every enumerated ID. Mission and amendment prose
+    declares nothing. (None, None) when nothing is enumerated."""
+    enumerated = plan_ids(plan)
     if not enumerated:
         return None, None
     cp = next((c for c in plan["checkpoints"] if c["id"] == checkpoint_id), {})
     own = declared_ids(cp.get("acceptance_ids"), f"checkpoint {checkpoint_id}")
-    owned = enumerated if cp.get("type") == "final" else own
-    return sorted(set(owned)), enumerated
+    return sorted(set(enumerated if cp.get("type") == "final" else own)), enumerated
 
 
-def passage_sources(checkpoint, enumerated, owned, mission_text, notes, messages=(), known=()):
-    """The texts a mission_passage may quote, always the original text (never reassembled from parsed units). The
-    final checkpoint answers for the whole effective task: its contract, the mission, the plan notes and each owner
-    amendment message as the owner wrote it (no controller framing). Where the contract enumerates acceptance IDs, an
-    intermediate checkpoint answers for its own contract and the owner's amendment messages, less any section
-    declared for an ID it does not own; each run of remaining original lines is a separate source, so a quotation can
-    never join text around a removed section. In an all-prose plan nothing marks which passage belongs to which
-    checkpoint, and the whole task applies (later checkpoints are listed to the reviewer as not yet due)."""
+def passage_sources(checkpoint, enumerated, mission_text, notes, messages=()):
+    """The texts a mission_passage may quote, always original text. The final checkpoint answers for the whole
+    effective task: its contract, the mission, the plan notes and each owner amendment message as the owner wrote it
+    (no controller framing). Markdown structure is never interpreted to assign prose to checkpoints (owner amendment
+    1): where the plan enumerates acceptance IDs, an intermediate checkpoint answers for its own contract (scope and
+    exit conditions) only. In a plan without acceptance IDs the whole task applies at every checkpoint (later
+    checkpoints are listed to the reviewer as not yet due)."""
     texts = [checkpoint.get("scope", ""), *checkpoint.get("exit_conditions", [])]
     if checkpoint.get("type") == "final" or enumerated is None:
-        return texts + [mission_text, notes, *messages]
-    for message in messages:
-        lines = message.removeprefix("\ufeff").splitlines()
-        removed = set()
-        for _, owner, first, end in declared_units(message, known):
-            if owner is not None and owner not in (owned or ()):
-                removed.update(range(first, end))
-        run = []
-        for index, line in enumerate(lines + [None]):
-            if line is None or index in removed:
-                if any(part.strip() for part in run):
-                    texts.append("\n".join(run))
-                run = []
-            else:
-                run.append(line)
+        texts += [mission_text, notes, *messages]
     return texts
 
 
@@ -438,7 +342,7 @@ def _basis_problem(f, enumerated, owned, task_texts, rule_texts, changed_files, 
         if not quotes_from(basis["reference"], task_texts):
             where = "the effective task" if enumerated is None else \
                 "this checkpoint's effective task (at an intermediate checkpoint of a plan with acceptance IDs: its " \
-                "own contract or the owner's amendments)"
+                "own contract, its scope and exit conditions)"
             return f"{fid}: scope_basis.reference must quote the governing passage of {where} verbatim"
     elif kind == "repository_rule":
         if not quotes_from(basis["reference"], rule_texts):
