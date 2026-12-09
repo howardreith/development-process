@@ -14212,40 +14212,129 @@ class ForegroundSprintTests(unittest.TestCase):
         return ar.extend_foreground_sprint(argparse.Namespace(id=sprint_id, hours=hours, reason=reason))
 
     def test_an_owner_extension_reopens_an_exhausted_sprint_without_touching_its_plan(self):
-        """The shared allowance is spent: a bound child's admission is refused. The owner extends the sprint: the
-        frozen plan's bytes (and so every child's binding) are unchanged, the history records the authorization with
-        the cumulative allowance before and after, a second extension chains to the first, elapsed time keeps counting
-        from capture, and the same child is admitted again."""
+        """On the production clock: a sprint with ten seconds left binds a child, then really expires and the child's
+        admission is refused. The owner extends it: the frozen plan's bytes (and the child's binding digest) are
+        unchanged, the authorization's elapsed seconds agree with its own instant and the sprint's capture, a second
+        extension chains to the first, and the same child is admitted again."""
         env = self.env
-        created = self.create(hours=1, prior=0)
+        created = self.create(hours=1, prior=3590)
         child = self.enroll()
         plan = ar.foreground_sprint_path("tabletop-sprint")
         plan_bytes = plan.read_bytes()
-        spent = 3600 + 600
-        with mock.patch.object(ar, "sprint_elapsed", return_value=spent):
-            ctl = env.controller()
-            with self.assertRaisesRegex(ar.Stop, "exhausted its shared work allowance"):
-                ctl.require_sprint_time()
-            first = self.extend(72, "Owner decision 2026-12-09: extend by 72 elapsed hours")
-            self.assertEqual(plan_bytes, plan.read_bytes())  # the frozen plan is never modified
-            self.assertEqual(child["sprint"]["sha256"], first["sprint_sha256"])
-            entry = first["extensions"][0]
-            self.assertEqual((1, 72, 72 * 3600, None), (entry["seq"], entry["hours"], entry["seconds"],
-                                                         entry["previous_sha256"]))
-            self.assertEqual((3600, 3600 + 72 * 3600, spent),
-                             (entry["allowance_before"], entry["allowance_after"], entry["elapsed_at_authorization"]))
-            self.assertEqual("Owner decision 2026-12-09: extend by 72 elapsed hours", entry["reason"])
-            self.assertEqual(3600 + 72 * 3600, first["effective_allowance_seconds"])
-            self.assertEqual(3600, first["allowance_seconds"])  # the plan's own figure, as captured
-            self.assertEqual(3600 + 72 * 3600 - spent, first["remaining_seconds"])
-            env.controller().require_sprint_time()  # the bound child is admitted again: its binding still verifies
-            second = self.extend(2)
-            self.assertEqual([entry], second["extensions"][:1])  # earlier authorizations are kept verbatim
-            later = second["extensions"][1]
-            self.assertEqual((2, ar.sprint_extension_digest(entry)), (later["seq"], later["previous_sha256"]))
-            self.assertEqual(entry["allowance_after"], later["allowance_before"])
-            self.assertEqual(3600 + 74 * 3600, second["effective_allowance_seconds"])
-        self.assertEqual(created["started_at"], ar.foreground_sprint_status("tabletop-sprint")["started_at"])
+        deadline = time.monotonic() + 30
+        while True:  # let the real allowance run out
+            try:
+                env.controller().require_sprint_time()
+            except ar.Stop as stop:
+                self.assertIn("exhausted its shared work allowance", stop.reason)
+                break
+            self.assertLess(time.monotonic(), deadline, "the sprint never expired")
+            time.sleep(0.5)
+        self.assertEqual(0, ar.foreground_sprint_status("tabletop-sprint")["remaining_seconds"])
+        first = self.extend(72, "Owner decision 2026-12-09: extend by 72 elapsed hours")
+        self.assertEqual(plan_bytes, plan.read_bytes())  # the frozen plan is never modified
+        self.assertEqual(child["sprint"]["sha256"], first["sprint_sha256"])
+        entry = first["committed_extension"]
+        self.assertEqual([entry], first["extensions"])
+        self.assertEqual((1, 72, 72 * 3600, None), (entry["seq"], entry["hours"], entry["seconds"],
+                                                     entry["previous_sha256"]))
+        sprint, _ = ar.load_foreground_sprint("tabletop-sprint")
+        self.assertEqual(ar.sprint_elapsed_at(sprint, entry["authorized_at"]), entry["elapsed_at_authorization"])
+        self.assertGreaterEqual(entry["elapsed_at_authorization"], 3600)  # authorized after the real expiry
+        self.assertEqual((3600, 3600 + 72 * 3600), (entry["allowance_before"], entry["allowance_after"]))
+        self.assertEqual(3600, first["allowance_seconds"])  # the plan's own figure, as captured
+        self.assertEqual(3600 + 72 * 3600, first["effective_allowance_seconds"])
+        env.controller().require_sprint_time()  # the same bound child is admitted again
+        second = self.extend(2)
+        self.assertEqual([entry], second["extensions"][:1])
+        later = second["extensions"][1]
+        self.assertEqual((2, ar.sprint_extension_digest(entry)), (later["seq"], later["previous_sha256"]))
+        self.assertEqual(entry["allowance_after"], later["allowance_before"])
+        self.assertEqual(3600 + 74 * 3600, second["effective_allowance_seconds"])
+        self.assertEqual(created["started_at"], second["started_at"])
+        self.assertEqual(plan_bytes, plan.read_bytes())
+
+    def refuse_everywhere(self, record):
+        """A history record that status, a bound child's admission and a further extension all refuse."""
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        ar.atomic_write_json(path, record)
+        with self.assertRaisesRegex(ar.UsageError, "cannot be read"):
+            ar.foreground_sprint_status("tabletop-sprint")
+        with self.assertRaises(ar.UsageError):
+            self.env.controller().require_sprint_time()
+        with self.assertRaises(ar.UsageError):
+            self.extend(1)
+
+    def test_inconsistent_authorization_times_are_refused(self):
+        """With nonzero prior active time: an impossible elapsed value (negative, Boolean, or one that disagrees
+        with the authorization instant and the capture), an instant before the capture, and a first entry missing a
+        field are each refused by status, by a bound child's admission and by another extension."""
+        self.create(hours=1, prior=180)
+        self.enroll()
+        self.extend(4)
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        original = ar.read_json(path)
+        entry = original["extensions"][0]
+        incomplete = {k: v for k, v in entry.items() if k != "previous_sha256"}
+        for changed in ({**entry, "elapsed_at_authorization": -5}, {**entry, "elapsed_at_authorization": True},
+                        {**entry, "elapsed_at_authorization": entry["elapsed_at_authorization"] + 3600},
+                        {**entry, "authorized_at": "2001-01-01T00:00:00Z"}, incomplete):
+            self.refuse_everywhere({**original, "extensions": [changed]})
+        ar.atomic_write_json(path, original)
+        self.env.controller().require_sprint_time()
+
+    def test_a_refused_extension_writes_nothing_and_a_committed_one_is_always_reported(self):
+        """A Boolean `hours` is refused with the history byte-identical. A valid grant whose status reading then fails
+        (a malformed child binding) is reported as the single committed grant, never as a failure to retry."""
+        env = self.env
+        self.create(hours=1, prior=0)
+        self.enroll()
+        self.extend(3)
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ar.UsageError, "positive whole number"):
+            self.extend(True)
+        self.assertEqual(before, path.read_bytes())
+        ctl = env.controller()
+        state = ar.read_json(ctl.state_path)
+        state["sprint"] = "malformed binding"  # what the child scan in sprint-status trips over
+        ar.atomic_write_json(ctl.state_path, state)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ar.main(["sprint-extend", "--id", "tabletop-sprint", "--hours", "2", "--reason", "owner via CLI"])
+        self.assertEqual(ar.EXIT_OK, code)
+        printed = json.loads(out.getvalue())
+        self.assertEqual(2, printed["committed_extension"]["seq"])
+        self.assertIn("status_unavailable", printed)
+        self.assertIn("do not repeat it", printed["note"])
+        self.assertEqual(2, len(ar.read_json(path)["extensions"]))  # exactly one grant committed
+
+    def test_status_is_self_consistent_during_concurrent_extensions(self):
+        """Status read while extensions are appended in another thread: every response's history, effective
+        allowance, elapsed and remaining seconds agree with one another."""
+        self.create(hours=1, prior=0)
+        done, problems = threading.Event(), []
+
+        def extend_repeatedly():
+            try:
+                for _ in range(6):
+                    self.extend(1)
+            finally:
+                done.set()
+        writer = threading.Thread(target=extend_repeatedly)
+        writer.start()
+        responses = 0
+        while not done.is_set() or responses < 5:
+            status = ar.foreground_sprint_status("tabletop-sprint")
+            responses += 1
+            total = status["allowance_seconds"] + sum(e["seconds"] for e in status["extensions"])
+            if status["effective_allowance_seconds"] != total:
+                problems.append(("allowance", status["effective_allowance_seconds"], total))
+            if status["remaining_seconds"] != max(0, total - status["elapsed_seconds"]):
+                problems.append(("remaining", status["remaining_seconds"], total, status["elapsed_seconds"]))
+        writer.join(timeout=60)
+        self.assertEqual([], problems)
+        self.assertEqual(6, len(ar.foreground_sprint_status("tabletop-sprint")["extensions"]))
 
     def test_a_rewritten_extension_history_is_refused(self):
         """An extension history with an inconsistent entry, an edited earlier entry (its successor's chain link no
@@ -14292,6 +14381,7 @@ class ForegroundSprintTests(unittest.TestCase):
             code = ar.main(["sprint-extend", "--id", "tabletop-sprint", "--hours", "3", "--reason", "owner via CLI"])
         self.assertEqual(ar.EXIT_OK, code)
         printed = json.loads(out.getvalue())
+        self.assertEqual("owner via CLI", printed["committed_extension"]["reason"])
         self.assertEqual("owner via CLI", printed["extensions"][0]["reason"])
         self.assertEqual(3600 + 3 * 3600, printed["effective_allowance_seconds"])
 
