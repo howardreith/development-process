@@ -113,11 +113,16 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   its first instruction: it is created suspended, put in the job, confirmed a
   member, then resumed, so every process it starts joins the job, including one
   created while the tree is being ended. Ctrl-C is held back from creation until
-  the reviewer is owned by the controller's cleanup guard. If Windows refuses a
-  containment step, the suspended process is ended and that is confirmed
-  through its handle; the error (or the held-back interrupt) carries its PID and
-  whether its end was confirmed, and "ended before it ran" is said only when no
-  resume was attempted. Ending the reviewer (stopped, timed out, interrupted, or
+  the reviewer is owned by the controller's cleanup guard, then delivered through
+  the SIGINT disposition installed before (nothing if it was ignored). If Windows
+  refuses a containment step, the suspended process is ended and that is
+  confirmed through its handle; once a resume was attempted, the whole job must
+  be confirmed empty instead. The error (or the held-back interrupt) carries its
+  PID and whether its end was confirmed, a cleanup failure is noted on the
+  original interrupt rather than replacing it, and "ended before it ran" is said
+  only when no resume was attempted. A possibly running reviewer's PID and its
+  unresolved outcome are saved together on the review attempt, with Ctrl-C held,
+  before any progress is reported. Ending the reviewer (stopped, timed out, interrupted, or
   after it exits on its own, so nothing it left running survives) terminates
   its job and waits until the job has no active process, under one 30-second
   deadline set before the first termination attempt and kept through any retry.

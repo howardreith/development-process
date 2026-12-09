@@ -615,8 +615,9 @@ def exception_detail(exc):
 
 @contextlib.contextmanager
 def deferred_interrupt():
-    """Hold back Ctrl-C (SIGINT) for a short critical section in the main thread, then deliver it: a process handed
-    from creation to its owner is never lost between the two. Elsewhere (another thread) it does nothing."""
+    """Hold back Ctrl-C (SIGINT) for a short critical section in the main thread, then deliver it through the
+    disposition installed before (its handler; nothing if SIGINT was ignored): a process handed from creation to its
+    owner is never lost between the two. Elsewhere (another thread) it does nothing."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -630,8 +631,11 @@ def deferred_interrupt():
             add_note(exc, "an interrupt (Ctrl-C) arrived during this step and was held back")
         raise
     signal.signal(signal.SIGINT, previous)
-    if pending:
-        raise KeyboardInterrupt
+    if pending:  # delivered through the disposition that was installed before: its handler, or nothing if ignored
+        if callable(previous):
+            previous(signal.SIGINT, None)
+        elif previous != signal.SIG_IGN:
+            raise KeyboardInterrupt
 
 
 def wait_by(proc, deadline):
@@ -683,12 +687,10 @@ def popen_contained(command, kill_on_close=False, **kwargs):
             try:
                 deadline = time.monotonic() + TREE_END_WAIT_S
                 ended = kill_tree(owned, deadline=deadline) and wait_by(owned, deadline)
-            except BaseException as again:  # a second interrupt: it carries the same identity and outcome
-                with contextlib.suppress(Exception):
-                    again.pid, again.confirmed_ended = owned.pid, False
-                add_note(again, f"reviewer {owned.pid} was started; its cleanup was interrupted (NOT confirmed "
-                                "ended)")
-                raise
+            except BaseException as again:  # a cleanup failure or a second interrupt: the first interrupt stays the
+                ended = False                 # cause, with the secondary failure and the unresolved outcome on it
+                add_note(exc, f"reviewer {owned.pid} was started; its cleanup failed or was interrupted "
+                              f"({again!r}): NOT confirmed ended")
             finally:
                 job.close()  # kill-on-close: whatever is still in the job ends with it
             add_note(exc, f"reviewer {owned.pid} was started and then " +
@@ -710,9 +712,20 @@ def _create_and_adopt(job, command, kwargs):
     try:
         job.adopt(proc)
     except BaseException as exc:
-        ended, problem = rollback_suspended(proc, time.monotonic() + TREE_END_WAIT_S)
-        job.close()
         ran = getattr(proc, "_agent_review_resume_attempted", False)
+        deadline = time.monotonic() + TREE_END_WAIT_S
+        if ran:  # it may have run and started processes: the whole job must be confirmed empty, not just the launcher
+            proc._agent_review_job = job
+            try:
+                ended = kill_tree(proc, deadline=deadline)
+            except Exception:  # noqa: BLE001 - unconfirmed
+                ended = False
+            launcher_ended, problem = rollback_suspended(proc, deadline)
+            ended = ended and launcher_ended
+            problem = problem or (None if ended else "its job could not be confirmed empty within the cleanup bound")
+        else:
+            ended, problem = rollback_suspended(proc, deadline)
+        job.close()
         outcome = (("it was ended (it may have run briefly)" if ran else "it was ended before it ran") if ended
                    else f"the {'' if ran else 'suspended '}process {proc.pid} could not be confirmed ended "
                         f"({problem})")
@@ -1890,12 +1903,14 @@ class CodexReviewer:
                 if proc is None:  # containment refused or interrupted inside the launch
                     pid = getattr(exc, "pid", None)
                     if pid and not getattr(exc, "confirmed_ended", False):
-                        if on_start:
-                            try:  # possibly alive: its identity is recorded before the failure propagates
-                                on_start(pid)
-                            except Exception as record_exc:  # noqa: BLE001
-                                add_note(exc, f"its PID {pid} could not be recorded ({record_exc!r})")
-                        unconfirmed(pid, exc, f"reviewer {pid} was not confirmed ended after its launch failed")
+                        with deferred_interrupt():  # possibly alive: the PID and the unresolved outcome are saved
+                            # together first (one record, Ctrl-C held), then the ordinary start notice is attempted
+                            unconfirmed(pid, exc, f"reviewer {pid} was not confirmed ended after its launch failed")
+                            if on_start:
+                                try:
+                                    on_start(pid)
+                                except Exception as record_exc:  # noqa: BLE001
+                                    add_note(exc, f"its PID {pid} could not be recorded ({record_exc!r})")
                     raise
                 # an interrupt (Ctrl-C) or any failure here: end the reviewer's job before propagating, and keep the
                 # cleanup outcome (with the PID) on the original exception and in private state
@@ -1907,9 +1922,12 @@ class CodexReviewer:
                 else:
                     add_note(exc, f"reviewer process tree (pid {proc.pid}) "
                                   + ("confirmed ended" if ended else "NOT confirmed ended"))
+                with contextlib.suppress(Exception):  # the propagating exception carries the identity and outcome
+                    exc.pid, exc.confirmed_ended = proc.pid, ended
                 if not ended:
-                    unconfirmed(proc.pid, exc, f"reviewer process tree (pid {proc.pid}) NOT confirmed ended "
-                                               f"({type(exc).__name__})")
+                    with deferred_interrupt():  # the unresolved outcome is saved before any further interrupt
+                        unconfirmed(proc.pid, exc, f"reviewer process tree (pid {proc.pid}) NOT confirmed ended "
+                                                   f"({type(exc).__name__})")
                 raise
             finally:
                 if proc is not None:
@@ -4784,6 +4802,7 @@ class Controller:
                                f"{req.get('effort')} (read-only) is reviewing candidate {short(rnd['H'])}; its "
                                "activity follows")
             def on_unconfirmed(pid, detail):  # the attempt keeps it, even when Ctrl-C then propagates
+                attempt.setdefault("pid", pid)  # possibly running: counted as launched, in the same save
                 attempt["cleanup_unconfirmed"] = {"pid": pid, "detail": detail, "at": now_iso()}
                 self.save()
             events = rnd_dir / f"events-{n}.jsonl"

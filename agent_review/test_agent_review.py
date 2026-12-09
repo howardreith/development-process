@@ -1634,7 +1634,9 @@ class MachinePortabilityTests(unittest.TestCase):
         with mock.patch.object(ar.subprocess, "Popen", creating), self.assertRaises(KeyboardInterrupt) as caught:
             self.run_shim(shim, "interrupted-creation")
         self.assertIsNotNone(created[0].poll())
-        self.assertIn("was started and then confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+        notes = " ".join(getattr(caught.exception, "__notes__", []))
+        self.assertIn("confirmed ended", notes)  # by the launch itself, or by the run's guard once it owns the reviewer
+        self.assertNotIn("NOT confirmed", notes)
         self.assertTrue(caught.exception.confirmed_ended)
         self.acceptance("interrupted-creation", pid=created[0].pid, exit_code=created[0].returncode, confirmed=True)
 
@@ -1666,8 +1668,8 @@ class MachinePortabilityTests(unittest.TestCase):
                     on_unconfirmed=lambda pid, detail: unconfirmed.append((pid, detail)))
         self.assertEqual(created[0].pid, caught.exception.pid)
         self.assertFalse(caught.exception.confirmed_ended)
-        self.assertEqual([created[0].pid], recorded)
-        self.assertEqual(created[0].pid, unconfirmed[0][0])
+        self.assertIn(recorded, ([], [created[0].pid]))  # the interrupt may precede the ordinary start notice
+        self.assertEqual(created[0].pid, unconfirmed[0][0])  # the PID and outcome are recorded together regardless
         created[0].wait(timeout=30)  # the closed kill-on-close job ended it
         self.acceptance("second-interrupt", pid=created[0].pid, recorded=recorded, exit_code=created[0].returncode)
 
@@ -1731,6 +1733,177 @@ class MachinePortabilityTests(unittest.TestCase):
                       " ".join(record["reasons"]))
         self.acceptance("ctrl-c-persisted", pid=attempt["pid"], cleanup_unconfirmed=gap["detail"],
                         recovered_reasons=len(record["reasons"]))
+    def controller_review_with(self, name, on_start_hook=None):
+        """A real controller review attempt (review_round) whose reviewer is the real CodexReviewer on a shim."""
+        env = self.env
+        shim = self.reviewer_shim(name, [self.turn_context(approval_policy="never")], 30, False)
+        ctl = env.controller()
+        ctl._reviewer = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high",
+                                          "executable": str(shim)})
+        ctl.accept_report(report(env, "phase-1"))
+        ctl.transition("review", "t")
+        return ctl
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_during_pid_recording_never_loses_an_unconfirmed_rollback(self):
+        """The production rollback cannot confirm the refused reviewer's end, and Ctrl-C arrives while the
+        controller's PID-recording callback reports progress: the PID and the unresolved outcome were already saved
+        together, so reloading the enrollment and recovering the attempt report both."""
+        ctl = self.controller_review_with("pid-record-interrupt")
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        created, recording = self.capture_popen()
+        real_line, interrupted = ctl.live.line, []
+
+        def interrupting_line(text):  # the progress line the PID-recording callback writes
+            if "is reviewing candidate" in text and not interrupted:
+                interrupted.append(text)
+                signal.raise_signal(signal.SIGINT)
+            return real_line(text)
+        ctl.live.line = interrupting_line
+        with mock.patch.object(subprocess.Popen, "kill", lambda proc: None), recording, \
+                mock.patch.object(ar.WindowsJob, "adopt", refuse), mock.patch.object(ar, "TREE_END_WAIT_S", 1), \
+                self.assertRaises((KeyboardInterrupt, ar.ContainmentError, ar.Stop)):
+            ctl.review_round()
+        reviewer = next(p for p in created if "pid-record-interrupt" in " ".join(map(str, p.args)))
+        try:
+            self.assertTrue(interrupted)
+            saved = self.env.controller().state  # reloaded from the enrollment's state file
+            attempt = saved["rounds"][-1]["attempts"][-1]
+            self.assertEqual(reviewer.pid, attempt["pid"])
+            self.assertEqual(reviewer.pid, attempt["cleanup_unconfirmed"]["pid"])
+            self.assertIn("not confirmed ended after its launch failed", attempt["cleanup_unconfirmed"]["detail"])
+            recovered = self.env.controller()
+            rnd = recovered.state["rounds"][-1]
+            with mock.patch.object(ar, "pid_alive", return_value=False):  # judged as after the process is gone
+                recovered.reconcile_reviewer_attempt(rnd, recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+            reasons = " ".join(self.env.controller().state["rounds"][-1]["attempts"][-1]["reasons"])
+            self.assertIn(f"not confirmed ended when the controller stopped (pid {reviewer.pid}", reasons)
+            self.acceptance("pid-record-interrupt", pid=reviewer.pid, persisted=True)
+        finally:
+            reviewer.kill()  # the real suspended reviewer the refused kill left
+            reviewer.wait(timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_cleanup_failure_never_replaces_the_deferred_launch_interrupt(self):
+        """Ctrl-C held back inside the launch is delivered once the process is owned, and the cleanup it triggers
+        fails with a distinguishable error: KeyboardInterrupt still propagates from the launch, carrying the PID and an
+        unconfirmed outcome, with the cleanup failure noted; closing the job still ends the real process."""
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def failing_cleanup(*args, **kwargs):
+            raise OSError("simulated cleanup failure")
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", failing_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            ar.popen_contained([sys.executable, "-c", "import time; time.sleep(60)"], kill_on_close=True)
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertIn("simulated cleanup failure", " ".join(getattr(caught.exception, "__notes__", [])))
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_cleanup_failure_after_a_held_launch_interrupt_keeps_the_interrupt_and_the_pid(self):
+        """The same, through the reviewer run, whose guard holds Ctrl-C until the reviewer is bound: the interrupt
+        propagates with the PID and an unconfirmed outcome, the cleanup failure is noted, and the PID reaches the
+        unconfirmed-cleanup recorder."""
+        shim = self.reviewer_shim("cleanup-error", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def failing_cleanup(*args, **kwargs):
+            raise OSError("simulated cleanup failure")
+        unconfirmed = []
+        work = self.env.root / "review-work-cleanup-error"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", failing_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True,
+                    on_unconfirmed=lambda pid, detail: unconfirmed.append((pid, detail)))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertIn("simulated cleanup failure", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.assertEqual(created[0].pid, unconfirmed[0][0])
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+
+    def resume_boundary_failure(self, label, accounting=None):
+        """Containment fails at the resume return boundary (the real job assignment and resume ran) for a real
+        launcher that starts a child: returns (exception, launcher)."""
+        shim = self.reviewer_shim(label, [self.turn_context(approval_policy="never")], 30, False,
+                                  child_marker=self.env.root / f"{label}-child.txt")
+        real_adopt = ar.WindowsJob.adopt
+
+        def adopt_then_fail(job, proc):
+            real_adopt(job, proc)  # assigned and resumed: it may run and start processes
+            time.sleep(0.5)
+            raise OSError("simulated failure at the resume return boundary")
+        created, recording = self.capture_popen()
+        patches = [mock.patch.object(ar.WindowsJob, "adopt", adopt_then_fail)]
+        if accounting is not None:
+            patches.append(mock.patch.object(ar.WindowsJob, "active_processes", accounting))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(recording)
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(ar, "TREE_END_WAIT_S", 2))
+            with self.assertRaises(ar.ContainmentError) as caught:
+                self.run_shim(shim, label)
+        return caught.exception, created[0]
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_rollback_after_a_resume_attempt_confirms_the_whole_job(self):
+        """Once resume was attempted, rollback ends the whole job: it is confirmed only when the job is empty, and
+        never said to have ended before it ran. With job accounting unavailable it stays unconfirmed, even though the
+        launcher itself has exited."""
+        exc, launcher = self.resume_boundary_failure("resume-boundary")
+        self.assertTrue(exc.confirmed_ended)
+        self.assertIn("it may have run briefly", str(exc))
+        self.assertIsNotNone(launcher.poll())
+        exc, launcher = self.resume_boundary_failure("resume-boundary-unaccounted", accounting=lambda job: None)
+        self.assertFalse(exc.confirmed_ended)
+        self.assertIn(f"process {launcher.pid} could not be confirmed ended", str(exc))
+        self.assertIsNotNone(launcher.wait(timeout=30))  # the launcher exited; the job could not be shown empty
+        self.acceptance("resume-boundary", unavailable_accounting_confirmed=exc.confirmed_ended,
+                        launcher_exit=launcher.returncode)
+
+    def test_a_held_interrupt_follows_the_installed_sigint_disposition(self):
+        """A Ctrl-C held back during the critical section is delivered through the disposition installed before:
+        ignored stays ignored, and a custom handler runs (and its own exception propagates) instead of a forced
+        KeyboardInterrupt."""
+        previous = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        with ar.deferred_interrupt():
+            signal.raise_signal(signal.SIGINT)
+        self.assertEqual(signal.SIG_IGN, signal.getsignal(signal.SIGINT))  # nothing raised; disposition kept
+
+        class Custom(Exception):
+            pass
+        calls = []
+
+        def custom(signum, frame):
+            calls.append(signum)
+            raise Custom("the caller's own handler")
+        signal.signal(signal.SIGINT, custom)
+        with self.assertRaises(Custom):
+            with ar.deferred_interrupt():
+                signal.raise_signal(signal.SIGINT)
+        self.assertEqual([signal.SIGINT], calls)
+        self.assertIs(custom, signal.getsignal(signal.SIGINT))
+
     @unittest.skipUnless(os.name == "nt", "Windows job objects")
     def test_an_interrupted_containment_ends_the_suspended_reviewer(self):
         """Ctrl-C arrives while the suspended reviewer is being put in its job: it is ended (its real handle is
