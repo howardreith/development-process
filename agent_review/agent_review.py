@@ -4809,7 +4809,12 @@ class Controller:
                 attempt.setdefault("pid", pid)  # a process existed: counted as launched, in the same save
                 record = {"pid": pid, "detail": detail, "confirmed": confirmed, "at": now_iso()}
                 attempt["cleanup"] = record
-                if not confirmed:
+                if confirmed:  # its end is established: the attempt is finished (watch, recovery and status agree),
+                    # and recovery never consults the number it once had
+                    attempt.update(ended=record["at"], ok=False, fatal=False,
+                                   reasons=[f"the reviewer launch failed; its process tree was confirmed ended: "
+                                            f"{detail}"])
+                else:  # unresolved: the attempt stays open, so recovery keeps checking whether it still runs
                     attempt["cleanup_unconfirmed"] = {k: record[k] for k in ("pid", "detail", "at")}
                 self.save()
             events = rnd_dir / f"events-{n}.jsonl"

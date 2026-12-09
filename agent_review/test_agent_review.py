@@ -1880,8 +1880,19 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertIn("could not be contained", attempt["cleanup"]["detail"])
         self.assertIn("may have run briefly", attempt["cleanup"]["detail"])
         self.assertNotIn("cleanup_unconfirmed", attempt)
+        self.assertTrue(attempt.get("ended"))  # finished: its end is established
+        self.assertIn("confirmed ended", " ".join(attempt["reasons"]))
+        lines = []
+        ar.watch_enrollment(self.env.dir, emit=lines.append, once=True)  # watch reports the execution as finished
+        self.assertFalse([line for line in lines if "reviewer Codex, round" in line and "running" in line.lower()])
+        self.assertTrue(any("no agent running" in line for line in lines), lines)
+        recovered = self.env.controller()
+        rnd = recovered.state["rounds"][-1]
+        with mock.patch.object(ar, "pid_alive", return_value=True):  # its old number now belongs to another process
+            recovered.reconcile_reviewer_attempt(rnd, recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+        self.assertEqual(attempt, self.env.controller().state["rounds"][-1]["attempts"][-1])  # unchanged
         self.acceptance("resumed-confirmed", pid=reviewer.pid, launched=attempt.get("launched", True),
-                        confirmed=attempt["cleanup"]["confirmed"])
+                        confirmed=attempt["cleanup"]["confirmed"], ended=bool(attempt.get("ended")))
 
     @unittest.skipUnless(os.name == "nt", "Windows job objects")
     def test_a_cleanup_failure_never_replaces_the_deferred_launch_interrupt(self):

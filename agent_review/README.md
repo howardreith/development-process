@@ -124,8 +124,10 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   process that may still run, or that was resumed, the review attempt saves its
   PID (so it counts as launched), the diagnosis and whether its end was
   confirmed (`cleanup`), in one save with Ctrl-C held from the failure until that
-  record is written; the original error still propagates, with any held
-  interrupt noted on it rather than replacing it. Ending the reviewer (stopped, timed out, interrupted, or
+  record is written; a confirmed end also closes the attempt (it is finished
+  for `watch` and recovery), while an unresolved one keeps it open so recovery
+  still checks whether it runs. The original error still propagates, with any
+  held interrupt noted on it rather than replacing it. Ending the reviewer (stopped, timed out, interrupted, or
   after it exits on its own, so nothing it left running survives) terminates
   its job and waits until the job has no active process, under one 30-second
   deadline set before the first termination attempt and kept through any retry.
