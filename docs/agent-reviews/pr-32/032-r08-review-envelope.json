@@ -1,0 +1,127 @@
+{
+  "B": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "H": "532a09667b04ee45041fd16ca0fcad0d5d395f04",
+  "M": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "amendment_revision": 1,
+  "amendment_sha256": "311669ddd1dd1c611a6c318ff239a78114c3f02073dc8559901fbd8348cfd6c7",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 365.2,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.174.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.2-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.2-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 694912,
+        "input_tokens": 775208,
+        "output_tokens": 12499,
+        "reasoning_output_tokens": 8822,
+        "total_tokens": 787707
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.2-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a25cfa-6cbd-7ef2-841d-575a9d2df4f8",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "reviewer-containment",
+    "sha256": "76308cc68a0e626cf39dc43fd00b250451561ad0832f63564e5bf13f4acb4351"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-reviewer-containment-20261209100200-1a01\\rounds\\r08\\envelope-1.json",
+  "pr": 32,
+  "project_sha256": "e553578daa0a64ae5953a7843b628e089ad1afb14d36d5277d079860d8802bdf",
+  "protocol": "agent-review.v1",
+  "publication": "r08-review",
+  "published": [
+    {
+      "comment_id": 7568481378,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/32#issuecomment-7568481378"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-reviewer-containment-20261209100200-1a01-r08-7adb24",
+  "response_sha256": "4ef74c02e8da6aa7f012f2486240c168ea14a64b064e93d6749135ffe5c13fef",
+  "result": {
+    "candidate_commit": "532a09667b04ee45041fd16ca0fcad0d5d395f04",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "ready_for_owner_review",
+    "decision_rationale": "R7-F1 is fixed. A confirmed Windows rollback now closes the failed reviewer attempt in the same save as its PID and cleanup result. Monitoring recognizes the finished attempt, and recovery proceeds independently of PID reuse. The required unit gate and Windows acceptance cases passed on the candidate.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "The controller ran `python agent_review/run_tests.py` on the candidate. It exited 0 after 533 tests with 7 skipped. The worktree stayed clean, and the log digest matches the receipt.",
+        "The retained Windows acceptance run covered 71 tests with 2 skipped. The original PID-recording regression passed in that run and in five additional repetitions. The child-left-running, controller-interrupt, failed-setup, bounded-cleanup and unrelated-sentinel cases passed.",
+        "The durable Ctrl-C case reloaded reviewer PID 24488 and its unconfirmed cleanup result from the saved enrollment. Recovery retained that PID in the interrupted-attempt reasons.",
+        "The retained hosted records show successful Ubuntu and Windows jobs for both push run 48419509604 and pull-request run 48419519075 at the candidate."
+      ],
+      "inspected": [
+        "The mission and OWNER AMENDMENT 1, their verified hashes, the developer report, the transcript guide and the R7-F1 ledger entry.",
+        "The correction from 4508ce93 to 532a0966 in the controller, its Windows regression test and the README, together with the watch, status and recovery code that reads the saved attempt.",
+        "The candidate-bound unit receipt and log, Windows acceptance blob f8f66db49ed33a42bf28580dbbcdc89f931bd4cc and hosted-check blob 61e78802d28b1b476068b54fa1eda926ecbf44f7."
+      ],
+      "limitations": [
+        "Execution evidence comes from the retained records. The Windows test used a real reviewer process and saved enrollment, injected the failure after native resume, and simulated reuse of the former PID.",
+        "The separate local Docker run is developer-reported. The hosted Ubuntu result has its own retained record."
+      ],
+      "required_gaps": [],
+      "source_inspection_only": [
+        "The status formatter reads the end time and failed outcome written by the repair. An unresolved cleanup keeps the attempt open for the existing liveness check.",
+        "The POSIX branch uses main\u2019s process-group launch and cleanup behavior, as required by OWNER AMENDMENT 1."
+      ]
+    },
+    "findings": [],
+    "prior_finding_assessments": [
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R7-F1",
+        "rationale": "After rollback of resumed reviewer PID 25728, the reloaded attempt contained the PID, containment diagnosis, confirmed cleanup and end time. `watch` reported \u201cno agent running\u201d. Reconciliation returned with the saved record intact even with PID liveness forced true."
+      }
+    ],
+    "request_id": "devproc-claude-reviewer-containment-20261209100200-1a01-r08-7adb24",
+    "round": 8,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "Windows verifies job membership before resuming the reviewer and checks that the entire job is empty during bounded cleanup. A confirmed failed launch is recorded as finished. An unconfirmed cleanup retains the reviewer PID and diagnosis for recovery.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "Decide whether to accept PR #32 as the Windows containment prerequisite for PR #31."
+      ],
+      "scope_reviewed": "The final checkpoint under OWNER AMENDMENT 1, focused on the round 7 repair, its monitoring and recovery effects, and the candidate\u2019s Windows acceptance evidence.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 8,
+  "validated_at": "2026-12-09T22:50:10Z",
+  "workflow_fingerprint": "8239db9610e6a19406f33b7f477136f710975eadba2272f9946598d6ee9d8fca"
+}
