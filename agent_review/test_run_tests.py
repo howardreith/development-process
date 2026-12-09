@@ -5,9 +5,11 @@ import io
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -103,9 +105,25 @@ class RunnerExitCodeTests(unittest.TestCase):
 
     # ---- interruption and runner failure, through the runner's own entry point with real workers ----
 
-    def interrupted(self, folder, failure, when, workers=1, stream=None):
-        """Run main() and raise `failure` from its scheduling loop once when() holds; returns (output, exception).
-        Any folder the runner reports as kept is removed after the test."""
+    def runner_root(self):
+        """An owned temporary root, with a space in its path, for everything the runner creates; removed as a whole
+        after the test (never from paths parsed out of the runner's output)."""
+        parent = Path(tempfile.mkdtemp(prefix="agent-review-runner-root-"))
+        self.addCleanup(shutil.rmtree, parent, True)
+        root = parent / "review data"
+        root.mkdir()
+        return root
+
+    @staticmethod
+    def reported(pattern, out):
+        """A path the runner reported, read to the end of its line (paths may contain spaces)."""
+        match = re.search(pattern + r"(.+)$", out, re.M)
+        return Path(match.group(1).strip()) if match else None
+
+    def interrupted(self, folder, failure, when, workers=1, stream=None, root=None):
+        """Run main() under an owned temporary root and raise `failure` from its scheduling loop once when() holds;
+        returns (output, exception)."""
+        root = root or self.runner_root()
         real_sleep, raised = time.sleep, []
 
         def sleep(seconds):  # one interruption: shutdown's own waits then run normally
@@ -115,12 +133,10 @@ class RunnerExitCodeTests(unittest.TestCase):
             real_sleep(seconds)
         out = stream or io.StringIO()
         clock = types.SimpleNamespace(monotonic=time.monotonic, sleep=sleep)
-        with mock.patch.object(run_tests, "time", clock), contextlib.redirect_stdout(out), \
-                self.assertRaises(type(failure)) as caught:
+        with mock.patch.object(run_tests, "time", clock), mock.patch.object(tempfile, "tempdir", str(root)), \
+                contextlib.redirect_stdout(out), self.assertRaises(type(failure)) as caught:
             run_tests.main(["--start-dir", str(folder), "--workers", str(workers)])
         text = getattr(out, "getvalue", lambda: "")()
-        for kept in re.findall(r"(?:logs kept in|temporary folder kept[^:]*:) (\S+)", text):
-            self.addCleanup(shutil.rmtree, kept, True)
         self.assertIs(failure, caught.exception)  # the original cause, never a cleanup error
         return text, caught.exception
 
@@ -140,9 +156,9 @@ class RunnerExitCodeTests(unittest.TestCase):
         self.assertRegex(out, rf"INTERRUPTED after [\d.]+s \({type(failure).__name__}\): 1 batch\(es\) unfinished: "
                               r"batch 0 \[test_sample_0_\w+\.Slow\.test_slow\]")  # named before anything is stopped
         self.assertIn("shutdown confirmed: nothing the runner started is left", out)
-        self.assertRegex(out, r"===== unfinished batch 0 \(worker \d+\) =====")
+        self.assertRegex(out, r"===== unfinished batch 0 \(worker \d+ ended\) =====")
         self.assertIn("slow test started", out)  # its log tail
-        kept = Path(re.search(r"unfinished logs kept in (\S+)", out).group(1)) / "batch-0.log"
+        kept = self.reported(r"unfinished logs kept in ", out) / "batch-0.log"
         self.assertIn("slow test started", kept.read_text(encoding="utf-8"))  # kept after the temporary folder is gone
         self.assertNotIn("temporary folder kept", out)
 
@@ -187,7 +203,7 @@ class RunnerExitCodeTests(unittest.TestCase):
         with mock.patch.object(run_tests.Owned, "launch", launch_then_interrupt):
             out, _ = self.interrupted(folder, interrupt, lambda: False)
         self.assert_nothing_continues(folder, 0)
-        self.assertRegex(out, r"unfinished batch 0 \(worker \d+\)")
+        self.assertRegex(out, r"unfinished batch 0 \(worker \d+ ended\)")
         self.assertIn("shutdown confirmed", out)
         self.assertNotIn("temporary folder kept", out)  # the worker's log was released before removal
 
@@ -207,11 +223,10 @@ class RunnerExitCodeTests(unittest.TestCase):
         folder = self.suite_dir(PASSING)
         refused = OSError("simulated: launch refused")
         with mock.patch.object(run_tests.Owned, "launch", side_effect=refused), \
+                mock.patch.object(tempfile, "tempdir", str(self.runner_root())), \
                 contextlib.redirect_stdout(io.StringIO()) as stream, self.assertRaises(OSError) as caught:
             run_tests.main(["--start-dir", str(folder), "--workers", "1"])
         out = stream.getvalue()
-        for kept in re.findall(r"(?:logs kept in|temporary folder kept[^:]*:) (\S+)", out):
-            self.addCleanup(shutil.rmtree, kept, True)
         self.assertIs(refused, caught.exception)
         self.assertRegex(out, r"batch 0 \[test_sample_0_\w+\.Passing\.test_passes\]")
         self.assertIn("===== unfinished batch 0 (never launched) =====", out)
@@ -230,9 +245,9 @@ class RunnerExitCodeTests(unittest.TestCase):
             out, exc = self.interrupted(folder, KeyboardInterrupt(), self.started(folder, 0, 1), workers=2)
         self.assert_nothing_continues(folder, 0, 1)
         self.assertIn("evidence folder could not be created", " ".join(getattr(exc, "__notes__", [])))
-        kept = re.search(r"temporary folder kept[^:]*: (\S+)", out)
+        kept = self.reported(r"temporary folder kept[^:]*: ", out)
         self.assertIsNotNone(kept, out)
-        self.assertIn("slow test started", (Path(kept.group(1)) / "0.log").read_text(encoding="utf-8"))
+        self.assertIn("slow test started", (kept / "0.log").read_text(encoding="utf-8"))
 
     def test_a_failing_output_stream_preserves_the_original_exception(self):
         """The diagnostic output itself fails: the workers are ended and the original exception propagates, with the
@@ -256,14 +271,14 @@ class RunnerExitCodeTests(unittest.TestCase):
         real_stop = run_tests.Owned.stop_all
 
         def unconfirmed(owned, deadline):
-            real_stop(owned, deadline)  # the workers really end; the confirmation is what fails here
-            return False
+            _, outcomes = real_stop(owned, deadline)  # the workers really end; the confirmation is what fails here
+            return False, outcomes
         with mock.patch.object(run_tests.Owned, "stop_all", unconfirmed):
             out, _ = self.interrupted(folder, KeyboardInterrupt(), self.started(folder, 0))
         self.assertIn("shutdown NOT confirmed", out)
-        kept = re.search(r"temporary folder kept[^:]*: (\S+)", out)
+        kept = self.reported(r"temporary folder kept[^:]*: ", out)
         self.assertIsNotNone(kept, out)
-        self.assertIn("slow test started", (Path(kept.group(1)) / "0.log").read_text(encoding="utf-8"))
+        self.assertIn("slow test started", (kept / "0.log").read_text(encoding="utf-8"))
 
     def test_a_failed_log_copy_falls_back_to_the_readable_original(self):
         """Copying an unfinished log fails: its tail is read from the original, which stays readable at the reported
@@ -272,11 +287,181 @@ class RunnerExitCodeTests(unittest.TestCase):
         with mock.patch.object(run_tests.shutil, "copyfile", side_effect=OSError("simulated: copy refused")):
             out, exc = self.interrupted(folder, KeyboardInterrupt(), self.started(folder, 0))
         self.assertIn("could not be copied", " ".join(getattr(exc, "__notes__", [])))
-        source = re.search(r"--- log tail \((\S+0\.log)\) ---", out)
+        source = re.search(r"--- log tail \((.+0\.log)\) ---$", out, re.M)
         self.assertIsNotNone(source, out)
         self.assertIn("slow test started", out)
         self.assertIn("slow test started", Path(source.group(1)).read_text(encoding="utf-8"))
         self.assertIn("temporary folder kept", out)
+
+
+    # ---- round 2 findings ----
+
+    def test_paths_with_spaces_never_redirect_cleanup(self):
+        """The runner's folders live under a root whose path contains a space, beside a sentinel at its prefix: the
+        reported logs are found from the full paths and the sentinel survives the cleanup of those paths."""
+        parent = Path(tempfile.mkdtemp(prefix="agent-review-runner-space-"))
+        self.addCleanup(shutil.rmtree, parent, True)
+        sentinel, root = parent / "review", parent / "review data"
+        sentinel.mkdir()
+        root.mkdir()
+        folder = self.suite_dir(SLOW)
+        with mock.patch.object(run_tests.shutil, "copyfile", side_effect=OSError("simulated: copy refused")):
+            out, _ = self.interrupted(folder, KeyboardInterrupt(), self.started(folder, 0), root=root)
+        kept = self.reported(r"temporary folder kept[^:]*: ", out)
+        self.assertIn(" ", str(kept))
+        self.assertIn("slow test started", (kept / "0.log").read_text(encoding="utf-8"))
+        shutil.rmtree(kept)  # what a cleanup of the reported path removes
+        self.assertTrue(sentinel.is_dir())
+
+    def test_the_callers_other_children_are_untouched(self):
+        """main() runs in a process that has its own live child and an exited child whose status it has not
+        collected: the live child keeps running, the exited child's status stays the caller's, and the runner's own
+        processes stop. The caller's child-subreaper setting is restored."""
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (live.kill(), live.wait()))
+        exited = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(7)"])
+        if hasattr(os, "waitid") and os.name != "nt":  # exited, and its status not yet collected
+            os.waitid(os.P_PID, exited.pid, os.WEXITED | os.WNOWAIT)
+        else:
+            time.sleep(2)
+        before = run_tests.subreaper()
+        folder = self.suite_dir(ORPHAN)
+        interrupt = KeyboardInterrupt()
+
+        def exited_then_interrupted(entry):
+            raise interrupt
+        with mock.patch.object(run_tests, "collect", exited_then_interrupted):
+            self.interrupted(folder, interrupt, lambda: False)
+        self.assert_nothing_continues(folder, 0)
+        self.assertIsNone(live.poll())
+        self.assertEqual(7, exited.wait(timeout=10))
+        self.assertEqual(before, run_tests.subreaper())
+
+    @unittest.skipIf(os.name == "nt", "POSIX ownership")
+    def test_without_trustworthy_ownership_shutdown_is_never_confirmed(self):
+        """Without a child subreaper, an orphan of an exited worker may have left the runner's view; with process
+        enumeration unavailable, nothing can be confirmed: both report NOT confirmed and keep the evidence."""
+        for patch in (mock.patch.object(run_tests, "subreaper", return_value=None),
+                      mock.patch.object(run_tests, "PS_ARGV", [sys.executable, "-c", "import sys; sys.exit(3)"])):
+            folder = self.suite_dir(ORPHAN)
+            interrupt = KeyboardInterrupt()
+
+            def exited_then_interrupted(entry):
+                raise interrupt
+            with patch, mock.patch.object(run_tests, "collect", exited_then_interrupted):
+                out, _ = self.interrupted(folder, interrupt, lambda: False)
+            self.assertIn("shutdown NOT confirmed", out)
+            kept = self.reported(r"temporary folder kept[^:]*: ", out)
+            self.assertIsNotNone(kept, out)
+            self.assertTrue((kept / "0.log").exists())
+            time.sleep(4.5)  # a detached child may finish its work: what matters is that it is never called ended
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupt_between_creation_and_job_assignment_is_held(self):
+        """Ctrl-C arrives after a real worker is created suspended and before it joins the job: it is held back
+        until the worker is owned, then shutdown ends it (its handle exits), its log can be removed, and the
+        interrupt propagates."""
+        folder = self.suite_dir(SLOW)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)  # between creation and job assignment
+            return proc
+        out = io.StringIO()
+        with mock.patch.object(run_tests.subprocess, "Popen", creating), \
+                mock.patch.object(tempfile, "tempdir", str(self.runner_root())), contextlib.redirect_stdout(out), \
+                self.assertRaises(KeyboardInterrupt):
+            run_tests.main(["--start-dir", str(folder), "--workers", "1"])
+        self.assertIsNotNone(created[0].poll())
+        self.assertIn("shutdown confirmed", out.getvalue())
+        self.assertNotIn("temporary folder kept", out.getvalue())  # the log was removable
+        self.assert_nothing_continues(folder, 0)
+
+    def test_a_stalled_first_diagnostic_never_delays_termination(self):
+        """The output stream stalls on the first diagnostic while a real slow worker runs: the worker is still ended,
+        and the original exception propagates."""
+        folder = self.suite_dir(SLOW)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Stalling(io.StringIO):
+            def write(self, text):
+                if "INTERRUPTED" in text:
+                    release.wait(30)
+                return super().write(text)
+        began = time.monotonic()
+        with mock.patch.object(run_tests, "SAY_WAIT_S", 1):
+            _, exc = self.interrupted(folder, KeyboardInterrupt(), self.started(folder, 0), stream=Stalling())
+        self.assertLess(time.monotonic() - began, 20)
+        self.assert_nothing_continues(folder, 0)
+
+    def test_a_tail_rendering_failure_keeps_the_cause_and_the_log(self):
+        """Rendering an unfinished log's tail fails: the original exception propagates with the failure noted, and
+        the log stays kept at its reported location."""
+        folder = self.suite_dir(SLOW)
+        with mock.patch.object(run_tests, "render_tail", side_effect=MemoryError("simulated")):
+            out, exc = self.interrupted(folder, KeyboardInterrupt(), self.started(folder, 0))
+        self.assertIn("could not be rendered", " ".join(getattr(exc, "__notes__", [])))
+        kept = self.reported(r"unfinished logs kept in ", out)
+        self.assertIn("slow test started", (kept / "batch-0.log").read_text(encoding="utf-8"))
+
+    def test_an_interrupted_final_shutdown_still_ends_left_processes(self):
+        """The suite completes, but a test left a child running; the first final shutdown attempt is interrupted
+        before it signals anything: the second attempt ends the child and the same interrupt propagates."""
+        folder = self.suite_dir(ORPHAN)
+        real_stop, interrupt, calls = run_tests.Owned.stop_all, KeyboardInterrupt(), []
+
+        def interrupted_once(owned, deadline):
+            calls.append(deadline)
+            if len(calls) == 1:
+                raise interrupt
+            return real_stop(owned, deadline)
+        out = io.StringIO()
+        with mock.patch.object(run_tests.Owned, "stop_all", interrupted_once), \
+                mock.patch.object(tempfile, "tempdir", str(self.runner_root())), contextlib.redirect_stdout(out), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            run_tests.main(["--start-dir", str(folder), "--workers", "1"])
+        self.assertIs(interrupt, caught.exception)
+        self.assertEqual(2, len(calls))
+        self.assertEqual(calls[0], calls[1])  # one deadline for both attempts
+        self.assert_nothing_continues(folder, 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process enumeration")
+    def test_process_enumeration_honours_the_shutdown_deadline(self):
+        """The process listing stalls with an abbreviated deadline: shutdown returns within the bound, reports NOT
+        confirmed, and the original exception propagates."""
+        folder = self.suite_dir(SLOW)
+        stalled = [sys.executable, "-c", "import time; time.sleep(30)"]
+        began = time.monotonic()
+        with mock.patch.object(run_tests, "PS_ARGV", stalled), mock.patch.object(run_tests, "STOP_WAIT_S", 1):
+            out, _ = self.interrupted(folder, KeyboardInterrupt(), self.started(folder, 0))
+        self.assertLess(time.monotonic() - began, 1 + 1 + 10)  # start-up listing, shutdown, launch
+        self.assertIn("shutdown NOT confirmed", out)
+
+    def test_each_batch_reports_its_own_worker_outcome(self):
+        """Two batches, one worker confirmed ended and one not: each outcome is printed with its own PID, tests and
+        log, and the run-wide result is NOT confirmed."""
+        folder = self.suite_dir(SLOW, SLOW)
+        real_wait, seen = run_tests.Owned.wait_worker, []
+
+        def mixed(owned, proc, deadline):
+            ended = real_wait(owned, proc, deadline)
+            seen.append(proc.pid)
+            return ended and len(seen) == 1
+        with mock.patch.object(run_tests, "BATCH", 1), mock.patch.object(run_tests.Owned, "wait_worker", mixed):
+            out, _ = self.interrupted(folder, KeyboardInterrupt(), self.started(folder, 0, 1), workers=2)
+        self.assertIn("shutdown NOT confirmed", out)
+        self.assertEqual(2, len(seen))
+        blocks = {int(m.group(1)): m.group(0) for m in re.finditer(
+            r"===== unfinished batch (\d) \(worker (\d+) (ended|NOT confirmed ended)\) =====\n  (\S+)", out)}
+        self.assertEqual({0, 1}, set(blocks))
+        for index, block in blocks.items():
+            pid = int(re.search(r"worker (\d+)", block).group(1))
+            self.assertEqual("ended" if pid == seen[0] else "NOT confirmed ended",
+                             re.search(r"worker \d+ (ended|NOT confirmed ended)", block).group(1))
+            self.assertIn(f"test_sample_{index}_", block)
 
 
 if __name__ == "__main__":

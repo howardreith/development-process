@@ -1570,16 +1570,23 @@ bundled `unit` gate uses it. The `unit` GitHub Actions workflow runs it on
 Linux and Windows for every PR to `main` and every push to a `claude/`
 branch, so platform-specific failures show on the PR.
 
-The runner owns every process it starts and everything those start. On
-Windows each worker joins a kill-on-close job object before its first
-instruction. On Linux the runner is a child subreaper, so a descendant whose
-worker exited, or one in a session of its own, is re-parented to it. If the run
-is interrupted (Ctrl-C, or a CI cancellation that delivers one) or the runner
-itself fails, it first prints the unfinished batches' test IDs. It then ends
-everything it owns and confirms none is left, within 30 seconds, closes every
-worker log, and only then copies each unfinished log to an
-`agent-review-tests-unfinished-*` folder and prints its tail. Diagnostics never
-replace the original exception; their own failures are noted on it. The
-temporary folder is removed only when shutdown is confirmed and the evidence
-kept; otherwise it is left in place and named. After a normal run, anything the
-tests left running is ended before the logs are removed.
+The runner owns every process it starts and everything those start, and
+nothing else of its caller's. On Windows each worker joins a kill-on-close job
+object before its first instruction; creation through job assignment holds
+Ctrl-C back. On POSIX each worker leads its own session. On Linux the runner is
+also a child subreaper while it runs (its previous setting is restored after),
+so a descendant whose worker exited, or one in a session of its own, comes back
+to it; the caller's own children are told apart because they existed before the
+run, and only owned processes are ever signalled or reaped. If the run is
+interrupted (Ctrl-C, or a CI cancellation that delivers one) or the runner
+itself fails, it ends everything it owns within one 30-second deadline, process
+listing included, and records each worker's outcome. Its diagnostics run on a
+helper thread that is waited for at most 5 seconds, so they never hold up
+termination and never replace the original exception: the unfinished
+batches' test IDs first, then each batch's worker outcome, log copy (in an
+`agent-review-tests-unfinished-*` folder) and tail (from at most the last 64
+KB). The temporary folder is removed only when shutdown is confirmed by a
+trustworthy owner (the job, or the Linux subreaper with a readable process
+table) and the evidence is kept; otherwise it is left in place and named.
+After a normal run, anything the tests left running is ended the same way
+before the logs are removed.

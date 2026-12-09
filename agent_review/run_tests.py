@@ -7,13 +7,16 @@ unittest would discover them, split into small batches, and each batch runs in a
 style worker; a finished worker takes the next batch. The exit code is 0 only if every test passed (skips
 allowed). Each worker's verbose output is kept and printed for any batch that did not pass.
 
-The runner owns every process it starts and everything those start. On Windows each worker joins a kill-on-close job
-object before its first instruction; on Linux the runner is a child subreaper, so an orphaned descendant (one whose
-worker exited, or one in a session of its own) comes back to it. If the run is interrupted (Ctrl-C, or a CI cancellation
-that delivers one) or the runner itself fails, it first names the unfinished batches, then ends every process it owns
-within a bounded wait and confirms none is left, closes every worker log, and only then preserves each unfinished
-batch's log and tail. The temporary folder is removed only when that shutdown is confirmed and the evidence is kept;
-otherwise it is left in place and named. The original interruption or failure always propagates.
+The runner owns every process it starts and everything those start, and nothing else of its caller's. On Windows each
+worker joins a kill-on-close job object before its first instruction (creation through job assignment holds Ctrl-C
+back). On POSIX each worker leads its own session; on Linux the runner is also a child subreaper while it runs, so a
+descendant whose worker exited, or one in a session of its own, comes back to it, and the caller's own children are
+told apart because they existed before the run. If the run is interrupted (Ctrl-C, or a CI cancellation that delivers
+one) or the runner itself fails, it ends everything it owns within one 30-second deadline and records each worker's
+outcome; diagnostics (the unfinished batches' test IDs first, then each batch's outcome, log copy and tail) never hold
+up termination and never replace the original exception. The temporary folder is removed only when shutdown is
+confirmed by a trustworthy owner (the job, or the Linux subreaper with a readable process table) and the evidence is
+kept; otherwise it is left in place and named.
 
     python agent_review/run_tests.py                 # all tests, one worker per CPU (at most 8)
     python agent_review/run_tests.py --workers 1     # sequential, like `python -m unittest discover`
@@ -32,6 +35,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -39,7 +43,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BATCH = 6  # tests per worker run: small enough to balance, large enough to amortize the import
 STOP_WAIT_S = 30  # the longest an interrupted run waits for everything it owns to be confirmed gone
+SAY_WAIT_S = 5  # the longest the runner waits for one diagnostic write (a stalled stream never holds it)
+TAIL_BYTES = 64 * 1024  # a log tail is read from at most this many final bytes
 CREATE_SUSPENDED = 0x00000004
+PS_ARGV = ["ps", "-A", "-o", "pid=,ppid=,sid=,stat="]
 
 
 def discover(start, pattern, keywords):
@@ -78,13 +85,43 @@ def note(exc, text):
         exc.add_note(text)
 
 
-def say(text, exc=None):
-    """Print a diagnostic; a failing output stream is noted on the propagating exception instead of replacing it."""
+def say(text, exc=None, wait_s=None):
+    """Print a diagnostic from a helper thread, waiting at most wait_s (SAY_WAIT_S): a stalled or failing output
+    stream never holds up the caller, and is noted on the propagating exception instead of replacing it."""
+    out, failure = sys.stdout, []
+
+    def write():
+        try:
+            print(text, file=out, flush=True)
+        except BaseException as problem:  # noqa: BLE001 - reported below, never raised
+            failure.append(problem)
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    writer.join(SAY_WAIT_S if wait_s is None else wait_s)
+    if exc is not None and (writer.is_alive() or failure):
+        why = "output stalled" if writer.is_alive() else repr(failure[0])
+        note(exc, f"runner diagnostic could not be printed ({why}): {text[:2000]}")
+
+
+@contextlib.contextmanager
+def held_interrupt():
+    """Hold back Ctrl-C (SIGINT) for a short critical section in the main thread, then deliver it; a failure of the
+    section itself stays the cause (the held interrupt is noted on it). Elsewhere it does nothing."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = []
+    previous = signal.signal(signal.SIGINT, lambda signum, frame: pending.append(signum))
     try:
-        print(text, flush=True)
-    except Exception as failure:  # noqa: BLE001 - diagnostics must never replace the initiating exception
-        if exc is not None:
-            note(exc, f"runner diagnostic could not be printed ({failure!r}): {text[:2000]}")
+        yield
+    except BaseException as exc:
+        signal.signal(signal.SIGINT, previous)
+        if pending:
+            note(exc, "an interrupt (Ctrl-C) arrived during this step and was held back")
+        raise
+    signal.signal(signal.SIGINT, previous)
+    if pending:
+        raise KeyboardInterrupt
 
 
 class WindowsJob:
@@ -143,56 +180,55 @@ class WindowsJob:
             self._k32.CloseHandle(handle)
 
 
-def become_subreaper():
-    """Linux: orphaned descendants are re-parented to this process (so none can leave the runner's tree)."""
+def subreaper(enable=None):
+    """Linux: read (enable=None) or set this process's child-subreaper flag; None when unavailable."""
     if not sys.platform.startswith("linux"):
-        return False
+        return None
     try:
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
-        return libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+        if enable is None:
+            flag = ctypes.c_int(0)
+            return bool(flag.value) if libc.prctl(37, ctypes.byref(flag), 0, 0, 0) == 0 else None  # PR_GET
+        return libc.prctl(36, 1 if enable else 0, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
     except (OSError, AttributeError):
-        return False
+        return None
 
 
-def live_descendants(root):
-    """PIDs of live (non-zombie) descendants of `root` (POSIX), or None when the process table cannot be read."""
+def process_table(deadline):
+    """[(pid, ppid, sid, zombie)] read by the deadline (the listing and its shutdown included), or None."""
     try:
-        lister = subprocess.Popen(["ps", "-A", "-o", "pid=,ppid=,stat="], stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True)
+        lister = subprocess.Popen(PS_ARGV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     except OSError:
         return None
     try:
-        output, _ = lister.communicate(timeout=30)
+        output, _ = lister.communicate(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        lister.kill()
-        lister.communicate()
+        with contextlib.suppress(OSError):
+            lister.kill()
         return None
     if lister.returncode != 0:
         return None
-    children, alive = {}, set()
+    rows = []
     for line in output.splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
-            children.setdefault(int(parts[1]), []).append(int(parts[0]))
-            if not parts[2].startswith("Z"):
-                alive.add(int(parts[0]))
-    found, todo = set(), [root]
-    while todo:
-        for child in children.get(todo.pop(), []):
-            if child not in found:
-                found.add(child)
-                todo.append(child)
-    return sorted((found & alive) - {lister.pid})  # the listing itself is not a leftover
+        if len(parts) >= 4 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+            if int(parts[0]) != lister.pid:  # the listing itself is never an owned process
+                rows.append((int(parts[0]), int(parts[1]), int(parts[2]), parts[3].startswith("Z")))
+    return rows
 
 
 class Owned:
-    """Every process the runner starts, and everything those start."""
+    """Every process the runner starts, and everything those start, and nothing else of the caller's."""
 
     def __init__(self):
         self.job = WindowsJob() if os.name == "nt" else None
-        self.subreaper = become_subreaper()
         self.procs = []
+        self.prior_subreaper = subreaper()  # None where unavailable
+        self.subreaper = self.prior_subreaper is not None and subreaper(True) is True
+        # the caller's own children, which the runner never touches (Linux: told apart from re-parented orphans)
+        table = process_table(time.monotonic() + STOP_WAIT_S) if os.name != "nt" else []
+        self.prior_children = {pid for pid, ppid, _, _ in (table or []) if ppid == os.getpid()}
 
     def launch(self, entry, argv, **kwargs):
         """Start a batch's worker, recorded on its entry and owned the moment it exists."""
@@ -200,22 +236,36 @@ class Owned:
             proc = entry["proc"] = subprocess.Popen(argv, start_new_session=True, **kwargs)
             self.procs.append(proc)
             return proc
-        proc = entry["proc"] = subprocess.Popen(argv, creationflags=CREATE_SUSPENDED |
-                                                subprocess.CREATE_NEW_PROCESS_GROUP, **kwargs)
-        self.procs.append(proc)  # owned before it can run
-        try:
-            self.job.adopt(proc)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                proc.kill()  # suspended since creation: it never ran
-            raise
+        with held_interrupt():  # creation through job assignment: never an unowned worker
+            proc = entry["proc"] = subprocess.Popen(argv, creationflags=CREATE_SUSPENDED |
+                                                    subprocess.CREATE_NEW_PROCESS_GROUP, **kwargs)
+            self.procs.append(proc)
+            try:
+                self.job.adopt(proc)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    proc.kill()  # suspended since creation: it never ran
+                raise
         return proc
 
+    def wait_worker(self, proc, deadline):
+        """Reap one worker by the deadline (through its Popen, so its exit status stays consistent)."""
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            return True
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+
     def stop_all(self, deadline):
-        """End everything owned and confirm, by the deadline, that nothing is left; then reap the workers."""
+        """End everything owned by the deadline. Returns (confirmed, {worker pid: ended}): confirmed only from a
+        trustworthy owner (the job, or the Linux subreaper with a readable process table)."""
         if self.job is not None:
             with contextlib.suppress(OSError):
                 self.job.terminate()
+            for proc in self.procs:
+                if proc.returncode is None and proc.poll() is None:  # a worker outside the job (never adopted)
+                    with contextlib.suppress(OSError):
+                        proc.kill()
             confirmed = False
             while True:
                 if self.job.active_processes() == 0:
@@ -226,32 +276,50 @@ class Owned:
                 time.sleep(0.05)
         else:
             confirmed = self._stop_posix(deadline)
-        for proc in self.procs:
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                confirmed = False
-        return confirmed
+        outcomes = {proc.pid: self.wait_worker(proc, deadline) for proc in self.procs}
+        return confirmed and all(outcomes.values()), outcomes
+
+    def owned_now(self, table):
+        """Processes the runner owns now, {pid: zombie}: unreaped workers and their descendants (nested sessions
+        included, by parentage), and (Linux subreaper) orphans re-parented to the runner during the run, never the
+        caller's own children. A reaped worker's ID is never used: it may already belong to another process."""
+        me = os.getpid()
+        children = {}
+        for pid, ppid, _, zombie in table:
+            children.setdefault(ppid, []).append(pid)
+        zombie_of = {pid: zombie for pid, _, _, zombie in table}
+        todo = [proc.pid for proc in self.procs if proc.returncode is None]
+        if self.subreaper:
+            todo += [pid for pid in children.get(me, []) if pid not in self.prior_children]
+        owned = {}
+        while todo:
+            pid = todo.pop()
+            if pid in owned or pid == me or pid not in zombie_of:
+                continue
+            owned[pid] = zombie_of[pid]
+            todo.extend(children.get(pid, []))
+        return owned
 
     def _stop_posix(self, deadline):
-        me = os.getpid()
+        me, workers = os.getpid(), {proc.pid for proc in self.procs}
         while True:
             for proc in self.procs:  # sessions of unreaped workers only: a reaped worker's ID may be reused
                 if proc.returncode is None:
                     with contextlib.suppress(OSError):
                         os.killpg(proc.pid, signal.SIGKILL)
-            remaining = live_descendants(me)
-            if remaining is not None:
-                for pid in remaining:  # nested sessions, and orphans re-parented to this subreaper
+            table = process_table(deadline)
+            owned = self.owned_now(table) if table is not None else None
+            for pid, zombie in (owned or {}).items():
+                if not zombie:
                     with contextlib.suppress(OSError):
                         os.kill(pid, signal.SIGKILL)
-            with contextlib.suppress(ChildProcessError):  # reap re-parented orphans (the workers are waited below)
-                while True:
-                    pid, _ = os.waitpid(-1, os.WNOHANG)
-                    if pid == 0:
-                        break
-            if remaining == [] and (self.subreaper or not sys.platform.startswith("linux")):
-                return True
+            for pid, zombie in (owned or {}).items():  # reap only owned orphans re-parented here (never -1)
+                if zombie and pid not in workers and table is not None and \
+                        any(row[0] == pid and row[1] == me for row in table):
+                    with contextlib.suppress(ChildProcessError, OSError):
+                        os.waitpid(pid, os.WNOHANG)
+            if owned is not None and not any(not zombie for zombie in owned.values()):
+                return self.subreaper  # without a subreaper an orphan may have left the view: never confirmed
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.05)
@@ -259,21 +327,39 @@ class Owned:
     def close(self):
         if self.job is not None:
             self.job.close()
+        if self.subreaper and self.prior_subreaper is False:
+            subreaper(False)  # the caller's own setting, restored
+
+
+def read_tail(path, lines=40):
+    """The last lines of a log, read from at most its final TAIL_BYTES."""
+    with open(path, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(0, size - TAIL_BYTES))
+        data = handle.read()
+    return "\n".join(data.decode("utf-8", errors="replace").splitlines()[-lines:])
 
 
 def stop_running(owned, entries, started, exc):
-    """Interruption or runner failure. Name the unfinished batches first; end everything owned (independently of any
-    diagnostic); close every log; then keep each unfinished batch's log. Returns whether the temporary folder may be
+    """Interruption or runner failure. The unfinished batches are recorded at once and announced without holding up
+    termination; everything owned is ended under one deadline (independently of any diagnostic); every log is closed;
+    then each unfinished batch's outcome, log copy and tail are reported. Returns whether the temporary folder may be
     removed: shutdown confirmed and every unfinished log kept."""
     unfinished = [e for e in entries if not e["done"]]
     reason = type(exc).__name__
-    say(f"\nINTERRUPTED after {time.monotonic() - started:.1f}s ({reason}): {len(unfinished)} batch(es) unfinished: "
-        + "; ".join(f"batch {e['index']} [{', '.join(e['batch'])}]" for e in unfinished), exc)
-    try:
-        confirmed = owned.stop_all(time.monotonic() + STOP_WAIT_S)
-    except BaseException as failure:  # noqa: BLE001 - shutdown problems are noted; the original cause propagates
-        confirmed = False
-        note(exc, f"runner shutdown failed: {failure!r}")
+    announce = threading.Thread(target=say, daemon=True, args=(
+        f"\nINTERRUPTED after {time.monotonic() - started:.1f}s ({reason}): {len(unfinished)} batch(es) unfinished: "
+        + "; ".join(f"batch {e['index']} [{', '.join(e['batch'])}]" for e in unfinished), exc))
+    announce.start()  # never waited for here: termination comes first
+    deadline = time.monotonic() + STOP_WAIT_S
+    confirmed, outcomes = False, {}
+    for _ in range(2):  # an interrupted first attempt continues under the same deadline
+        try:
+            confirmed, outcomes = owned.stop_all(deadline)
+            break
+        except BaseException as failure:  # noqa: BLE001 - noted; the original cause propagates
+            note(exc, f"runner shutdown attempt failed: {failure!r}")
     for entry in entries:
         if entry["log"] is not None:
             with contextlib.suppress(OSError):
@@ -289,7 +375,10 @@ def stop_running(owned, entries, started, exc):
              + (f"; unfinished logs kept in {kept}" if kept else "")]
     for entry in unfinished:
         proc = entry["proc"]
-        state = "never launched" if proc is None else f"worker {proc.pid}"
+        if proc is None:
+            state = "never launched"
+        else:
+            state = f"worker {proc.pid} {'ended' if outcomes.get(proc.pid) else 'NOT confirmed ended'}"
         source, location = Path(entry["log_file"]), None
         if kept is not None:
             try:
@@ -299,15 +388,20 @@ def stop_running(owned, entries, started, exc):
                 kept_all, location = False, None
                 note(exc, f"batch {entry['index']} log could not be copied ({failure!r})")
         try:
-            text = Path(location or source).read_text(encoding="utf-8", errors="replace")
-        except Exception as failure:  # noqa: BLE001
-            text = f"(log unreadable: {failure!r})"
-        tail = "\n".join(text.splitlines()[-40:])
+            tail = render_tail(location or source)
+        except Exception as failure:  # noqa: BLE001 - the log stays where it is reported
+            tail = f"(log tail unavailable: {failure!r})"
+            kept_all = kept_all and location is not None
+            note(exc, f"batch {entry['index']} log tail could not be rendered ({failure!r})")
         lines.append(f"\n===== unfinished batch {entry['index']} ({state}) =====\n"
                      + "\n".join(f"  {test}" for test in entry["batch"])
                      + f"\n--- log tail ({location or source}) ---\n{tail}")
     say("\n".join(lines), exc)
     return confirmed and kept_all
+
+
+def render_tail(path):
+    return read_tail(path)
 
 
 def register(entries, entry):
@@ -323,6 +417,23 @@ def collect(entry):
         return json.loads(Path(entry["result_file"]).read_text(encoding="utf-8"))
     except (OSError, ValueError):  # the worker died before reporting: every test in it is an error
         return {"run": len(entry["batch"]), "errors": len(entry["batch"])}
+
+
+def finish(owned, tmp):
+    """Normal completion: end anything the tests left running (an interrupted first attempt continues under the same
+    deadline), release the owner, and remove the temporary folder only when that is confirmed."""
+    deadline = time.monotonic() + STOP_WAIT_S
+    clean = False
+    try:
+        clean = owned.stop_all(deadline)[0]
+    except BaseException as failure:
+        with contextlib.suppress(BaseException):
+            owned.stop_all(deadline)
+        owned.close()
+        note(failure, f"final shutdown was interrupted; temporary folder kept: {tmp}")
+        raise
+    owned.close()
+    return clean
 
 
 def main(argv=None):
@@ -353,8 +464,8 @@ def main(argv=None):
         ids_file.write_text("\n".join(batch), encoding="utf-8")
         entry["log"] = open(log_file, "w", encoding="utf-8")
         owned.launch(entry, [sys.executable, str(Path(__file__).resolve()), "--worker", str(ids_file),
-                                      str(result_file), str(start_dir)], stdout=entry["log"],
-                                     stderr=subprocess.STDOUT, cwd=str(start_dir.parent))
+                             str(result_file), str(start_dir)], stdout=entry["log"],
+                     stderr=subprocess.STDOUT, cwd=str(start_dir.parent))
 
     try:
         while pending or any(not e["done"] for e in entries):
@@ -383,9 +494,7 @@ def main(argv=None):
         else:
             say(f"temporary folder kept (shutdown or evidence not confirmed): {tmp}", exc)
         raise
-    # every worker has exited; anything a test left running is ended before the logs are removed
-    clean = owned.stop_all(time.monotonic() + STOP_WAIT_S)
-    owned.close()
+    clean = finish(owned, tmp)  # every worker has exited; anything a test left running is ended
     for index, text in sorted(failed_logs):
         print(f"\n===== batch {index} output =====\n{text}", flush=True)
     if clean:
