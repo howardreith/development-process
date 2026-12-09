@@ -9,6 +9,7 @@ exchange.
 Run: python -m unittest discover -s agent_review -p "test_*.py" -v
 """
 import argparse
+import datetime as dt
 import contextlib
 import io
 import json
@@ -14308,6 +14309,91 @@ class ForegroundSprintTests(unittest.TestCase):
         self.assertIn("status_unavailable", printed)
         self.assertIn("do not repeat it", printed["note"])
         self.assertEqual(2, len(ar.read_json(path)["extensions"]))  # exactly one grant committed
+
+    @unittest.skipUnless(os.name == "nt", "a Windows file held open cannot be deleted")
+    def test_a_lock_cleanup_failure_never_hides_the_committed_grant(self):
+        """The lock's holder file is held open by another handle when the extension releases its lock, so the real
+        holder cleanup fails: the CLI still prints a parseable response with the committed sequence and allowance and
+        the cleanup error, and exactly one entry was added."""
+        self.create(hours=1, prior=0)
+        history = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        holder = ar.foreground_sprint_path("tabletop-sprint").with_suffix(".lock")
+        holder = holder.with_name(holder.name + ".holder.json")
+        real_write, held = ar.atomic_write_json, []
+
+        def write_then_hold(path, obj, *args, **kwargs):
+            real_write(path, obj, *args, **kwargs)
+            if Path(path) == history and not held:
+                held.append(open(holder, "rb"))  # the holder cannot be deleted while this handle is open
+        out = io.StringIO()
+        try:
+            with mock.patch.object(ar, "atomic_write_json", write_then_hold), contextlib.redirect_stdout(out):
+                code = ar.main(["sprint-extend", "--id", "tabletop-sprint", "--hours", "5", "--reason", "owner"])
+        finally:
+            for handle in held:
+                handle.close()
+        self.assertTrue(held)
+        self.assertEqual(ar.EXIT_OK, code)
+        printed = json.loads(out.getvalue())
+        self.assertEqual(1, printed["committed_extension"]["seq"])
+        self.assertEqual(3600 + 5 * 3600, printed["effective_allowance_seconds"])
+        self.assertTrue(any("after the extension was committed" in p and "PermissionError" in p
+                            for p in printed["post_commit_problems"]), printed)
+        self.assertIn("do not repeat it", printed["note"])
+        self.assertEqual(1, len(ar.read_json(history)["extensions"]))
+
+    def test_an_inconclusive_history_lookup_never_reads_as_no_extensions(self):
+        """With a committed extension already funding a bound child, more extensions are appended while status and the
+        child's admission are read concurrently: every successful status contains that first entry, and the funded
+        child is never refused as exhausted."""
+        env = self.env
+        self.create(hours=1, prior=3590)
+        self.enroll()
+        first = self.extend(1)["committed_extension"]
+        done, problems = threading.Event(), []
+
+        def extend_repeatedly():
+            try:
+                for _ in range(5):
+                    self.extend(1)
+            finally:
+                done.set()
+        writer = threading.Thread(target=extend_repeatedly)
+        writer.start()
+        reads = 0
+        while not done.is_set() or reads < 5:
+            status = ar.foreground_sprint_status("tabletop-sprint")
+            reads += 1
+            if not status["extensions"] or status["extensions"][0] != first:
+                problems.append(("history", status["extensions"][:1]))
+            try:
+                env.controller().require_sprint_time()
+            except ar.Stop as stop:
+                problems.append(("admission", stop.reason))
+        writer.join(timeout=60)
+        self.assertEqual([], problems)
+
+    def test_an_authorization_dated_after_now_is_never_credited(self):
+        """A history whose final entry is dated an hour ahead (its elapsed seconds consistent with that date) is
+        refused by status, by a bound child's admission and by another extension, and its bytes are preserved."""
+        self.create(hours=1, prior=60)
+        self.enroll()
+        self.extend(2)
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        record = ar.read_json(path)
+        sprint, _ = ar.load_foreground_sprint("tabletop-sprint")
+        future = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = {**record["extensions"][0], "authorized_at": future,
+                 "elapsed_at_authorization": ar.sprint_elapsed_at(sprint, future)}
+        ar.atomic_write_json(path, {**record, "extensions": [entry]})
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ar.UsageError, "cannot be read"):
+            ar.foreground_sprint_status("tabletop-sprint")
+        with self.assertRaises(ar.UsageError):
+            self.env.controller().require_sprint_time()
+        with self.assertRaises(ar.UsageError):
+            self.extend(1)
+        self.assertEqual(before, path.read_bytes())
 
     def test_status_is_self_consistent_during_concurrent_extensions(self):
         """Status read while extensions are appended in another thread: every response's history, effective
