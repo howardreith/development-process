@@ -110,20 +110,27 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   kill-on-close job object from before its first instruction: it is created
   suspended, put in the job, confirmed a member, then resumed, so every process
   it starts joins the job, including one created while the tree is being ended.
-  If Windows refuses (or an interrupt cuts short) any of those steps, the
-  suspended reviewer is ended and that is confirmed through its process handle;
-  the containment error carries its PID and whether its end was confirmed, and
-  an unconfirmed one is recorded as possibly running. Ending the reviewer uses
-  one 30-second deadline for termination, confirmation and reaping: its job is
-  terminated until it has no active process (Windows), or its process group is
-  killed until a listing shows no live member (POSIX, where the exited leader
-  stays unreaped until then, so its group ID cannot be reused). An uncontained
+  Creation through adoption runs with Ctrl-C held back, so the new process is
+  never lost between being created and being owned. If Windows refuses a step,
+  the process is ended and that is confirmed through its handle. The error (or
+  the held-back interrupt) carries its PID and whether its end was confirmed;
+  an unconfirmed one is recorded as possibly running, and "ended before it ran"
+  is said only when no resume was attempted. Ending the reviewer uses one
+  30-second deadline, set before the first termination attempt and kept through
+  any retry. On Windows its job is terminated until it has no active process.
+  On POSIX its group is killed while the exited leader stays unreaped (so the
+  group ID cannot be reused), a listing must show no live member, the leader is
+  reaped, and a non-delivering existence probe then confirms that no member is
+  left; remaining zombies count as ended only when the process view is complete
+  (root, or other users' processes visible). No killing signal follows the
+  reap. Gate and developer cleanup on POSIX signal as before. An uncontained
   Windows process falls back to `taskkill /T` without captured output, bounded
-  through the helper's own shutdown; only its success counts, since a missing
-  target says nothing about descendants. A tree that cannot be confirmed ended
-  fails the run, and when another failure is already propagating, the cleanup
-  outcome is attached to it. When the reviewer exits on its own, anything it
-  left running is ended too. Only the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
+  (its shutdown included) by the same deadline; only its success counts, since
+  a missing target says nothing about descendants. A tree that cannot be
+  confirmed ended fails the run; the cleanup outcome and PID are attached to a
+  propagating exception and kept in the controller's local status reason. When
+  the reviewer exits on its own, anything it left running is ended too. Only
+  the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.

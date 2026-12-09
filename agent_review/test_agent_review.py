@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -1583,7 +1584,7 @@ class MachinePortabilityTests(unittest.TestCase):
                 self.assertRaises(ar.ContainmentError) as caught:
             self.run_shim(shim, "uncontained")
         self.assertTrue(caught.exception.confirmed_ended)
-        self.assertIn("ended before it ran", str(caught.exception))
+        self.assertIn("ended before it ran", str(caught.exception))  # no resume was attempted
         self.assertEqual(1, len(created))
         self.assertIsNotNone(created[0].poll())  # the real handle is signaled
         self.assertEqual(created[0].pid, caught.exception.pid)
@@ -1594,25 +1595,47 @@ class MachinePortabilityTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows job objects")
     def test_an_unconfirmed_containment_rollback_is_reported_with_its_identity(self):
-        """The refused reviewer cannot be confirmed ended within the bound: the error says so with its PID, and that
-        PID is recorded through on_start (it may be alive), instead of the attempt reading as never launched."""
+        """The production rollback cannot confirm the refused reviewer's end within the bound (its kill does not
+        take effect): the error names its PID and says it is unconfirmed, and the PID reaches on_start, the
+        controller's attempt recorder, before the failure propagates."""
         shim = self.reviewer_shim("unconfirmed-rollback", [self.turn_context(approval_policy="never")], 30, False)
 
         def refuse(job, proc):
             raise OSError("simulated: AssignProcessToJobObject failed")
         created, recording = self.capture_popen()
         recorded = []
-        with recording, mock.patch.object(ar.WindowsJob, "adopt", refuse), \
-                mock.patch.object(ar, "rollback_suspended", return_value=(False, "simulated: handle not signaled")), \
+        with mock.patch.object(subprocess.Popen, "kill", lambda proc: None), recording, \
+                mock.patch.object(ar.WindowsJob, "adopt", refuse), mock.patch.object(ar, "TREE_END_WAIT_S", 1), \
                 self.assertRaises(ar.ContainmentError) as caught:
             self.run_shim(shim, "unconfirmed-rollback", on_start=recorded.append)
         try:
             self.assertFalse(caught.exception.confirmed_ended)
             self.assertIn(f"suspended process {created[0].pid} could not be confirmed ended", str(caught.exception))
             self.assertEqual([created[0].pid], recorded)
+            self.assertIsNone(created[0].poll())  # truly still there (suspended): the report is accurate
+            self.acceptance("unconfirmed-rollback", pid=created[0].pid, recorded=recorded, confirmed=False)
         finally:
-            created[0].kill()  # the real suspended process the simulated rollback left
+            created[0].kill()  # the real suspended process the refused kill left
             created[0].wait(timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupt_during_creation_never_loses_the_reviewer(self):
+        """Ctrl-C arrives while the reviewer process is being created: it is held back until the process is owned
+        by its job, then the reviewer is ended (its real handle is signaled) and the interrupt propagates."""
+        shim = self.reviewer_shim("interrupted-creation", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)  # Ctrl-C between native creation and ownership
+            return proc
+        with mock.patch.object(ar.subprocess, "Popen", creating), self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-creation")
+        self.assertIsNotNone(created[0].poll())
+        self.assertIn("was started and then confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.assertTrue(caught.exception.confirmed_ended)
+        self.acceptance("interrupted-creation", pid=created[0].pid, exit_code=created[0].returncode, confirmed=True)
 
     @unittest.skipUnless(os.name == "nt", "Windows job objects")
     def test_an_interrupted_containment_ends_the_suspended_reviewer(self):
@@ -1628,30 +1651,52 @@ class MachinePortabilityTests(unittest.TestCase):
             self.run_shim(shim, "interrupted-setup")
         self.assertIsNotNone(created[0].poll())
         self.assertIn("it was ended before it ran", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertTrue(caught.exception.confirmed_ended)
 
-    def test_a_cleanup_failure_keeps_the_original_cause_and_its_deadline(self):
-        """Recording the PID fails and the reviewer's tree cannot be confirmed ended: the original cause propagates
-        with the cleanup outcome attached, and cleanup runs once (one deadline), not again in the handler."""
+    def platform_cleanup(self):
+        return ("kill_tree", lambda proc, own_group=False, wait_s=0, deadline=None: deadline) if os.name == "nt" \
+            else ("end_owned_group", lambda proc, deadline: deadline)
+
+    def test_a_cleanup_failure_reaches_the_controller_status_with_its_cause(self):
+        """Recording the PID fails and the reviewer's tree cannot be confirmed ended: through the controller's command
+        guard, the saved status names the original cause, the reviewer's PID and the unconfirmed cleanup."""
         shim = self.reviewer_shim("unconfirmed-cleanup", [self.turn_context(approval_policy="never")], 5, False)
-        calls = []
-
-        def unconfirmed(proc, own_group=False, wait_s=ar.TREE_END_WAIT_S, deadline=None):
-            calls.append(deadline)
-            return False
+        name, _ = self.platform_cleanup()
 
         def record(pid):
             raise OSError("disk full")
+        ctl = self.env.controller()
+        with mock.patch.object(ar, name, return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            code = ar.guarded(ctl, "review", lambda: self.run_shim(shim, "unconfirmed-cleanup", on_start=record))
+        self.assertEqual(ar.EXIT_PAUSED, code)
+        reason = self.env.controller().state["status_reason"]
+        self.assertIn("disk full", reason)
+        self.assertRegex(reason, r"reviewer process tree \(pid \d+\) NOT confirmed ended")
+        self.acceptance("cleanup-status", status_reason=reason)
+
+    def test_an_interrupted_cleanup_continues_under_its_first_deadline(self):
+        """The first cleanup attempt is interrupted after part of its budget: the handler continues under the same
+        deadline (it never restarts the 30-second budget), and the run returns within that one budget."""
+        shim = self.reviewer_shim("interrupted-cleanup", [self.turn_context(approval_policy="on-request")], 60, False)
+        name = "kill_tree" if os.name == "nt" else "end_owned_group"
+        real, deadlines = getattr(ar, name), []
+
+        def interrupted_once(proc, *args, **kwargs):
+            deadlines.append(kwargs.get("deadline", args[-1] if args else None))
+            if len(deadlines) == 1:
+                time.sleep(1)
+                raise KeyboardInterrupt
+            return real(proc, *args, **kwargs)
         began = time.monotonic()
-        with mock.patch.object(ar, "kill_tree", unconfirmed), mock.patch.object(ar, "TREE_END_WAIT_S", 2), \
-                self.assertRaises(OSError) as caught:
-            self.run_shim(shim, "unconfirmed-cleanup", on_start=record)
+        with mock.patch.object(ar, name, interrupted_once), mock.patch.object(ar, "TREE_END_WAIT_S", 5), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-cleanup")
         elapsed = time.monotonic() - began
-        self.assertEqual("disk full", str(caught.exception))
-        self.assertIn("NOT confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
-        self.assertEqual(1, len(calls))
-        self.assertLess(elapsed, 2 + 10)  # one bound (2 s here), plus launch
-        self.acceptance("cleanup-failure", bound_s=2, elapsed_s=round(elapsed, 2), cleanup_calls=len(calls),
-                        result="NOT confirmed ended")
+        self.assertEqual(2, len(deadlines))
+        self.assertEqual(deadlines[0], deadlines[1])  # one deadline, kept through the retry
+        self.assertIn("confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.acceptance("interrupted-cleanup", bound_s=5, elapsed_s=round(elapsed, 2), attempts=len(deadlines))
 
     @unittest.skipUnless(os.name == "nt", "Windows cleanup")
     def test_a_missing_taskkill_target_does_not_confirm_its_children(self):
@@ -1674,19 +1719,32 @@ class MachinePortabilityTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows cleanup")
     def test_a_stalled_taskkill_is_bounded_through_its_shutdown(self):
-        """A real helper that never finishes, with a child of its own still holding the inherited handles past the
-        deadline: the fallback returns an unconfirmed result within the bound."""
+        """A real helper that never finishes, whose termination is also delayed (its kill does not take effect): the
+        fallback returns an unconfirmed result at the caller's deadline, helper shutdown included."""
         target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.addCleanup(lambda: (target.kill(), target.wait()))
         stalled = [sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', "
-                   "'import time; time.sleep(8)']); time.sleep(60)"]
+                   "'import time; time.sleep(5)']); time.sleep(5)"]
         began = time.monotonic()
-        with mock.patch.object(ar, "TASKKILL_ARGV", stalled):
+        with mock.patch.object(ar, "TASKKILL_ARGV", stalled), mock.patch.object(subprocess.Popen, "kill",
+                                                                              lambda proc: None):
             result = ar.kill_tree(target, wait_s=1)
         elapsed = time.monotonic() - began
         self.assertFalse(result)
-        self.assertLess(elapsed, 1 + 5)
+        self.assertLess(elapsed, 1 + 0.5)
         self.acceptance("stalled-taskkill", bound_s=1, elapsed_s=round(elapsed, 2), result=result)
+
+    def test_the_membership_probe_never_outlives_its_deadline(self):
+        """A process listing that stalls with little budget left: the observation is unconfirmed (a member is
+        assumed) and returns at the deadline, its shutdown included."""
+        stalled = [sys.executable, "-c", "import time; time.sleep(5)"]
+        began = time.monotonic()
+        with mock.patch.object(ar, "PS_ARGV", stalled):
+            live = ar.group_has_live_member(999999, time.monotonic() + 0.3)
+        elapsed = time.monotonic() - began
+        self.assertTrue(live)
+        self.assertLess(elapsed, 0.3 + 0.5)
+        self.acceptance("membership-probe", bound_s=0.3, elapsed_s=round(elapsed, 2), assumed_live=live)
 
     @unittest.skipUnless(os.name == "nt", "Windows job objects")
     def test_a_job_that_cannot_be_emptied_is_reported_within_the_bound(self):
@@ -1722,32 +1780,109 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertIsNone(sentinel.poll())
         self.acceptance("sentinel", pid=sentinel.pid, alive=sentinel.poll() is None)
 
+    def posix_group(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen("
+                                 "[sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"],
+                                start_new_session=True)
+        time.sleep(0.5)
+
+        def cleanup():
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, 9)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=10)
+        self.addCleanup(cleanup)
+        return proc
+
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_posix_group_cleanup_is_confirmed_before_success(self):
-        """A real process group with a child: cleanup returns True only when no live member is left. A signalling
-        failure (permission) or a membership that cannot be confirmed empty yields False."""
-        def group():
-            proc = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen("
-                                     "[sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"],
-                                    start_new_session=True)
-            time.sleep(0.5)
-            return proc
-        proc = group()
-        self.assertTrue(ar.kill_tree(proc, own_group=True, wait_s=10))
-        self.assertFalse(ar.group_has_live_member(proc.pid))
+        """The reviewer's group end returns True only when no member at all is left (a listing shows none and, after
+        the leader is reaped, an existence probe finds no group). A signalling failure, or a membership that cannot
+        be shown empty, is unconfirmed within the bound."""
+        proc = self.posix_group()
+        self.assertTrue(ar.end_owned_group(proc, time.monotonic() + 10))
+        self.assertIsNotNone(proc.returncode)
+        self.assertTrue(ar.group_gone(proc.pid, time.monotonic() + 10))
+        other = self.posix_group()
+        with mock.patch.object(ar.os, "killpg", side_effect=PermissionError("simulated")):
+            self.assertFalse(ar.end_owned_group(other, time.monotonic() + 1))
+        with mock.patch.object(ar, "group_has_live_member", return_value=True):
+            began = time.monotonic()
+            self.assertFalse(ar.end_owned_group(other, time.monotonic() + 1))
+            self.assertLess(time.monotonic() - began, 3)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_a_partially_visible_group_is_never_confirmed_ended(self):
+        """A restricted process view (simulated: the member is spared by the group signal, hidden from the listing,
+        and the view reports itself incomplete): the existence probe after reaping still finds the group, so the
+        result is unconfirmed. With a complete view and the same probe answer, only zombie members can remain."""
+        proc = self.posix_group()
+        real_killpg = os.killpg
+
+        def leader_only(pgid, sig):
+            if sig == 0:
+                return real_killpg(pgid, 0)
+            os.kill(pgid, sig)  # the hidden member is not reached
+        with mock.patch.object(ar.os, "killpg", leader_only), \
+                mock.patch.object(ar, "group_has_live_member", return_value=False), \
+                mock.patch.object(ar, "process_view_complete", return_value=False):
+            self.assertFalse(ar.end_owned_group(proc, time.monotonic() + 5))
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_shared_posix_callers_keep_their_base_cleanup(self):
+        """Gate and developer cleanup (kill_tree on POSIX) signal as on the merge base: no membership listing, no
+        added wait."""
+        proc = self.posix_group()
+        with mock.patch.object(ar, "group_has_live_member", side_effect=AssertionError("listing")), \
+                mock.patch.object(ar, "wait_by", side_effect=AssertionError("wait")):
+            began = time.monotonic()
+            self.assertTrue(ar.kill_tree(proc, own_group=True))
+            self.assertLess(time.monotonic() - began, 1)
         proc.wait(timeout=10)
-        other = group()
-        try:
-            with mock.patch.object(ar.os, "killpg", side_effect=PermissionError("simulated")):
-                self.assertFalse(ar.kill_tree(other, own_group=True, wait_s=1))
-            with mock.patch.object(ar, "group_has_live_member", return_value=True):
-                began = time.monotonic()
-                self.assertFalse(ar.kill_tree(other, own_group=True, wait_s=1))
-                self.assertLess(time.monotonic() - began, 6)
-        finally:
-            with contextlib.suppress(OSError):
-                os.killpg(other.pid, 9)
-            other.wait(timeout=10)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_without_waitid_the_reviewer_group_id_stays_reserved(self):
+        """Where non-reaping exit observation through os.waitid is unavailable, exit is read from the process table
+        instead: every killing signal still precedes the leader's reaping."""
+        marker = self.env.root / "child-without-waitid.txt"
+        shim = self.reviewer_shim("no-waitid", [self.turn_context(approval_policy="never")], 0, True,
+                                  child_marker=marker)
+        real_killpg, observed = os.killpg, []
+
+        def killpg(pgid, sig):
+            if sig:
+                observed.append(ar.zombie_unreaped(pgid))
+            return real_killpg(pgid, sig)
+        with mock.patch.object(ar, "HAS_WAITID", False), mock.patch.object(ar.os, "killpg", killpg):
+            info = self.run_shim(shim, "no-waitid")
+        self.assertTrue(info["completed"])
+        self.assertTrue(observed)
+        self.assertTrue(all(observed), observed)
+        time.sleep(4.5)
+        self.assertFalse(marker.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_an_interrupt_at_the_reviewer_reap_sends_no_further_group_signal(self):
+        """Ctrl-C arrives as the exited reviewer is reaped: the cleanup continues, but no killing signal reaches the
+        numeric group ID after the reap (only the non-delivering existence probe)."""
+        shim = self.reviewer_shim("reap-interrupt", [self.turn_context(approval_policy="never")], 0, True)
+        real_killpg, real_wait_by, calls, reaped = os.killpg, ar.wait_by, [], []
+
+        def killpg(pgid, sig):
+            calls.append((sig, bool(reaped)))
+            return real_killpg(pgid, sig)
+
+        def wait_then_interrupt(proc, deadline):
+            result = real_wait_by(proc, deadline)
+            if not reaped and proc.returncode is not None and proc.args and "exec" in " ".join(map(str, proc.args)):
+                reaped.append(True)
+                raise KeyboardInterrupt
+            return result
+        with mock.patch.object(ar.os, "killpg", killpg), mock.patch.object(ar, "wait_by", wait_then_interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_shim(shim, "reap-interrupt")
+        self.assertTrue(reaped)
+        self.assertEqual([], [sig for sig, after in calls if after and sig != 0])
 
     @unittest.skipIf(os.name == "nt" or not hasattr(os, "waitid"), "POSIX process groups")
     def test_the_reviewer_group_id_stays_reserved_through_its_last_signal(self):
@@ -1758,8 +1893,9 @@ class MachinePortabilityTests(unittest.TestCase):
         real_killpg, observed = os.killpg, []
 
         def killpg(pgid, sig):
-            info = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-            observed.append(info is not None and info.si_pid == pgid)  # exited and still unreaped: ID reserved
+            if sig:  # a killing signal (signal 0 is the non-delivering probe after the reap)
+                info = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                observed.append(info is not None and info.si_pid == pgid)  # exited and still unreaped: ID reserved
             return real_killpg(pgid, sig)
         with mock.patch.object(ar.os, "killpg", killpg):
             info = self.run_shim(shim, "reserved")
@@ -1773,7 +1909,8 @@ class MachinePortabilityTests(unittest.TestCase):
         """A stopped reviewer whose process tree cannot be confirmed ended fails the run, instead of continuing as
         if the reviewer were gone."""
         shim = self.reviewer_shim("unconfirmed", [self.turn_context(approval_policy="on-request")], 3, False)
-        with mock.patch.object(ar, "kill_tree", return_value=False), \
+        name = "kill_tree" if os.name == "nt" else "end_owned_group"
+        with mock.patch.object(ar, name, return_value=False), \
                 self.assertRaisesRegex(OSError, "could not be confirmed ended"):
             self.run_shim(shim, "unconfirmed")
 
