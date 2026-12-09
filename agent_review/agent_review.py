@@ -595,14 +595,47 @@ class WindowsJob:
 
 
 class ContainmentError(OSError):
-    """A Windows process tree could not be contained; the process (created suspended) was ended before it ran."""
+    """A Windows process tree could not be contained. pid: the process created suspended for it; confirmed_ended:
+    whether its handle was observed signaled (it ended before it ever ran)."""
+    pid = None
+    confirmed_ended = False
+
+
+def add_note(exc, text):
+    """Attach a note to an exception that is propagating (shown with its traceback)."""
+    with contextlib.suppress(Exception):
+        exc.add_note(text)
+
+
+def wait_by(proc, deadline):
+    """Wait, at most until the monotonic deadline, for proc to exit (reaping it); whether it exited."""
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def rollback_suspended(proc, deadline):
+    """End a process that was created suspended but could not be contained. Returns (ended, problem): ended only
+    when its handle is observed signaled by the deadline."""
+    problem = None
+    try:
+        proc.kill()
+    except OSError as exc:
+        problem = exc
+    if wait_by(proc, deadline):
+        return True, None
+    return False, problem or "its handle was not signaled within the cleanup bound"
 
 
 def popen_contained(command, kill_on_close=False, **kwargs):
     """subprocess.Popen, with the process tree held in a Windows job object (WindowsJob) from before its first
     instruction: the process is created suspended, put in the job, confirmed a member, then resumed, so none of its
-    descendants can escape. If Windows refuses any step, the suspended process is ended before it ever ran and
-    ContainmentError is raised: nothing runs uncontained. Elsewhere it is an ordinary Popen."""
+    descendants can escape. If Windows refuses any step (or the step is interrupted), the suspended process is ended
+    and that is confirmed through its handle within the cleanup bound; a refusal raises ContainmentError carrying the
+    process ID and whether its end was confirmed, and an interruption propagates with that outcome noted. Nothing
+    runs uncontained. Elsewhere it is an ordinary Popen."""
     if os.name != "nt":
         return subprocess.Popen(command, **kwargs)
     try:
@@ -618,14 +651,16 @@ def popen_contained(command, kill_on_close=False, **kwargs):
     try:
         job.adopt(proc)
     except BaseException as exc:
-        with contextlib.suppress(Exception):
-            proc.kill()  # suspended since creation: it never ran
-        with contextlib.suppress(Exception):
-            proc.wait(timeout=TREE_END_WAIT_S)
+        ended, problem = rollback_suspended(proc, time.monotonic() + TREE_END_WAIT_S)
         job.close()
+        outcome = ("it was ended before it ran" if ended else
+                   f"the suspended process {proc.pid} could not be confirmed ended ({problem})")
         if not isinstance(exc, Exception):
+            add_note(exc, f"reviewer containment was interrupted: {outcome}")
             raise
-        raise ContainmentError(f"the process could not be contained ({exc}); it was ended before it ran") from exc
+        error = ContainmentError(f"the process could not be contained ({exc}); {outcome}")
+        error.pid, error.confirmed_ended = proc.pid, ended
+        raise error from exc
     proc._agent_review_job = job
     return proc
 
@@ -637,49 +672,117 @@ def release_job(proc):
         job.close()
 
 
-def kill_tree(proc, own_group=False, wait_s=TREE_END_WAIT_S):
-    """Terminate a process and the processes it started, never waiting longer than wait_s; returns whether the tree is
-    verifiably ended. On Windows, a process launched with popen_contained is ended by terminating its job, confirmed
-    when the job has no active process (no `taskkill` follows); any other process falls back to `taskkill /T`, with a
-    timeout and its exit status checked (128: already gone). On POSIX, the process group when the process leads its
-    own (launched with start_new_session), otherwise the process itself. own_group: the caller launched it with
-    start_new_session, so its group ID is its PID, established at launch. That group is signalled even after the
-    process itself exited and was reaped (its children keep the group alive), when its group can no longer be looked
-    up."""
+TASKKILL_ARGV = ["taskkill"]
+
+
+def taskkill_tree(pid, deadline):
+    """The uncontained Windows fallback: `taskkill /T /F`, bounded through its own shutdown (no captured pipe can
+    keep a wait open). Only its success (exit status 0) counts: a missing target (128) says nothing about the
+    descendants it would have ended."""
+    try:
+        helper = subprocess.Popen(TASKKILL_ARGV + ["/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    if wait_by(helper, deadline):
+        return helper.returncode == 0
+    with contextlib.suppress(OSError):
+        helper.kill()
+    wait_by(helper, max(deadline, time.monotonic() + 1))  # a killed helper is reaped promptly; never unbounded
+    return False
+
+
+def group_has_live_member(pgid, timeout=30):
+    """Whether a POSIX process group has a member that is not a zombie (True when it cannot be told)."""
+    try:
+        listing = subprocess.run(["ps", "-eo", "pgid=,stat="], capture_output=True, text=True,
+                                 timeout=max(0.5, timeout), start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if listing.returncode != 0:
+        return True  # the listing failed: nothing about the group is shown
+    for line in listing.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == str(pgid) and not parts[1].startswith("Z"):
+            return True
+    return False
+
+
+def end_group(pgid, deadline):
+    """SIGKILL a POSIX process group and confirm, by the deadline, that no live member is left. A permission or other
+    signalling failure is unconfirmed; only an absent group (no member at all) is ended without a listing. The caller
+    keeps the group ID reserved (the leader unreaped) until this returns."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    while True:
+        if not group_has_live_member(pgid, timeout=deadline - time.monotonic()):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def exited_unreaped(proc):
+    """Whether proc has exited, without reaping it on POSIX: its PID, and so the ID of the group it leads, stay
+    reserved until the caller reaps it. (Windows: the Popen handle keeps the PID reserved.)"""
+    if proc.returncode is not None:
+        return True
+    if os.name == "nt" or not hasattr(os, "waitid"):
+        return proc.poll() is not None
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+    except ChildProcessError:
+        return proc.poll() is not None
+
+
+def wait_exited(proc, seconds):
+    """Wait up to `seconds` for proc to exit, without reaping it on POSIX (see exited_unreaped)."""
+    end = time.monotonic() + seconds
+    while True:
+        if exited_unreaped(proc):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+
+
+def kill_tree(proc, own_group=False, wait_s=TREE_END_WAIT_S, deadline=None):
+    """Terminate a process and the processes it started by the monotonic deadline (default: wait_s from now);
+    returns whether the tree is confirmed ended. On Windows, a process launched with popen_contained is ended by
+    terminating its job, confirmed when the job has no active process (no `taskkill` follows); any other process falls
+    back to taskkill_tree. On POSIX, the process group when the process leads its own (launched with
+    start_new_session), confirmed by a membership listing (see end_group), otherwise the process itself. own_group:
+    the caller launched it with start_new_session, so its group ID is its PID, established at launch; the caller keeps
+    that PID unreaped until this returns, so the ID cannot have been reused."""
+    deadline = time.monotonic() + wait_s if deadline is None else deadline
     if os.name == "nt":
         job = getattr(proc, "_agent_review_job", None)
-        if job is not None:
-            try:
-                job.terminate()
-            except OSError:
+        if job is None:
+            return taskkill_tree(proc.pid, deadline)
+        try:
+            job.terminate()
+        except OSError:
+            return False
+        while True:
+            if job.active_processes() == 0:
+                return True
+            if time.monotonic() >= deadline:
                 return False
-            deadline = time.monotonic() + wait_s
-            while time.monotonic() < deadline:
-                if job.active_processes() == 0:
-                    return True
-                time.sleep(0.1)
-            return False
-        try:
-            done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True,
-                                  timeout=wait_s)
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        return done.returncode in (0, 128)
+            time.sleep(0.05)
     if own_group:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-            return True
-        except (ProcessLookupError, PermissionError, OSError):
-            pass  # no process is left in the group
+        return end_group(proc.pid, deadline)
     try:
         if os.getpgid(proc.pid) == proc.pid:
-            os.killpg(proc.pid, signal.SIGKILL)
-            return True
+            return end_group(proc.pid, deadline)
     except (ProcessLookupError, PermissionError, OSError):
         pass
     with contextlib.suppress(ProcessLookupError):
         proc.kill()
-    return True
+    return wait_by(proc, deadline)
 
 
 PEM_PARTIAL_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\n|\r?\n)?(?:[A-Za-z0-9+/=]{16,}(?:\\n|\r?\n)?)*")
@@ -1715,9 +1818,24 @@ class CodexReviewer:
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
             # Windows: a kill-on-close job holds the whole tree from before the first instruction (read-only, so
             # always safe to end); POSIX: its own group, killed as a whole
-            proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
-                                   stdin=stdin, stdout=out, stderr=err, env=self.env(), creationflags=flags,
-                                   start_new_session=os.name != "nt")
+            try:
+                proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
+                                       stdin=stdin, stdout=out, stderr=err, env=self.env(), creationflags=flags,
+                                       start_new_session=os.name != "nt")
+            except ContainmentError as exc:
+                if exc.pid and not exc.confirmed_ended and on_start:  # possibly alive: its identity is recorded
+                    with contextlib.suppress(Exception):
+                        on_start(exc.pid)
+                raise
+            cleanup = {}
+
+            def end_reviewer():
+                """End the reviewer's tree once, by one deadline, and reap it; the outcome is kept for any caller."""
+                if "ended" not in cleanup:
+                    deadline = time.monotonic() + TREE_END_WAIT_S
+                    ended = kill_tree(proc, own_group=True, deadline=deadline)  # leader still unreaped (POSIX)
+                    cleanup["ended"] = wait_by(proc, deadline) and ended
+                return cleanup["ended"]
             try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
                 timed_out, stopped_early, seen = False, None, {}
                 requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
@@ -1725,28 +1843,26 @@ class CodexReviewer:
                     on_start(proc.pid)
                 while True:
                     remaining = timeout_s - (time.monotonic() - started)
-                    try:
-                        proc.wait(timeout=max(0.1, min(REVIEWER_LAUNCH_POLL_S, remaining)))
+                    if wait_exited(proc, max(0.1, min(REVIEWER_LAUNCH_POLL_S, remaining))):
                         break
-                    except subprocess.TimeoutExpired:
-                        stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
-                        if stopped_early or time.monotonic() - started >= timeout_s:
-                            timed_out = not stopped_early
-                            if not kill_tree(proc, own_group=True):  # read-only: safe to end, with all it started
-                                raise OSError("the reviewer's process tree could not be confirmed ended")
-                            proc.wait(timeout=TREE_END_WAIT_S)
-                            break
-                # it exited on its own: a process it started and left running is ended too
-                if not kill_tree(proc, own_group=True):
-                    raise OSError("processes the reviewer left running could not be confirmed ended")
-            except BaseException:
+                    stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
+                    if stopped_early or time.monotonic() - started >= timeout_s:
+                        timed_out = not stopped_early
+                        break
+                # stopped, timed out, or exited on its own: its tree (anything it left running included) is ended
+                if not end_reviewer():
+                    raise OSError("the reviewer's process tree could not be confirmed ended")
+            except BaseException as exc:
                 # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it would
-                # not receive the terminal's signal; end it and every process it started before propagating
-                with contextlib.suppress(Exception):
-                    kill_tree(proc, own_group=True)  # also when the launcher already exited (and was reaped), leaving
-                    # children in the group it led
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=TREE_END_WAIT_S)
+                # not receive the terminal's signal; end it and every process it started before propagating, and keep
+                # the cleanup outcome with the original exception
+                try:
+                    ended = end_reviewer()
+                except BaseException as cleanup_exc:  # the original cause still propagates
+                    add_note(exc, f"reviewer cleanup failed: {cleanup_exc!r}")
+                else:
+                    add_note(exc, "reviewer process tree " + ("confirmed ended" if ended else
+                                                              f"NOT confirmed ended (pid {proc.pid})"))
                 raise
             finally:
                 release_job(proc)  # kill-on-close: nothing of the reviewer outlives its job

@@ -110,14 +110,20 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   kill-on-close job object from before its first instruction: it is created
   suspended, put in the job, confirmed a member, then resumed, so every process
   it starts joins the job, including one created while the tree is being ended.
-  If Windows refuses any of those steps, the suspended reviewer is ended before
-  it ran and the attempt fails with a containment error. Ending the reviewer
-  terminates its job and waits, for at most 30 seconds, until the job has no
-  active process. An uncontained process falls back to `taskkill /T` with the
-  same timeout, and its exit status is checked. A tree that cannot be confirmed
-  ended fails the run instead of being assumed gone. When the reviewer exits on
-  its own, anything it left running is ended too. Only the reviewer's own tree
-  is touched. Its inputs (mission, diff, prior findings, report,
+  If Windows refuses (or an interrupt cuts short) any of those steps, the
+  suspended reviewer is ended and that is confirmed through its process handle;
+  the containment error carries its PID and whether its end was confirmed, and
+  an unconfirmed one is recorded as possibly running. Ending the reviewer uses
+  one 30-second deadline for termination, confirmation and reaping: its job is
+  terminated until it has no active process (Windows), or its process group is
+  killed until a listing shows no live member (POSIX, where the exited leader
+  stays unreaped until then, so its group ID cannot be reused). An uncontained
+  Windows process falls back to `taskkill /T` without captured output, bounded
+  through the helper's own shutdown; only its success counts, since a missing
+  target says nothing about descendants. A tree that cannot be confirmed ended
+  fails the run, and when another failure is already propagating, the cleanup
+  outcome is attached to it. When the reviewer exits on its own, anything it
+  left running is ended too. Only the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.

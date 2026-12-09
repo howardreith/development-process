@@ -1540,10 +1540,37 @@ class MachinePortabilityTests(unittest.TestCase):
         time.sleep(4.5)  # past the moment the child would have written its marker
         self.assertFalse(marker.exists())
 
+    @staticmethod
+    def windows_alive(pid):
+        """Whether a Windows process is still running (observed through its own handle, never signalled)."""
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+
+    def capture_popen(self):
+        """Record every real process subprocess.Popen creates (so its handle can be observed afterwards)."""
+        created, real = [], subprocess.Popen
+
+        def recording(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            return proc
+        return created, mock.patch.object(ar.subprocess, "Popen", recording)
+
+    def acceptance(self, case, **observed):
+        print(f"ACCEPTANCE {case}: " + ", ".join(f"{k}={v}" for k, v in observed.items()), file=sys.stderr, flush=True)
+
     @unittest.skipUnless(os.name == "nt", "Windows job objects")
     def test_a_reviewer_that_cannot_be_contained_never_runs(self):
-        """Windows refuses to put the suspended reviewer into its job: a containment error is raised and the
-        reviewer, created suspended, is ended before its first instruction; nothing runs uncontained."""
+        """Windows refuses to put the suspended reviewer into its job: its real process handle is signaled (it ended
+        before its first instruction), the containment error says so, and nothing it would have done happens."""
         started = self.env.root / "reviewer-started.txt"
         marker = self.env.root / "child-of-uncontained.txt"
         shim = self.reviewer_shim("uncontained", [self.turn_context(approval_policy="never")], 30, False,
@@ -1551,11 +1578,132 @@ class MachinePortabilityTests(unittest.TestCase):
 
         def refuse(job, proc):
             raise OSError("simulated: AssignProcessToJobObject failed")
-        with mock.patch.object(ar.WindowsJob, "adopt", refuse), self.assertRaises(ar.ContainmentError):
+        created, recording = self.capture_popen()
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", refuse), \
+                self.assertRaises(ar.ContainmentError) as caught:
             self.run_shim(shim, "uncontained")
+        self.assertTrue(caught.exception.confirmed_ended)
+        self.assertIn("ended before it ran", str(caught.exception))
+        self.assertEqual(1, len(created))
+        self.assertIsNotNone(created[0].poll())  # the real handle is signaled
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.acceptance("failed-setup", pid=created[0].pid, exit_code=created[0].returncode, confirmed=True)
         time.sleep(4.5)
         self.assertFalse(started.exists())
         self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_unconfirmed_containment_rollback_is_reported_with_its_identity(self):
+        """The refused reviewer cannot be confirmed ended within the bound: the error says so with its PID, and that
+        PID is recorded through on_start (it may be alive), instead of the attempt reading as never launched."""
+        shim = self.reviewer_shim("unconfirmed-rollback", [self.turn_context(approval_policy="never")], 30, False)
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        created, recording = self.capture_popen()
+        recorded = []
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", refuse), \
+                mock.patch.object(ar, "rollback_suspended", return_value=(False, "simulated: handle not signaled")), \
+                self.assertRaises(ar.ContainmentError) as caught:
+            self.run_shim(shim, "unconfirmed-rollback", on_start=recorded.append)
+        try:
+            self.assertFalse(caught.exception.confirmed_ended)
+            self.assertIn(f"suspended process {created[0].pid} could not be confirmed ended", str(caught.exception))
+            self.assertEqual([created[0].pid], recorded)
+        finally:
+            created[0].kill()  # the real suspended process the simulated rollback left
+            created[0].wait(timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupted_containment_ends_the_suspended_reviewer(self):
+        """Ctrl-C arrives while the suspended reviewer is being put in its job: it is ended (its real handle is
+        signaled) and the interrupt propagates with that outcome noted."""
+        shim = self.reviewer_shim("interrupted-setup", [self.turn_context(approval_policy="never")], 30, False)
+
+        def interrupted(job, proc):
+            raise KeyboardInterrupt
+        created, recording = self.capture_popen()
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", interrupted), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-setup")
+        self.assertIsNotNone(created[0].poll())
+        self.assertIn("it was ended before it ran", " ".join(getattr(caught.exception, "__notes__", [])))
+
+    def test_a_cleanup_failure_keeps_the_original_cause_and_its_deadline(self):
+        """Recording the PID fails and the reviewer's tree cannot be confirmed ended: the original cause propagates
+        with the cleanup outcome attached, and cleanup runs once (one deadline), not again in the handler."""
+        shim = self.reviewer_shim("unconfirmed-cleanup", [self.turn_context(approval_policy="never")], 5, False)
+        calls = []
+
+        def unconfirmed(proc, own_group=False, wait_s=ar.TREE_END_WAIT_S, deadline=None):
+            calls.append(deadline)
+            return False
+
+        def record(pid):
+            raise OSError("disk full")
+        began = time.monotonic()
+        with mock.patch.object(ar, "kill_tree", unconfirmed), mock.patch.object(ar, "TREE_END_WAIT_S", 2), \
+                self.assertRaises(OSError) as caught:
+            self.run_shim(shim, "unconfirmed-cleanup", on_start=record)
+        elapsed = time.monotonic() - began
+        self.assertEqual("disk full", str(caught.exception))
+        self.assertIn("NOT confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.assertEqual(1, len(calls))
+        self.assertLess(elapsed, 2 + 10)  # one bound (2 s here), plus launch
+        self.acceptance("cleanup-failure", bound_s=2, elapsed_s=round(elapsed, 2), cleanup_calls=len(calls),
+                        result="NOT confirmed ended")
+
+    @unittest.skipUnless(os.name == "nt", "Windows cleanup")
+    def test_a_missing_taskkill_target_does_not_confirm_its_children(self):
+        """The uncontained fallback is asked to end a parent that already exited while its child is still running:
+        `taskkill` finds no target, and that is not reported as an ended tree."""
+        parent = subprocess.Popen([sys.executable, "-c", "import subprocess, sys; print(subprocess.Popen("
+                                   "[sys.executable, '-c', 'import time; time.sleep(60)']).pid, flush=True)"],
+                                  stdout=subprocess.PIPE, text=True)
+        child = int(parent.stdout.readline())
+        parent.wait(timeout=30)
+        parent.stdout.close()
+        try:
+            self.assertTrue(self.windows_alive(child))
+            result = ar.kill_tree(parent)
+            self.assertFalse(result)
+            self.assertTrue(self.windows_alive(child))  # the fallback ended nothing: it says so
+            self.acceptance("missing-target", result=result, child_alive=self.windows_alive(child))
+        finally:
+            subprocess.run(["taskkill", "/PID", str(child), "/F"], capture_output=True, timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows cleanup")
+    def test_a_stalled_taskkill_is_bounded_through_its_shutdown(self):
+        """A real helper that never finishes, with a child of its own still holding the inherited handles past the
+        deadline: the fallback returns an unconfirmed result within the bound."""
+        target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (target.kill(), target.wait()))
+        stalled = [sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', "
+                   "'import time; time.sleep(8)']); time.sleep(60)"]
+        began = time.monotonic()
+        with mock.patch.object(ar, "TASKKILL_ARGV", stalled):
+            result = ar.kill_tree(target, wait_s=1)
+        elapsed = time.monotonic() - began
+        self.assertFalse(result)
+        self.assertLess(elapsed, 1 + 5)
+        self.acceptance("stalled-taskkill", bound_s=1, elapsed_s=round(elapsed, 2), result=result)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_job_that_cannot_be_emptied_is_reported_within_the_bound(self):
+        """A real contained process whose job termination is refused: the job keeps an active process, and cleanup
+        reports that within its bound; once termination works, the same tree is confirmed ended."""
+        proc = ar.popen_contained([sys.executable, "-c", "import time; time.sleep(60)"], kill_on_close=True)
+        self.addCleanup(lambda: (ar.release_job(proc), proc.wait(timeout=30)))
+        began = time.monotonic()
+        with mock.patch.object(ar.WindowsJob, "terminate", lambda job: None):  # simulated refusal
+            result = ar.kill_tree(proc, wait_s=1)
+        elapsed = time.monotonic() - began
+        self.assertFalse(result)
+        self.assertLess(elapsed, 1 + 5)
+        self.assertIsNone(proc.poll())
+        self.assertTrue(ar.kill_tree(proc, wait_s=30))
+        self.assertIsNotNone(proc.wait(timeout=30))
+        self.acceptance("job-bound", bound_s=1, elapsed_s=round(elapsed, 2), result=result, then_ended=True)
 
     def test_reviewer_cleanup_spares_an_unrelated_process(self):
         """Ending a reviewer (stopped early, or after its PID could not be recorded) ends only its own tree: an
@@ -1572,31 +1720,54 @@ class MachinePortabilityTests(unittest.TestCase):
             self.run_shim(self.reviewer_shim("unrecorded-2", [self.turn_context(approval_policy="never")], 60,
                                              False), "unrecorded-2", on_start=record)
         self.assertIsNone(sentinel.poll())
+        self.acceptance("sentinel", pid=sentinel.pid, alive=sentinel.poll() is None)
 
-    @unittest.skipUnless(os.name == "nt", "Windows cleanup")
-    def test_windows_cleanup_is_bounded_and_checked(self):
-        """Cleanup never waits without bound and reports what it could not confirm: a job that keeps an active
-        process, and a `taskkill` that hangs or fails, each yield False within the bound."""
-        job = mock.Mock()
-        job.active_processes.return_value = 1  # a member that never leaves
-        contained = mock.Mock(pid=4242, _agent_review_job=job)
-        began = time.monotonic()
-        self.assertFalse(ar.kill_tree(contained, wait_s=0.5))
-        self.assertLess(time.monotonic() - began, 5)
-        job.terminate.assert_called_once()
-        plain = mock.Mock(pid=4242, spec=["pid"])
-        calls = []
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_posix_group_cleanup_is_confirmed_before_success(self):
+        """A real process group with a child: cleanup returns True only when no live member is left. A signalling
+        failure (permission) or a membership that cannot be confirmed empty yields False."""
+        def group():
+            proc = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen("
+                                     "[sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"],
+                                    start_new_session=True)
+            time.sleep(0.5)
+            return proc
+        proc = group()
+        self.assertTrue(ar.kill_tree(proc, own_group=True, wait_s=10))
+        self.assertFalse(ar.group_has_live_member(proc.pid))
+        proc.wait(timeout=10)
+        other = group()
+        try:
+            with mock.patch.object(ar.os, "killpg", side_effect=PermissionError("simulated")):
+                self.assertFalse(ar.kill_tree(other, own_group=True, wait_s=1))
+            with mock.patch.object(ar, "group_has_live_member", return_value=True):
+                began = time.monotonic()
+                self.assertFalse(ar.kill_tree(other, own_group=True, wait_s=1))
+                self.assertLess(time.monotonic() - began, 6)
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(other.pid, 9)
+            other.wait(timeout=10)
 
-        def hanging(argv, **kwargs):
-            calls.append(kwargs)
-            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
-        with mock.patch.object(ar.subprocess, "run", hanging):
-            self.assertFalse(ar.kill_tree(plain, wait_s=0.5))
-        self.assertEqual(0.5, calls[0]["timeout"])
-        with mock.patch.object(ar.subprocess, "run", return_value=mock.Mock(returncode=1)):
-            self.assertFalse(ar.kill_tree(plain))  # access denied or another failure: not confirmed
-        with mock.patch.object(ar.subprocess, "run", return_value=mock.Mock(returncode=128)):
-            self.assertTrue(ar.kill_tree(plain))  # already gone
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "waitid"), "POSIX process groups")
+    def test_the_reviewer_group_id_stays_reserved_through_its_last_signal(self):
+        """The reviewer exits while its child runs: every signal to its group is sent while the exited leader is
+        still unreaped, so the group ID cannot have been reused by an unrelated process."""
+        marker = self.env.root / "child-of-exited-reviewer.txt"
+        shim = self.reviewer_shim("reserved", [self.turn_context(approval_policy="never")], 0, True, child_marker=marker)
+        real_killpg, observed = os.killpg, []
+
+        def killpg(pgid, sig):
+            info = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            observed.append(info is not None and info.si_pid == pgid)  # exited and still unreaped: ID reserved
+            return real_killpg(pgid, sig)
+        with mock.patch.object(ar.os, "killpg", killpg):
+            info = self.run_shim(shim, "reserved")
+        self.assertTrue(info["completed"])
+        self.assertTrue(observed)
+        self.assertTrue(all(observed), observed)
+        time.sleep(4.5)
+        self.assertFalse(marker.exists())
 
     def test_a_reviewer_whose_tree_cannot_be_confirmed_ended_is_an_operational_failure(self):
         """A stopped reviewer whose process tree cannot be confirmed ended fails the run, instead of continuing as
