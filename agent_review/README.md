@@ -1569,3 +1569,12 @@ its own temporary root and environment, so the batches cannot interfere. The
 bundled `unit` gate uses it. The `unit` GitHub Actions workflow runs it on
 Linux and Windows for every PR to `main` and every push to a `claude/`
 branch, so platform-specific failures show on the PR.
+
+Each worker leads its own session (POSIX) or process group (Windows). If the
+run is interrupted (Ctrl-C, or a CI cancellation that delivers one) or the
+runner itself fails, it ends every running worker first: the session, or
+`taskkill /T` with a timeout, waiting at most 30 seconds per step. It then
+closes each worker's log, prints each unfinished batch's test IDs and log
+tail, and copies those logs to an `agent-review-tests-unfinished-*` folder,
+all before the temporary files are removed. A run cut off at a deadline
+therefore names the batches still running, instead of failing during cleanup.
