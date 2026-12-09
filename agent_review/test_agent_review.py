@@ -1654,20 +1654,26 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(created[0].pid, caught.exception.pid)
         self.assertTrue(caught.exception.confirmed_ended)
 
-    def platform_cleanup(self):
-        return ("kill_tree", lambda proc, own_group=False, wait_s=0, deadline=None: deadline) if os.name == "nt" \
-            else ("end_owned_group", lambda proc, deadline: deadline)
+    @staticmethod
+    def unconfirmed_cleanup():
+        """Patch the platform's reviewer cleanup so it really ends the tree (nothing leaks into later tests) but
+        reports the end as unconfirmed."""
+        name = "kill_tree" if os.name == "nt" else "end_owned_group"
+        real = getattr(ar, name)
+
+        def ended_but_unconfirmed(*args, **kwargs):
+            real(*args, **kwargs)
+            return False
+        return mock.patch.object(ar, name, ended_but_unconfirmed)
 
     def test_a_cleanup_failure_reaches_the_controller_status_with_its_cause(self):
         """Recording the PID fails and the reviewer's tree cannot be confirmed ended: through the controller's command
         guard, the saved status names the original cause, the reviewer's PID and the unconfirmed cleanup."""
         shim = self.reviewer_shim("unconfirmed-cleanup", [self.turn_context(approval_policy="never")], 5, False)
-        name, _ = self.platform_cleanup()
-
         def record(pid):
             raise OSError("disk full")
         ctl = self.env.controller()
-        with mock.patch.object(ar, name, return_value=False), contextlib.redirect_stdout(io.StringIO()):
+        with self.unconfirmed_cleanup(), contextlib.redirect_stdout(io.StringIO()):
             code = ar.guarded(ctl, "review", lambda: self.run_shim(shim, "unconfirmed-cleanup", on_start=record))
         self.assertEqual(ar.EXIT_PAUSED, code)
         reason = self.env.controller().state["status_reason"]
@@ -1909,9 +1915,7 @@ class MachinePortabilityTests(unittest.TestCase):
         """A stopped reviewer whose process tree cannot be confirmed ended fails the run, instead of continuing as
         if the reviewer were gone."""
         shim = self.reviewer_shim("unconfirmed", [self.turn_context(approval_policy="on-request")], 3, False)
-        name = "kill_tree" if os.name == "nt" else "end_owned_group"
-        with mock.patch.object(ar, name, return_value=False), \
-                self.assertRaisesRegex(OSError, "could not be confirmed ended"):
+        with self.unconfirmed_cleanup(), self.assertRaisesRegex(OSError, "could not be confirmed ended"):
             self.run_shim(shim, "unconfirmed")
 
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
