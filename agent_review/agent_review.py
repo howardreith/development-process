@@ -4753,7 +4753,8 @@ class Controller:
                     continue  # a supplemental receipt that cannot be read is not supplied
                 log = path.with_name(data["log"])
                 if kind:  # the exact receipt bytes read here are what the snapshot must hold
-                    needed[path.name] = (kind, data["log"], data.get("log_sha256"), sha256_bytes(raw))
+                    needed[path.name] = (kind, data["log"], data.get("log_sha256"), sha256_bytes(raw),
+                                         (gate, ident.get("argv")))
                 try:
                     intact = log.is_file() and sha256_file(log) == data.get("log_sha256")
                 except OSError:
@@ -4809,7 +4810,7 @@ class Controller:
                     continue
                 for name, data in contents:  # a write failure is a snapshot preparation failure (never launched)
                     (inbox / "evidence" / name).write_bytes(data)
-        for name, (kind, log_name, log_sha, receipt_sha) in needed.items():  # every mandatory pair, intact
+        for name, (kind, log_name, log_sha, receipt_sha, _) in needed.items():  # every mandatory pair, intact
             staged, staged_log = inbox / "evidence" / name, inbox / "evidence" / log_name
             if not staged.is_file() or not staged_log.is_file() or sha256_file(staged) != receipt_sha or \
                     sha256_file(staged_log) != log_sha:
@@ -5931,11 +5932,16 @@ class Controller:
         status = self.gate_status(rnd["H"], bound_inv)
         idents = {path: ident for path, _, ident in self.gate_receipts(rnd["H"])}
         gate_problems, scenario_problems = [], []
+        inbox = staged.get("inbox")
         for gate in self.required_gates(cp):
             ok, listed = status.get(gate, (False, []))
+            staged_invocations = {v[4] for v in needed.values() if len(v) > 4 and v[4][0] == gate}
             for argv, problem in self.gate_invocation_failures(rnd["H"], gate, bound_inv):  # each failing invocation
-                (scenario_problems if (gate, argv) in bound_inv else gate_problems).append(
-                    f"required gate {gate}: {problem}")
+                if argv is None:  # nothing attributable is left: what was staged for this gate decides
+                    scenario_side = bool(staged_invocations) and staged_invocations <= set(bound_inv)
+                else:
+                    scenario_side = (gate, argv) in bound_inv
+                (scenario_problems if scenario_side else gate_problems).append(f"required gate {gate}: {problem}")
             for path in listed:
                 invocation = (gate, (idents.get(path) or {}).get("argv"))
                 problems = []
@@ -5945,6 +5951,11 @@ class Controller:
                     entry = needed.get(path.name)
                     if entry is None or sha256_file(path) != entry[3]:
                         problems.append("not the receipt staged for the reviewer")
+                    elif inbox is not None:  # the reviewer's actual copies, receipt and log
+                        staged_receipt, staged_log = inbox / "evidence" / path.name, inbox / "evidence" / entry[1]
+                        if not staged_receipt.is_file() or sha256_file(staged_receipt) != entry[3] or \
+                                not staged_log.is_file() or sha256_file(staged_log) != entry[2]:
+                            problems.append("its staged receipt or log is missing or altered in the snapshot")
                 except (OSError, ValueError) as exc:
                     problems.append(f"unreadable ({type(exc).__name__})")
                 if problems:
@@ -6020,11 +6031,15 @@ class Controller:
                   "required scenario evidence is missing or no longer verifies: ") + "; ".join(problems)
         pubs = self.state.get("publications", {})
         verdict = rnd is not None and (envelope is not None or f"r{rnd['round']:02d}-review" in pubs)
-        ran = rnd is not None and any(a.get("launched", True) is not False and a.get("ended")
-                                      for a in (rnd.get("earlier_attempts") or []) + (rnd.get("attempts") or []))
+        attempts = (rnd.get("earlier_attempts") or []) + (rnd.get("attempts") or []) if rnd is not None else []
+        ran = any("pid" in a or a.get("thread_id") is not None for a in attempts)  # a recorded start or a return
+        unconfirmed = any(a.get("launched", True) is not False and "pid" not in a and a.get("thread_id") is None
+                          for a in attempts)
         dispatch = ("the verdict was not accepted or charged" if verdict else
                     "no further reviewer attempt was launched (an earlier attempt ran without an admissible verdict)"
-                    if ran else "no reviewer was launched")
+                    if ran else
+                    "no reviewer was launched now (an earlier attempt was interrupted before any launch was "
+                    "confirmed)" if unconfirmed else "no reviewer was launched")
         with self.txn():
             if rnd is not None:
                 if verdict:
@@ -7908,10 +7923,14 @@ class Controller:
         if lost:  # lost during the receipt POST: the receipt is retired (corrected) and development reopens
             return self.scenario_reopen(lost, self.independent_blockers(after))
         if after:
-            self.publish(f"final-status-{short(archive_head)}-superseded",
-                         f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
-                         f"changed while the handoff above was being posted: {'; '.join(after)}.\n\n"
-                         "_Automated workflow status; not a human review._\n")
+            with self.txn():  # the cause and the correction are durable before any delivery is attempted
+                self.state["held_causes"] = ["not ready for owner review: " + "; ".join(after)]
+                self.queue(f"final-status-{short(archive_head)}-superseded",
+                           f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
+                           f"changed while the handoff above was being posted: {'; '.join(after)}.\n\n"
+                           "_Automated workflow status; not a human review._\n")
+            with contextlib.suppress(*RECOVERY_FAILURES):
+                self.settle_publications()  # a failure leaves it queued for settle-publications
             self.invalidate_ready("; ".join(after))
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
@@ -7920,10 +7939,15 @@ class Controller:
         if lost:  # lost during the body edit or the hosted-check lookup: receipt retired, index updated, reopened
             return self.scenario_reopen(lost, self.independent_blockers(final))
         if final:  # changed during the body edit: correct the index and receipt before recording anything
-            self.update_pr_body(f"handoff for `{short(archive_head)}` superseded during publication ({'; '.join(final)}).")
-            self.publish(f"final-status-{short(archive_head)}-superseded-late",
-                         f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\n"
-                         f"{'; '.join(final)}\n\n_Automated workflow status; not a human review._\n")
+            with self.txn():  # the cause, the PR status correction and the receipt correction, before any delivery
+                self.state["held_causes"] = ["not ready for owner review: " + "; ".join(final)]
+                self.queue_public_op("pr_body", text=f"handoff for `{short(archive_head)}` superseded during "
+                                                     f"publication ({'; '.join(final)}).")
+                self.queue(f"final-status-{short(archive_head)}-superseded-late",
+                           f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\n"
+                           f"{'; '.join(final)}\n\n_Automated workflow status; not a human review._\n")
+            with contextlib.suppress(*RECOVERY_FAILURES):
+                self.settle_publications()  # a failure leaves them queued for settle-publications
             self.invalidate_ready("; ".join(final))
         self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
                           handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
@@ -8084,7 +8108,7 @@ class Controller:
             if isinstance(exc, CommandError):  # public: the command and its exit status only, never its output
                 what = f"{exc.command} exited {exc.returncode}"
             elif isinstance(exc, Stop):
-                what = exc.reason
+                what = "a queued publication could not be delivered"  # its reason can embed a diagnostic: private
             else:
                 what = type(exc).__name__
             self.state.setdefault("notes", []).append(f"{now_iso()} publication failed: {exc}")  # private detail
@@ -10088,6 +10112,9 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
         except (Stop, CommandError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as exc:
             stop = exc if isinstance(exc, Stop) else Stop("PAUSED", f"operational failure during {command}: {exc}")
             public = stop.reason
+            if isinstance(exc, CommandError):  # its output stays in local state: the command and exit status only
+                public = (f"operational failure during {command}: {exc.command} exited {exc.returncode}; the local "
+                          "`status` reason has its output")
             if isinstance(exc, OSError):  # its text names local paths: the full diagnostic stays in local state
                 public = (f"operational failure during {command}: {type(exc).__name__}"
                           + (f" (errno {exc.errno})" if exc.errno is not None else "")

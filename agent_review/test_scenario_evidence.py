@@ -2207,6 +2207,183 @@ class RecoveryPathTests(unittest.TestCase):
         for cause in ("missing or altered", "exhausted"):
             self.assertIn(cause, state["status_reason"])
 
+    def test_private_diagnostics_never_reach_public_text(self):  # R13-F2 (round 14)
+        env, enrollment = self.capped_superseded_handoff()
+        private = "PRIVATE-DIAGNOSTIC-" + "9c1e"
+        real_edit, real_post = env.gh.edit_body, env.gh.post_comment
+
+        def rejected_edit(number, body_file):
+            raise ar.CommandError(["gh", "pr", "edit", "7", "--body-file", "x"],
+                                  argparse.Namespace(stderr=f"HTTP 502 {private}", stdout="", returncode=1))
+        env.gh.edit_body = rejected_edit
+        for attempt in (1, 2):  # the same queued edit fails on two capped resumes
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", f"retry {attempt}"])
+        refused = {"on": True}
+
+        def rejected_correction(number, body_file):
+            if refused["on"] and "correction" in Path(body_file).read_text(encoding="utf-8"):
+                raise ar.NotDelivered(f"simulated rejection {private}")
+            return real_post(number, body_file)
+        env.gh.post_comment = rejected_correction
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        env.gh.edit_body, refused["on"] = real_edit, False
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual("BLOCKED", state["status"])
+        bodies = [c["body"] for c in env.gh.comments_list]
+        self.assertTrue(any("gh pr edit exited 1" in b for b in bodies))  # the operation is visible
+        self.assertTrue(any("missing or altered" in b and "exhausted" in b for b in bodies))  # and the held causes
+        outbox = "".join(q.read_text(encoding="utf-8") for q in (env.controller().dir / "outbox").glob("*.md"))
+        self.assertNotIn(private, outbox)
+        self.assertFalse([b for b in bodies if private in b])
+
+    def test_the_final_check_opens_every_staged_pair(self):  # R14-F1
+        check = {"argv": [sys.executable, "-c", "print('checked')"], "timeout_minutes": 5}
+        env = self.make(SAVE_LOAD, gates={"smoke": SMOKE, "check": check})
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["check"]
+        ctl.save()
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        ctl.run_gate("smoke", ["--scenario", "save_load"])
+        checked = ctl.run_gate("check")
+        real = ar.Controller.staged_evidence_changes
+        seen = {}
+
+        def lose_staged_then_compare(controller, *args, **kwargs):  # only the independent gate's snapshot log
+            if not seen.get("lost"):
+                seen["lost"] = True
+                (controller._staged["inbox"] / "evidence" / checked["log"]).unlink()
+            return real(controller, *args, **kwargs)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        with mock.patch.object(ar.Controller, "staged_evidence_changes", lose_staged_then_compare):
+            code, out = self.review(env)
+        self.assertTrue(seen.get("lost"))
+        self.assertEqual((ar.EXIT_PAUSED, 0), (code, len(env.reviewer.calls)), out)  # the gate pause
+        enrollment = env.controller().state["enrollment_id"]
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "recover"])
+        files = {}
+        env.reviewer.during_run = lambda: files.update(
+            {p.name: p.read_bytes() for p in (Path(env.reviewer.calls[-1]["workdir"]) / ".agent-review-inputs"
+                                              / "evidence").iterdir()})
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertIn(checked["log"], files)  # both pairs readable at dispatch
+        self.assertTrue(any(name.endswith(".log") and name != checked["log"] for name in files))
+
+    def test_total_loss_of_the_sole_scenario_run_recovers_in_the_same_run(self):  # R14-F2
+        env = self.headless_env()
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["smoke"]
+        ctl.save()
+        runs = []
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+
+        def reverify(e):
+            runs.append(e.controller().run_gate("smoke", ["--scenario", "save_load"]))
+            return t.report(e, "final")
+        env.developer.script = [work, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        real = ar.Controller.staged_evidence_changes
+        done = {"lost": False}
+
+        def lose_everything_then_compare(controller, *args, **kwargs):  # receipt, log and start marker
+            if not done["lost"]:
+                done["lost"] = True
+                evidence = env.dir / "evidence"
+                (evidence / runs[0]["log"]).unlink()
+                (evidence / (runs[0]["log"][:-len(".log")] + ".json")).unlink()
+                for marker in evidence.glob("*.pending"):
+                    if ar.read_json(marker).get("run_id") == runs[0]["run_id"]:
+                        marker.unlink()
+            return real(controller, *args, **kwargs)
+        with mock.patch.object(ar.Controller, "staged_evidence_changes", lose_everything_then_compare):
+            code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(0, code, out)
+        self.assertEqual((2, 1), (len(env.developer.calls), len(env.reviewer.calls)))  # re-verified, then dispatched
+
+    def test_an_interrupted_preparation_is_never_reported_as_a_reviewer_run(self):  # R14-F3
+        check = {"argv": [sys.executable, "-c", "print('checked')"], "timeout_minutes": 5}
+        env = self.make(SAVE_LOAD, gates={"smoke": SMOKE, "check": check})
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["check"]
+        ctl.save()
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        save = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        checked = ctl.run_gate("check")
+
+        def interrupted(controller, *args, **kwargs):  # the attempt is saved; preparation is interrupted
+            raise KeyboardInterrupt("simulated interruption during reviewer input preparation")
+        self.assertIsNone(ctl.accept_report(t.report(env, "final")))
+        ctl.transition("review", "t")
+        with mock.patch.object(ar.Controller, "write_review_inputs", interrupted), \
+                self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        for run in (save, checked):
+            (ctl.dir / "evidence" / run["log"]).unlink()
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "recover after interruption"])
+        self.assertEqual(0, len(env.reviewer.calls))
+        self.assertNotIn("an earlier attempt ran", str(out))
+        notices = [c["body"] for c in env.gh.comments_list if "— paused —" in c["body"] or "— blocked —" in c["body"]]
+        self.assertFalse([b for b in notices if "an earlier attempt ran" in b])
+
+    def test_a_late_integrity_failure_queues_its_retraction(self):  # R14-F4
+        env = self.fixed()
+        ctl = env.controller()
+        ctl.run_gate("smoke", ["--scenario", "save_load"])  # the local scenario stays valid
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        ctl = env.controller()
+        ctl.state["limits"]["max_review_rounds_per_checkpoint"] = 1
+        ctl.save()
+        edit = env.gh.edit_body
+        phase = {"edits": 0, "reject": True}
+
+        def edits(number, body_file):
+            phase["edits"] += 1
+            if phase["edits"] == 1:  # the awaiting-owner-review edit succeeds; the request is then altered
+                edit(number, body_file)
+                request = next(c for c in env.gh.comments_list if "review request — round 1" in c["body"])
+                request["body"] += "\nedited on GitHub after it was posted"
+                return
+            if phase["reject"]:  # the corrective edit is rejected
+                raise ar.CommandError(["gh", "pr", "edit"], argparse.Namespace(stderr="HTTP 502", stdout="",
+                                                                                returncode=1))
+            edit(number, body_file)
+        env.gh.edit_body = edits
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual(0, code, out)
+        state = env.controller().state
+        self.assertTrue(any("missing or altered" in c for c in state.get("held_causes") or []))
+        phase["reject"] = False  # delivery restored
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertNotIn("awaiting owner review", env.gh.body.split("agent-review:status:start")[-1].split(
+            "agent-review:status:end")[0])  # the PR status is corrected
+        state = env.controller().state
+        receipts = [k for k in state["publications"] if k.startswith("final-status-") and ar.VERDICT_KEY_RE.match(k)]
+        self.assertTrue(receipts and all(state["publications"][k]["state"] == "superseded" for k in receipts))
+        corrections = [c for c in env.gh.comments_list if "is not current" in c["body"]]
+        self.assertEqual(len(corrections), len({c["body"] for c in corrections}))  # each delivered once
+        amendment = env.root / "amendment.md"
+        amendment.write_bytes(b"Owner amendment (simulated): also add a CHANGELOG entry.\n")
+        ar.resume_command(env.controller(), "an unrelated amendment", amendment_file=str(amendment))
+        state = env.controller().state
+        self.assertEqual(1, state["amendments"]["current"])
+        self.assertIn("missing or altered", state["status_reason"])
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""
