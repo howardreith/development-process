@@ -1412,7 +1412,8 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(["-a", "never", "exec"], argv[1:4])
         self.assertEqual("read-only", argv[argv.index("--sandbox") + 1])
 
-    def reviewer_shim(self, name, records, linger_s, finish, read_after_s=0.0, child_marker=None, received=None):
+    def reviewer_shim(self, name, records, linger_s, finish, read_after_s=0.0, child_marker=None, received=None,
+                      start_marker=None):
         """A simulated Codex `exec` (the external boundary). It reads its prompt (optionally only after a delay,
         recording how many bytes arrived), starts a thread, writes that thread's rollout in the configured home with
         the given records, optionally starts a child process that writes a marker after 3 s, then either finishes the
@@ -1425,6 +1426,7 @@ class MachinePortabilityTests(unittest.TestCase):
                  f"pathlib.Path({str(child_marker)!r}).write_text('the child kept working')") if child_marker else None
         return self.command_shim(self.env.root / name, "codex", [
             "import json, os, subprocess, sys, time",
+            *([f"open({str(start_marker)!r}, 'w').write('the reviewer ran')"] if start_marker else []),
             f"time.sleep({read_after_s})",
             "data = sys.stdin.buffer.read()",
             *([f"open({str(received)!r}, 'w').write(str(len(data)))"] if received else []),
@@ -1527,6 +1529,82 @@ class MachinePortabilityTests(unittest.TestCase):
             self.run_shim(shim, "unrecorded", on_start=record)
         time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
         self.assertFalse(marker.exists())
+
+    def test_a_reviewer_that_exits_leaves_no_process_running(self):
+        """The reviewer finishes its turn and exits while a child it started is still running: that child is ended
+        with it, so no reviewer work continues after the run returns."""
+        marker = self.env.root / "child-after-exit.txt"
+        shim = self.reviewer_shim("exits", [self.turn_context(approval_policy="never")], 0, True, child_marker=marker)
+        info = self.run_shim(shim, "exits")
+        self.assertTrue(info["completed"])
+        time.sleep(4.5)  # past the moment the child would have written its marker
+        self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_reviewer_that_cannot_be_contained_never_runs(self):
+        """Windows refuses to put the suspended reviewer into its job: a containment error is raised and the
+        reviewer, created suspended, is ended before its first instruction; nothing runs uncontained."""
+        started = self.env.root / "reviewer-started.txt"
+        marker = self.env.root / "child-of-uncontained.txt"
+        shim = self.reviewer_shim("uncontained", [self.turn_context(approval_policy="never")], 30, False,
+                                  child_marker=marker, start_marker=started)
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        with mock.patch.object(ar.WindowsJob, "adopt", refuse), self.assertRaises(ar.ContainmentError):
+            self.run_shim(shim, "uncontained")
+        time.sleep(4.5)
+        self.assertFalse(started.exists())
+        self.assertFalse(marker.exists())
+
+    def test_reviewer_cleanup_spares_an_unrelated_process(self):
+        """Ending a reviewer (stopped early, or after its PID could not be recorded) ends only its own tree: an
+        unrelated process started by this test keeps running."""
+        sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(lambda: (sentinel.kill(), sentinel.wait()))
+        stopped = self.run_shim(self.reviewer_shim("stopped", [self.turn_context(approval_policy="on-request")], 60,
+                                                   False), "stopped")
+        self.assertIn("stopped_early", stopped)
+
+        def record(pid):
+            raise OSError("disk full")
+        with self.assertRaises(OSError):
+            self.run_shim(self.reviewer_shim("unrecorded-2", [self.turn_context(approval_policy="never")], 60,
+                                             False), "unrecorded-2", on_start=record)
+        self.assertIsNone(sentinel.poll())
+
+    @unittest.skipUnless(os.name == "nt", "Windows cleanup")
+    def test_windows_cleanup_is_bounded_and_checked(self):
+        """Cleanup never waits without bound and reports what it could not confirm: a job that keeps an active
+        process, and a `taskkill` that hangs or fails, each yield False within the bound."""
+        job = mock.Mock()
+        job.active_processes.return_value = 1  # a member that never leaves
+        contained = mock.Mock(pid=4242, _agent_review_job=job)
+        began = time.monotonic()
+        self.assertFalse(ar.kill_tree(contained, wait_s=0.5))
+        self.assertLess(time.monotonic() - began, 5)
+        job.terminate.assert_called_once()
+        plain = mock.Mock(pid=4242, spec=["pid"])
+        calls = []
+
+        def hanging(argv, **kwargs):
+            calls.append(kwargs)
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        with mock.patch.object(ar.subprocess, "run", hanging):
+            self.assertFalse(ar.kill_tree(plain, wait_s=0.5))
+        self.assertEqual(0.5, calls[0]["timeout"])
+        with mock.patch.object(ar.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            self.assertFalse(ar.kill_tree(plain))  # access denied or another failure: not confirmed
+        with mock.patch.object(ar.subprocess, "run", return_value=mock.Mock(returncode=128)):
+            self.assertTrue(ar.kill_tree(plain))  # already gone
+
+    def test_a_reviewer_whose_tree_cannot_be_confirmed_ended_is_an_operational_failure(self):
+        """A stopped reviewer whose process tree cannot be confirmed ended fails the run, instead of continuing as
+        if the reviewer were gone."""
+        shim = self.reviewer_shim("unconfirmed", [self.turn_context(approval_policy="on-request")], 3, False)
+        with mock.patch.object(ar, "kill_tree", return_value=False), \
+                self.assertRaisesRegex(OSError, "could not be confirmed ended"):
+            self.run_shim(shim, "unconfirmed")
 
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_an_interrupt_as_the_reviewer_exits_still_ends_the_processes_it_started(self):

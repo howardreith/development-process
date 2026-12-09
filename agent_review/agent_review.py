@@ -508,29 +508,178 @@ def session_processes(session_id):
     return processes_with(session_id)
 
 
-def kill_tree(proc, own_group=False):
-    """Terminate a process and the processes it started: the whole tree on Windows; on POSIX, the process group when
-    the process leads its own (launched with start_new_session), otherwise the process itself. own_group: the caller
-    launched it with start_new_session, so its group ID is its PID, established at launch. That group is signalled even
-    after the process itself exited and was reaped (its children keep the group alive), when its group can no longer be
-    looked up."""
+CREATE_SUSPENDED = 0x00000004
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+TREE_END_WAIT_S = 30  # the longest any cleanup waits for a process tree to be confirmed gone
+
+
+class WindowsJob:
+    """A Windows job object holding one launched process tree (see popen_contained). Every process the launched
+    process starts joins the job, so terminating the job reaches a descendant that `taskkill /T` can miss: one created
+    while the tree was being enumerated, or one whose parent already exited. kill_on_close: closing the last handle
+    (including when this controller dies) ends the tree; used for the read-only reviewer only."""
+
+    def __init__(self, kill_on_close=False):
+        import ctypes
+        from ctypes import wintypes
+        self._ctypes, self._wintypes = ctypes, wintypes
+        k32 = self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+        k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+        k32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+                                                  wintypes.LPVOID)
+        self.handle = k32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if kill_on_close:
+            class Basic(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class Extended(ctypes.Structure):
+                _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            info = Extended()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                error = ctypes.get_last_error()
+                self.close()
+                raise ctypes.WinError(error)
+
+    def adopt(self, proc):
+        """Put a process created suspended into this job, confirm it is a member, then let it run."""
+        ctypes, wintypes = self._ctypes, self._wintypes
+        handle = int(proc._handle)
+        if not self._k32.AssignProcessToJobObject(self.handle, handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        member = wintypes.BOOL()
+        if not self._k32.IsProcessInJob(handle, self.handle, ctypes.byref(member)) or not member.value:
+            raise OSError("the launched process is not in its job")
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        status = ntdll.NtResumeProcess(handle)
+        if status != 0:
+            raise OSError(f"the launched process could not be resumed (NTSTATUS {status & 0xFFFFFFFF:#010x})")
+
+    def active_processes(self):
+        """The number of processes active in the job, or None when it cannot be read."""
+        ctypes = self._ctypes
+        info = (ctypes.c_uint32 * 12)()  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (48 bytes): ActiveProcesses at 40
+        if not self.handle or not self._k32.QueryInformationJobObject(self.handle, 1, ctypes.byref(info),
+                                                                      ctypes.sizeof(info), None):
+            return None
+        return int(info[10])
+
+    def terminate(self):
+        if self.handle and not self._k32.TerminateJobObject(self.handle, 1):
+            raise self._ctypes.WinError(self._ctypes.get_last_error())
+
+    def close(self):
+        handle, self.handle = self.handle, None
+        if handle:
+            self._k32.CloseHandle(handle)
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self.close()
+
+
+class ContainmentError(OSError):
+    """A Windows process tree could not be contained; the process (created suspended) was ended before it ran."""
+
+
+def popen_contained(command, kill_on_close=False, **kwargs):
+    """subprocess.Popen, with the process tree held in a Windows job object (WindowsJob) from before its first
+    instruction: the process is created suspended, put in the job, confirmed a member, then resumed, so none of its
+    descendants can escape. If Windows refuses any step, the suspended process is ended before it ever ran and
+    ContainmentError is raised: nothing runs uncontained. Elsewhere it is an ordinary Popen."""
+    if os.name != "nt":
+        return subprocess.Popen(command, **kwargs)
+    try:
+        job = WindowsJob(kill_on_close)
+    except OSError as exc:
+        raise ContainmentError(f"the job object could not be created ({exc})") from exc
+    try:
+        proc = subprocess.Popen(command, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) |
+                                            CREATE_SUSPENDED})
+    except BaseException:
+        job.close()
+        raise
+    try:
+        job.adopt(proc)
+    except BaseException as exc:
+        with contextlib.suppress(Exception):
+            proc.kill()  # suspended since creation: it never ran
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=TREE_END_WAIT_S)
+        job.close()
+        if not isinstance(exc, Exception):
+            raise
+        raise ContainmentError(f"the process could not be contained ({exc}); it was ended before it ran") from exc
+    proc._agent_review_job = job
+    return proc
+
+
+def release_job(proc):
+    """Close a contained process's job handle (a kill-on-close job then ends whatever is left in it)."""
+    job = getattr(proc, "_agent_review_job", None)
+    if job is not None:
+        job.close()
+
+
+def kill_tree(proc, own_group=False, wait_s=TREE_END_WAIT_S):
+    """Terminate a process and the processes it started, never waiting longer than wait_s; returns whether the tree is
+    verifiably ended. On Windows, a process launched with popen_contained is ended by terminating its job, confirmed
+    when the job has no active process (no `taskkill` follows); any other process falls back to `taskkill /T`, with a
+    timeout and its exit status checked (128: already gone). On POSIX, the process group when the process leads its
+    own (launched with start_new_session), otherwise the process itself. own_group: the caller launched it with
+    start_new_session, so its group ID is its PID, established at launch. That group is signalled even after the
+    process itself exited and was reaped (its children keep the group alive), when its group can no longer be looked
+    up."""
     if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-        return
+        job = getattr(proc, "_agent_review_job", None)
+        if job is not None:
+            try:
+                job.terminate()
+            except OSError:
+                return False
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                if job.active_processes() == 0:
+                    return True
+                time.sleep(0.1)
+            return False
+        try:
+            done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True,
+                                  timeout=wait_s)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return done.returncode in (0, 128)
     if own_group:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-            return
+            return True
         except (ProcessLookupError, PermissionError, OSError):
             pass  # no process is left in the group
     try:
         if os.getpgid(proc.pid) == proc.pid:
             os.killpg(proc.pid, signal.SIGKILL)
-            return
+            return True
     except (ProcessLookupError, PermissionError, OSError):
         pass
     with contextlib.suppress(ProcessLookupError):
         proc.kill()
+    return True
 
 
 PEM_PARTIAL_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\n|\r?\n)?(?:[A-Za-z0-9+/=]{16,}(?:\\n|\r?\n)?)*")
@@ -1564,9 +1713,11 @@ class CodexReviewer:
             stdin.flush()
             stdin.seek(0)
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=stdin,
-                                    stdout=out, stderr=err, env=self.env(), creationflags=flags,
-                                    start_new_session=os.name != "nt")  # POSIX: its own group, killed as a whole
+            # Windows: a kill-on-close job holds the whole tree from before the first instruction (read-only, so
+            # always safe to end); POSIX: its own group, killed as a whole
+            proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
+                                   stdin=stdin, stdout=out, stderr=err, env=self.env(), creationflags=flags,
+                                   start_new_session=os.name != "nt")
             try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
                 timed_out, stopped_early, seen = False, None, {}
                 requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
@@ -1581,9 +1732,13 @@ class CodexReviewer:
                         stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
                         if stopped_early or time.monotonic() - started >= timeout_s:
                             timed_out = not stopped_early
-                            kill_tree(proc, own_group=True)  # read-only: safe to end, with every process it started
-                            proc.wait()
+                            if not kill_tree(proc, own_group=True):  # read-only: safe to end, with all it started
+                                raise OSError("the reviewer's process tree could not be confirmed ended")
+                            proc.wait(timeout=TREE_END_WAIT_S)
                             break
+                # it exited on its own: a process it started and left running is ended too
+                if not kill_tree(proc, own_group=True):
+                    raise OSError("processes the reviewer left running could not be confirmed ended")
             except BaseException:
                 # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it would
                 # not receive the terminal's signal; end it and every process it started before propagating
@@ -1591,8 +1746,10 @@ class CodexReviewer:
                     kill_tree(proc, own_group=True)  # also when the launcher already exited (and was reaped), leaving
                     # children in the group it led
                 with contextlib.suppress(Exception):
-                    proc.wait(timeout=30)
+                    proc.wait(timeout=TREE_END_WAIT_S)
                 raise
+            finally:
+                release_job(proc)  # kill-on-close: nothing of the reviewer outlives its job
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
                 **({"stopped_early": stopped_early} if stopped_early else {}),
                 "duration_s": round(time.monotonic() - started, 1)}

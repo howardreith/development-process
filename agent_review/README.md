@@ -106,7 +106,18 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   (recording the reviewer's PID included), it ends the reviewer and its
   process group before the interrupt propagates. On POSIX that is the group
   set up at launch, signalled even when the launcher itself has already
-  exited and left children behind. Its inputs (mission, diff, prior findings, report,
+  exited and left children behind. On Windows the reviewer runs inside a
+  kill-on-close job object from before its first instruction: it is created
+  suspended, put in the job, confirmed a member, then resumed, so every process
+  it starts joins the job, including one created while the tree is being ended.
+  If Windows refuses any of those steps, the suspended reviewer is ended before
+  it ran and the attempt fails with a containment error. Ending the reviewer
+  terminates its job and waits, for at most 30 seconds, until the job has no
+  active process. An uncontained process falls back to `taskkill /T` with the
+  same timeout, and its exit status is checked. A tree that cannot be confirmed
+  ended fails the run instead of being assumed gone. When the reviewer exits on
+  its own, anything it left running is ended too. Only the reviewer's own tree
+  is touched. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.
