@@ -579,9 +579,45 @@ workflow is appended to the child's own state. The frozen sprint file, the child
 the project, findings, counters and the shared clock are unchanged, and the same child validates under the new
 version. As with any activation, a requested or validated round, a ready result or an owner-review handoff from the
 old rules is invalidated and reviewed again; gate receipts follow their normal candidate and definition rules. Move
-only children the owner selects. New children of an existing sprint still enroll under its captured workflow. Moving
+only children the owner selects. New children of an existing sprint enroll under its captured workflow unless the
+owner authorizes a later version for them (below). Moving
 a child that awaits owner review supersedes its handoff, so a dependent child not yet enrolled waits for the
 predecessor's new handoff. A moved child can then change developer with `transfer-foreground`.
+
+**Unstarted children under a later version.** A child enrolls under the workflow its sprint captured. When that
+version can no longer serve (for example, it predates extensions and reads an extended sprint as exhausted), the
+owner can authorize one reviewed later version for the children not yet enrolled. Run it from that installed version,
+naming its own fingerprint (`status` or `current.json` shows it); any other fingerprint is refused:
+
+```powershell
+python $ar sprint-authorize-workflow --id <sprint-id> --workflow <this version's 64-hex fingerprint> --reason "<owner decision>"
+```
+
+The command holds the sprint lock and every declared child's branch lock, so an enrollment or child operation in
+progress refuses it rather than racing it. It lists the children with no enrollment claim, refusing when a claim's
+ownership cannot be established or belongs to anything but that sprint child, and appends one entry to
+`<sprint-id>.workflow-authorizations.json` beside the frozen plan: the workflow, those children, the reason and the
+time, chained by digest to the previous entry and bound to the sprint ID and plan digest. The plan, its capture time,
+prior active seconds, extensions, contracts, dependencies and every existing enrollment are unchanged. Repeating an
+authorization of the same workflow returns the existing entry and appends nothing; a committed authorization is
+reported as committed even if the status reading after it fails.
+
+A listed child then enrolls with the ordinary `enroll --sprint --chunk` from that version. Its binding records the
+entry (sequence, workflow, digest), and every later check of its sprint record confirms the entry is still in the
+history and still lists it. Predecessor, source-base and dependency rules are the same as under the captured workflow.
+An already enrolled child is refused (it moves only by `activate --sprint-child-reason`), as are an undeclared child,
+a child the entry does not list and any version without an entry. `sprint-status` shows the history and each enrolled
+child's `enrolled_workflow`.
+
+The history fails closed like the extension history: a record for another sprint or plan, an empty history, missing
+or extra fields, a wrong sequence or link, the captured workflow, a repeated workflow, an undeclared or repeated
+child, a blank reason, or a time before the capture or after now makes `sprint-status`, enrollment under a later
+version and further authorizations refuse, and makes a child enrolled under an edited entry refuse its sprint
+record. The same limits apply: someone with write access to the controller state can remove the latest entries or
+the file, which withdraws authorization for children not yet enrolled (and makes children enrolled under them refuse
+until it is restored). To recover, restore the file from a backup: a child enrolled under an entry is bound to that
+entry's digest, so only the original entry readmits it. For children not yet enrolled, running the command again
+grants a new entry. Never edit the file by hand.
 
 Inspect each child's `status --remote` for the reviewed source, source-bound
 gate receipts and archive/handoff separately. Freeze finalized children while
