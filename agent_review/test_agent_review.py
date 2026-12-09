@@ -15154,6 +15154,12 @@ class ForegroundSprintTests(unittest.TestCase):
         for call, message in refusals:
             with self.assertRaisesRegex(ar.UsageError, message):
                 self.authorize(*call)
+        claim = ar.registry_path("owner/repo", self.second_branch)
+        claim.parent.mkdir(parents=True, exist_ok=True)
+        claim.write_bytes(b"{")  # a claim on child b's branch whose ownership cannot be established
+        with self.assertRaisesRegex(ar.UsageError, "cannot be verified"):
+            self.authorize(later, fp)
+        claim.unlink()
         b_lock = ar.host_dir() / "locks" / f"{ar.branch_key('owner/repo', self.second_branch)}.lock"
         with ar.Lock(b_lock, "enroll"):  # an enrollment of child b in progress: refused, never raced
             with self.assertRaisesRegex(ar.UsageError, "locked by"):

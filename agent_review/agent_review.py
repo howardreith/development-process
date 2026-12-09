@@ -8508,22 +8508,26 @@ def sprint_child_workflow(sprint, plan_sha256, chunk, workflow):
     return entry
 
 
+def sprint_child_unenrolled(sprint, digest, chunk):
+    """True when the declared child has no enrollment claim on its branch, False when this sprint child is enrolled.
+    A claim whose ownership cannot be established, or that is not bound to this sprint child, is ambiguous: refused,
+    never treated as free."""
+    branch = sprint["children"][chunk]["branch"]
+    claim = registry_path(sprint["repository"], branch)
+    if not claim.exists() and not claim.is_symlink():
+        return True
+    state = prior_claim_state(claim)  # UsageError when ownership cannot be established
+    binding = state.get("sprint") if isinstance(state, dict) else None
+    if not isinstance(binding, dict) or (binding.get("id"), binding.get("chunk"), binding.get("sha256")) != (
+            sprint["id"], chunk, digest):
+        raise UsageError(f"child {chunk}'s branch {branch} is claimed by an enrollment that is not bound to this "
+                         "sprint child; inspect it first")
+    return False
+
+
 def unenrolled_sprint_children(sprint, digest):
-    """The declared children with no enrollment claim on their branch. A claim whose ownership cannot be established,
-    or that belongs to another sprint binding, is ambiguous: refused, never treated as free."""
-    free = []
-    for chunk, child in sprint["children"].items():
-        claim = registry_path(sprint["repository"], child["branch"])
-        if not claim.exists() and not claim.is_symlink():
-            free.append(chunk)
-            continue
-        state = prior_claim_state(claim)  # UsageError when ownership cannot be established
-        binding = state.get("sprint") if isinstance(state, dict) else None
-        if not isinstance(binding, dict) or (binding.get("id"), binding.get("chunk"), binding.get("sha256")) != (
-                sprint["id"], chunk, digest):
-            raise UsageError(f"child {chunk}'s branch {child['branch']} is claimed by an enrollment that is not bound "
-                             "to this sprint child; inspect it before authorizing")
-    return free
+    """The declared children with no enrollment claim (in plan order); an ambiguous claim refuses."""
+    return [chunk for chunk in sprint["children"] if sprint_child_unenrolled(sprint, digest, chunk)]
 
 
 def authorize_sprint_workflow(args, root):
@@ -8761,7 +8765,7 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
         raise UsageError("the sprint was captured for a different project configuration or workflow")
     workflow = workflow_fingerprint(root)
     if chunk in sprint["children"] and workflow != sprint["workflow"]:
-        if chunk not in unenrolled_sprint_children(sprint, digest):
+        if not sprint_child_unenrolled(sprint, digest, chunk):
             raise UsageError(f"child {chunk} is already enrolled; a later workflow reaches it only by `activate`")
     authorization = sprint_child_workflow(sprint, digest, chunk, workflow) if chunk in sprint["children"] else None
     if sprint_remaining(sprint) <= 0:
