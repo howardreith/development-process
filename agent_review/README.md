@@ -470,7 +470,11 @@ How the controller checks a scenario:
   only by its name and exit status; its output stays in local state. A late
   readiness failure at the handoff saves its cause, retires each receipt with
   one retraction, queues the PR status correction and invalidates the ready
-  result in one save before any delivery. `settle-publications` treats an undecodable PR response
+  result, with the stop and its notice, in one save before any delivery. From
+  the moment the awaiting-owner-review edit may land, any stop (including a
+  restart's, or an operational failure) queues the PR status correction and
+  the receipt retractions without needing to read the PR. Command labels in
+  public text carry only the program and its subcommand words. `settle-publications` treats an undecodable PR response
   as a retryable failure. Re-verifying an existing handoff (`status --remote`,
   `resume`) applies the same scenario check last.
 - **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at

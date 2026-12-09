@@ -224,10 +224,25 @@ NOT_DELIVERED_RE = re.compile(r"HTTP 4\d\d|could not resolve|no such host|connec
                               r"network is unreachable|error connecting to", re.I)
 
 
+def command_label(argv):
+    """`git diff`, `gh pr edit`: the program name and up to two leading subcommand words. Options, their values
+    (`-C <worktree>`) and anything that is not a plain word (paths, refs, digests, file names) are left out."""
+    words, rest = [], [str(a) for a in argv[1:]]
+    while rest and len(words) < 2:
+        arg = rest.pop(0)
+        if arg in ("-C", "-c", "--git-dir", "--work-tree", "-R", "--repo"):
+            rest = rest[1:]
+            continue
+        if not re.fullmatch(r"[a-z][a-z-]{0,30}", arg):
+            break
+        words.append(arg)
+    return " ".join([Path(str(argv[0])).name] + words)
+
+
 class CommandError(Exception):
     def __init__(self, argv, proc):
         tail = (proc.stderr or proc.stdout or "").strip()[-800:]
-        self.command = f"{Path(str(argv[0])).name} {' '.join(map(str, argv[1:3]))}"  # safe: no output, no arguments
+        self.command = command_label(argv)  # safe: the program and its subcommand words; no output, no operands
         super().__init__(f"{self.command} exited {proc.returncode}: {tail}")
         self.returncode, self.stderr = proc.returncode, proc.stderr or ""
 
@@ -6008,6 +6023,13 @@ class Controller:
             bound_in_request = None
         if (rnd.get("scenarios") or []) != (bound_in_request or []):
             scenario_problems.append("the reviewer's request file does not carry the round's scenario references")
+        try:
+            staged_request = json.loads(inbox_request.read_text(encoding="utf-8")) if inbox_request else {}
+        except (OSError, ValueError, AttributeError):
+            staged_request = None
+        if inbox_request and (not isinstance(staged_request, dict) or any(
+                staged_request.get(k) != rnd.get(k) for k in ("round", "request_id", "checkpoint_id", "H", "B", "M"))):
+            scenario_problems.append("the reviewer's request file does not name the round's candidate and request")
         if gate_problems:
             return "gate", gate_problems + scenario_problems
         if scenario_problems:
@@ -7796,6 +7818,41 @@ class Controller:
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
         return reasons, notes
 
+    def queue_receipt_retractions(self, why, keep=None):
+        """Inside a transaction: one retraction per visible (or possibly visible) receipt, each receipt superseded."""
+        for key, pub in list(self.state.get("publications", {}).items()):
+            if not key.startswith("final-status-") or not VERDICT_KEY_RE.match(key) or pub["state"] == "superseded" \
+                    or key == keep:
+                continue
+            uncertain = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
+            if pub["state"] == "posted" or self.visible_parts(key, pub) or uncertain:
+                self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
+                                             f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
+            pub["state"] = "superseded"
+
+    def retract_handoff(self, why, status, reason, invalidate=False, pr_text=None):
+        """A late or restarted handoff failure, persisted in one save before any delivery: the held cause, one
+        retraction per receipt, a PR status correction whenever a handoff edit may have landed (no PR read needed),
+        the invalidated ready result when asked, and the stop itself with its notice. Delivery is then attempted;
+        whatever fails stays queued for settle-publications."""
+        with self.txn():
+            self.state["held_causes"] = ["not ready for owner review: " + why]
+            if pr_text or self.state.get("handoff_edit_at"):
+                self.queue_public_op("pr_body", text=pr_text or f"not ready for owner review ({why}).")
+                self.state.pop("handoff_edit_at", None)
+            self.queue_receipt_retractions(("Ready result invalidated: " if invalidate else
+                                            "Not ready for owner review: ") + why)
+            if invalidate:
+                ready = self.state.get("ready_review")
+                self.state.setdefault("superseded_ready", []).append({**(ready or {}), "why": why, "at": now_iso()})
+                self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report")
+            self.state.update(status=status, status_reason=reason)
+            self.transition("develop" if invalidate else self.state["phase"], f"{status}: {reason}", save=False)
+            self.queue_status(status, reason)
+        with contextlib.suppress(*RECOVERY_FAILURES):
+            self.settle_publications()
+        raise Stop(status, reason, persisted=True)
+
     def retire_receipts(self, why, keep=None):
         """Any unsuperseded handoff receipt stops being current. The correction for a visible receipt is persisted
         before the receipt is marked superseded, so an interruption can never lose it; queued corrections are sent
@@ -7868,27 +7925,9 @@ class Controller:
             self._settling_ops = False
 
     def invalidate_ready_durably(self, why, pr_text=None):
-        """The late handoff failure: its cause, the receipt retirement (one retraction per receipt), the PR status
-        correction and the invalidated ready result persist in one save before any delivery; then delivery is tried
-        and the enrollment pauses for a fresh report."""
-        with self.txn():
-            self.state["held_causes"] = ["not ready for owner review: " + why]
-            if pr_text:
-                self.queue_public_op("pr_body", text=pr_text)
-            for key, pub in list(self.state.get("publications", {}).items()):
-                if key.startswith("final-status-") and VERDICT_KEY_RE.match(key) and pub["state"] != "superseded":
-                    self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
-                                                 f"current\n\nReady result invalidated: {why}\n\n_Automated workflow "
-                                                 "status; not a human review._\n")
-                    pub["state"] = "superseded"
-            ready = self.state.get("ready_review")
-            self.state.setdefault("superseded_ready", []).append({**(ready or {}), "why": why, "at": now_iso()})
-            self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report")
-            self.transition("develop", "ready result invalidated: " + why, save=False)
-        with contextlib.suppress(*RECOVERY_FAILURES):
-            self.settle_publications()  # whatever fails stays queued for settle-publications
-        raise Stop("PAUSED", f"material change after the ready review ({why}); the new candidate needs a developer "
-                             "report and a fresh review")
+        """The late handoff failure: everything, including the PAUSED stop, persists before any delivery."""
+        self.retract_handoff(why, "PAUSED", f"material change after the ready review ({why}); the new candidate needs "
+                                            "a developer report and a fresh review", invalidate=True, pr_text=pr_text)
 
     def invalidate_ready(self, why):
         self.retire_receipts(f"Ready result invalidated: {why}")
@@ -7936,16 +7975,8 @@ class Controller:
         if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
                for r in reasons):
             self.invalidate_ready("; ".join(reasons))
-        if reasons:
-            with self.txn():  # first: the cause, and a correction of a status section that may advertise the handoff
-                self.state["held_causes"] = ["not ready for owner review: " + "; ".join(reasons)]
-                with contextlib.suppress(*RECOVERY_FAILURES):
-                    body = self.pr_view().get("body") or ""
-                    section = body.split(STATUS_START)[-1].split(STATUS_END)[0] if STATUS_START in body else ""
-                    if "awaiting owner review" in section:
-                        self.queue_public_op("pr_body", text="not ready for owner review: " + "; ".join(reasons))
-            self.retire_receipts("Not ready for owner review: " + "; ".join(reasons))
-            raise Stop("BLOCKED", "not ready for owner review: " + "; ".join(reasons))
+        if reasons:  # the cause, retractions, a pending handoff edit's correction and the stop: one save
+            self.retract_handoff("; ".join(reasons), "BLOCKED", "not ready for owner review: " + "; ".join(reasons))
         summary = ready["summary"]
         open_nonblocking = sorted(fid for fid, e in self.state.get("findings", {}).items()
                                   if not e["blocks_readiness"] and e["status"] != "resolved")
@@ -7977,6 +8008,8 @@ class Controller:
             return self.scenario_reopen(lost, self.independent_blockers(after))
         if after:  # changed while the receipt was being posted: one durable retraction, then a fresh report
             self.invalidate_ready_durably("; ".join(after))
+        self.state["handoff_edit_at"] = archive_head  # from here on, the edit may land: any failure corrects it
+        self.save()
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section)
@@ -7986,6 +8019,7 @@ class Controller:
         if final:  # changed during the body edit: correct the index and receipt, durably, before any delivery
             self.invalidate_ready_durably("; ".join(final), pr_text=f"handoff for `{short(archive_head)}` superseded "
                                                                    f"during publication ({'; '.join(final)}).")
+        self.state.pop("handoff_edit_at", None)  # the handoff is now the PR's true status
         self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
                           handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
         self.transition("done", "owner review handoff posted")
@@ -8129,6 +8163,7 @@ class Controller:
                                           "earlier receipt is preserved above and is no longer current."
                               + (" The review-round budget is exhausted; the enrollment is BLOCKED until the owner "
                                  "extends it." if exhausted else ""))
+            self.state.pop("handoff_edit_at", None)  # corrected by the update below
             self.queue_public_op("pr_body", text=f"handoff superseded ({moved}); review reopened"
                                                  + ("; blocked: round budget exhausted." if exhausted else "."))
             self.transition("develop", f"handoff superseded: {moved}", save=False)
@@ -10152,6 +10187,9 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
             if isinstance(exc, CommandError):  # its output stays in local state: the command and exit status only
                 public = (f"operational failure during {command}: {exc.command} exited {exc.returncode}; the local "
                           "`status` reason has its output")
+            if not isinstance(exc, (Stop, CommandError, OSError)):  # e.g. a timeout: its text names the command line
+                public = (f"operational failure during {command}: {type(exc).__name__}; the local `status` reason has "
+                          "the details")
             if isinstance(exc, OSError):  # its text names local paths: the full diagnostic stays in local state
                 public = (f"operational failure during {command}: {type(exc).__name__}"
                           + (f" (errno {exc.errno})" if exc.errno is not None else "")
@@ -10163,12 +10201,16 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
             if getattr(stop, "persisted", False):  # saved, with its notice queued, by the transaction that caused it
                 controller.reload()
             else:
-                controller.note_displaced_capped_blocker()  # in the same save as the stop that displaces it
-                controller.state["status"], controller.state["status_reason"] = stop.status, stop.reason
-                controller.state.setdefault("transitions", []).append(
-                    {"at": now_iso(), "from": controller.state.get("phase"), "to": controller.state.get("phase"),
-                     "why": f"{stop.status}: {stop.reason}"})
-                controller.save()
+                with controller.txn():  # the stop, and the correction of a handoff edit that may have landed
+                    controller.note_displaced_capped_blocker()  # in the same save as the stop that displaces it
+                    controller.state["status"], controller.state["status_reason"] = stop.status, stop.reason
+                    controller.state.setdefault("transitions", []).append(
+                        {"at": now_iso(), "from": controller.state.get("phase"), "to": controller.state.get("phase"),
+                         "why": f"{stop.status}: {stop.reason}"})
+                    if controller.state.get("handoff_edit_at"):  # no PR read needed: the obligation is recorded
+                        controller.queue_public_op("pr_body", text=f"not ready for owner review ({public}).")
+                        controller.queue_receipt_retractions("Not ready for owner review: " + public)
+                        controller.state.pop("handoff_edit_at", None)
                 controller.publish_status(stop.status, public)
             more = {}
             if extra_on_stop:  # for example a review accepted (and charged) before the stop
