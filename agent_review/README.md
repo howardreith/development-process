@@ -120,9 +120,12 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   be confirmed empty instead. The error (or the held-back interrupt) carries its
   PID and whether its end was confirmed, a cleanup failure is noted on the
   original interrupt rather than replacing it, and "ended before it ran" is said
-  only when no resume was attempted. A possibly running reviewer's PID and its
-  unresolved outcome are saved together on the review attempt, with Ctrl-C held,
-  before any progress is reported. Ending the reviewer (stopped, timed out, interrupted, or
+  only when no resume was attempted. When a launch fails after creating a
+  process that may still run, or that was resumed, the review attempt saves its
+  PID (so it counts as launched), the diagnosis and whether its end was
+  confirmed (`cleanup`), in one save with Ctrl-C held from the failure until that
+  record is written; the original error still propagates, with any held
+  interrupt noted on it rather than replacing it. Ending the reviewer (stopped, timed out, interrupted, or
   after it exits on its own, so nothing it left running survives) terminates
   its job and waits until the job has no active process, under one 30-second
   deadline set before the first termination attempt and kept through any retry.
@@ -132,8 +135,9 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   that cannot be confirmed ended fails the run. The original exception always
   propagates with the cleanup outcome and PID attached: for an ordinary
   operational failure they appear in the local `status` reason; after Ctrl-C an
-  unconfirmed cleanup is saved on the review attempt (`cleanup_unconfirmed`) and
-  reported in that attempt's interrupted record when the controller recovers it.
+  unconfirmed cleanup is saved on the review attempt (`cleanup` and
+  `cleanup_unconfirmed`) and reported in that attempt's interrupted record when
+  the controller recovers it.
   Only the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.

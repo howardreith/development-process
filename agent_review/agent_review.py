@@ -597,9 +597,10 @@ class WindowsJob:
 
 class ContainmentError(OSError):
     """A Windows process tree could not be contained. pid: the process created suspended for it (None if none was
-    created); confirmed_ended: whether its handle was observed signaled."""
+    created); confirmed_ended: whether its end was confirmed; resume_attempted: whether it may have run."""
     pid = None
     confirmed_ended = False
+    resume_attempted = False
 
 
 def add_note(exc, text):
@@ -732,10 +733,10 @@ def _create_and_adopt(job, command, kwargs):
         if not isinstance(exc, Exception):
             add_note(exc, f"reviewer containment was interrupted: {outcome}")
             with contextlib.suppress(Exception):
-                exc.pid, exc.confirmed_ended = proc.pid, ended
+                exc.pid, exc.confirmed_ended, exc.resume_attempted = proc.pid, ended, ran
             raise
         error = ContainmentError(f"the process could not be contained ({exc}); {outcome}")
-        error.pid, error.confirmed_ended = proc.pid, ended
+        error.pid, error.confirmed_ended, error.resume_attempted = proc.pid, ended, ran
         raise error from exc
     proc._agent_review_job = job
     return proc
@@ -1830,7 +1831,7 @@ class CodexReviewer:
         return args + ["-C", str(workdir), "--output-schema", str(schema), "-o", str(result), "--json", "-"]
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
-            on_start=None, on_unconfirmed=None):
+            on_start=None, on_cleanup=None):
         started = time.monotonic()
         # The prompt is written in full before launch and handed over as the child's stdin file, so how fast the
         # reviewer reads it never depends on this loop's polling.
@@ -1852,21 +1853,33 @@ class CodexReviewer:
                 cleanup["ended"] = ended
                 return ended
 
-            def unconfirmed(pid, exc, detail):
-                """Record a reviewer tree that may still be running, in private state, before the cause propagates."""
-                if on_unconfirmed:
+            def record_cleanup(pid, exc, detail, confirmed):
+                """Save, in private state, a reviewer process that existed and how its cleanup ended (the PID, the
+                diagnosis and whether its end was confirmed: one record), before the cause propagates. The caller holds
+                Ctrl-C around this and re-raises the original exception inside that hold, so a held interrupt is
+                noted on it and never replaces it."""
+                if on_cleanup:
                     try:
-                        on_unconfirmed(pid, detail)
+                        on_cleanup(pid, detail, confirmed)
                     except Exception as record_exc:  # noqa: BLE001 - the original cause stays the cause
-                        add_note(exc, f"the unconfirmed reviewer {pid} could not be recorded ({record_exc!r})")
+                        add_note(exc, f"the reviewer {pid}'s cleanup could not be recorded ({record_exc!r})")
             try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
                 # Windows: a kill-on-close job holds the whole tree from before the first instruction (read-only, so
-                # always safe to end), and Ctrl-C is held back until `proc` is bound inside this guard. POSIX
-                # (unchanged): its own process group, killed as a whole.
+                # always safe to end), and Ctrl-C is held back until `proc` is bound inside this guard, or, if the
+                # launch fails, until the process it created is recorded. POSIX (unchanged): its own process group,
+                # killed as a whole.
                 with deferred_interrupt() if windows else contextlib.nullcontext():
-                    proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
-                                           stdin=stdin, stdout=out, stderr=err, env=self.env(), creationflags=flags,
-                                           start_new_session=not windows)
+                    try:
+                        proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
+                                               stdin=stdin, stdout=out, stderr=err, env=self.env(),
+                                               creationflags=flags, start_new_session=not windows)
+                    except BaseException as launch_exc:  # still held: a created process is recorded before anything
+                        pid = getattr(launch_exc, "pid", None)  # can unwind this call
+                        confirmed = getattr(launch_exc, "confirmed_ended", False)
+                        if windows and pid and (not confirmed or getattr(launch_exc, "resume_attempted", False)):
+                            record_cleanup(pid, launch_exc, f"launch failed after process {pid} was created: "
+                                                            f"{launch_exc}", confirmed)
+                        raise
                 timed_out, stopped_early, seen = False, None, {}
                 requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
                 if on_start:
@@ -1900,35 +1913,26 @@ class CodexReviewer:
                     with contextlib.suppress(Exception):
                         proc.wait(timeout=30)
                     raise
-                if proc is None:  # containment refused or interrupted inside the launch
-                    pid = getattr(exc, "pid", None)
-                    if pid and not getattr(exc, "confirmed_ended", False):
-                        with deferred_interrupt():  # possibly alive: the PID and the unresolved outcome are saved
-                            # together first (one record, Ctrl-C held), then the ordinary start notice is attempted
-                            unconfirmed(pid, exc, f"reviewer {pid} was not confirmed ended after its launch failed")
-                            if on_start:
-                                try:
-                                    on_start(pid)
-                                except Exception as record_exc:  # noqa: BLE001
-                                    add_note(exc, f"its PID {pid} could not be recorded ({record_exc!r})")
+                if proc is None:  # the launch failed: anything it created was already recorded under the hold
                     raise
-                # an interrupt (Ctrl-C) or any failure here: end the reviewer's job before propagating, and keep the
-                # cleanup outcome (with the PID) on the original exception and in private state
-                try:
-                    ended = end_reviewer()
-                except BaseException as cleanup_exc:  # the original cause still propagates
-                    ended = False
-                    add_note(exc, f"reviewer cleanup (pid {proc.pid}) failed: {cleanup_exc!r}")
-                else:
-                    add_note(exc, f"reviewer process tree (pid {proc.pid}) "
-                                  + ("confirmed ended" if ended else "NOT confirmed ended"))
-                with contextlib.suppress(Exception):  # the propagating exception carries the identity and outcome
-                    exc.pid, exc.confirmed_ended = proc.pid, ended
-                if not ended:
-                    with deferred_interrupt():  # the unresolved outcome is saved before any further interrupt
-                        unconfirmed(proc.pid, exc, f"reviewer process tree (pid {proc.pid}) NOT confirmed ended "
-                                                   f"({type(exc).__name__})")
-                raise
+                # an interrupt (Ctrl-C) or any failure here: end the reviewer's job (Ctrl-C held, under its deadline),
+                # keep the outcome with the PID on the original exception, save an unresolved one, and re-raise the
+                # original inside the hold so a further interrupt is noted on it, never substituted for it
+                with deferred_interrupt():
+                    try:
+                        ended = end_reviewer()
+                    except BaseException as cleanup_exc:  # the original cause still propagates
+                        ended = False
+                        add_note(exc, f"reviewer cleanup (pid {proc.pid}) failed: {cleanup_exc!r}")
+                    else:
+                        add_note(exc, f"reviewer process tree (pid {proc.pid}) "
+                                      + ("confirmed ended" if ended else "NOT confirmed ended"))
+                    with contextlib.suppress(Exception):  # the propagating exception carries the identity and outcome
+                        exc.pid, exc.confirmed_ended = proc.pid, ended
+                    if not ended:
+                        record_cleanup(proc.pid, exc, f"reviewer process tree (pid {proc.pid}) NOT confirmed ended "
+                                                      f"({type(exc).__name__})", False)
+                    raise
             finally:
                 if proc is not None:
                     release_job(proc)  # kill-on-close: nothing of the reviewer outlives its job
@@ -4801,9 +4805,12 @@ class Controller:
                 self.live.line(f"review round {rnd['round']} attempt {n}: Codex {req.get('model')}/"
                                f"{req.get('effort')} (read-only) is reviewing candidate {short(rnd['H'])}; its "
                                "activity follows")
-            def on_unconfirmed(pid, detail):  # the attempt keeps it, even when Ctrl-C then propagates
-                attempt.setdefault("pid", pid)  # possibly running: counted as launched, in the same save
-                attempt["cleanup_unconfirmed"] = {"pid": pid, "detail": detail, "at": now_iso()}
+            def on_cleanup(pid, detail, confirmed):  # the attempt keeps it, even when Ctrl-C then propagates
+                attempt.setdefault("pid", pid)  # a process existed: counted as launched, in the same save
+                record = {"pid": pid, "detail": detail, "confirmed": confirmed, "at": now_iso()}
+                attempt["cleanup"] = record
+                if not confirmed:
+                    attempt["cleanup_unconfirmed"] = {k: record[k] for k in ("pid", "detail", "at")}
                 self.save()
             events = rnd_dir / f"events-{n}.jsonl"
             tail = EventTail(events, self.live, render_codex_event)
@@ -4811,7 +4818,7 @@ class Controller:
             try:
                 info = reviewer.run(prompt, snapshot, schema, result_path, events,
                                     rnd_dir / f"stderr-{n}.txt", self.cfg["reviewer"]["timeout_minutes"] * 60,
-                                    on_start=on_start, on_unconfirmed=on_unconfirmed)
+                                    on_start=on_start, on_cleanup=on_cleanup)
             except OSError as exc:  # stream setup or process creation failed before any process started
                 if "pid" in attempt:
                     raise
