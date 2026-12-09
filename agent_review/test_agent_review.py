@@ -15030,12 +15030,14 @@ class ForegroundSprintTests(unittest.TestCase):
         """Status read while extensions are appended in another thread: every response's history, effective
         allowance, elapsed and remaining seconds agree with one another."""
         self.create(hours=1, prior=0)
-        done, problems = threading.Event(), []
+        done, problems, granted, writer_errors = threading.Event(), [], [], []
 
         def extend_repeatedly():
             try:
                 for _ in range(6):
-                    self.extend(1)
+                    granted.append(self.extend(1)["committed_extension"]["seq"])
+            except Exception as exc:  # noqa: BLE001 - reported by the assertions below, never lost with the thread
+                writer_errors.append(f"{type(exc).__name__}: {exc}")
             finally:
                 done.set()
         writer = threading.Thread(target=extend_repeatedly)
@@ -15050,6 +15052,9 @@ class ForegroundSprintTests(unittest.TestCase):
             if status["remaining_seconds"] != max(0, total - status["elapsed_seconds"]):
                 problems.append(("remaining", status["remaining_seconds"], total, status["elapsed_seconds"]))
         writer.join(timeout=60)
+        self.assertFalse(writer.is_alive(), "the concurrent writer did not finish")
+        self.assertEqual([], writer_errors)
+        self.assertEqual([1, 2, 3, 4, 5, 6], granted)  # the writer completed every grant, in order
         self.assertEqual([], problems)
         self.assertEqual(6, len(ar.foreground_sprint_status("tabletop-sprint")["extensions"]))
 
