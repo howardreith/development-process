@@ -106,31 +106,30 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   (recording the reviewer's PID included), it ends the reviewer and its
   process group before the interrupt propagates. On POSIX that is the group
   set up at launch, signalled even when the launcher itself has already
-  exited and left children behind. On Windows the reviewer runs inside a
-  kill-on-close job object from before its first instruction: it is created
-  suspended, put in the job, confirmed a member, then resumed, so every process
-  it starts joins the job, including one created while the tree is being ended.
-  Creation through adoption runs with Ctrl-C held back, so the new process is
-  never lost between being created and being owned. If Windows refuses a step,
-  the process is ended and that is confirmed through its handle. The error (or
-  the held-back interrupt) carries its PID and whether its end was confirmed;
-  an unconfirmed one is recorded as possibly running, and "ended before it ran"
-  is said only when no resume was attempted. Ending the reviewer uses one
-  30-second deadline, set before the first termination attempt and kept through
-  any retry. On Windows its job is terminated until it has no active process.
-  On POSIX its group is killed while the exited leader stays unreaped (so the
-  group ID cannot be reused), a listing must show no live member, the leader is
-  reaped, and a non-delivering existence probe then confirms that no member is
-  left; remaining zombies count as ended only when the process view is complete
-  (root, or other users' processes visible). No killing signal follows the
-  reap. Gate and developer cleanup on POSIX signal as before. An uncontained
-  Windows process falls back to `taskkill /T` without captured output, bounded
-  (its shutdown included) by the same deadline; only its success counts, since
-  a missing target says nothing about descendants. A tree that cannot be
-  confirmed ended fails the run; the cleanup outcome and PID are attached to a
-  propagating exception and kept in the controller's local status reason. When
-  the reviewer exits on its own, anything it left running is ended too. Only
-  the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
+  exited and left children behind. POSIX reviewer launch and cleanup are
+  otherwise unchanged by the Windows containment below.
+
+  On Windows the reviewer runs inside a kill-on-close job object from before
+  its first instruction: it is created suspended, put in the job, confirmed a
+  member, then resumed, so every process it starts joins the job, including one
+  created while the tree is being ended. Ctrl-C is held back from creation until
+  the reviewer is owned by the controller's cleanup guard. If Windows refuses a
+  containment step, the suspended process is ended and that is confirmed
+  through its handle; the error (or the held-back interrupt) carries its PID and
+  whether its end was confirmed, and "ended before it ran" is said only when no
+  resume was attempted. Ending the reviewer (stopped, timed out, interrupted, or
+  after it exits on its own, so nothing it left running survives) terminates
+  its job and waits until the job has no active process, under one 30-second
+  deadline set before the first termination attempt and kept through any retry.
+  An uncontained Windows process falls back to `taskkill /T` without captured
+  output, bounded (its shutdown included) by the same deadline; only its
+  success counts, since a missing target says nothing about descendants. A tree
+  that cannot be confirmed ended fails the run. The original exception always
+  propagates with the cleanup outcome and PID attached: for an ordinary
+  operational failure they appear in the local `status` reason; after Ctrl-C an
+  unconfirmed cleanup is saved on the review attempt (`cleanup_unconfirmed`) and
+  reported in that attempt's interrupted record when the controller recovers it.
+  Only the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.
