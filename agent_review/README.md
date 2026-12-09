@@ -466,6 +466,25 @@ governing acceptance scope and the parent document as context. The sprint ID
 cannot be recreated. The shared allowance charges continuous elapsed time
 from capture, plus prior active seconds, through tool waits, retries, idle time
 and controller restarts.
+An owner can authorize more elapsed time without changing the frozen plan:
+
+```powershell
+python $ar sprint-extend --id <sprint-id> --hours 72 --reason "<the owner's authorization>"
+```
+
+The plan file (and so every bound child's digest) is never modified. Each
+extension is appended to `<sprint-id>.extensions.json` beside it, with its
+reason, time, the elapsed seconds then, and the cumulative allowance before and
+after it, chained by digest to the previous entry. The allowance is the plan's
+own plus every extension; elapsed time keeps counting from capture.
+`sprint-status` shows the history and the effective allowance. An
+inconsistent entry, an edited or dropped earlier entry (the next entry's chain
+link no longer matches) or a record bound to another plan makes the sprint
+unreadable rather than changing its allowance. The history lives in the host's
+controller state: like the plan, it is protected by that directory's access,
+and a wholesale, internally consistent rewrite by someone with write access
+there is outside what the chain can detect. Enrollments pinned to an earlier controller version keep that
+version's accounting until they are activated to a version with extensions.
 Check `sprint-status` before starting a work chunk or using a project's
 external push wrapper. Keep enough time for verification and handoff.
 Exhaustion refuses new substantive controller work. In-flight operations

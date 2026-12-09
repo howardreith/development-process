@@ -14208,6 +14208,93 @@ class ForegroundSprintTests(unittest.TestCase):
         self.assertIsNone(error)
         return ctl.review_round()
 
+    def extend(self, hours, reason="owner authorization (test)", sprint_id="tabletop-sprint"):
+        return ar.extend_foreground_sprint(argparse.Namespace(id=sprint_id, hours=hours, reason=reason))
+
+    def test_an_owner_extension_reopens_an_exhausted_sprint_without_touching_its_plan(self):
+        """The shared allowance is spent: a bound child's admission is refused. The owner extends the sprint: the
+        frozen plan's bytes (and so every child's binding) are unchanged, the history records the authorization with
+        the cumulative allowance before and after, a second extension chains to the first, elapsed time keeps counting
+        from capture, and the same child is admitted again."""
+        env = self.env
+        created = self.create(hours=1, prior=0)
+        child = self.enroll()
+        plan = ar.foreground_sprint_path("tabletop-sprint")
+        plan_bytes = plan.read_bytes()
+        spent = 3600 + 600
+        with mock.patch.object(ar, "sprint_elapsed", return_value=spent):
+            ctl = env.controller()
+            with self.assertRaisesRegex(ar.Stop, "exhausted its shared work allowance"):
+                ctl.require_sprint_time()
+            first = self.extend(72, "Owner decision 2026-12-09: extend by 72 elapsed hours")
+            self.assertEqual(plan_bytes, plan.read_bytes())  # the frozen plan is never modified
+            self.assertEqual(child["sprint"]["sha256"], first["sprint_sha256"])
+            entry = first["extensions"][0]
+            self.assertEqual((1, 72, 72 * 3600, None), (entry["seq"], entry["hours"], entry["seconds"],
+                                                         entry["previous_sha256"]))
+            self.assertEqual((3600, 3600 + 72 * 3600, spent),
+                             (entry["allowance_before"], entry["allowance_after"], entry["elapsed_at_authorization"]))
+            self.assertEqual("Owner decision 2026-12-09: extend by 72 elapsed hours", entry["reason"])
+            self.assertEqual(3600 + 72 * 3600, first["effective_allowance_seconds"])
+            self.assertEqual(3600, first["allowance_seconds"])  # the plan's own figure, as captured
+            self.assertEqual(3600 + 72 * 3600 - spent, first["remaining_seconds"])
+            env.controller().require_sprint_time()  # the bound child is admitted again: its binding still verifies
+            second = self.extend(2)
+            self.assertEqual([entry], second["extensions"][:1])  # earlier authorizations are kept verbatim
+            later = second["extensions"][1]
+            self.assertEqual((2, ar.sprint_extension_digest(entry)), (later["seq"], later["previous_sha256"]))
+            self.assertEqual(entry["allowance_after"], later["allowance_before"])
+            self.assertEqual(3600 + 74 * 3600, second["effective_allowance_seconds"])
+        self.assertEqual(created["started_at"], ar.foreground_sprint_status("tabletop-sprint")["started_at"])
+
+    def test_a_rewritten_extension_history_is_refused(self):
+        """An extension history with an inconsistent entry, an edited earlier entry (its successor's chain link no
+        longer matches), no entries, or a binding to another plan never changes the allowance: the sprint becomes
+        unreadable and no further extension is accepted."""
+        self.create(hours=1, prior=0)
+        self.extend(4)
+        self.extend(2)
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        original = ar.read_json(path)
+        first, second = original["extensions"]
+        tampered = [
+            {**original, "extensions": [{**first, "hours": 40}, second]},  # hours that the seconds do not match
+            {**original, "extensions": [{**first, "hours": 40, "seconds": 40 * 3600,
+                                         "allowance_after": 3600 + 40 * 3600}, second]},  # an edited earlier entry
+            {**original, "extensions": [{**first, "reason": "rewritten later"}, second]},
+            {**original, "extensions": [second]},  # an entry dropped from the front
+            {**original, "extensions": []},
+            {**original, "plan_sha256": "0" * 64},
+        ]
+        for record in tampered:
+            ar.atomic_write_json(path, record)
+            with self.assertRaisesRegex(ar.UsageError, "cannot be read"):
+                ar.foreground_sprint_status("tabletop-sprint")
+            with self.assertRaises(ar.UsageError):
+                self.extend(1)
+        ar.atomic_write_json(path, original)
+        self.assertEqual(3600 + 6 * 3600, ar.foreground_sprint_status("tabletop-sprint")["effective_allowance_seconds"])
+
+    def test_an_extension_needs_a_sprint_positive_hours_and_a_reason(self):
+        self.create(hours=1, prior=0)
+        for hours, reason, message in ((0, "r", "positive"), (-3, "r", "positive"), (2, "   ", "reason")):
+            with self.assertRaisesRegex(ar.UsageError, message):
+                self.extend(hours, reason)
+        with self.assertRaisesRegex(ar.UsageError, "does not exist"):
+            self.extend(2, sprint_id="no-such-sprint")
+        self.assertFalse(ar.foreground_sprint_extensions_path("tabletop-sprint").exists())
+
+    def test_sprint_extend_is_an_owner_cli_command(self):
+        """The command line path records the same history and prints the status."""
+        self.create(hours=1, prior=0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ar.main(["sprint-extend", "--id", "tabletop-sprint", "--hours", "3", "--reason", "owner via CLI"])
+        self.assertEqual(ar.EXIT_OK, code)
+        printed = json.loads(out.getvalue())
+        self.assertEqual("owner via CLI", printed["extensions"][0]["reason"])
+        self.assertEqual(3600 + 3 * 3600, printed["effective_allowance_seconds"])
+
     def test_child_contract_and_shared_clock_bind_independent_worktrees(self):
         first = self.create()
         self.assertEqual(self.env.base_root, first["base"])
