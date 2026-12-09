@@ -1570,11 +1570,16 @@ bundled `unit` gate uses it. The `unit` GitHub Actions workflow runs it on
 Linux and Windows for every PR to `main` and every push to a `claude/`
 branch, so platform-specific failures show on the PR.
 
-Each worker leads its own session (POSIX) or process group (Windows). If the
-run is interrupted (Ctrl-C, or a CI cancellation that delivers one) or the
-runner itself fails, it ends every running worker first: the session, or
-`taskkill /T` with a timeout, waiting at most 30 seconds per step. It then
-closes each worker's log, prints each unfinished batch's test IDs and log
-tail, and copies those logs to an `agent-review-tests-unfinished-*` folder,
-all before the temporary files are removed. A run cut off at a deadline
-therefore names the batches still running, instead of failing during cleanup.
+The runner owns every process it starts and everything those start. On
+Windows each worker joins a kill-on-close job object before its first
+instruction. On Linux the runner is a child subreaper, so a descendant whose
+worker exited, or one in a session of its own, is re-parented to it. If the run
+is interrupted (Ctrl-C, or a CI cancellation that delivers one) or the runner
+itself fails, it first prints the unfinished batches' test IDs. It then ends
+everything it owns and confirms none is left, within 30 seconds, closes every
+worker log, and only then copies each unfinished log to an
+`agent-review-tests-unfinished-*` folder and prints its tail. Diagnostics never
+replace the original exception; their own failures are noted on it. The
+temporary folder is removed only when shutdown is confirmed and the evidence
+kept; otherwise it is left in place and named. After a normal run, anything the
+tests left running is ended before the logs are removed.
