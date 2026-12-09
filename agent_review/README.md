@@ -500,6 +500,34 @@ governing acceptance scope and the parent document as context. The sprint ID
 cannot be recreated. The shared allowance charges continuous elapsed time
 from capture, plus prior active seconds, through tool waits, retries, idle time
 and controller restarts.
+An owner can authorize more elapsed time without changing the frozen plan:
+
+```powershell
+python $ar sprint-extend --id <sprint-id> --hours 72 --reason "<the owner's authorization>"
+```
+
+The plan file (and so every bound child's digest) is never modified. Each
+extension is appended to `<sprint-id>.extensions.json` beside it, with its
+reason, time, the elapsed seconds then, and the cumulative allowance before and
+after it, chained by digest to the previous entry. The allowance is the plan's
+own plus every extension; elapsed time keeps counting from capture.
+`sprint-status` shows the history and the effective allowance, all from one
+reading at one instant; `sprint-extend` reports the grant it committed even if
+the status reading that follows fails (do not repeat it). The chain detects an
+entry whose fields are missing, mistyped or inconsistent (including an elapsed
+time that disagrees with its own authorization instant and the capture), an
+edited or reordered earlier entry (the next entry's link no longer matches), a
+dropped first entry, an existing record with an empty history, and a record
+bound to another plan: each makes the sprint unreadable rather than changing
+its allowance. It does not detect, and the controller cannot prevent, changes
+made directly to the file by someone with write access to the host's
+controller state: an edit to the latest entry's free-text reason, removing the
+latest entries (rolling back to a valid earlier prefix, which lowers the
+allowance), or deleting the file (which reads as a sprint never extended, back
+to the plan's own allowance). Like the plan, the history is protected by that
+directory's access.
+Enrollments pinned to an earlier controller version keep that
+version's accounting until they are activated to a version with extensions.
 Check `sprint-status` before starting a work chunk or using a project's
 external push wrapper. Keep enough time for verification and handoff.
 Exhaustion refuses new substantive controller work. In-flight operations

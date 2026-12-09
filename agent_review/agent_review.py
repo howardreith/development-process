@@ -42,6 +42,7 @@ PROTOCOL = "agent-review.v1"
 STATE_SCHEMA = "agent-review.state.v1"
 SPRINT_STATE_SCHEMA = "agent-review.foreground-sprint-state.v1"
 SPRINT_PLAN_SCHEMA = "agent-review.foreground-sprint-plan.v1"
+SPRINT_EXTENSIONS_SCHEMA = "agent-review.foreground-sprint-extensions.v1"
 SPRINT_ID = r"[a-z0-9][a-z0-9-]{0,79}"
 DIAGNOSIS_FIELDS = ("underlying_blocker", "why_repairs_failed", "required_property", "changed_approach", "new_evidence")
 REVIEW_SCHEMA_FILE = "review-result.v1.schema.json"
@@ -8242,8 +8243,178 @@ def sprint_elapsed(sprint):
     return int((now - started).total_seconds()) + sprint["prior_active_seconds"]
 
 
+def foreground_sprint_extensions_path(sprint_id):
+    """The owner's append-only extensions of a sprint's allowance, kept beside (never inside) the frozen plan, whose
+    bytes and digest every bound child keeps verifying."""
+    return foreground_sprint_path(sprint_id).with_name(f"{sprint_id}.extensions.json")
+
+
+SHARING_RETRY_S = 2  # Windows: how long a history reader or writer retries a sharing violation from the other
+
+
+def with_sharing_retry(operation):
+    """Run a file operation, retrying (bounded) the transient Windows sharing violation that occurs while the other
+    side opens or replaces the same history file; any other error, or one that outlasts the bound, is raised."""
+    deadline = time.monotonic() + SHARING_RETRY_S
+    while True:
+        try:
+            return operation()
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def sprint_extension_digest(entry):
+    return sha256_text(json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+def sprint_elapsed_at(sprint, instant):
+    """Elapsed seconds charged to the sprint at an ISO instant: from its capture, plus its prior active seconds."""
+    started, at = parse_iso(sprint["started_at"]), parse_iso(instant)
+    if started is None or at is None or at < started:
+        raise ValueError("the instant is invalid or precedes the sprint's capture")
+    return int((at - started).total_seconds()) + sprint["prior_active_seconds"]
+
+
+EXTENSION_FIELDS = {"seq", "hours", "seconds", "reason", "authorized_at", "elapsed_at_authorization",
+                    "allowance_before", "allowance_after", "previous_sha256"}
+
+
+def strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_sprint_extensions(sprint, entries):
+    """Raise ValueError unless `entries` is exactly the history the controller writes for this frozen sprint: every
+    field present and of its type, numbered in order, each chained by digest to the entry before it, its elapsed
+    seconds derived from its own authorization instant (so neither can disagree with the plan's capture), instants in
+    order, and its cumulative allowance continuing the previous one."""
+    allowance, previous, last_at = sprint["allowance_seconds"], None, None
+    for seq, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict) or set(entry) != EXTENSION_FIELDS:
+            raise ValueError(f"the sprint's extension {seq} is not a complete extension entry")
+        hours = entry["hours"]
+        at = parse_iso(entry["authorized_at"]) if isinstance(entry["authorized_at"], str) else None
+        try:
+            derived = sprint_elapsed_at(sprint, entry["authorized_at"]) if at is not None else None
+        except ValueError:
+            derived = None
+        if (not strict_int(entry["seq"]) or entry["seq"] != seq or entry["previous_sha256"] != previous
+                or not strict_int(hours) or hours <= 0 or not strict_int(entry["seconds"])
+                or entry["seconds"] != hours * 3600
+                or not isinstance(entry["reason"], str) or not entry["reason"].strip()
+                or at is None or derived is None or (last_at is not None and at < last_at)
+                or not strict_int(entry["elapsed_at_authorization"]) or entry["elapsed_at_authorization"] != derived
+                or not strict_int(entry["allowance_before"]) or entry["allowance_before"] != allowance
+                or not strict_int(entry["allowance_after"])
+                or entry["allowance_after"] != allowance + entry["seconds"]):
+            raise ValueError(f"the sprint's extension {seq} is not a recognized continuation of its history")
+        allowance, previous, last_at = entry["allowance_after"], sprint_extension_digest(entry), at
+
+
+def load_sprint_extensions(sprint, plan_sha256):
+    """The validated extension entries of a sprint ([] when it has no extension record). An existing record must
+    name this sprint and the frozen plan's digest and hold a non-empty history that validate_sprint_extensions
+    accepts; anything else is refused, so a damaged history never silently changes the allowance."""
+    path = foreground_sprint_extensions_path(sprint["id"])
+
+    def present():  # only "no such file" is an absent history; any other inspection error is raised (or retried)
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+    if not with_sharing_retry(present):
+        return []
+    record = json.loads(with_sharing_retry(path.read_bytes), object_pairs_hook=_no_duplicate_keys)
+    if (not isinstance(record, dict) or set(record) != {"schema_version", "id", "plan_sha256", "extensions"}
+            or record["schema_version"] != SPRINT_EXTENSIONS_SCHEMA
+            or record["id"] != sprint["id"] or record["plan_sha256"] != plan_sha256
+            or not isinstance(record["extensions"], list) or not record["extensions"]):
+        raise ValueError("the sprint's extension record does not belong to this frozen plan")
+    validate_sprint_extensions(sprint, record["extensions"])
+    return record["extensions"]
+
+
+def sprint_accounting(sprint, plan_sha256=None, instant=None):
+    """One consistent reading of a sprint's clock: its validated extension history (read once), the cumulative
+    allowance, and the elapsed and remaining seconds, all at one instant."""
+    if plan_sha256 is None:
+        plan_sha256 = sha256_file(foreground_sprint_path(sprint["id"]))
+    entries = load_sprint_extensions(sprint, plan_sha256)
+    instant = instant or now_iso()
+    if entries and parse_iso(entries[-1]["authorized_at"]) > parse_iso(instant):
+        raise ValueError("the sprint's latest extension is dated after the current time")
+    allowance = sprint["allowance_seconds"] + sum(e["seconds"] for e in entries)
+    elapsed = sprint_elapsed_at(sprint, instant)
+    return {"extensions": entries, "effective_allowance_seconds": allowance, "elapsed_seconds": elapsed,
+            "remaining_seconds": max(0, allowance - elapsed)}
+
+
+def sprint_allowance(sprint):
+    """The cumulative allowance: the frozen plan's own, plus every owner extension recorded for it."""
+    return sprint_accounting(sprint)["effective_allowance_seconds"]
+
+
 def sprint_remaining(sprint):
-    return max(0, sprint["allowance_seconds"] - sprint_elapsed(sprint))
+    return sprint_accounting(sprint)["remaining_seconds"]
+
+
+def extend_foreground_sprint(args):
+    """`sprint-extend`: the owner's authorization of more elapsed hours for an existing sprint. The frozen plan is
+    never modified; the authorization is appended to its extension history (reason, the authorization instant and the
+    elapsed seconds derived from it, allowance before and after, chained to the previous entry), after the complete
+    proposed history has been validated. The committed grant is reported even if a later status reading fails."""
+    if not strict_int(args.hours) or args.hours <= 0:
+        raise UsageError("an extension must add a positive whole number of hours")
+    reason = (args.reason or "").strip() if isinstance(args.reason, str) else ""
+    if not reason:
+        raise UsageError("an extension needs the owner's reason")
+    path = foreground_sprint_path(args.id)
+    if not path.exists():
+        raise UsageError(f"foreground sprint {args.id} does not exist")
+    committed, problems = None, []
+    try:
+        with Lock(path.with_suffix(".lock"), "extend foreground sprint"):
+            sprint, digest = load_foreground_sprint(args.id)  # validates the plan and any existing extension history
+            try:
+                entries = load_sprint_extensions(sprint, digest)
+                instant = now_iso()  # one instant for both the authorization time and the elapsed seconds
+                if entries and parse_iso(entries[-1]["authorized_at"]) > parse_iso(instant):
+                    raise ValueError("the sprint's latest extension is dated after the current time")
+                before = sprint["allowance_seconds"] + sum(e["seconds"] for e in entries)
+                entry = {"seq": len(entries) + 1, "hours": args.hours, "seconds": args.hours * 3600,
+                         "reason": reason, "authorized_at": instant,
+                         "elapsed_at_authorization": sprint_elapsed_at(sprint, instant),
+                         "allowance_before": before, "allowance_after": before + args.hours * 3600,
+                         "previous_sha256": sprint_extension_digest(entries[-1]) if entries else None}
+                validate_sprint_extensions(sprint, [*entries, entry])  # the exact history about to be written
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise UsageError(f"foreground sprint {args.id} cannot be extended: {exc}") from exc
+            with_sharing_retry(lambda: atomic_write_json(
+                foreground_sprint_extensions_path(args.id),
+                {"schema_version": SPRINT_EXTENSIONS_SCHEMA, "id": args.id, "plan_sha256": digest,
+                 "extensions": [*entries, entry]}))
+            committed = {"committed_extension": entry, "effective_allowance_seconds": entry["allowance_after"]}
+            if sha256_file(path) != digest:  # the plan itself is never touched; report it, the grant is written
+                problems.append(f"foreground sprint {args.id}'s frozen plan changed during the extension")
+    except BaseException as exc:
+        if committed is None:  # nothing was written: an ordinary refusal or failure
+            raise
+        problems.append(f"after the extension was committed: {type(exc).__name__}: {exc}")  # e.g. lock release
+        if not isinstance(exc, Exception):
+            raise
+    result = dict(committed)
+    if problems:
+        result["post_commit_problems"] = problems
+    try:
+        result.update(foreground_sprint_status(args.id))
+    except Exception as exc:  # noqa: BLE001 - the grant above is committed: say so, and never invite a duplicate
+        result["status_unavailable"] = f"{type(exc).__name__}: {exc}"
+    if problems or "status_unavailable" in result:
+        result["note"] = "the extension above is committed; do not repeat it"
+    return result
 
 
 def foreground_sprint_role(cfg, codex):
@@ -8360,6 +8531,10 @@ def create_foreground_sprint(args, root=HERE):
 
 def foreground_sprint_status(sprint_id):
     sprint, digest = load_foreground_sprint(sprint_id)
+    try:  # one read of the history and one instant: every accounting figure below agrees with the others
+        accounting = sprint_accounting(sprint, digest)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise UsageError(f"foreground sprint {sprint_id} cannot be read: {exc}") from exc
     children = []
     for chunk, child in sprint["children"].items():
         claim = registry_path(sprint["repository"], child["branch"])
@@ -8379,8 +8554,7 @@ def foreground_sprint_status(sprint_id):
     return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at", "developer",
                                    "allowance_seconds", "prior_active_seconds")} | {
         "permitted_developers": sprint_permitted_roles(sprint), "developer_preferences_enforced": False,
-        "sprint_sha256": digest,
-        "elapsed_seconds": sprint_elapsed(sprint), "remaining_seconds": sprint_remaining(sprint), "children": children}
+        "sprint_sha256": digest, **accounting, "children": children}
 
 
 def bind_foreground_sprint(args, cfg, git, root, gh):
@@ -9703,6 +9877,10 @@ def build_parser():
                         "all supported developers may take a sprint child regardless of these entries")
     p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
     p.add_argument("--id", required=True)
+    p = sub.add_parser("sprint-extend", help="owner: add elapsed hours to an existing sprint (append-only history)")
+    p.add_argument("--id", required=True)
+    p.add_argument("--hours", required=True, type=int)
+    p.add_argument("--reason", required=True, help="the owner's authorization, recorded in the extension history")
     p = sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
     p.add_argument("--check-prs", action="store_true",
                    help="also read each PR's state from GitHub and mark enrollments whose PR is merged or closed")
@@ -9888,8 +10066,9 @@ def dispatch(args, root=HERE):
             problems, facts = check_project(cfg, args.repo, machine)
             print(json.dumps({"project": args.project, "problems": problems, **facts}, indent=2))
             return EXIT_OK if not problems else EXIT_BLOCKED
-        if args.command in ("sprint-create", "sprint-status"):
+        if args.command in ("sprint-create", "sprint-status", "sprint-extend"):
             result = (create_foreground_sprint(args, root) if args.command == "sprint-create"
+                      else extend_foreground_sprint(args) if args.command == "sprint-extend"
                       else foreground_sprint_status(args.id))
             print(json.dumps(result, indent=2))
             return EXIT_OK
