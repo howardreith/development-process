@@ -156,8 +156,8 @@ class FakeReviewer:
         if on_start:
             on_start(None)  # simulated: no OS process
         item = self.script.pop(0)
-        request = json.loads((Path(result_path).parent / "request.json").read_text(encoding="utf-8"))
         inbox = Path(workdir) / ".agent-review-inputs"
+        request = json.loads((inbox / "request.json").read_text(encoding="utf-8"))  # the reviewer's own copy
         guidance = inbox / "owner-guidance.md"
         amendments = inbox / "owner-amendments.md"
         self.calls.append({"request": request, "prompt": prompt, "workdir": str(workdir),

@@ -232,6 +232,16 @@ class CommandError(Exception):
         self.returncode, self.stderr = proc.returncode, proc.stderr or ""
 
 
+def public_failure(exc):
+    """A publication-safe description of a failure: a command's name and exit status, a workflow stop's own reason,
+    or the exception type. Command output, operands and other diagnostics stay in local state."""
+    if isinstance(exc, CommandError):
+        return f"{exc.command} exited {exc.returncode}"
+    if isinstance(exc, Stop):
+        return exc.reason
+    return type(exc).__name__
+
+
 # what `settle-publications` reports as incomplete instead of raising: workflow stops and GitHub or local I/O failures
 RECOVERY_FAILURES = (Stop, CommandError, NotDelivered, OSError, subprocess.TimeoutExpired, ValueError)
 
@@ -4035,8 +4045,9 @@ class Controller:
                     raise
                 except Exception as exc:  # lost response, listing failure, lag or transient error
                     if attempts >= self.limits["publication_attempts"]:
-                        raise Stop("PAUSED", f"publication of {key} failed ({exc}); the preserved message will be "
-                                             "reconciled (never re-posted blindly) on resume")
+                        self.state.setdefault("notes", []).append(f"{now_iso()} publication of {key} failed: {exc}")
+                        raise Stop("PAUSED", f"publication of {key} failed ({public_failure(exc)}); the preserved "
+                                             "message will be reconciled (never re-posted blindly) on resume")
                     self.sleep(self.limits["retry_backoff_seconds"][min(attempts - 1, 1)])
             part["comment_id"], part["url"] = found["id"], found["url"]
             part.pop("posting_since", None)
@@ -5961,6 +5972,11 @@ class Controller:
                 if problems:
                     (scenario_problems if invocation in bound_inv else gate_problems).append(
                         f"required gate {gate}'s receipt {path.name}: " + "; ".join(problems))
+        current = {path.name for gate in self.required_gates(cp) for path in status.get(gate, (False, []))[1]}
+        for name, entry in needed.items():  # a staged mandatory invocation that is no longer current
+            if len(entry) > 4 and entry[4][0] in self.required_gates(cp) and name not in current:
+                (scenario_problems if entry[4] in bound_inv else gate_problems).append(
+                    f"required gate {entry[4][0]}'s staged receipt {name} is no longer its current receipt")
         for sid, problem in self.scenario_evidence(rnd["H"], cp)[1]:  # every due scenario, required gate or not
             scenario_problems.append(f"scenario {sid} ({problem})")
         specs = {}
@@ -5984,6 +6000,14 @@ class Controller:
                     problem = f"its staged copy cannot be read ({type(exc).__name__})"
             if problem:
                 scenario_problems.append(f"scenario {ref.get('scenario')} ({problem})")
+        inbox_request = staged.get("inbox") and staged["inbox"] / "request.json"
+        try:
+            bound_in_request = (json.loads(inbox_request.read_text(encoding="utf-8")).get("required_scenarios")
+                                if inbox_request and inbox_request.is_file() else None)
+        except (OSError, ValueError, AttributeError):
+            bound_in_request = None
+        if (rnd.get("scenarios") or []) != (bound_in_request or []):
+            scenario_problems.append("the reviewer's request file does not carry the round's scenario references")
         if gate_problems:
             return "gate", gate_problems + scenario_problems
         if scenario_problems:
@@ -7753,7 +7777,8 @@ class Controller:
             required = self.gh.required_checks(self.state["target"])
             results = self.gh.commit_checks(ready["H"])
         except Exception as exc:
-            reasons.append(f"hosted-check inventory unavailable: {exc}")
+            self.state.setdefault("notes", []).append(f"{now_iso()} hosted-check inventory unavailable: {exc}")
+            reasons.append(f"hosted-check inventory unavailable ({public_failure(exc)})")
         else:
             if not required:
                 notes.append(f"no required status checks on {self.state['target']} (no branch protection or ruleset "
@@ -7842,6 +7867,29 @@ class Controller:
         finally:
             self._settling_ops = False
 
+    def invalidate_ready_durably(self, why, pr_text=None):
+        """The late handoff failure: its cause, the receipt retirement (one retraction per receipt), the PR status
+        correction and the invalidated ready result persist in one save before any delivery; then delivery is tried
+        and the enrollment pauses for a fresh report."""
+        with self.txn():
+            self.state["held_causes"] = ["not ready for owner review: " + why]
+            if pr_text:
+                self.queue_public_op("pr_body", text=pr_text)
+            for key, pub in list(self.state.get("publications", {}).items()):
+                if key.startswith("final-status-") and VERDICT_KEY_RE.match(key) and pub["state"] != "superseded":
+                    self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
+                                                 f"current\n\nReady result invalidated: {why}\n\n_Automated workflow "
+                                                 "status; not a human review._\n")
+                    pub["state"] = "superseded"
+            ready = self.state.get("ready_review")
+            self.state.setdefault("superseded_ready", []).append({**(ready or {}), "why": why, "at": now_iso()})
+            self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report")
+            self.transition("develop", "ready result invalidated: " + why, save=False)
+        with contextlib.suppress(*RECOVERY_FAILURES):
+            self.settle_publications()  # whatever fails stays queued for settle-publications
+        raise Stop("PAUSED", f"material change after the ready review ({why}); the new candidate needs a developer "
+                             "report and a fresh review")
+
     def invalidate_ready(self, why):
         self.retire_receipts(f"Ready result invalidated: {why}")
         ready = self.state.get("ready_review")
@@ -7889,8 +7937,13 @@ class Controller:
                for r in reasons):
             self.invalidate_ready("; ".join(reasons))
         if reasons:
-            self.state["held_causes"] = ["not ready for owner review: " + "; ".join(reasons)]
-            self.save()  # first: later stops and capped amendments carry it, even if retirement delivery fails
+            with self.txn():  # first: the cause, and a correction of a status section that may advertise the handoff
+                self.state["held_causes"] = ["not ready for owner review: " + "; ".join(reasons)]
+                with contextlib.suppress(*RECOVERY_FAILURES):
+                    body = self.pr_view().get("body") or ""
+                    section = body.split(STATUS_START)[-1].split(STATUS_END)[0] if STATUS_START in body else ""
+                    if "awaiting owner review" in section:
+                        self.queue_public_op("pr_body", text="not ready for owner review: " + "; ".join(reasons))
             self.retire_receipts("Not ready for owner review: " + "; ".join(reasons))
             raise Stop("BLOCKED", "not ready for owner review: " + "; ".join(reasons))
         summary = ready["summary"]
@@ -7922,33 +7975,17 @@ class Controller:
         lost = self.ready_scenario_problems(ready)
         if lost:  # lost during the receipt POST: the receipt is retired (corrected) and development reopens
             return self.scenario_reopen(lost, self.independent_blockers(after))
-        if after:
-            with self.txn():  # the cause and the correction are durable before any delivery is attempted
-                self.state["held_causes"] = ["not ready for owner review: " + "; ".join(after)]
-                self.queue(f"final-status-{short(archive_head)}-superseded",
-                           f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
-                           f"changed while the handoff above was being posted: {'; '.join(after)}.\n\n"
-                           "_Automated workflow status; not a human review._\n")
-            with contextlib.suppress(*RECOVERY_FAILURES):
-                self.settle_publications()  # a failure leaves it queued for settle-publications
-            self.invalidate_ready("; ".join(after))
+        if after:  # changed while the receipt was being posted: one durable retraction, then a fresh report
+            self.invalidate_ready_durably("; ".join(after))
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section)
         lost = self.ready_scenario_problems(ready)  # the handoff decision itself: whatever the checks above returned
         if lost:  # lost during the body edit or the hosted-check lookup: receipt retired, index updated, reopened
             return self.scenario_reopen(lost, self.independent_blockers(final))
-        if final:  # changed during the body edit: correct the index and receipt before recording anything
-            with self.txn():  # the cause, the PR status correction and the receipt correction, before any delivery
-                self.state["held_causes"] = ["not ready for owner review: " + "; ".join(final)]
-                self.queue_public_op("pr_body", text=f"handoff for `{short(archive_head)}` superseded during "
-                                                     f"publication ({'; '.join(final)}).")
-                self.queue(f"final-status-{short(archive_head)}-superseded-late",
-                           f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\n"
-                           f"{'; '.join(final)}\n\n_Automated workflow status; not a human review._\n")
-            with contextlib.suppress(*RECOVERY_FAILURES):
-                self.settle_publications()  # a failure leaves them queued for settle-publications
-            self.invalidate_ready("; ".join(final))
+        if final:  # changed during the body edit: correct the index and receipt, durably, before any delivery
+            self.invalidate_ready_durably("; ".join(final), pr_text=f"handoff for `{short(archive_head)}` superseded "
+                                                                   f"during publication ({'; '.join(final)}).")
         self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
                           handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
         self.transition("done", "owner review handoff posted")
@@ -8108,7 +8145,7 @@ class Controller:
             if isinstance(exc, CommandError):  # public: the command and its exit status only, never its output
                 what = f"{exc.command} exited {exc.returncode}"
             elif isinstance(exc, Stop):
-                what = "a queued publication could not be delivered"  # its reason can embed a diagnostic: private
+                what = exc.reason  # publication stops are built from public_failure: no command output
             else:
                 what = type(exc).__name__
             self.state.setdefault("notes", []).append(f"{now_iso()} publication failed: {exc}")  # private detail

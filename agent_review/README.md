@@ -388,7 +388,9 @@ How the controller checks a scenario:
   failure classified by its own invocation (a failed sibling invocation is
   found even when only its start marker remains), and the request's cited
   receipt, log and observation lines must be intact both in storage and in the
-  snapshot (every mandatory pair is opened in the snapshot itself);
+  snapshot (every mandatory pair is opened in the snapshot itself, every staged
+  mandatory invocation must still be current, and the reviewer's own request
+  file must carry the round's scenario references);
   a failure writing the snapshot is a preparation failure. Which recovery
   applies is decided by invocation, never by wording: losing a scenario's own
   run (even when its gate is also project-required) returns to development,
@@ -466,8 +468,9 @@ How the controller checks a scenario:
   amendment) names them beside its own reason, with its own notice, until the
   owner resumes with allowance left. Public notices name a failed command
   only by its name and exit status; its output stays in local state. A late
-  readiness failure at the handoff saves its cause and queues its corrections
-  before any delivery. `settle-publications` treats an undecodable PR response
+  readiness failure at the handoff saves its cause, retires each receipt with
+  one retraction, queues the PR status correction and invalidates the ready
+  result in one save before any delivery. `settle-publications` treats an undecodable PR response
   as a retryable failure. Re-verifying an existing handoff (`status --remote`,
   `resume`) applies the same scenario check last.
 - **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at
