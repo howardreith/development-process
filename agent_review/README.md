@@ -476,7 +476,12 @@ How the controller checks a scenario:
   the receipt retractions without needing to read the PR; likewise from the
   moment the receipt itself may be posted. Which receipts to retract is decided
   from the recorded delivery state, so no GitHub read can roll the stop back;
-  source movement on a replay takes the same durable path. Command labels in
+  source movement on a replay (including a remote-only push found by the
+  archive step) takes the same durable path. A receipt whose POST outcome was
+  ambiguous keeps its retirement obligation until reconciliation records it as
+  delivered (then it is retracted once) or confirms it absent. Request
+  identities and scenario references are compared as JSON values, so `true`
+  never stands in for `1`. Command labels in
   public text carry only the program and its subcommand words. `settle-publications` treats an undecodable PR response
   as a retryable failure. Re-verifying an existing handoff (`status --remote`,
   `resume`) applies the same scenario check last.

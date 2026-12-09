@@ -2877,6 +2877,117 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual((2, 1), (len(env.developer.calls), len(env.reviewer.calls)))  # refused, then dispatched
         self.assertEqual("final", seen.get("checkpoint_type"))
 
+    def test_an_ambiguous_receipt_keeps_its_retirement_obligation(self):  # R18-F1
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        log = next(iter((env.controller().dir / "evidence").glob("gate-smoke-*.log")))
+        real_comments = env.gh.comments
+        hidden = {"on": False}
+
+        def store_then_lose(record):  # SIMULATED: GitHub stores the receipt, the response is lost, listing lags
+            if "awaiting owner review" in record["body"]:
+                env.gh.on_post = None
+                hidden["on"] = True
+                log.unlink()  # the bound evidence disappears meanwhile
+                raise ar.CommandError(["gh", "api", "comments"], argparse.Namespace(stderr="connection reset",
+                                                                                     stdout="", returncode=1))
+
+        def lagging(number):
+            listed = real_comments(number)
+            return [c for c in listed if "awaiting owner review" not in c["body"]] if hidden["on"] else listed
+        env.gh.on_post, env.gh.comments = store_then_lose, lagging
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual(0, code, out)
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        receipts = [k for k in state["publications"] if k.startswith("final-status-") and ar.VERDICT_KEY_RE.match(k)]
+        self.assertTrue(receipts)
+        self.assertTrue(any(state["publications"][k].get("retire_when_delivered") for k in receipts))
+        hidden["on"] = False  # the stored receipt becomes visible
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state  # reloaded
+        self.assertTrue(all(state["publications"][k]["state"] == "superseded" for k in receipts))
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+        self.assertIsNone(state.get("handoff"))
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", state["status"])
+
+    def test_a_remote_push_after_the_handoff_edit_is_invalidated_durably(self):  # R18-F2
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)
+        other = env.root / "other"
+        subprocess.run(["git", "clone", "--quiet", "-b", env.branch, str(env.origin), str(other)], check=True)
+        (other / "x.txt").write_text("x", encoding="utf-8")
+        t.git(other, "add", "x.txt")
+        t.git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "remote only")
+        t.git(other, "push", "--quiet", "origin", env.branch)
+        real_settle = ar.Controller.settle_publications
+
+        def crash_once_retired(controller, *args, **kwargs):  # interrupted right after the retirement save
+            if any(k.endswith("-retired") for k in controller.state.get("publications", {})):
+                ar.Controller.settle_publications = real_settle
+                raise KeyboardInterrupt("simulated interruption after the retirement was saved")
+            return real_settle(controller, *args, **kwargs)
+        with mock.patch.object(ar.Controller, "settle_publications", crash_once_retired), \
+                self.assertRaises(KeyboardInterrupt):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state  # reloaded
+        self.assertEqual("PAUSED", state["status"])
+        self.assertIn("not the pushed head", state["status_reason"])  # the recorded source mismatch
+        self.assertIsNone(state.get("ready_review"))
+        self.assert_handoff_retracted(env, enrollment)  # settles twice: corrected body, one retraction per receipt
+        self.assertEqual("PAUSED", env.controller().state["status"])
+
+    def test_booleans_never_stand_in_for_integer_request_fields(self):  # R18-F3
+        env = t.Env("headless", plan=plan(BOOT), cfg_overrides={"gates": {"smoke": SMOKE}},
+                    extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["smoke"]
+        ctl.save()
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            e.controller().run_gate("smoke", ["--scenario", "save_load"])
+            return t.report(e, "final")
+
+        def reverify(e):
+            e.controller().run_gate("smoke", ["--scenario", "save_load"])
+            return t.report(e, "final")
+        env.developer.script = [work, reverify, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        seen = {}
+        env.reviewer.during_run = lambda: seen.update(json.loads(
+            (Path(env.reviewer.calls[-1]["workdir"]) / ".agent-review-inputs" / "request.json").read_text(
+                encoding="utf-8")))
+        real = ar.Controller.staged_evidence_changes
+        edits = []
+
+        def booleanize_then_compare(controller, *args, **kwargs):  # one field per attempt, in the reviewer's copy
+            if len(edits) < 2:
+                staged = controller._staged["inbox"] / "request.json"
+                data = json.loads(staged.read_text(encoding="utf-8"))
+                if not edits:  # round 1 (a refused request is followed by a new round)
+                    self.assertIs(1, data["round"])
+                    data["round"] = True
+                    edits.append("round")
+                else:
+                    observation = data["required_scenarios"][0]["observations"][0]
+                    self.assertIs(1, observation["line"])  # a valid observation on line 1
+                    observation["line"] = True
+                    edits.append("line")
+                staged.write_text(json.dumps(data), encoding="utf-8")
+            return real(controller, *args, **kwargs)
+        with mock.patch.object(ar.Controller, "staged_evidence_changes", booleanize_then_compare):
+            code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(0, code, out)
+        self.assertEqual(["round", "line"], edits)
+        self.assertEqual((3, 1), (len(env.developer.calls), len(env.reviewer.calls)))  # two refused, then dispatched
+        self.assertIsInstance(seen["round"], int)  # the dispatched request carries integers, not Booleans
+        self.assertNotIsInstance(seen["round"], bool)
+        self.assertIs(1, seen["required_scenarios"][0]["observations"][0]["line"])
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""

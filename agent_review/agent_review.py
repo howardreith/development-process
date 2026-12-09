@@ -224,6 +224,11 @@ NOT_DELIVERED_RE = re.compile(r"HTTP 4\d\d|could not resolve|no such host|connec
                               r"network is unreachable|error connecting to", re.I)
 
 
+def json_canonical(value):
+    """A JSON value's canonical text: unlike Python equality, it tells `true` from `1` and `1.0` from `1`."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def command_label(argv):
     """`git diff`, `gh pr edit`: the program name and up to two leading subcommand words. Options, their values
     (`-C <worktree>`) and anything that is not a plain word (paths, refs, digests, file names) are left out."""
@@ -3524,6 +3529,7 @@ class Controller:
             part.pop("posting_since", None)
             if pub["state"] == "pending" and all(q.get("comment_id") for q in pub["parts"]):
                 pub.update(state="posted", posted_at=now_iso())
+        self.honor_receipt_obligations()
 
     def release_guidance_admission(self):
         admission, self._guidance_admission = getattr(self, "_guidance_admission", None), None
@@ -6024,11 +6030,12 @@ class Controller:
             if not isinstance(staged_request, dict):
                 scenario_problems.append("the reviewer's request file is missing or unreadable")
             else:
-                if (rnd.get("scenarios") or []) != (staged_request.get("required_scenarios") or []):
+                if json_canonical(rnd.get("scenarios") or []) != json_canonical(
+                        staged_request.get("required_scenarios") or []):
                     scenario_problems.append("the reviewer's request file does not carry the round's scenario "
                                              "references")
-                if any(staged_request.get(k) != rnd.get(k) for k in ("round", "request_id", "checkpoint_id",
-                                                                     "checkpoint_type", "H", "B", "M")):
+                if any(json_canonical(staged_request.get(k)) != json_canonical(rnd.get(k))
+                       for k in ("round", "request_id", "checkpoint_id", "checkpoint_type", "H", "B", "M")):
                     scenario_problems.append("the reviewer's request file does not name the round's candidate, "
                                              "checkpoint and request")
         if gate_problems:
@@ -7187,6 +7194,7 @@ class Controller:
                         unresolved.append(f"{key} part {index + 1}")
                 if pub["state"] == "pending" and pub.get("parts") and all(q.get("comment_id") for q in pub["parts"]):
                     pub.update(state="posted", posted_at=now_iso())
+            self.honor_receipt_obligations()  # recorded as delivered: its retraction is queued and sent below
             self.save()
             sent = []
             for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
@@ -7830,12 +7838,31 @@ class Controller:
                 continue
             delivered = pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"])
             if confirmed_only and not delivered:
+                if any(part.get("posting_since") for part in pub["parts"]):  # an ambiguous POST: resolved later
+                    pub["retire_when_delivered"] = why
                 continue
+            pub.pop("retire_when_delivered", None)
             attempted = any(part.get("comment_id") or part.get("posting_since") for part in pub["parts"])
             if pub["state"] == "posted" or attempted:
                 self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
                                              f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
             pub["state"] = "superseded"
+
+    def honor_receipt_obligations(self):
+        """Inside a transaction: a receipt left with a retirement obligation (its POST was ambiguous when the handoff
+        stopped being current) is retracted once reconciliation records it as delivered; one later superseded or
+        withdrawn (for example confirmed absent) needs nothing more."""
+        for key, pub in list(self.state.get("publications", {}).items()):
+            why = pub.get("retire_when_delivered")
+            if not why:
+                continue
+            if pub["state"] in ("superseded", "withdrawn"):
+                pub.pop("retire_when_delivered", None)
+            elif pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"]):
+                self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
+                                             f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
+                pub["state"] = "superseded"
+                pub.pop("retire_when_delivered", None)
 
     def retract_handoff(self, why, status, reason, invalidate=False, pr_text=None):
         """A late or restarted handoff failure, persisted in one save before any delivery: the held cause, one
@@ -7965,7 +7992,12 @@ class Controller:
             else:
                 raise Stop("PAUSED", "older handoff receipts could not be retired and archived; retry finalize")
         except Stop as stop:
-            self.retire_receipts(f"Handoff not current: {stop.reason}")
+            if stop.persisted:
+                raise
+            if "not the pushed head" in stop.reason or "branch moved" in stop.reason:  # material source movement:
+                # the stop, its cause, the retractions, the PR correction and the invalidation in one save
+                self.retract_handoff(f"handoff not current: {stop.reason}", stop.status, stop.reason, invalidate=True)
+            self.retire_receipts(f"Handoff not current: {stop.reason}")  # e.g. a failed archive push: resume retries
             raise
         lost = self.ready_scenario_problems(ready)
         reasons, notes = self.readiness(archive_head)  # also with a loss: independent blockers are carried, not dropped
@@ -8002,6 +8034,9 @@ class Controller:
         self.retire_receipts(f"Superseded by the handoff for archive `{short(archive_head)}`.",
                              keep=f"final-status-{short(archive_head)}")  # never two current receipts
         self.state["handoff_receipt_at"] = archive_head  # from here on, any stop retracts the receipt
+        current = self.state.get("publications", {}).get(f"final-status-{short(archive_head)}")
+        if current:  # readiness was just re-established for this receipt: an earlier obligation no longer applies
+            current.pop("retire_when_delivered", None)
         self.save()
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
@@ -8104,6 +8139,9 @@ class Controller:
         and handoff receipts are excluded: finish_round/finalize re-check their prerequisites before sending them."""
         if getattr(self, "_txn_depth", 0):
             return  # deferred to the caller, after the transaction is persisted
+        if any(pub.get("retire_when_delivered") for pub in self.state.get("publications", {}).values()):
+            with self.txn():
+                self.honor_receipt_obligations()
         # in the persisted numeric order the messages were queued (never the state file's key order, which is
         # lexical after a reload: status-10 would precede status-7)
         for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):

@@ -3881,7 +3881,8 @@ class DevProcRoundThreeTests(CrashFixture, Base):
         git(other, "push", "--quiet", "origin", env.branch)
         with self.assertRaises(ar.Stop):
             ctl.finalize()
-        self.assertIn("handoff above is not current", env.gh.comments_list[-1]["body"])
+        self.assertTrue(any("handoff above is not current" in c["body"]  # then the stop's own notice
+                            for c in env.gh.comments_list))
 
     def test_parseable_damaged_receipt_and_gate_check_before_publication(self):
         """R1-F2."""
