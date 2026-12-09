@@ -153,7 +153,7 @@ class FakeReviewer:
         return {"model": "gpt-6.2-astra", "effort": self.effort, "sandbox": "read-only"}
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
-            on_start=None):
+            on_start=None, on_unconfirmed=None):
         if on_start:
             on_start(None)  # simulated: no OS process
         item = self.script.pop(0)
@@ -1638,6 +1638,89 @@ class MachinePortabilityTests(unittest.TestCase):
         self.acceptance("interrupted-creation", pid=created[0].pid, exit_code=created[0].returncode, confirmed=True)
 
     @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_second_interrupt_during_launch_cleanup_keeps_the_pid(self):
+        """Ctrl-C held back during creation is delivered once the reviewer is owned; a second interrupt arrives
+        during that cleanup: the PID and an unconfirmed outcome survive, reach on_start and the private record, and
+        closing the job still ends the reviewer."""
+        shim = self.reviewer_shim("second-interrupt", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def interrupted_cleanup(*args, **kwargs):
+            raise KeyboardInterrupt  # the second interrupt
+        recorded, unconfirmed = [], []
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", interrupted_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high",
+                                    "executable": str(shim)})
+            work = self.env.root / "review-work-second-interrupt"
+            work.mkdir()
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True, on_start=recorded.append,
+                    on_unconfirmed=lambda pid, detail: unconfirmed.append((pid, detail)))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertEqual([created[0].pid], recorded)
+        self.assertEqual(created[0].pid, unconfirmed[0][0])
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+        self.acceptance("second-interrupt", pid=created[0].pid, recorded=recorded, exit_code=created[0].returncode)
+
+    def test_the_launch_handoff_is_inside_the_cleanup_guard(self):
+        """Ctrl-C arrives as the launch returns, before the run loop: it is held until the reviewer is bound inside
+        the cleanup guard, which then ends it."""
+        shim = self.reviewer_shim("handoff", [self.turn_context(approval_policy="never")], 30, False)
+        real, launched = ar.popen_contained, []
+
+        def launch_then_interrupt(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            launched.append(proc)
+            signal.raise_signal(signal.SIGINT)  # held back by the guard's own section
+            return proc
+        with mock.patch.object(ar, "popen_contained", launch_then_interrupt), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "handoff")
+        self.assertIsNotNone(launched[0].returncode)  # ended and reaped by the guard
+        self.assertIn("confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+
+    def test_an_unconfirmed_cleanup_under_ctrl_c_reaches_private_state(self):
+        """Ctrl-C reaches the controller while the reviewer runs and its tree cannot be confirmed ended: the
+        interrupt propagates, the unconfirmed tree is recorded through on_unconfirmed, and the controller's recovery
+        reports it instead of a generic interrupted attempt."""
+        shim = self.reviewer_shim("ctrl-c-unconfirmed", [self.turn_context(approval_policy="never")], 30, False)
+        calls, unconfirmed = [], []
+
+        def interrupt_on_second_poll(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return None
+        work = self.env.root / "review-work-ctrl-c-unconfirmed"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with mock.patch.object(ar, "reviewer_launch_problem", side_effect=interrupt_on_second_poll), \
+                mock.patch.object(ar, "REVIEWER_LAUNCH_POLL_S", 0.2), self.unconfirmed_cleanup(), \
+                self.assertRaises(KeyboardInterrupt):
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True,
+                    on_unconfirmed=lambda pid, detail: unconfirmed.append((pid, detail)))
+        self.assertEqual(1, len(unconfirmed))
+        pid, detail = unconfirmed[0]
+        self.assertIn("NOT confirmed ended (KeyboardInterrupt)", detail)
+        ctl = self.env.controller()
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait(timeout=30)
+        rnd = {"attempts": [{"n": 1, "pid": gone.pid, "cleanup_unconfirmed": {"pid": pid, "detail": detail,
+                                                                                 "at": "t"}}]}
+        ctl.reconcile_reviewer_attempt(rnd, self.env.root / "rounds-r01")
+        self.assertIn("not confirmed ended when the controller stopped", " ".join(rnd["attempts"][0]["reasons"]))
+        self.acceptance("ctrl-c-unconfirmed", pid=pid, recorded=bool(unconfirmed))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
     def test_an_interrupted_containment_ends_the_suspended_reviewer(self):
         """Ctrl-C arrives while the suspended reviewer is being put in its job: it is ended (its real handle is
         signaled) and the interrupt propagates with that outcome noted."""
@@ -1792,11 +1875,12 @@ class MachinePortabilityTests(unittest.TestCase):
                                 start_new_session=True)
         time.sleep(0.5)
 
-        def cleanup():
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, 9)
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=10)
+        def cleanup():  # only a group whose leader this test still holds: a released number is never signalled
+            if proc.returncode is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, 9)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=10)
         self.addCleanup(cleanup)
         return proc
 
@@ -1831,8 +1915,52 @@ class MachinePortabilityTests(unittest.TestCase):
             os.kill(pgid, sig)  # the hidden member is not reached
         with mock.patch.object(ar.os, "killpg", leader_only), \
                 mock.patch.object(ar, "group_has_live_member", return_value=False), \
-                mock.patch.object(ar, "process_view_complete", return_value=False):
-            self.assertFalse(ar.end_owned_group(proc, time.monotonic() + 5))
+                mock.patch.object(ar, "proc_mount_options", return_value="rw,nosuid,nodev,hidepid=invisible"):
+            self.assertFalse(ar.end_owned_group(proc, time.monotonic() + 5))  # the real decision: a restricted view
+
+    def test_process_view_completeness_comes_from_the_proc_mount(self):
+        """Linux: a listing is complete only when /proc is mounted without hidepid or subset restrictions (an
+        unreadable mount table is incomplete), whatever the visible users; elsewhere listings are complete."""
+        cases = {"rw,nosuid,nodev,noexec,relatime": True, "rw,hidepid=2": False, "rw,hidepid=invisible": False,
+                 "rw,subset=pid": False, "rw,hidepid=0": True, None: False}
+        with mock.patch.object(ar.sys, "platform", "linux"):
+            for options, complete in cases.items():
+                with mock.patch.object(ar, "proc_mount_options", return_value=options):
+                    self.assertEqual(complete, ar.process_view_complete(), options)
+        with mock.patch.object(ar.sys, "platform", "darwin"):
+            self.assertTrue(ar.process_view_complete())
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_a_collected_leader_is_never_group_signalled_without_waitid(self):
+        """Without os.waitid, a leader the process table no longer shows (collected; its number possibly reused) is
+        a lost identity: no killing signal is sent to its number and the end is unconfirmed."""
+        proc = self.posix_group()
+        real_killpg, killing = os.killpg, []
+
+        def killpg(pgid, sig):
+            if sig:
+                killing.append(pgid)
+            return real_killpg(pgid, sig)
+        with mock.patch.object(ar, "HAS_WAITID", False), mock.patch.object(ar, "leader_state", return_value="gone"), \
+                mock.patch.object(ar.os, "killpg", killpg):
+            self.assertFalse(ar.end_owned_group(proc, time.monotonic() + 2))
+        self.assertEqual([], killing)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process table")
+    def test_the_no_waitid_exit_probe_honours_its_deadline(self):
+        """A stalled process-table reading with little time left: the leader's state is inconclusive (not "gone"),
+        and exit observation returns at its bound."""
+        stalled = [sys.executable, "-c", "import sys, time; time.sleep(30)"]
+        proc = self.posix_group()
+        with mock.patch.object(ar, "PS_STAT_ARGV", stalled):
+            began = time.monotonic()
+            self.assertIsNone(ar.leader_state(proc.pid, time.monotonic() + 0.3))
+            self.assertLess(time.monotonic() - began, 0.8)
+            with mock.patch.object(ar, "HAS_WAITID", False):
+                began = time.monotonic()
+                self.assertFalse(ar.wait_exited(proc, 0.3))
+                self.assertLess(time.monotonic() - began, 1.0)
+        self.assertFalse(getattr(proc, "_agent_review_identity_lost", False))
 
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_shared_posix_callers_keep_their_base_cleanup(self):
@@ -1857,7 +1985,7 @@ class MachinePortabilityTests(unittest.TestCase):
 
         def killpg(pgid, sig):
             if sig:
-                observed.append(ar.zombie_unreaped(pgid))
+                observed.append(ar.leader_state(pgid, time.monotonic() + 10) == "zombie")
             return real_killpg(pgid, sig)
         with mock.patch.object(ar, "HAS_WAITID", False), mock.patch.object(ar.os, "killpg", killpg):
             info = self.run_shim(shim, "no-waitid")

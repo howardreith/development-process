@@ -677,13 +677,24 @@ def popen_contained(command, kill_on_close=False, **kwargs):
             owned = _create_and_adopt(job, command, kwargs)
     except KeyboardInterrupt as exc:
         if owned is not None:  # held back until the reviewer was owned: end it now, then let the interrupt through
-            deadline = time.monotonic() + TREE_END_WAIT_S
-            ended = kill_tree(owned, deadline=deadline) and wait_by(owned, deadline)
-            job.close()
+            with contextlib.suppress(Exception):  # known before any cleanup step can be interrupted
+                exc.pid, exc.confirmed_ended = owned.pid, False
+            ended = False
+            try:
+                deadline = time.monotonic() + TREE_END_WAIT_S
+                ended = kill_tree(owned, deadline=deadline) and wait_by(owned, deadline)
+            except BaseException as again:  # a second interrupt: it carries the same identity and outcome
+                with contextlib.suppress(Exception):
+                    again.pid, again.confirmed_ended = owned.pid, False
+                add_note(again, f"reviewer {owned.pid} was started; its cleanup was interrupted (NOT confirmed "
+                                "ended)")
+                raise
+            finally:
+                job.close()  # kill-on-close: whatever is still in the job ends with it
             add_note(exc, f"reviewer {owned.pid} was started and then " +
                      ("confirmed ended" if ended else "NOT confirmed ended"))
             with contextlib.suppress(Exception):
-                exc.pid, exc.confirmed_ended = owned.pid, ended
+                exc.confirmed_ended = ended
         raise
     return owned
 
@@ -769,25 +780,29 @@ def group_has_live_member(pgid, deadline):
     return False
 
 
-def process_view_complete(deadline):
-    """Whether this process can see every process (so no group member can be hidden from a listing): it runs as
-    root, or the listing shows processes of other users (no `hidepid`-style restriction). False when it cannot be
-    told by the deadline."""
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        return True
+def proc_mount_options():
+    """The mount options of /proc (Linux), or None when they cannot be read."""
     try:
-        lister = subprocess.Popen(["ps", "-eo", "uid="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                  start_new_session=True)
+        for line in Path("/proc/self/mounts").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[1] == "/proc" and parts[2] == "proc":
+                return parts[3]
     except OSError:
+        return None
+    return None
+
+
+def process_view_complete(deadline=None):
+    """Whether a process listing can show every process (so no member of the reviewer's group can be hidden from
+    it). Linux: /proc is mounted without `hidepid` or `subset` restrictions (any other answer, including an unreadable
+    mount table, is incomplete). Other POSIX systems list every process for every user."""
+    if not sys.platform.startswith("linux"):
+        return True
+    options = proc_mount_options()
+    if options is None:
         return False
-    try:
-        output, _ = lister.communicate(timeout=max(0.0, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            lister.kill()
-        return False
-    me = str(os.geteuid()) if hasattr(os, "geteuid") else None
-    return lister.returncode == 0 and any(line.strip() and line.strip() != me for line in output.splitlines())
+    restricted = [o for o in options.split(",") if o.startswith("hidepid=") and o.split("=", 1)[1] not in ("0", "off")]
+    return not restricted and not any(o.startswith("subset=") for o in options.split(","))
 
 
 def group_gone(pgid, deadline):
@@ -805,30 +820,49 @@ def group_gone(pgid, deadline):
     return not group_has_live_member(pgid, deadline) and process_view_complete(deadline)
 
 
-def zombie_unreaped(pid):
-    """Without os.waitid: whether `pid` is a zombie (exited, not yet reaped), read from the process table without
-    reaping it. False when it cannot be told."""
+PS_STAT_ARGV = ["ps", "-o", "stat=", "-p"]
+
+
+def leader_state(pid, deadline):
+    """Without os.waitid: the reviewer leader's state from the process table, without reaping it, observed by the
+    deadline (the listing and its shutdown included). "zombie" (exited, still reserved), "running", "gone" (no such
+    process: collected, its ID possibly reused) or None (inconclusive)."""
     try:
-        listing = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
-                                 start_new_session=True)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return listing.returncode == 0 and listing.stdout.strip().startswith("Z")
+        lister = subprocess.Popen(PS_STAT_ARGV + [str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  text=True, start_new_session=True)
+    except OSError:
+        return None
+    try:
+        output, _ = lister.communicate(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            lister.kill()
+        return None
+    state = output.strip()
+    if lister.returncode != 0 and not state:
+        return "gone"  # ps reports no such process
+    if not state:
+        return None
+    return "zombie" if state.startswith("Z") else "running"
 
 
 HAS_WAITID = hasattr(os, "waitid")
 
 
-def exited_unreaped(proc):
+def exited_unreaped(proc, deadline=None):
     """Whether proc has exited, without reaping it on POSIX: its PID, and so the ID of the group it leads, stay
-    reserved until the caller reaps it. Without os.waitid the process table is read instead. A process already
-    reaped elsewhere is marked as having lost its group identity. (Windows: the Popen handle reserves the PID.)"""
+    reserved until the caller reaps it. Without os.waitid the process table is read instead (by the deadline); a
+    leader found gone has been collected elsewhere and is marked as having lost its group identity, and an
+    inconclusive reading counts as still running. (Windows: the Popen handle reserves the PID.)"""
     if proc.returncode is not None:
         return True
     if os.name == "nt":
         return proc.poll() is not None
     if not HAS_WAITID:
-        return zombie_unreaped(proc.pid)
+        state = leader_state(proc.pid, time.monotonic() + 10 if deadline is None else deadline)
+        if state == "gone":
+            proc._agent_review_identity_lost = True
+        return state in ("zombie", "gone")
     try:
         return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
     except ChildProcessError:  # reaped by someone else: its ID may already belong to another process
@@ -840,11 +874,23 @@ def wait_exited(proc, seconds):
     """Wait up to `seconds` for proc to exit, without reaping it on POSIX (see exited_unreaped)."""
     end = time.monotonic() + seconds
     while True:
-        if exited_unreaped(proc):
+        if exited_unreaped(proc, end):
             return True
         if time.monotonic() >= end:
             return False
         time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+
+
+def leader_retained(proc, deadline):
+    """Whether this controller still holds the reviewer leader (running, or exited and unreaped), so its group ID is
+    reserved: from os.waitid where available, otherwise from the process table by the deadline."""
+    if HAS_WAITID:
+        try:
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            return True
+        except ChildProcessError:
+            return False
+    return leader_state(proc.pid, deadline) in ("running", "zombie")
 
 
 def end_owned_group(proc, deadline):
@@ -852,6 +898,9 @@ def end_owned_group(proc, deadline):
     wait until no visible live member is left, reap the leader, then confirm with a non-delivering probe that no
     member at all remains. Once the leader is reaped, or its identity was lost, no killing signal is sent again.
     Returns whether the group is confirmed ended."""
+    if proc.returncode is None and not getattr(proc, "_agent_review_identity_lost", False) \
+            and not leader_retained(proc, deadline):
+        proc._agent_review_identity_lost = True  # collected or unidentifiable: no signal to its number
     if proc.returncode is None and not getattr(proc, "_agent_review_identity_lost", False):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -1930,7 +1979,7 @@ class CodexReviewer:
         return args + ["-C", str(workdir), "--output-schema", str(schema), "-o", str(result), "--json", "-"]
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
-            on_start=None):
+            on_start=None, on_unconfirmed=None):
         started = time.monotonic()
         # The prompt is written in full before launch and handed over as the child's stdin file, so how fast the
         # reviewer reads it never depends on this loop's polling.
@@ -1940,21 +1989,7 @@ class CodexReviewer:
             stdin.flush()
             stdin.seek(0)
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            # Windows: a kill-on-close job holds the whole tree from before the first instruction (read-only, so
-            # always safe to end); POSIX: its own group, killed as a whole
-            try:
-                proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
-                                       stdin=stdin, stdout=out, stderr=err, env=self.env(), creationflags=flags,
-                                       start_new_session=os.name != "nt")
-            except BaseException as exc:  # containment refused or interrupted
-                pid = getattr(exc, "pid", None)
-                if pid and not getattr(exc, "confirmed_ended", False) and on_start:
-                    try:  # possibly alive: its identity is recorded before the failure propagates
-                        on_start(pid)
-                    except Exception as record_exc:  # noqa: BLE001 - the containment failure stays the cause
-                        add_note(exc, f"its PID {pid} could not be recorded ({record_exc!r})")
-                raise
-            cleanup = {}
+            proc, cleanup = None, {}
 
             def end_reviewer():
                 """End the reviewer's tree under one deadline, set before the first termination attempt and kept
@@ -1969,7 +2004,22 @@ class CodexReviewer:
                     ended = end_owned_group(proc, deadline)
                 cleanup["ended"] = ended
                 return ended
-            try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
+
+            def unconfirmed(pid, exc, detail):
+                """Record a reviewer tree that may still be running, in private state, before the cause propagates."""
+                if on_unconfirmed:
+                    try:
+                        on_unconfirmed(pid, detail)
+                    except Exception as record_exc:  # noqa: BLE001 - the original cause stays the cause
+                        add_note(exc, f"the unconfirmed reviewer {pid} could not be recorded ({record_exc!r})")
+            try:  # from before launch on: whatever stops this controller also ends the reviewer
+                # Windows: a kill-on-close job holds the whole tree from before the first instruction (read-only, so
+                # always safe to end); POSIX: its own group, killed as a whole. Ctrl-C is held back until `proc` is
+                # bound inside this guard, so the reviewer can never exist outside it.
+                with deferred_interrupt():
+                    proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
+                                           stdin=stdin, stdout=out, stderr=err, env=self.env(), creationflags=flags,
+                                           start_new_session=os.name != "nt")
                 timed_out, stopped_early, seen = False, None, {}
                 requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
                 if on_start:
@@ -1986,19 +2036,34 @@ class CodexReviewer:
                 if not end_reviewer():
                     raise OSError(f"the reviewer's process tree (pid {proc.pid}) could not be confirmed ended")
             except BaseException as exc:
+                if proc is None:  # containment refused or interrupted inside the launch
+                    pid = getattr(exc, "pid", None)
+                    if pid and not getattr(exc, "confirmed_ended", False):
+                        if on_start:
+                            try:  # possibly alive: its identity is recorded before the failure propagates
+                                on_start(pid)
+                            except Exception as record_exc:  # noqa: BLE001
+                                add_note(exc, f"its PID {pid} could not be recorded ({record_exc!r})")
+                        unconfirmed(pid, exc, f"reviewer {pid} was not confirmed ended after its launch failed")
+                    raise
                 # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it would
                 # not receive the terminal's signal; end it and every process it started before propagating, and keep
-                # the cleanup outcome (with the PID) on the original exception
+                # the cleanup outcome (with the PID) on the original exception and in private state
                 try:
                     ended = end_reviewer()
                 except BaseException as cleanup_exc:  # the original cause still propagates
+                    ended = False
                     add_note(exc, f"reviewer cleanup (pid {proc.pid}) failed: {cleanup_exc!r}")
                 else:
                     add_note(exc, f"reviewer process tree (pid {proc.pid}) "
                                   + ("confirmed ended" if ended else "NOT confirmed ended"))
+                if not ended:
+                    unconfirmed(proc.pid, exc, f"reviewer process tree (pid {proc.pid}) NOT confirmed ended "
+                                               f"({type(exc).__name__})")
                 raise
             finally:
-                release_job(proc)  # kill-on-close: nothing of the reviewer outlives its job
+                if proc is not None:
+                    release_job(proc)  # kill-on-close: nothing of the reviewer outlives its job
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
                 **({"stopped_early": stopped_early} if stopped_early else {}),
                 "duration_s": round(time.monotonic() - started, 1)}
@@ -4868,13 +4933,16 @@ class Controller:
                 self.live.line(f"review round {rnd['round']} attempt {n}: Codex {req.get('model')}/"
                                f"{req.get('effort')} (read-only) is reviewing candidate {short(rnd['H'])}; its "
                                "activity follows")
+            def on_unconfirmed(pid, detail):  # the attempt keeps it, even when Ctrl-C then propagates
+                attempt["cleanup_unconfirmed"] = {"pid": pid, "detail": detail, "at": now_iso()}
+                self.save()
             events = rnd_dir / f"events-{n}.jsonl"
             tail = EventTail(events, self.live, render_codex_event)
             tail.start()
             try:
                 info = reviewer.run(prompt, snapshot, schema, result_path, events,
                                     rnd_dir / f"stderr-{n}.txt", self.cfg["reviewer"]["timeout_minutes"] * 60,
-                                    on_start=on_start)
+                                    on_start=on_start, on_unconfirmed=on_unconfirmed)
             except OSError as exc:  # stream setup or process creation failed before any process started
                 if "pid" in attempt:
                     raise
@@ -4915,9 +4983,13 @@ class Controller:
                 live += [pid for pid in processes_with(spelling) if pid not in live]
         if live:
             raise Stop("PAUSED", f"reviewer attempt {last['n']} is still running (pids {live})")
-        last.update(ended=now_iso(), ok=False, fatal=False,
-                    reasons=["interrupted: the controller exited during this attempt; output without an exit status "
-                             "is not trusted"])
+        reasons = ["interrupted: the controller exited during this attempt; output without an exit status is not "
+                   "trusted"]
+        if last.get("cleanup_unconfirmed"):  # recorded when the controller stopped: never folded into the generic text
+            gap = last["cleanup_unconfirmed"]
+            reasons.append(f"its process tree was not confirmed ended when the controller stopped (pid {gap.get('pid')}, "
+                           f"{gap.get('at')}): {gap.get('detail')}")
+        last.update(ended=now_iso(), ok=False, fatal=False, reasons=reasons)
         snapshot = rnd_dir / f"snapshot-{last['n']}"
         if getattr(self, "_deferred_removals", None) is not None:
             self._deferred_removals.append(snapshot)  # removed only once the enclosing activation has committed
