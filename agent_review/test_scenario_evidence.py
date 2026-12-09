@@ -2745,6 +2745,138 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual("PAUSED", state["status"])
         self.assertIn("material change after the ready review", state["status_reason"])
 
+    def test_a_failed_receipt_lookup_cannot_roll_back_a_detected_failure(self):  # R17-F1
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+
+        def crash_after_receipt(record):  # the handoff receipt is stored, then finalization is interrupted
+            if "awaiting owner review" in record["body"]:
+                env.gh.on_post = None
+                raise KeyboardInterrupt("simulated interruption after the handoff receipt was posted")
+        env.gh.on_post = crash_after_receipt
+        with self.assertRaises(KeyboardInterrupt):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.alter_request(env)
+        real_readiness, real_comments = ar.Controller.readiness, env.gh.comments
+        armed = {"on": False, "failed": 0}
+
+        def readiness(controller, *args, **kwargs):  # once the alteration is detected, the next lookup fails
+            reasons, notes = real_readiness(controller, *args, **kwargs)
+            if reasons and not armed["failed"]:
+                armed["on"] = True
+            return reasons, notes
+
+        def comments(number):  # the receipt reconciliation's GitHub listing
+            if armed["on"]:
+                armed.update(on=False, failed=1)
+                raise ar.CommandError(["gh", "api", "comments"], argparse.Namespace(stderr="HTTP 502", stdout="",
+                                                                                     returncode=1))
+            return real_comments(number)
+        env.gh.comments = comments
+        with mock.patch.object(ar.Controller, "readiness", readiness):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])  # the restarted finalization
+        self.assertEqual(1, armed["failed"])  # the lookup after detection did fail
+        env.gh.comments = real_comments
+        state = env.controller().state  # reloaded
+        self.assertTrue(any("missing or altered" in c for c in state.get("held_causes") or []))
+        self.assert_handoff_retracted(env, enrollment)
+        self.assertTrue(any("missing or altered" in c for c in env.controller().state.get("held_causes") or []))
+
+    def test_a_failed_check_after_the_receipt_retracts_it(self):  # R17-F2
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        log = next(iter((env.controller().dir / "evidence").glob("gate-smoke-*.log")))
+        real_pr = env.gh.pr
+        armed = {"on": False}
+
+        def lose_on_receipt(record):  # SIMULATED: the bound log is lost while the receipt is stored
+            if "awaiting owner review" in record["body"]:
+                env.gh.on_post = None
+                log.unlink()
+                armed["on"] = True
+
+        def pr_once_failing(number):  # the next PR lookup fails once
+            if armed["on"]:
+                armed["on"] = False
+                raise ar.CommandError(["gh", "pr", "view"], argparse.Namespace(stderr="HTTP 502", stdout="",
+                                                                                returncode=1))
+            return real_pr(number)
+        env.gh.on_post, env.gh.pr = lose_on_receipt, pr_once_failing
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual(0, code, out)
+        for _ in (1, 2):  # reads restored
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        receipts = [k for k in state["publications"] if k.startswith("final-status-") and ar.VERDICT_KEY_RE.match(k)]
+        self.assertTrue(receipts and all(state["publications"][k]["state"] == "superseded" for k in receipts))
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+        self.assertIsNone(state.get("handoff"))
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", state["status"])
+
+    def test_source_movement_on_replay_is_invalidated_durably(self):  # R17-F3
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)
+        env.commit("feature.txt", "late\n", "a source change after the handoff edit")
+        env.push()
+        real_settle = ar.Controller.settle_publications
+
+        def crash_once_queued(controller, *args, **kwargs):  # interrupted right after the invalidation save
+            if any(k.endswith("-retired") for k in controller.state.get("publications", {})):
+                ar.Controller.settle_publications = real_settle
+                raise KeyboardInterrupt("simulated interruption after the invalidation was saved")
+            return real_settle(controller, *args, **kwargs)
+        with mock.patch.object(ar.Controller, "settle_publications", crash_once_queued), \
+                self.assertRaises(KeyboardInterrupt):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state  # reloaded
+        self.assertEqual("PAUSED", state["status"])
+        self.assertIsNone(state.get("ready_review"))
+        self.assert_handoff_retracted(env, enrollment)
+        developer, reviewer = len(env.developer.calls), len(env.reviewer.calls)
+        code, out = t.run_cli(env, ["run", "--enrollment", enrollment])  # before an owner resume
+        self.assertNotEqual(0, code, out)
+        self.assertEqual((developer, reviewer), (len(env.developer.calls), len(env.reviewer.calls)))
+        self.assertEqual("PAUSED", env.controller().state["status"])
+
+    def test_a_staged_request_naming_another_checkpoint_type_is_never_reviewed(self):  # R17-F4
+        env = self.headless_env()
+        ctl = env.controller()
+        ctl.state["project"]["required_gates"] = ["smoke"]
+        ctl.save()
+
+        def work(e):
+            e.commit("feature.txt", "fixed\n", "repair save/load")
+            e.push()
+            e.controller().run_gate("smoke", ["--scenario", "save_load"])
+            return t.report(e, "final")
+
+        def reverify(e):
+            e.controller().run_gate("smoke", ["--scenario", "save_load"])
+            return t.report(e, "final")
+        env.developer.script = [work, reverify]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        seen = {}
+        env.reviewer.during_run = lambda: seen.update(json.loads(
+            (Path(env.reviewer.calls[-1]["workdir"]) / ".agent-review-inputs" / "request.json").read_text(
+                encoding="utf-8")))
+        real = ar.Controller.staged_evidence_changes
+        done = {"edited": False}
+
+        def retype_then_compare(controller, *args, **kwargs):  # only checkpoint_type, in the reviewer's copy
+            if not done["edited"]:
+                done["edited"] = True
+                staged = controller._staged["inbox"] / "request.json"
+                data = json.loads(staged.read_text(encoding="utf-8"))
+                self.assertEqual("final", data["checkpoint_type"])
+                data["checkpoint_type"] = "intermediate"
+                staged.write_text(json.dumps(data), encoding="utf-8")
+            return real(controller, *args, **kwargs)
+        with mock.patch.object(ar.Controller, "staged_evidence_changes", retype_then_compare):
+            code, out = t.run_cli(env, ["run", "--enrollment", env.controller().state["enrollment_id"]])
+        self.assertEqual(0, code, out)
+        self.assertEqual((2, 1), (len(env.developer.calls), len(env.reviewer.calls)))  # refused, then dispatched
+        self.assertEqual("final", seen.get("checkpoint_type"))
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""

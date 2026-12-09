@@ -3326,7 +3326,8 @@ class DevProcRoundTwoTests(CrashFixture, Base):
         env.push()
         with self.assertRaises(ar.Stop):
             ctl.finalize()
-        self.assertIn("the owner-review handoff above is not current", env.gh.comments_list[-1]["body"])
+        self.assertTrue(any("the owner-review handoff above is not current" in c["body"]  # then the paused notice
+                            for c in env.gh.comments_list))
         self.assertTrue(ar.VERDICT_KEY_RE.match("r100-review"))
 
     def test_damaged_receipts_fail_closed_and_passes_recheck_gates(self):

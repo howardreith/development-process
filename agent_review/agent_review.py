@@ -6016,20 +6016,21 @@ class Controller:
             if problem:
                 scenario_problems.append(f"scenario {ref.get('scenario')} ({problem})")
         inbox_request = staged.get("inbox") and staged["inbox"] / "request.json"
-        try:
-            bound_in_request = (json.loads(inbox_request.read_text(encoding="utf-8")).get("required_scenarios")
-                                if inbox_request and inbox_request.is_file() else None)
-        except (OSError, ValueError, AttributeError):
-            bound_in_request = None
-        if (rnd.get("scenarios") or []) != (bound_in_request or []):
-            scenario_problems.append("the reviewer's request file does not carry the round's scenario references")
-        try:
-            staged_request = json.loads(inbox_request.read_text(encoding="utf-8")) if inbox_request else {}
-        except (OSError, ValueError, AttributeError):
-            staged_request = None
-        if inbox_request and (not isinstance(staged_request, dict) or any(
-                staged_request.get(k) != rnd.get(k) for k in ("round", "request_id", "checkpoint_id", "H", "B", "M"))):
-            scenario_problems.append("the reviewer's request file does not name the round's candidate and request")
+        if inbox_request:  # one parse: the identity and the scenario references come from the same request
+            try:
+                staged_request = json.loads(inbox_request.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                staged_request = None
+            if not isinstance(staged_request, dict):
+                scenario_problems.append("the reviewer's request file is missing or unreadable")
+            else:
+                if (rnd.get("scenarios") or []) != (staged_request.get("required_scenarios") or []):
+                    scenario_problems.append("the reviewer's request file does not carry the round's scenario "
+                                             "references")
+                if any(staged_request.get(k) != rnd.get(k) for k in ("round", "request_id", "checkpoint_id",
+                                                                     "checkpoint_type", "H", "B", "M")):
+                    scenario_problems.append("the reviewer's request file does not name the round's candidate, "
+                                             "checkpoint and request")
         if gate_problems:
             return "gate", gate_problems + scenario_problems
         if scenario_problems:
@@ -7818,14 +7819,20 @@ class Controller:
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
         return reasons, notes
 
-    def queue_receipt_retractions(self, why, keep=None):
-        """Inside a transaction: one retraction per visible (or possibly visible) receipt, each receipt superseded."""
+    def queue_receipt_retractions(self, why, keep=None, confirmed_only=False):
+        """Inside a transaction: one retraction per receipt that was, or may have been, delivered (from the recorded
+        delivery state alone: no GitHub read can fail or roll the save back), each receipt then superseded. With
+        confirmed_only (a stop recorded by the command guard), only receipts recorded as delivered are retracted; one
+        whose own POST failed or has an unknown outcome is left to authenticated reconciliation and activation."""
         for key, pub in list(self.state.get("publications", {}).items()):
             if not key.startswith("final-status-") or not VERDICT_KEY_RE.match(key) or pub["state"] == "superseded" \
                     or key == keep:
                 continue
-            uncertain = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
-            if pub["state"] == "posted" or self.visible_parts(key, pub) or uncertain:
+            delivered = pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"])
+            if confirmed_only and not delivered:
+                continue
+            attempted = any(part.get("comment_id") or part.get("posting_since") for part in pub["parts"])
+            if pub["state"] == "posted" or attempted:
                 self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
                                              f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
             pub["state"] = "superseded"
@@ -7839,7 +7846,8 @@ class Controller:
             self.state["held_causes"] = ["not ready for owner review: " + why]
             if pr_text or self.state.get("handoff_edit_at"):
                 self.queue_public_op("pr_body", text=pr_text or f"not ready for owner review ({why}).")
-                self.state.pop("handoff_edit_at", None)
+            self.state.pop("handoff_edit_at", None)
+            self.state.pop("handoff_receipt_at", None)
             self.queue_receipt_retractions(("Ready result invalidated: " if invalidate else
                                             "Not ready for owner review: ") + why)
             if invalidate:
@@ -7854,19 +7862,11 @@ class Controller:
         raise Stop(status, reason, persisted=True)
 
     def retire_receipts(self, why, keep=None):
-        """Any unsuperseded handoff receipt stops being current. The correction for a visible receipt is persisted
-        before the receipt is marked superseded, so an interruption can never lose it; queued corrections are sent
-        by settle_publications."""
-        for key, pub in list(self.state.get("publications", {}).items()):
-            if not key.startswith("final-status-") or not VERDICT_KEY_RE.match(key) or pub["state"] == "superseded" \
-                    or key == keep:
-                continue
-            uncertain = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
-            if pub["state"] == "posted" or self.visible_parts(key, pub) or uncertain:  # may still appear
-                self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
-                                             f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
-            pub["state"] = "superseded"
-            self.save()
+        """Any unsuperseded handoff receipt stops being current. Its correction (for a receipt that was or may have
+        been delivered) is persisted in the same save that marks it superseded; queued corrections are sent by
+        settle_publications."""
+        with self.txn():
+            self.queue_receipt_retractions(why, keep=keep)
         self.settle_publications()
 
     def retire_verdict(self, rnd, why, envelope=None, stale=None, historical_if_unsent=False, persist_with=None):
@@ -7950,7 +7950,7 @@ class Controller:
         ok, why = check_archive_only(self.git, ready["H"], head, self.cfg["transcript_dir"], self.state["pr"]["number"],
                                      self.state.get("archived", {}))
         if not ok:
-            self.invalidate_ready("; ".join(why))
+            self.invalidate_ready_durably("; ".join(why))
         try:
             for _ in range(3):  # corrections of older receipts are archived before the new receipt is posted
                 archive_head = self.archive("final")
@@ -7974,7 +7974,7 @@ class Controller:
             return self.scenario_reopen(lost, self.independent_blockers(reasons))
         if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
                for r in reasons):
-            self.invalidate_ready("; ".join(reasons))
+            self.invalidate_ready_durably("; ".join(reasons))
         if reasons:  # the cause, retractions, a pending handoff edit's correction and the stop: one save
             self.retract_handoff("; ".join(reasons), "BLOCKED", "not ready for owner review: " + "; ".join(reasons))
         summary = ready["summary"]
@@ -8001,6 +8001,8 @@ class Controller:
                  "_Automated workflow status posted through the owner's GitHub account; not a human approval._"]
         self.retire_receipts(f"Superseded by the handoff for archive `{short(archive_head)}`.",
                              keep=f"final-status-{short(archive_head)}")  # never two current receipts
+        self.state["handoff_receipt_at"] = archive_head  # from here on, any stop retracts the receipt
+        self.save()
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
         lost = self.ready_scenario_problems(ready)
@@ -8020,6 +8022,7 @@ class Controller:
             self.invalidate_ready_durably("; ".join(final), pr_text=f"handoff for `{short(archive_head)}` superseded "
                                                                    f"during publication ({'; '.join(final)}).")
         self.state.pop("handoff_edit_at", None)  # the handoff is now the PR's true status
+        self.state.pop("handoff_receipt_at", None)
         self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
                           handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
         self.transition("done", "owner review handoff posted")
@@ -8164,6 +8167,7 @@ class Controller:
                               + (" The review-round budget is exhausted; the enrollment is BLOCKED until the owner "
                                  "extends it." if exhausted else ""))
             self.state.pop("handoff_edit_at", None)  # corrected by the update below
+            self.state.pop("handoff_receipt_at", None)
             self.queue_public_op("pr_body", text=f"handoff superseded ({moved}); review reopened"
                                                  + ("; blocked: round budget exhausted." if exhausted else "."))
             self.transition("develop", f"handoff superseded: {moved}", save=False)
@@ -8196,7 +8200,7 @@ class Controller:
     def update_pr_body(self, text, expected_head=None):
         pr = self.pr_view()
         if expected_head and pr["headRefOid"] != expected_head:
-            self.invalidate_ready(f"PR head moved to {short(pr['headRefOid'])} before the status update")
+            self.invalidate_ready_durably(f"PR head moved to {short(pr['headRefOid'])} before the status update")
         start, end = STATUS_START, STATUS_END
         section = sanitize(f"{start}\n**Agent review status:** {text} Records: `{self.transcript_folder()}/`.\n{end}")[0]
         body = pr.get("body") or ""
@@ -10207,10 +10211,13 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
                     controller.state.setdefault("transitions", []).append(
                         {"at": now_iso(), "from": controller.state.get("phase"), "to": controller.state.get("phase"),
                          "why": f"{stop.status}: {stop.reason}"})
-                    if controller.state.get("handoff_edit_at"):  # no PR read needed: the obligation is recorded
-                        controller.queue_public_op("pr_body", text=f"not ready for owner review ({public}).")
-                        controller.queue_receipt_retractions("Not ready for owner review: " + public)
+                    if controller.state.get("handoff_edit_at") or controller.state.get("handoff_receipt_at"):
+                        if controller.state.get("handoff_edit_at"):  # no PR read needed: the obligation is recorded
+                            controller.queue_public_op("pr_body", text=f"not ready for owner review ({public}).")
+                        controller.queue_receipt_retractions("Not ready for owner review: " + public,
+                                                             confirmed_only=True)
                         controller.state.pop("handoff_edit_at", None)
+                        controller.state.pop("handoff_receipt_at", None)
                 controller.publish_status(stop.status, public)
             more = {}
             if extra_on_stop:  # for example a review accepted (and charged) before the stop

@@ -473,7 +473,10 @@ How the controller checks a scenario:
   result, with the stop and its notice, in one save before any delivery. From
   the moment the awaiting-owner-review edit may land, any stop (including a
   restart's, or an operational failure) queues the PR status correction and
-  the receipt retractions without needing to read the PR. Command labels in
+  the receipt retractions without needing to read the PR; likewise from the
+  moment the receipt itself may be posted. Which receipts to retract is decided
+  from the recorded delivery state, so no GitHub read can roll the stop back;
+  source movement on a replay takes the same durable path. Command labels in
   public text carry only the program and its subcommand words. `settle-publications` treats an undecodable PR response
   as a retryable failure. Re-verifying an existing handoff (`status --remote`,
   `resume`) applies the same scenario check last.
