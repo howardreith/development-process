@@ -135,11 +135,15 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   output, bounded (its shutdown included) by the same deadline; only its
   success counts, since a missing target says nothing about descendants. A tree
   that cannot be confirmed ended fails the run. The original exception always
-  propagates with the cleanup outcome and PID attached: for an ordinary
-  operational failure they appear in the local `status` reason; after Ctrl-C an
-  unconfirmed cleanup is saved on the review attempt (`cleanup` and
-  `cleanup_unconfirmed`) and reported in that attempt's interrupted record when
-  the controller recovers it.
+  propagates with the cleanup outcome and PID attached. Once the reviewer's
+  process is bound, any failure or Ctrl-C that ends it also saves the outcome
+  on the review attempt, under the same hold: the PID and `cleanup` (with
+  whether the end was confirmed). A confirmed end closes the attempt, so `watch`
+  and recovery treat it as finished and never consult that PID again; an
+  unconfirmed one adds `cleanup_unconfirmed`, keeps the attempt open, and is
+  reported in its interrupted record when the controller recovers it. The saved
+  attempt is where the PID is always found: the local `status` reason carries
+  the error and its notes, which name the PID only when the failure does.
   Only the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
@@ -513,7 +517,9 @@ after it, chained by digest to the previous entry. The allowance is the plan's
 own plus every extension; elapsed time keeps counting from capture.
 `sprint-status` shows the history and the effective allowance, all from one
 reading at one instant; `sprint-extend` reports the grant it committed even if
-the status reading that follows fails (do not repeat it). The chain detects an
+the status reading that follows fails, or Ctrl-C arrives after the commit (it
+prints the committed entry marked `interrupted_after_commit`, then exits as
+interrupted); do not repeat it. The chain detects an
 entry whose fields are missing, mistyped or inconsistent (including an elapsed
 time that disagrees with its own authorization instant and the capture), an
 edited or reordered earlier entry (the next entry's link no longer matches), a
@@ -586,38 +592,79 @@ predecessor's new handoff. A moved child can then change developer with `transfe
 
 **Unstarted children under a later version.** A child enrolls under the workflow its sprint captured. When that
 version can no longer serve (for example, it predates extensions and reads an extended sprint as exhausted), the
-owner can authorize one reviewed later version for the children not yet enrolled. Run it from that installed version,
-naming its own fingerprint (`status` or `current.json` shows it); any other fingerprint is refused:
+owner can authorize one reviewed, installed later version for the children that never enrolled. Run it from that
+installed package (`<install dir>/versions/<package>/agent_review.py`), naming its fingerprint (the `fingerprint` in
+`<install dir>/current.json` or the package's `MANIFEST.json`) and the controller change's own enrollment, whose
+owner-review handoff reviewed the source the package was installed from:
 
 ```powershell
-python $ar sprint-authorize-workflow --id <sprint-id> --workflow <this version's 64-hex fingerprint> --reason "<owner decision>"
+python <install dir>/versions/<package>/agent_review.py sprint-authorize-workflow --id <sprint-id> `
+  --project <project> --workflow <fingerprint> --reviewed-enrollment <controller change's enrollment> `
+  --reason "<owner decision>"
 ```
 
-The command holds the sprint lock and every declared child's branch lock, so an enrollment or child operation in
-progress refuses it rather than racing it. It lists the children with no enrollment claim, refusing when a claim's
-ownership cannot be established or belongs to anything but that sprint child, and appends one entry to
-`<sprint-id>.workflow-authorizations.json` beside the frozen plan: the workflow, those children, the reason and the
-time, chained by digest to the previous entry and bound to the sprint ID and plan digest. The plan, its capture time,
-prior active seconds, extensions, contracts, dependencies and every existing enrollment are unchanged. Repeating an
-authorization of the same workflow returns the existing entry and appends nothing; a committed authorization is
-reported as committed even if the status reading after it fails.
+It is refused, with nothing written, unless:
 
-A listed child then enrolls with the ordinary `enroll --sprint --chunk` from that version. Its binding records the
-entry (sequence, workflow, digest), and every later check of its sprint record confirms the entry is still in the
-history and still lists it. Predecessor, source-base and dependency rules are the same as under the captured workflow.
-An already enrolled child is refused (it moves only by `activate --sprint-child-reason`), as are an undeclared child,
-a child the entry does not list and any version without an entry. `sprint-status` shows the history and each enrolled
-child's `enrolled_workflow`.
+- it runs from an installed package whose `MANIFEST.json` verifies every file and the fingerprint, names that
+  package directory, and records a clean source commit (a source checkout, or a package installed from a dirty tree,
+  cannot vouch for itself);
+- `--workflow` is that package's fingerprint and not the sprint's captured one;
+- the named enrollment's owner-review handoff is current (as `status --remote` checks it) and its reviewed source H
+  is exactly the package's source commit;
+- `--project` is the sprint's project configuration.
 
-The history fails closed like the extension history: a record for another sprint or plan, an empty history, missing
-or extra fields, a wrong sequence or link, the captured workflow, a repeated workflow, an undeclared or repeated
-child, a blank reason, or a time before the capture or after now makes `sprint-status`, enrollment under a later
-version and further authorizations refuse, and makes a child enrolled under an edited entry refuse its sprint
-record. The same limits apply: someone with write access to the controller state can remove the latest entries or
-the file, which withdraws authorization for children not yet enrolled (and makes children enrolled under them refuse
-until it is restored). To recover, restore the file from a backup: a child enrolled under an entry is bound to that
-entry's digest, so only the original entry readmits it. For children not yet enrolled, running the command again
-grants a new entry. Never edit the file by hand.
+It holds the sprint lock, reads the frozen plan once, then takes every declared child's branch lock (held by
+enrollment and each child's controller commands) and every enrolled child's helper lock (held by `push` and
+`verify`). An operation in progress refuses it rather than racing it. A child counts as started when its branch has a
+host claim, or when an enrollment state bound to it exists in the project's state root or the default one.
+Cancellation releases the claims but keeps the state, so a cancelled child stays started. A claim whose physical
+identity does not verify (enrollment ID, state directory, host claim and worktree marker), a claim or state bound to
+anything else, or any lookup that cannot be completed refuses the command. Sprint children therefore keep their state
+in the project's state root (`--state-root` is refused for them).
+
+The children that never started are listed in one entry appended to `<sprint-id>.workflow-authorizations.json`
+beside the frozen plan, with the workflow, the package, its source commit, the reviewed enrollment, PR and archive,
+the reason and the time. Each entry is chained by digest to the previous one, and the record names the sprint, the
+plan digest and the digest of its latest entry. The plan, its capture time, prior active seconds, extensions,
+contracts, dependencies and every existing enrollment are unchanged. Repeating the command for the same workflow
+returns the existing entry and appends nothing. A committed authorization is reported as committed even if the
+status reading after it fails or is interrupted. No entry is added while any recorded enrollment of the sprint refers
+to an entry the history lacks.
+
+A listed child then enrolls with the ordinary `enroll --sprint --chunk` from that package. Its binding records the
+entry (sequence, workflow, digest), and every later check of its sprint record confirms that the entry is still in
+the history and still lists the child. Predecessor, source-base and dependency rules are the same as under the
+captured workflow, and the predecessor's own workflow binding must verify too. The following are refused:
+
+- an already started child (it moves only by `activate --sprint-child-reason`);
+- an undeclared child;
+- a child the entry does not list;
+- any version without an entry.
+
+`sprint-status` shows the history and each enrolled child's `enrolled_workflow`, or a `problem` when its recorded
+entry is missing.
+
+The history fails closed like the extension history. Each of the following makes `sprint-status`, enrollment under a
+later version and further authorizations refuse:
+
+- a record for another sprint or plan;
+- a missing or mismatched head digest;
+- an empty history;
+- missing or extra fields;
+- a wrong sequence or link;
+- the captured workflow, or a repeated workflow;
+- an undeclared or repeated child;
+- a blank reason;
+- a time before the capture or after now.
+
+A child enrolled under an edited entry refuses its sprint record. The trust boundary is the same as for extensions:
+someone with write access to the controller state can rewrite entries together with their digests, or delete the
+file. A deleted or rolled-back file is detected only through the enrollments that recorded its entries, and nothing
+new is granted until it is restored.
+
+To recover, restore the original file from a backup. A child enrolled under an entry is bound to that entry's
+digest, so only the original entry readmits it, and re-running the command cannot replace it. Never edit the file by
+hand.
 
 Inspect each child's `status --remote` for the reviewed source, source-bound
 gate receipts and archive/handoff separately. Freeze finalized children while
