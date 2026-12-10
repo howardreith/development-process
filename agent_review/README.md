@@ -611,43 +611,54 @@ It is refused, with nothing written, unless:
 - `--workflow` is that package's fingerprint and not the sprint's captured one;
 - the named enrollment's owner-review handoff has exactly the package's source commit as its reviewed source H, and
   the package's files are exactly that commit's tree. The installer's file rules select the files under the recorded
-  path; each installed file must hash, as Git stores it, to the tree's blob, and nothing may be missing or extra.
+  path. Each installed file's bytes must equal the tree's blob as read with `git cat-file` (no checkout filter
+  applies); the one conversion accepted is a text checkout's CRLF line endings. Nothing may be missing or extra.
 - that review is still current (its draft open, with the handoff intact), or was merged as reviewed: the PR's head is
-  the archive A, A is in the target branch, and A adds nothing to H but the controller's own records;
+  the archive A, A adds nothing to H but the controller's own records, and A is in the target branch or the PR's merge
+  commit (a squash) is in it with exactly A's tree;
 - `--project` is the sprint's project configuration.
 
 It holds the sprint lock, reads the frozen plan once, then takes every declared child's branch lock (held by
 enrollment and each child's controller commands) and every enrolled child's helper lock (held by `push` and
 `verify`). A gate run recorded by an enrolled child whose process is still running, after its helper ended, also
-refuses it.
+refuses it, and so does a review attempt with no end record whose reviewer process still runs. Each physical lock is
+taken once, even when two branch names share one lock file.
 
 A child counts as started when any of these records it:
 
 - the sprint's children ledger, `<sprint-id>.children.json` beside the plan in the host directory. Every
-  sprint-child enrollment by this version appends to it before its state and claims are written, it is durable
-  across agent homes and kept through cancellation, and a failed enrollment is recorded as abandoned;
+  sprint-child enrollment by this version appends to it, with its state directory and worktree Git directory,
+  before its state and claims are written. It is durable across agent homes and kept through cancellation. A failed
+  enrollment first releases any claim it wrote, then is recorded as abandoned; if a claim cannot be released, its
+  state is kept with it and the error says how to cancel it. Each recorded enrollment's state is read where it
+  lives, from any home;
 - the branch's host claim, whose physical identity must verify (enrollment ID, state directory, host claim and
   worktree marker);
 - an enrollment state for that exact repository and branch, in the project's state root or the default one;
-- a pull request on the branch that none of these accounts for. Every enrollment, by any version and from any home,
-  has one, so this is how an earlier version's enrollment in another home or a custom state root is found.
+- an enrollment named by the controller's own comment markers (`agent-review:v1 enrollment=<id>`, posted by the
+  project's expected actor) on any pull request of the branch, other than an attempt the ledger records as
+  abandoned. Every enrollment, by any version and from any home, posts them (cancellation included). That is how an
+  earlier version's enrollment in another home or a custom state root is found. A draft opened in advance, or left
+  by an interrupted enrollment, carries none, and a retry can use it with `--pr`.
 
-An active state without its host claim, a malformed or foreign state, or any lookup that cannot be completed refuses
-the command. Sprint children keep their state in the project's state root (`--state-root` is refused for them).
+An enrollment that is not cancelled but holds no verified host claim, a malformed, partial or foreign state, or any
+lookup that cannot be completed refuses the command.
 
 The children that never started are listed in one entry appended to `<sprint-id>.workflow-authorizations.json`
 beside the frozen plan, with the workflow, the package, its source commit, the reviewed enrollment, PR and archive,
 the reason and the time. Each entry is chained by digest, and the record names the sprint, the plan digest and the
 digest of its latest entry. The result also names each started child and its evidence. The plan, its capture time,
 prior active seconds, extensions, contracts, dependencies and every existing enrollment are unchanged. Repeating the
-command for the same workflow returns the existing entry and appends nothing. A committed authorization is reported
+command from the same package returns the existing entry and appends nothing; the same fingerprint from another
+package is refused. A committed authorization is reported
 as committed even if Ctrl-C arrives as it is written, during the lock release or during the status reading. No entry
 is added while any enrollment the ledger, a claim or a state records refers to an entry the history lacks.
 
 A listed child then enrolls with the ordinary `enroll --sprint --chunk`, run from the authorized installed package
-itself; the package digest covers the plans and project files that the behavioral fingerprint leaves out. Its
-binding records the entry (sequence, workflow, digest), and every later check of its sprint record confirms that the
-entry is still in the history and still lists the child. Predecessor, source-base and dependency rules are the same
+itself; the package digest covers the plans and project files that the behavioral fingerprint leaves out. It is
+refused while any enrollment the ledger records was admitted by an entry the history lacks. Its binding records the
+entry (sequence, workflow, digest), and every later check of its sprint record confirms that the entry is still in
+the history and still lists the child. Predecessor, source-base and dependency rules are the same
 as under the captured workflow. A predecessor's own binding must also resolve to the workflow it is pinned to: when
 it enrolls a dependent, and again whenever the dependent's review or readiness checks that dependency.
 
@@ -672,7 +683,7 @@ makes `sprint-status`, enrollment under a later version and further authorizatio
 - the captured workflow, or a repeated workflow;
 - an undeclared or repeated child;
 - a blank reason;
-- a time before the capture or after now.
+- a time before the capture or after now (the children ledger is checked against one reading of the clock).
 
 A child enrolled under an edited entry refuses its sprint record. The trust boundary is the same as for extensions:
 someone with write access to the host directory can rewrite entries together with their digests, or delete the
