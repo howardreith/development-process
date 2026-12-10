@@ -3084,22 +3084,42 @@ class RecoveryPathTests(unittest.TestCase):
         (other / "x.txt").write_text("x", encoding="utf-8")
         t.git(other, "add", "x.txt")
         t.git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "material")
-        t.git(other, "push", "--quiet", "origin", env.branch)
-
-        def unreachable(git_, branch):  # SIMULATED: the enrolled branch cannot be read
-            raise ar.CommandError(["git", "ls-remote"], argparse.Namespace(stderr="unreachable", stdout="",
-                                                                           returncode=128))
-        with mock.patch.object(ar.Git, "remote_head", unreachable):
+        t.git(other, "push", "--quiet", "origin", env.branch)  # a real advance
+        away = env.root / "origin-away.git"
+        env.origin.rename(away)  # the approved origin is genuinely unavailable
+        try:
             code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        finally:
+            away.rename(env.origin)  # access returns
         self.assertEqual("incomplete", out["result"], out)
         self.assertTrue(any("could not be read" in u for u in out["unresolved"]), out)
         self.assertEqual(0, self.corrections(env))
-        for _ in (1, 2):  # access restored after the real advance
+        for _ in (1, 2):
             t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
         state = env.controller().state
         self.assertTrue(all(state["publications"][k]["state"] == "superseded" for k in receipts))
         self.assertEqual(1, self.corrections(env))
         self.assertIsNone(state.get("handoff_receipt_at"))
+
+    def test_settlement_reads_the_branch_from_the_url_it_approved(self):  # R21-F2 (round 22)
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
+        stranger = env.root / "stranger.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(stranger)], check=True)
+        real_url = ar.Git.remote_url
+
+        def approve_then_switch(git_):  # SIMULATED: origin changes between URL validation and the ref read
+            url = real_url(git_)
+            if any(f.function == "retire_interrupted_handoff_intent" for f in __import__("inspect").stack()):
+                t.git(env.work, "remote", "set-url", "origin", str(stranger))
+            return url
+        with mock.patch.object(ar.Git, "remote_url", approve_then_switch):
+            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("settled", out["result"], out)  # read from the approved URL: still at the archive
+        state = env.controller().state
+        self.assertEqual(0, self.corrections(env))  # the valid receipt is left intact
+        self.assertEqual("posted", state["publications"][receipts[-1]]["state"])
+        self.assertTrue(state.get("handoff_receipt_at"))
 
     def reject_receipts(self, env, switch):
         post = env.gh.post_comment

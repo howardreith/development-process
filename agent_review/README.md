@@ -518,20 +518,30 @@ How the controller checks a scenario:
   from the recorded delivery state, so no GitHub read can roll the stop back;
   source movement on a replay (including a remote-only push found by the
   archive step, or by the retry of a pending archive through `finalize`,
-  `resume` or `archive`) takes the same durable path, and closes the
-  superseded source's pending archive in the same save: records that reached
-  the branch are registered (their exact inventory), records that did not are
-  archived again for the next candidate. Movement is what the controller
-  observes by comparing refs, including the built-in push's own reading (an
-  observed ref is never replaced by a later failed lookup); a push wrapper's
+  `resume` or `archive`) takes the same durable path, and in the same save the
+  superseded source's pending archive stops being pending with its exact
+  inventory kept. Whether it landed is established afterwards and retried
+  before any later transcript check (a failed fetch or ledger write never
+  undoes the recorded movement): records that reached the branch are
+  registered, records that did not are archived again for the next candidate,
+  and records whose landing is still unknown pause the check until the branch
+  can be read. The built-in archive push pushes exactly the verified archive
+  commit, only while the local branch is at it and the remote branch exists at
+  the recorded parent. After a completed handoff, `archive` refuses without
+  changes when the advertised archive is still current (local-only commits),
+  and reopens the review when the branch is observed elsewhere. Movement is
+  what the controller observes by comparing refs, including the built-in
+  push's own reading (an observed ref is never replaced by a later failed
+  lookup); a push wrapper's
   failure, whatever it says, is a retryable push failure that keeps the ready
   review and the pending archive, and its output stays in the local `status`
   reason, never in PR text. A receipt whose POST outcome was
   ambiguous keeps its retirement obligation until reconciliation records it as
   delivered (then it is retracted once) or confirms it absent. When the
   controller ended during the receipt's POST, `settle-publications` uses the
-  recorded handoff intent: if the branch, read only from the approved origin,
-  is observed beyond the handoff's archive, or the ready review's scenario
+  recorded handoff intent: if the branch, read from exactly the approved
+  origin URL (never by re-resolving the remote name), is observed beyond the
+  handoff's archive, or the ready review's scenario
   evidence no longer verifies, the
   receipt is retracted once (or keeps a retirement obligation while its
   delivery is uncertain, or is closed without a correction once it is known

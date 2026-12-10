@@ -187,6 +187,10 @@ class UsageError(Exception):
     """Refused: bad input, wrong target or lock held. Nothing is published."""
 
 
+class HeadMoved(UsageError):
+    """The built-in archive push found the local branch away from the verified archive commit: nothing was pushed."""
+
+
 class RemoteMoved(UsageError):
     """The built-in push observed the remote branch at a commit it cannot fast-forward (or, after pushing, at a commit
     other than the one pushed): observed is that ref (None when the branch is absent)."""
@@ -1404,6 +1408,11 @@ class Git:
 
     def remote_head(self, branch):
         out = self("ls-remote", "--heads", "origin", f"refs/heads/{branch}")
+        return out.split()[0] if out else None
+
+    def remote_head_at(self, url, branch):
+        """The branch's head read from exactly this URL (never re-resolving a remote name)."""
+        out = self("ls-remote", "--heads", "--", url, f"refs/heads/{branch}")
         return out.split()[0] if out else None
 
     def fetch(self, branch):
@@ -4314,11 +4323,18 @@ class Controller:
     def verify_transcripts(self, commit):
         """Records the controller archived must be intact; no other records may appear."""
         folder = f"{self.cfg['transcript_dir'].strip('/')}/pr-{self.state['pr']['number']}"
+        with contextlib.suppress(*RECOVERY_FAILURES):  # a superseded archive that landed is registered first
+            self.resolve_superseded_archives()
         archived = self.state.get("archived", {})
         for rel, digest in archived.items():
             if self.git.blob_sha256(commit, rel) != digest:
                 raise Stop("BLOCKED", f"archived record {rel} was modified or removed in {short(commit)}")
         foreign = [p for p in self.git.tree_files(commit, folder) if p not in archived]
+        unknown = [p for p in foreign if p in self.unresolved_superseded_records()]
+        if unknown:
+            raise Stop("PAUSED", "records of a superseded archive are in the candidate, but whether that archive "
+                                 "landed could not be established yet (the branch could not be read); retry once it "
+                                 "can: " + ", ".join(unknown[:5]))
         if foreign:
             raise Stop("BLOCKED", "unapproved transcript records in the candidate: " + ", ".join(foreign[:5]))
         for line in filter(None, self.git("ls-tree", "-r", commit, "--", folder).splitlines()):
@@ -7631,10 +7647,11 @@ class Controller:
             return None
         why, unavailable = None, None
         try:  # the source the intent names, read only from the enrolled (approved) repository
-            if self.git.remote_url() not in self.cfg["allowed_remote_urls"]:
+            url = self.git.remote_url()
+            if url not in self.cfg["allowed_remote_urls"]:
                 unavailable = "the worktree's origin is not an approved remote for this project"
-            else:
-                remote = self.git.remote_head(self.state["branch"])
+            else:  # the ref is read from exactly the URL approved here, never by re-resolving the name `origin`
+                remote = self.git.remote_head_at(url, self.state["branch"])
                 if remote != archive:  # observed elsewhere (a ref comparison): the handoff is not current
                     why = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
                            f"{short(archive)}")
@@ -8112,9 +8129,12 @@ class Controller:
             unobserved = object()  # a failed lookup observes nothing; an observed ref is never replaced by one
             observed = unobserved
             if not self.cfg.get("push_command"):
-                try:
-                    guarded_push(self.state, self.cfg)
+                try:  # bound to the verified archive commit and its recorded parent
+                    guarded_push(self.state, self.cfg, commit=commit, parent=pending["parent"])
                     detail = ""
+                except HeadMoved as exc:  # observed locally: the material commit stays unpushed
+                    raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}",
+                               source_moved=True) from exc
                 except RemoteMoved as exc:  # the built-in push's own observation of the branch is kept
                     detail, observed = str(exc), exc.observed
                 except (UsageError, CommandError) as exc:
@@ -8154,40 +8174,54 @@ class Controller:
         self.state.setdefault("archive_commits", []).append({"commit": commit, "source": pending["parent"],
                                                              "reason": pending["reason"]})
 
-    def obsolete_archive_resolution(self):
-        """For a pending archive whose source was observed to move: whether its commit reached the branch. Read before
-        the invalidating transaction (a fetch, no state change): 'landed' (the branch contains the archive commit and
-        the commit passes its exact-inventory check), 'unlanded' (no commit, or the branch does not contain it), or
-        'unknown' (the branch could not be read, or a landed commit failed its check). None without a pending archive."""
-        pending = self.state.get("archive_pending")
-        if not pending:
-            return None
-        if not pending.get("commit"):
-            return "unlanded"
-        try:
-            fetched = self.git.fetch(self.state["branch"])
-            landed = fetched == pending["commit"] or self.git.is_ancestor(pending["commit"], fetched)
-        except (CommandError, OSError, subprocess.TimeoutExpired):
-            return "unknown"
-        if not landed:
-            return "unlanded"
-        expected = {f["rel"]: f["sha256"] for f in pending["files"]}
-        return "unknown" if self.archive_commit_problems(pending["parent"], pending["commit"], expected) else "landed"
-
-    def retire_archive_intent(self, resolution):
-        """Inside a transaction: a pending archive superseded by observed source movement is closed. Records that
-        reached the branch are registered (their exact inventory), so the next candidate's transcript check accepts
-        them; records that did not are archived again later from the publications. An unknown outcome registers
-        nothing (a landed, unregistered record then blocks the next handoff, fail closed)."""
+    def retire_archive_intent(self):
+        """Inside a transaction: a pending archive superseded by observed source movement stops being pending. Its
+        exact inventory is kept, unresolved, in superseded_archive_intents (no I/O here, so recording the movement
+        never depends on it); resolve_superseded_archives later establishes whether it landed."""
         pending = self.state.get("archive_pending")
         if not pending:
             return
-        if resolution == "landed":
-            self.register_archive(pending, pending["commit"])
         self.state.setdefault("superseded_archive_intents", []).append(
-            {"parent": pending["parent"], "commit": pending.get("commit"), "reason": pending["reason"],
-             "resolution": resolution, "at": now_iso()})
+            {**pending, "resolution": None, "superseded_at": now_iso()})
         self.state["archive_pending"] = None
+
+    def archive_landing(self, intent):
+        """Whether a superseded archive reached the branch: 'landed' (the fetched branch contains its commit and the
+        commit passes its exact-inventory check), 'unlanded' (no commit, or the branch does not contain it),
+        'mismatch' (it landed but fails its inventory check), or None when the branch cannot be read (unknown)."""
+        if not intent.get("commit"):
+            return "unlanded"
+        try:
+            fetched = self.git.fetch(self.state["branch"])
+            landed = fetched == intent["commit"] or self.git.is_ancestor(intent["commit"], fetched)
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            return None
+        if not landed:
+            return "unlanded"
+        expected = {f["rel"]: f["sha256"] for f in intent["files"]}
+        return "mismatch" if self.archive_commit_problems(intent["parent"], intent["commit"], expected) else "landed"
+
+    def resolve_superseded_archives(self):
+        """Settle every superseded archive whose landing is not yet established: a landed one's inventory is
+        registered (state and host ledger) together with its resolution in one save; an unlanded one's records are
+        archived again from the publications. A failed read or ledger write leaves it unresolved for the next call
+        (it is retried before any transcript check); the failure propagates to the caller."""
+        for index, intent in enumerate(self.state.get("superseded_archive_intents") or []):
+            if intent.get("resolution") or "files" not in intent:
+                continue
+            landing = self.archive_landing(intent)
+            if landing is None:
+                continue
+            with self.txn():
+                entry = self.state["superseded_archive_intents"][index]
+                if landing == "landed":
+                    self.register_archive(entry, entry["commit"])
+                entry.update(resolution=landing, resolved_at=now_iso())
+
+    def unresolved_superseded_records(self):
+        """Record paths of superseded archives whose landing is not yet established."""
+        return {f["rel"] for intent in self.state.get("superseded_archive_intents") or []
+                if not intent.get("resolution") for f in intent.get("files", [])}
 
     def readiness(self, archive_head, receipt=None, status_section=None):
         ready = self.state.get("ready_review")
@@ -8371,7 +8405,7 @@ class Controller:
                 pub["state"] = "withdrawn"  # (for example confirmed absent): nothing to retract, nothing to send
                 pub.pop("retire_when_delivered", None)
 
-    def retract_handoff(self, why, status, reason, invalidate=False, pr_text=None, archive_resolution=None):
+    def retract_handoff(self, why, status, reason, invalidate=False, pr_text=None, close_archive=False):
         """A late or restarted handoff failure, persisted in one save before any delivery: the held cause, one
         retraction per receipt, a PR status correction whenever a handoff edit may have landed (no PR read needed),
         the invalidated ready result when asked, and the stop itself with its notice. Delivery is then attempted;
@@ -8388,11 +8422,13 @@ class Controller:
                 ready = self.state.get("ready_review")
                 self.state.setdefault("superseded_ready", []).append({**(ready or {}), "why": why, "at": now_iso()})
                 self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report")
-            if archive_resolution:  # the superseded source's pending archive: closed with the invalidation
-                self.retire_archive_intent(archive_resolution)
+            if close_archive:  # the superseded source's pending archive: no longer pending, inventory kept
+                self.retire_archive_intent()
             self.state.update(status=status, status_reason=reason)
             self.transition("develop" if invalidate else self.state["phase"], f"{status}: {reason}", save=False)
             self.queue_status(status, reason)
+        with contextlib.suppress(*RECOVERY_FAILURES):  # after the stop is saved: a failure here never undoes it
+            self.resolve_superseded_archives()
         with contextlib.suppress(*RECOVERY_FAILURES):
             self.settle_publications()
         raise Stop(status, reason, persisted=True)
@@ -8481,20 +8517,47 @@ class Controller:
         receipts and stays retryable. PR text uses the stop's public description, never a command's output."""
         if stop.persisted:
             raise stop
-        if stop.source_moved:  # the pending archive of the superseded source is resolved in the same save
+        if stop.source_moved:  # the superseded source's pending archive is closed in the same save
             self.retract_handoff(f"handoff not current: {stop.public}", stop.status, stop.public, invalidate=True,
-                                 archive_resolution=self.obsolete_archive_resolution())
+                                 close_archive=True)
         self.retire_receipts(f"Handoff not current: {stop.public}")  # e.g. a failed archive push: resume retries
         raise stop
 
     def archive_command(self):
-        """The public `archive` command. Retrying a pending final archive (a ready review exists) handles observed
-        source movement exactly as finalization does: the ready review is invalidated durably."""
+        """The public `archive` command, by recorded state. After a completed handoff, the advertised archive decides:
+        a branch still at it with only local commits refuses and changes nothing (the handoff stays current); a
+        branch observed elsewhere supersedes the handoff through reopen (receipt retraction and PR correction). With a
+        ready review awaiting finalization, observed movement invalidates it durably exactly as finalization does.
+        Otherwise observed movement closes a pending archive (its inventory kept and its landing resolved) and the
+        stop stands."""
+        handoff = self.state.get("handoff") or {}
+        if self.state.get("phase") == "done" and handoff.get("A"):
+            try:
+                remote = self.git.remote_head(self.state["branch"])
+            except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+                raise RefusedUnchanged(f"archive refused; nothing was changed: the branch could not be read "
+                                       f"({type(exc).__name__})") from exc
+            if remote != handoff["A"]:
+                moved = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
+                         f"{short(handoff['A'])}")
+                self.reopen(moved)
+                return f"REOPENED: handoff superseded ({moved}); nothing was archived"
+            if self.git.head() != handoff["A"]:
+                raise RefusedUnchanged("archive refused; nothing was changed: the handoff for archive "
+                                       f"{short(handoff['A'])} is current, and the local branch has commits that are "
+                                       "not pushed (push them, then resume, for a new review)")
         try:
             return self.archive("manual")
         except Stop as stop:
-            if stop.source_moved and not stop.persisted and self.state.get("ready_review"):
-                self.archive_stop(stop)
+            if stop.persisted or not stop.source_moved:
+                raise
+            if self.state.get("ready_review") and self.state.get("phase") == "finalize":
+                self.archive_stop(stop)  # raises: the ready review is invalidated and the intent closed, in one save
+            if self.state.get("archive_pending"):
+                with self.txn():  # the superseded source's pending archive: inventory kept, no longer pending
+                    self.retire_archive_intent()
+                with contextlib.suppress(*RECOVERY_FAILURES):
+                    self.resolve_superseded_archives()
             raise
 
     def finalize(self):
@@ -9163,9 +9226,11 @@ def push_argv(cfg, root: Path, enrollment_id: str):
     return ["python", f"{Path(root).resolve().as_posix()}/agent_review.py", "push", "--enrollment", enrollment_id]
 
 
-def guarded_push(state, cfg):
+def guarded_push(state, cfg, commit=None, parent=None):
     """Built-in guarded push for repositories without their own wrapper: enrolled branch only,
-    clean tree, approved origin, fast-forward, no credentials in the feature diff, never force."""
+    clean tree, approved origin, fast-forward, no credentials in the feature diff, never force.
+    With commit and parent (an archive push), exactly the verified commit is pushed, only while the local branch
+    is at it (HeadMoved otherwise) and the remote branch exists at the recorded parent (RemoteMoved otherwise)."""
     if cfg.get("push_command"):
         raise UsageError("this project requires its own push wrapper; the built-in helper is not a push route here")
     git = Git(state["repo_root"])
@@ -9188,7 +9253,12 @@ def guarded_push(state, cfg):
     if not push_urls or any(u not in cfg["allowed_remote_urls"] for u in push_urls):
         raise UsageError(f"origin's effective push destination(s) {push_urls} are not all approved")
     head = git.head()
+    if commit is not None and head != commit:
+        raise HeadMoved(f"the local branch moved away from the verified archive commit {short(commit)}; nothing was "
+                        "pushed")
     remote = git.remote_head(branch)
+    if parent is not None and remote != parent:  # including an absent branch: never recreated by an archive push
+        raise RemoteMoved("the remote branch is not at the archive's recorded parent", remote)
     if remote and not git.is_ancestor(remote, head):
         raise RemoteMoved("the remote branch is not an ancestor; reconcile without force", remote)
     git.fetch(state["target"])
@@ -9208,6 +9278,9 @@ def guarded_push(state, cfg):
         if TOKEN_RE.search(text) or PEM_BEGIN_RE.search(text):
             raise UsageError(f"possible credential in {path or sha} (an outgoing version); refusing to push")
     if git.head() != head or not git.clean() or git.branch() != branch:
+        if commit is not None and git.head() != head:
+            raise HeadMoved(f"the local branch moved away from the verified archive commit {short(commit)} during the "
+                            "push checks; nothing was pushed")
         raise UsageError("the worktree changed during the push checks; nothing was pushed")
     try:  # the verified object, never symbolic HEAD; tags never follow
         git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", "origin", f"{head}:refs/heads/{branch}")

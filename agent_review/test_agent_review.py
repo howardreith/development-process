@@ -717,6 +717,164 @@ class ArchiveRecoveryTests(Base):
         self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))  # registered
         self.reach_a_fresh_handoff(enrollment)  # its records pass the new candidate's transcript check
 
+    LAND_THEN_FAIL = ("import subprocess, sys; subprocess.run(['git', '-C', r'{repo_root}', 'push', '--quiet', "
+                      "'origin', 'HEAD:refs/heads/{branch}'], check=True); sys.stderr.write('failed after pushing'); "
+                      "sys.exit(1)")
+
+    def land_then_advance(self):
+        """A final archive lands, its wrapper reports failure, and another clone commits on top of it."""
+        env = self.env
+        enrollment, good_push = self.fail_archive_push(self.LAND_THEN_FAIL)
+        pending = env.controller().state["archive_pending"]
+        self.assertEqual(pending["commit"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("on-top")
+        self.restore_push(good_push)
+        return enrollment, pending, reviews
+
+    def assert_one_authenticated_copy(self, pending):
+        state = self.env.controller().state
+        self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))
+        for f in pending["files"]:  # exactly one copy, with the intended bytes, at the handoff head
+            self.assertEqual(f["sha256"], ar.sha256_file(self.env.work / f["rel"]))
+
+    def test_a_landed_archive_survives_an_unavailable_fetch_during_invalidation(self):  # R21-F1 (round 22)
+        env = self.env
+        enrollment, pending, reviews = self.land_then_advance()
+
+        def unreachable(git_, branch):  # SIMULATED: the branch cannot be fetched while the movement is handled
+            raise ar.CommandError(["git", "fetch"], argparse.Namespace(stderr="unreachable", stdout="", returncode=128))
+        with mock.patch.object(ar.Git, "fetch", unreachable):
+            code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)  # the movement is recorded regardless
+        intent = state["superseded_archive_intents"][-1]
+        self.assertIsNone(intent["resolution"])  # unknown: the exact inventory is kept for recovery
+        self.assertEqual(pending["files"], intent["files"])
+        self.reach_a_fresh_handoff(enrollment)  # access returns: registered before the successor's transcript check
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_an_unavailable_records_ledger_never_undoes_the_invalidation(self):  # R21-F1 (round 22)
+        env = self.env
+        enrollment, pending, reviews = self.land_then_advance()
+        ledger = ar.records_ledger_path(env.controller().cfg["repository"], env.controller().state["pr"]["number"])
+        real_write = ar.atomic_write_json
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the host records ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):
+            code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)  # saved although registration failed
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])
+        self.reach_a_fresh_handoff(enrollment)  # the ledger is available again: registered, then handed off
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_landed_manual_archive_is_resolved_before_the_next_report(self):  # R22-F1
+        env = self.env
+        ctl = env.controller()
+        env.reviewer.script += [{"decision": "checkpoint_passed"}]
+        self.submit(ctl, "phase-1")  # an intermediate review; no final ready review exists
+        good_push = list(ctl.cfg["push_command"])
+        ctl.cfg["push_command"] = [sys.executable, "-c", self.LAND_THEN_FAIL]
+        ctl.save()
+        enrollment = ctl.state["enrollment_id"]
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        pending = env.controller().state["archive_pending"]
+        self.assertEqual(pending["commit"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # landed
+        self.advance_remote("on-top")
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertIsNone(state.get("archive_pending"))
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.reach_a_fresh_handoff(enrollment)  # the next report is admitted and handed off
+        self.assert_one_authenticated_copy(pending)
+
+    def handed_off(self):
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+        return ctl.state["enrollment_id"], env.controller().state["handoff"]
+
+    def test_archive_after_a_handoff_refuses_a_local_only_commit(self):  # R22-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        before = (env.dir / "state.json").read_bytes()
+        env.commit("local.txt", "x\n", "local only")  # not pushed: the advertised archive stays current
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("nothing was changed", out["refused"])
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff), (state["status"], state["handoff"]))
+        self.assertIn("awaiting owner review", env.gh.body)
+        self.assertEqual("posted", state["publications"][f"final-status-{ar.short(handoff['A'])}"]["state"])
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+
+    def test_archive_after_a_handoff_reopens_when_the_branch_moved(self):  # R22-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        self.advance_remote("after-handoff")
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        self.assertTrue(state.get("superseded_handoffs"))
+        self.assertEqual("develop", state["phase"])
+        section = env.gh.body.split("agent-review:status:start")[-1].split("agent-review:status:end")[0]
+        self.assertNotIn("awaiting owner review", section)  # the PR body is corrected
+        self.assertEqual("superseded", state["publications"][f"final-status-{ar.short(handoff['A'])}"]["state"])
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+
+    def built_in_push_with(self, before_push):
+        """Public finalize with the built-in push; before_push runs just before the helper reads the branch."""
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ctl.cfg.pop("push_command")
+        ctl.save()
+        parent = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        real_push = ar.guarded_push
+
+        def racing_push(state, cfg, *args, **kwargs):
+            before_push()
+            return real_push(state, cfg, *args, **kwargs)
+        with mock.patch.object(ar, "guarded_push", racing_push):
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        return parent, reviews
+
+    def test_the_built_in_archive_push_never_publishes_a_later_local_commit(self):  # R22-F2
+        env = self.env
+        made = {}
+        parent, reviews = self.built_in_push_with(
+            lambda: made.setdefault("sha", env.commit("material.txt", "x\n", "a later material commit")))
+        self.assertEqual(parent, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # nothing was pushed
+        self.assertNotIn(made["sha"], git(env.origin, "rev-list", "--all").split())  # the material commit stays local
+        state = env.controller().state
+        self.assertEqual("BLOCKED", state["status"])
+        self.assertIn("local branch moved away from archive commit", state["status_reason"])  # the change recorded
+        self.assertIsNone(state.get("ready_review"))
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_the_built_in_archive_push_never_recreates_a_removed_branch(self):  # R22-F2
+        env = self.env
+        parent, reviews = self.built_in_push_with(
+            lambda: git(env.origin, "update-ref", "-d", f"refs/heads/{env.branch}"))  # SIMULATED: branch removed
+        self.assertEqual("", git(env.origin, "for-each-ref", f"refs/heads/{env.branch}"))  # it stays absent
+        state = self.assert_superseded_for_a_fresh_report(reviews)
+        self.assertIn("no commit", state["status_reason"])
+
     def test_the_built_in_push_keeps_its_observation_of_a_moved_branch(self):  # R20-F4
         env = self.env
         ctl = env.controller()
@@ -727,10 +885,10 @@ class ArchiveRecoveryTests(Base):
         real_push, real_head = ar.guarded_push, ar.Git.remote_head
         unavailable = {"on": False}
 
-        def moving_push(state, cfg):  # the branch moves just before the built-in push reads it
+        def moving_push(state, cfg, *args, **kwargs):  # the branch moves just before the built-in push reads it
             self.advance_remote("raced")
             try:
-                return real_push(state, cfg)
+                return real_push(state, cfg, *args, **kwargs)
             finally:
                 unavailable["on"] = True  # every later lookup of the branch fails
 
