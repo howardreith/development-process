@@ -606,46 +606,63 @@ python <install dir>/versions/<package>/agent_review.py sprint-authorize-workflo
 It is refused, with nothing written, unless:
 
 - it runs from an installed package whose `MANIFEST.json` verifies every file and the fingerprint, names that
-  package directory, and records a clean source commit (a source checkout, or a package installed from a dirty tree,
-  cannot vouch for itself);
+  package directory, and records a clean source commit and the source path it was installed from (install with
+  this version or later, from a clean detached checkout of the reviewed source);
 - `--workflow` is that package's fingerprint and not the sprint's captured one;
-- the named enrollment's owner-review handoff is current (as `status --remote` checks it) and its reviewed source H
-  is exactly the package's source commit;
+- the named enrollment's owner-review handoff has exactly the package's source commit as its reviewed source H, and
+  the package's files are exactly that commit's tree. The installer's file rules select the files under the recorded
+  path; each installed file must hash, as Git stores it, to the tree's blob, and nothing may be missing or extra.
+- that review is still current (its draft open, with the handoff intact), or was merged as reviewed: the PR's head is
+  the archive A, A is in the target branch, and A adds nothing to H but the controller's own records;
 - `--project` is the sprint's project configuration.
 
 It holds the sprint lock, reads the frozen plan once, then takes every declared child's branch lock (held by
 enrollment and each child's controller commands) and every enrolled child's helper lock (held by `push` and
-`verify`). An operation in progress refuses it rather than racing it. A child counts as started when its branch has a
-host claim, or when an enrollment state bound to it exists in the project's state root or the default one.
-Cancellation releases the claims but keeps the state, so a cancelled child stays started. A claim whose physical
-identity does not verify (enrollment ID, state directory, host claim and worktree marker), a claim or state bound to
-anything else, or any lookup that cannot be completed refuses the command. Sprint children therefore keep their state
-in the project's state root (`--state-root` is refused for them).
+`verify`). A gate run recorded by an enrolled child whose process is still running, after its helper ended, also
+refuses it.
+
+A child counts as started when any of these records it:
+
+- the sprint's children ledger, `<sprint-id>.children.json` beside the plan in the host directory. Every
+  sprint-child enrollment by this version appends to it before its state and claims are written, it is durable
+  across agent homes and kept through cancellation, and a failed enrollment is recorded as abandoned;
+- the branch's host claim, whose physical identity must verify (enrollment ID, state directory, host claim and
+  worktree marker);
+- an enrollment state for that exact repository and branch, in the project's state root or the default one;
+- a pull request on the branch that none of these accounts for. Every enrollment, by any version and from any home,
+  has one, so this is how an earlier version's enrollment in another home or a custom state root is found.
+
+An active state without its host claim, a malformed or foreign state, or any lookup that cannot be completed refuses
+the command. Sprint children keep their state in the project's state root (`--state-root` is refused for them).
 
 The children that never started are listed in one entry appended to `<sprint-id>.workflow-authorizations.json`
 beside the frozen plan, with the workflow, the package, its source commit, the reviewed enrollment, PR and archive,
-the reason and the time. Each entry is chained by digest to the previous one, and the record names the sprint, the
-plan digest and the digest of its latest entry. The plan, its capture time, prior active seconds, extensions,
-contracts, dependencies and every existing enrollment are unchanged. Repeating the command for the same workflow
-returns the existing entry and appends nothing. A committed authorization is reported as committed even if the
-status reading after it fails or is interrupted. No entry is added while any recorded enrollment of the sprint refers
-to an entry the history lacks.
+the reason and the time. Each entry is chained by digest, and the record names the sprint, the plan digest and the
+digest of its latest entry. The result also names each started child and its evidence. The plan, its capture time,
+prior active seconds, extensions, contracts, dependencies and every existing enrollment are unchanged. Repeating the
+command for the same workflow returns the existing entry and appends nothing. A committed authorization is reported
+as committed even if Ctrl-C arrives as it is written, during the lock release or during the status reading. No entry
+is added while any enrollment the ledger, a claim or a state records refers to an entry the history lacks.
 
-A listed child then enrolls with the ordinary `enroll --sprint --chunk` from that package. Its binding records the
-entry (sequence, workflow, digest), and every later check of its sprint record confirms that the entry is still in
-the history and still lists the child. Predecessor, source-base and dependency rules are the same as under the
-captured workflow, and the predecessor's own workflow binding must verify too. The following are refused:
+A listed child then enrolls with the ordinary `enroll --sprint --chunk`, run from the authorized installed package
+itself; the package digest covers the plans and project files that the behavioral fingerprint leaves out. Its
+binding records the entry (sequence, workflow, digest), and every later check of its sprint record confirms that the
+entry is still in the history and still lists the child. Predecessor, source-base and dependency rules are the same
+as under the captured workflow. A predecessor's own binding must also resolve to the workflow it is pinned to: when
+it enrolls a dependent, and again whenever the dependent's review or readiness checks that dependency.
 
-- an already started child (it moves only by `activate --sprint-child-reason`);
+The following are refused:
+
+- a started child (it moves only by `activate --sprint-child-reason`);
 - an undeclared child;
 - a child the entry does not list;
-- any version without an entry.
+- another package or any version without an entry.
 
-`sprint-status` shows the history and each enrolled child's `enrolled_workflow`, or a `problem` when its recorded
-entry is missing.
+`sprint-status` shows the authorization history and each child's recorded enrollments (cancelled ones included)
+with a `problem` when an enrollment's entry is missing from the history.
 
-The history fails closed like the extension history. Each of the following makes `sprint-status`, enrollment under a
-later version and further authorizations refuse:
+The authorization history and the children ledger fail closed like the extension history. Each of the following
+makes `sprint-status`, enrollment under a later version and further authorizations refuse:
 
 - a record for another sprint or plan;
 - a missing or mismatched head digest;
@@ -658,13 +675,14 @@ later version and further authorizations refuse:
 - a time before the capture or after now.
 
 A child enrolled under an edited entry refuses its sprint record. The trust boundary is the same as for extensions:
-someone with write access to the controller state can rewrite entries together with their digests, or delete the
-file. A deleted or rolled-back file is detected only through the enrollments that recorded its entries, and nothing
+someone with write access to the host directory can rewrite entries together with their digests, or delete the
+files. A lost or rolled-back authorization file is detected through the enrollments the ledger records, and nothing
 new is granted until it is restored.
 
 To recover, restore the original file from a backup. A child enrolled under an entry is bound to that entry's
-digest, so only the original entry readmits it, and re-running the command cannot replace it. Never edit the file by
-hand.
+digest, so only the original entry readmits it, and re-running the command cannot replace it. Never edit either file
+by hand. If a failed enrollment could not record itself as abandoned, its error says so and the child reads as
+started.
 
 Inspect each child's `status --remote` for the reviewed source, source-bound
 gate receipts and archive/handoff separately. Freeze finalized children while
