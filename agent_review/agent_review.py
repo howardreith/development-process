@@ -43,7 +43,6 @@ STATE_SCHEMA = "agent-review.state.v1"
 SPRINT_STATE_SCHEMA = "agent-review.foreground-sprint-state.v1"
 SPRINT_PLAN_SCHEMA = "agent-review.foreground-sprint-plan.v1"
 SPRINT_EXTENSIONS_SCHEMA = "agent-review.foreground-sprint-extensions.v1"
-SPRINT_WORKFLOWS_SCHEMA = "agent-review.foreground-sprint-workflow-authorizations.v1"
 SPRINT_ID = r"[a-z0-9][a-z0-9-]{0,79}"
 DIAGNOSIS_FIELDS = ("underlying_blocker", "why_repairs_failed", "required_property", "changed_approach", "new_evidence")
 REVIEW_SCHEMA_FILE = "review-result.v1.schema.json"
@@ -1399,21 +1398,11 @@ def _additions_only(git: Git, a: str, b: str, pattern):
 
 # --------------------------------------------------------------------------- GitHub boundary
 
-ENROLLMENT_MARKER = re.compile(r"<!-- agent-review:v1 enrollment=([a-z0-9][a-z0-9-]*) ")
-
-
-def enrollment_markers(comments, actor):
-    """Positive evidence that enrollments used a PR: the enrollment IDs in the controller's comment markers posted by
-    the project's expected actor (every enrollment posts them, cancellation included)."""
-    return {match.group(1) for c in comments if isinstance(c, dict) and c.get("user") == actor
-            for match in ENROLLMENT_MARKER.finditer(c.get("body") or "")}
-
-
 class GitHub:
     """gh CLI boundary. Bodies always travel in files; never through a shell."""
 
     PR_FIELDS = ("number,url,state,isDraft,headRefName,headRefOid,baseRefName,author,reviewRequests,body,"
-                 "isCrossRepository,headRepository,headRepositoryOwner,mergeCommit")
+                 "isCrossRepository,headRepository,headRepositoryOwner")
 
     CREDENTIAL_TIMEOUT = 60  # seconds for `gh auth token`
     LINK_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")  # RFC 9110 token characters
@@ -1723,19 +1712,6 @@ class GitHub:
 
     def pr(self, number: int) -> dict:
         return self._json("pr", "view", str(number), "--repo", self.repo, "--json", self.PR_FIELDS)
-
-    def marked_enrollments(self, number, actor) -> set:
-        """The enrollment IDs named by the controller's own markers in this PR's comments from `actor`."""
-        return enrollment_markers(self.comments(number) or [], actor)
-
-    def prs_for_branch(self, branch) -> list:
-        """Numbers of every pull request (open, closed or merged) whose head is this repository's `branch`."""
-        listed = self._json("pr", "list", "--repo", self.repo, "--head", branch, "--state", "all", "--limit", "200",
-                            "--json", "number,headRefName,isCrossRepository")
-        if not isinstance(listed, list):
-            raise ValueError(f"unexpected pull request listing for {branch}")
-        return sorted(item["number"] for item in listed
-                      if item.get("headRefName") == branch and item.get("isCrossRepository") is False)
 
     def create_draft_pr(self, head, base, title, body_file) -> int:
         out = run([self.gh, "pr", "create", "--repo", self.repo, "--draft", "--head", head, "--base", base,
@@ -3073,17 +3049,6 @@ class Controller:
         """The workflow this child runs under: the sprint's captured one, or the last audited owner-authorized
         workflow transition (`activate --sprint-child-reason`). Each transition must continue the previous one."""
         binding, current = self.state["sprint"], sprint["workflow"]
-        enrolled_under = binding.get("workflow_authorization")
-        if enrolled_under is not None:  # the owner's authorization this child enrolled under, still in the history
-            try:
-                entries = load_workflow_authorizations(sprint, binding["sha256"])
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise UsageError(f"the sprint's workflow authorizations cannot be read: {exc}") from exc
-            problem = workflow_reference_problem(entries, enrolled_under, binding["chunk"])
-            if problem:
-                raise UsageError(f"the enrollment's workflow authorization is not recognized for this child's frozen "
-                                 f"sprint: {problem}")
-            current = enrolled_under["workflow"]
         transitions = self.state.get("sprint_workflow_transitions") or []
         if not isinstance(transitions, list):
             raise UsageError("the enrollment's sprint workflow transitions are not a recognized chain")
@@ -3155,16 +3120,6 @@ class Controller:
         except UsageError:
             return "the sprint predecessor's enrollment is unavailable"
         handoff = predecessor.get("handoff") or {}
-        try:  # the predecessor's own workflow binding must still verify against its pin
-            binding = self.state["sprint"]
-            sprint, digest = load_foreground_sprint(binding["id"])
-            problem = None if digest == binding["sha256"] else "the frozen sprint plan changed"
-            problem = problem or predecessor_workflow_problem(
-                Controller(Path(read_json(claim)["dir"]), github=self.gh, workflow_root=self.wf), sprint)
-        except (UsageError, OSError, ValueError, KeyError, TypeError, Stop) as exc:
-            problem = f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}"
-        if problem:
-            return f"the sprint predecessor's workflow binding is not recognized ({problem})"
         if (predecessor["enrollment_id"] != dependency["enrollment"]
                 or predecessor["status"] != "AWAITING_OWNER_REVIEW"
                 or handoff.get("H") != dependency["source"] or handoff.get("A") != base):
@@ -8478,680 +8433,6 @@ def committed_outcome(committed, problems, interrupted, status_of, note):
     return result
 
 
-SPRINT_CHILDREN_SCHEMA = "agent-review.foreground-sprint-children.v1"
-CHILD_EVENT_FIELDS = {"seq", "event", "chunk", "enrollment", "pr", "workflow", "authorization", "state_dir",
-                      "git_dir", "at", "previous_sha256"}
-CHILDREN_RECORD = {"schema_version", "id", "plan_sha256", "events", "head_sha256"}
-LEDGER_WAIT_S = 30
-
-
-def foreground_sprint_children_path(sprint_id):
-    """The sprint's host-level children ledger beside the frozen plan: every enrollment of a declared child made by
-    this controller version, durable across agent homes and state roots, and not released by cancellation."""
-    return foreground_sprint_path(sprint_id).with_name(f"{sprint_id}.children.json")
-
-
-def validate_child_events(sprint, events):
-    """Raise ValueError unless `events` is exactly the ledger the controller writes: complete typed entries, numbered
-    and chained by digest, instants in order from the capture, each `enrolled` naming a new enrollment of a declared
-    child and each `abandoned` exactly one earlier, not yet abandoned `enrolled` entry."""
-    previous, last_at, enrolled, abandoned = None, None, {}, set()
-    started = parse_iso(sprint["started_at"])
-    for seq, event in enumerate(events, start=1):
-        if not isinstance(event, dict) or set(event) != CHILD_EVENT_FIELDS:
-            raise ValueError(f"the sprint's children ledger entry {seq} is not a complete entry")
-        at = parse_iso(event["at"]) if isinstance(event["at"], str) else None
-        reference = event["authorization"]
-        if (not strict_int(event["seq"]) or event["seq"] != seq or event["previous_sha256"] != previous
-                or event["event"] not in ("enrolled", "abandoned") or event["chunk"] not in sprint["children"]
-                or not isinstance(event["enrollment"], str) or not event["enrollment"]
-                or not strict_int(event["pr"]) or not isinstance(event["workflow"], str)
-                or not re.fullmatch(r"[0-9a-f]{64}", event["workflow"])
-                or not (reference is None or isinstance(reference, dict) and set(reference) == {"seq", "workflow",
-                                                                                                  "sha256"})
-                or not all(isinstance(event[k], str) and Path(event[k]).is_absolute() for k in ("state_dir", "git_dir"))
-                or at is None or started is None or at < started or (last_at is not None and at < last_at)):
-            raise ValueError(f"the sprint's children ledger entry {seq} is not a recognized continuation")
-        key = {k: event[k] for k in ("chunk", "enrollment", "pr", "workflow", "authorization", "state_dir", "git_dir")}
-        if event["event"] == "enrolled":
-            if event["enrollment"] in enrolled:
-                raise ValueError(f"the sprint's children ledger records enrollment {event['enrollment']} twice")
-            enrolled[event["enrollment"]] = key
-        elif enrolled.get(event["enrollment"]) != key or event["enrollment"] in abandoned:
-            raise ValueError(f"the sprint's children ledger entry {seq} abandons no recorded enrollment")
-        else:
-            abandoned.add(event["enrollment"])
-        previous, last_at = sprint_extension_digest(event), at
-
-
-def load_child_events(sprint, plan_sha256, instant=None):
-    """The validated children ledger ([] when there is none). An existing record must name this sprint and plan,
-    carry the digest of its latest entry and hold a valid history, none of it dated after `instant` (one reading of
-    the clock); anything else is refused (ValueError)."""
-    path = foreground_sprint_children_path(sprint["id"])
-
-    def present():
-        try:
-            path.lstat()
-            return True
-        except FileNotFoundError:
-            return False
-    if not with_sharing_retry(present):
-        return []
-    record = json.loads(with_sharing_retry(path.read_bytes), object_pairs_hook=_no_duplicate_keys)
-    if (not isinstance(record, dict) or set(record) != CHILDREN_RECORD
-            or record["schema_version"] != SPRINT_CHILDREN_SCHEMA or record["id"] != sprint["id"]
-            or record["plan_sha256"] != plan_sha256 or not isinstance(record["events"], list) or not record["events"]):
-        raise ValueError("the sprint's children ledger does not belong to this frozen plan")
-    validate_child_events(sprint, record["events"])
-    if record["head_sha256"] != sprint_extension_digest(record["events"][-1]):
-        raise ValueError("the sprint's latest children ledger entry does not match the record's head digest")
-    if parse_iso(record["events"][-1]["at"]) > parse_iso(instant or now_iso()):
-        raise ValueError("the sprint's latest children ledger entry is dated after the current time")
-    return record["events"]
-
-
-def record_child_event(sprint_id, plan_sha256, event, chunk, enrollment, pr, workflow, authorization, state_dir,
-                       git_dir):
-    """Append one event to the children ledger under its own lock (waited for briefly: enrollments of several children
-    may record at once). The proposed history is validated before it replaces the record."""
-    path = foreground_sprint_children_path(sprint_id)
-    deadline = time.monotonic() + LEDGER_WAIT_S
-    while True:
-        try:
-            lock = Lock(path.with_suffix(".lock"), "record sprint child").__enter__()
-            break
-        except UsageError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.2)
-    try:
-        sprint, digest = load_foreground_sprint(sprint_id)
-        if digest != plan_sha256:
-            raise UsageError(f"foreground sprint {sprint_id}'s frozen plan is not the one this child bound")
-        try:
-            instant = now_iso()  # one reading: the bound on the existing ledger and this entry's time
-            events = load_child_events(sprint, digest, instant)
-            entry = {"seq": len(events) + 1, "event": event, "chunk": chunk, "enrollment": enrollment, "pr": pr,
-                     "workflow": workflow, "authorization": authorization, "state_dir": str(state_dir),
-                     "git_dir": str(git_dir), "at": instant,
-                     "previous_sha256": sprint_extension_digest(events[-1]) if events else None}
-            validate_child_events(sprint, [*events, entry])
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise UsageError(f"foreground sprint {sprint_id}'s children ledger cannot record this: {exc}") from exc
-        with_sharing_retry(lambda: atomic_write_json(path, {
-            "schema_version": SPRINT_CHILDREN_SCHEMA, "id": sprint_id, "plan_sha256": digest,
-            "events": [*events, entry], "head_sha256": sprint_extension_digest(entry)}))
-        return entry
-    finally:
-        lock.__exit__(None, None, None)
-
-
-def foreground_sprint_workflows_path(sprint_id):
-    """The owner's append-only authorizations of later workflow versions for a sprint's not-yet-enrolled children,
-    kept beside (never inside) the frozen plan."""
-    return foreground_sprint_path(sprint_id).with_name(f"{sprint_id}.workflow-authorizations.json")
-
-
-WORKFLOW_AUTH_FIELDS = {"seq", "workflow", "package", "source_commit", "reviewed", "children", "attested_prs",
-                        "state_roots", "reason", "authorized_at", "previous_sha256"}
-WORKFLOW_AUTH_RECORD = {"schema_version", "id", "plan_sha256", "authorizations", "head_sha256"}
-
-
-def validate_workflow_authorizations(sprint, entries):
-    """Raise ValueError unless `entries` is exactly the history the controller writes for this frozen sprint: every
-    field present and typed, numbered in order, chained by digest, instants in order and not before the capture, each
-    authorizing a distinct 64-hex workflow other than the captured one, for a non-empty set of declared children."""
-    previous, last_at, seen = None, None, set()
-    started = parse_iso(sprint["started_at"])
-    for seq, entry in enumerate(entries, start=1):
-        if not isinstance(entry, dict) or set(entry) != WORKFLOW_AUTH_FIELDS:
-            raise ValueError(f"the sprint's workflow authorization {seq} is not a complete entry")
-        at = parse_iso(entry["authorized_at"]) if isinstance(entry["authorized_at"], str) else None
-        children, reviewed, attested = entry["children"], entry["reviewed"], entry["attested_prs"]
-        if (not strict_int(entry["seq"]) or entry["seq"] != seq or entry["previous_sha256"] != previous
-                or not isinstance(entry["workflow"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["workflow"])
-                or not isinstance(entry["package"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["package"])
-                or not isinstance(entry["source_commit"], str)
-                or not re.fullmatch(r"[0-9a-f]{40}", entry["source_commit"])
-                or not isinstance(reviewed, dict) or set(reviewed) != {"enrollment", "pr", "archive"}
-                or not isinstance(reviewed["enrollment"], str) or not reviewed["enrollment"]
-                or not strict_int(reviewed["pr"]) or not isinstance(reviewed["archive"], str)
-                or not re.fullmatch(r"[0-9a-f]{40}", reviewed["archive"])
-                or not isinstance(attested, dict) or not set(attested) <= set(children if isinstance(children, list)
-                                                                               else ())
-                or not all(isinstance(v, list) and v and v == sorted(set(v)) and all(strict_int(n) for n in v)
-                           for v in attested.values())
-                or not isinstance(entry["state_roots"], list)
-                or not all(isinstance(r, str) and Path(r).is_absolute() for r in entry["state_roots"])
-                or entry["workflow"] == sprint["workflow"] or entry["workflow"] in seen
-                or not isinstance(children, list) or not children or len(set(children)) != len(children)
-                or not all(isinstance(c, str) and c in sprint["children"] for c in children)
-                or not isinstance(entry["reason"], str) or not entry["reason"].strip()
-                or at is None or started is None or at < started or (last_at is not None and at < last_at)):
-            raise ValueError(f"the sprint's workflow authorization {seq} is not a recognized continuation of its "
-                             "history")
-        seen.add(entry["workflow"])
-        previous, last_at = sprint_extension_digest(entry), at
-
-
-def load_workflow_authorizations(sprint, plan_sha256, instant=None):
-    """The validated workflow authorizations of a sprint ([] when it has no record). An existing record must name this
-    sprint and the frozen plan's digest and hold a non-empty valid history, none of it dated after `instant`;
-    anything else is refused, so a damaged record never authorizes a workflow."""
-    path = foreground_sprint_workflows_path(sprint["id"])
-
-    def present():  # only "no such file" means no authorization; any other inspection error is raised (or retried)
-        try:
-            path.lstat()
-            return True
-        except FileNotFoundError:
-            return False
-    if not with_sharing_retry(present):
-        return []
-    record = json.loads(with_sharing_retry(path.read_bytes), object_pairs_hook=_no_duplicate_keys)
-    if (not isinstance(record, dict) or set(record) != WORKFLOW_AUTH_RECORD
-            or record["schema_version"] != SPRINT_WORKFLOWS_SCHEMA
-            or record["id"] != sprint["id"] or record["plan_sha256"] != plan_sha256
-            or not isinstance(record["authorizations"], list) or not record["authorizations"]):
-        raise ValueError("the sprint's workflow authorization record does not belong to this frozen plan")
-    validate_workflow_authorizations(sprint, record["authorizations"])
-    if record["head_sha256"] != sprint_extension_digest(record["authorizations"][-1]):  # covers the latest entry
-        raise ValueError("the sprint's latest workflow authorization does not match the record's head digest")
-    if parse_iso(record["authorizations"][-1]["authorized_at"]) > parse_iso(instant or now_iso()):
-        raise ValueError("the sprint's latest workflow authorization is dated after the current time")
-    return record["authorizations"]
-
-
-def workflow_reference_problem(entries, reference, chunk):
-    """None when an enrollment's recorded authorization {seq, workflow, sha256} is an entry of `entries` that lists
-    `chunk`; otherwise why not."""
-    seq = reference.get("seq") if isinstance(reference, dict) else None
-    entry = next((e for e in entries if seq is not None and e["seq"] == seq), None)
-    if (entry is None or entry["workflow"] != reference.get("workflow")
-            or sprint_extension_digest(entry) != reference.get("sha256") or chunk not in entry["children"]):
-        return f"its workflow authorization (seq {seq}) is not in the sprint's authorization history"
-    return None
-
-
-def sprint_child_workflow(sprint, plan_sha256, chunk, workflow):
-    """For a child enrolling (or bound) under `workflow`: None when it is the sprint's captured workflow, otherwise
-    the owner's authorization entry that names this workflow and this child. UsageError when there is none."""
-    if workflow == sprint["workflow"]:
-        return None
-    try:
-        entries = load_workflow_authorizations(sprint, plan_sha256)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise UsageError(f"foreground sprint {sprint['id']}'s workflow authorizations cannot be read: {exc}") from exc
-    entry = next((e for e in entries if e["workflow"] == workflow), None)
-    if entry is None or chunk not in entry["children"]:
-        raise UsageError(f"the sprint was captured for workflow {sprint['workflow'][:12]}, and workflow "
-                         f"{workflow[:12]} is not authorized by the owner for child {chunk} "
-                         "(`sprint-authorize-workflow` from that controller version)")
-    return entry
-
-
-def sprint_binding_is(binding, sprint, digest, chunk):
-    return isinstance(binding, dict) and (binding.get("id"), binding.get("chunk"), binding.get("sha256")) == (
-        sprint["id"], chunk, digest)
-
-
-def project_state_root(cfg):
-    return Path(expand(cfg.get("state_root") or str(agent_home() / "state"))).resolve()
-
-
-def physical_same(a, b):
-    """Whether two paths name one existing directory (samestat); False when either cannot be inspected."""
-    try:
-        return os.path.samestat(Path(a).stat(), Path(b).stat())
-    except OSError:
-        return False
-
-
-def sprint_child_record(sprint, digest, chunk, cfg, root, github, events, extra_roots=()):
-    """What the controller can establish about a declared child, from evidence it can locate. An enrollment is located
-    by the sprint's children ledger (with its recorded state and Git directories, read from any home), the branch's
-    host claim (by its physical key and exact branch; physical identity verified), or an enrollment state for this
-    exact repository and branch in the project's, the default or an owner-supplied state root. Returns
-    {"claimed", "enrollments", "references", "unexplained_prs", "blocked_by"}: the child has started when it is
-    claimed or has a located enrollment of this sprint child. A pull request on the branch that no located enrollment
-    of this child explains is listed: absence of an unmarked enrollment (one whose publication failed) cannot be shown,
-    so the owner must attest it. Refused (UsageError), never read as unstarted: an unreadable, partial, misplaced or
-    duplicated record; an enrollment of this child that is not cancelled but holds no verified claim; and any
-    enrollment named by the controller's comment markers on the branch's pull requests that cannot be located."""
-    branch = sprint["children"][chunk]["branch"]
-
-    def refuse(why):
-        raise UsageError(f"child {chunk}'s enrollment record cannot be established ({why}); inspect it first")
-    located, other, references, recorded, abandoned = {}, set(), {}, {}, set()
-    for event in events:
-        if event["chunk"] != chunk:
-            continue
-        if event["event"] == "enrolled":
-            recorded[event["enrollment"]] = event
-        else:
-            recorded.pop(event["enrollment"], None)
-            abandoned.add(event["enrollment"])
-
-    def locate(enrollment, folder, source, state):
-        known = located.get(enrollment)
-        if known is not None:
-            if not physical_same(known["dir"], folder):
-                refuse(f"enrollment {enrollment} has a second copy at {folder} (also at {known['dir']})")
-            known["sources"].append(source)
-            return
-        located[enrollment] = {"dir": Path(folder), "sources": [source]}
-        reference = (state.get("sprint") or {}).get("workflow_authorization")
-        if reference is not None:
-            references[enrollment] = reference
-
-    claim = registry_path(sprint["repository"], branch)
-    try:  # only "no such file" is absence: Path.exists reads some inspection errors as absence
-        claim.lstat()
-        present = True
-    except FileNotFoundError:
-        present = False
-    except OSError as exc:
-        refuse(f"its ownership claim {claim} cannot be inspected: {type(exc).__name__}")
-    claimed, blocked_by = None, None
-    if present:
-        try:
-            named = read_json(claim)
-        except (OSError, ValueError) as exc:
-            refuse(f"its ownership claim {claim} cannot be read: {type(exc).__name__}")
-        named = named.get("branch") if isinstance(named, dict) else None
-        sibling = next((c for c, child in sprint["children"].items() if child["branch"] == named), None)
-        if named != branch:
-            if sibling is None or registry_path(sprint["repository"], named) != claim:
-                refuse(f"the host claim at {claim} names branch {named!r}, not {branch}: a misplaced claim")
-            blocked_by = sibling  # branch_key maps both names to this one claim, which the sibling holds
-        else:
-            state = prior_claim_state(claim)  # UsageError when ownership cannot be established
-            try:
-                claimed = Controller(Path(read_json(claim)["dir"]), github=github, workflow_root=root)
-                problem = claimed.guidance_target_problem(state["enrollment_id"])
-            except (CommandError, OSError, ValueError, KeyError, TypeError, Stop) as exc:
-                problem = f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}"
-            if problem:
-                refuse(problem)
-            if claimed.state.get("branch") != branch or not sprint_binding_is(claimed.state.get("sprint"), sprint,
-                                                                               digest, chunk):
-                refuse(f"the enrollment holding branch {branch}'s claim is not bound to this sprint child")
-            locate(claimed.state["enrollment_id"], claimed.dir, "host claim", claimed.state)
-    claimed_id = claimed.state["enrollment_id"] if claimed is not None else None
-    for enrollment, event in recorded.items():  # wherever it lives: read its recorded state directory
-        try:
-            state = read_json(Path(event["state_dir"]) / "state.json")
-        except FileNotFoundError:
-            refuse(f"recorded enrollment {enrollment}'s state at {event['state_dir']} is missing")
-        except (OSError, ValueError) as exc:
-            refuse(f"recorded enrollment {enrollment}'s state at {event['state_dir']} cannot be read: "
-                   f"{type(exc).__name__}")
-        if not isinstance(state, dict) or state.get("enrollment_id") != enrollment:
-            refuse(f"recorded enrollment {enrollment}'s state at {event['state_dir']} is not that enrollment")
-        if state.get("status") != "CANCELLED" and enrollment != claimed_id:
-            refuse(f"enrollment {enrollment} at {event['state_dir']} is {state.get('status')} but holds no host claim")
-        locate(enrollment, event["state_dir"], "children ledger", state)
-    slug = re.sub(r"[^a-z0-9]+", "-", branch.lower()).strip("-")
-    pattern = re.compile(re.escape(f"{cfg['project_id']}-{slug}-") + r"\d{14}-[0-9a-f]{4}")
-    bases = []
-    for base in (project_state_root(cfg), (agent_home() / "state").resolve(), *map(Path, extra_roots)):
-        if any(same_path(base, b) for b in bases):
-            continue
-        bases.append(base)
-        try:
-            names = sorted(os.listdir(base))
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            refuse(f"state root {base} cannot be listed: {type(exc).__name__}")
-        for name in names:
-            if not pattern.fullmatch(name):
-                continue
-            try:
-                state = read_json(base / name / "state.json")
-            except (OSError, ValueError) as exc:
-                refuse(f"enrollment state {base / name} cannot be read: {type(exc).__name__}")
-            if (not isinstance(state, dict) or not isinstance(state.get("project"), dict)
-                    or not isinstance(state.get("branch"), str) or not isinstance(state.get("enrollment_id"), str)
-                    or not isinstance(state["project"].get("repository"), str)):
-                refuse(f"enrollment state {base / name} is not a recognized enrollment")
-            if state["branch"] != branch or state["project"]["repository"] != sprint["repository"]:
-                continue  # a recognized enrollment of another branch whose name maps to the same folder prefix
-            binding = state.get("sprint")
-            if not isinstance(binding, dict) or binding.get("id") != sprint["id"]:
-                other.add(state["enrollment_id"])  # an enrollment of this branch outside this sprint (located)
-                continue
-            if not sprint_binding_is(binding, sprint, digest, chunk):
-                refuse(f"enrollment state {base / name} is bound to another child or plan of this sprint")
-            if state.get("status") != "CANCELLED" and state["enrollment_id"] != claimed_id:
-                refuse(f"enrollment {state['enrollment_id']} at {base / name} is {state.get('status')} but holds "
-                       "no host claim")
-            locate(state["enrollment_id"], base / name, f"state at {base / name}", state)
-    gh = github or GitHub(cfg["repository"], cfg.get("gh", "gh"))
-    unexplained = []
-    try:
-        for number in gh.prs_for_branch(branch):
-            marked = gh.marked_enrollments(number, cfg["expected_actor"]) - abandoned
-            unlocated = sorted(marked - set(located) - other)
-            if unlocated:
-                refuse(f"pull request #{number} carries the controller's markers for enrollment(s) {unlocated}, which "
-                       "cannot be located; name its state root with --state-root")
-            if not marked & set(located):
-                unexplained.append(number)
-    except (CommandError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        refuse(f"the pull requests of branch {branch} cannot be read: {type(exc).__name__}")
-    return {"claimed": claimed, "enrollments": {e: info["sources"] for e, info in located.items()},
-            "references": references, "unexplained_prs": unexplained, "blocked_by": blocked_by}
-
-
-def live_reviewer_problem(ctl):
-    """Why an enrolled child's review attempt may still be running (read-only), or None. Only an attempt without an end
-    record counts, so a completed attempt's reused PID never blocks."""
-    n = ctl.state.get("active_round")
-    rounds = ctl.state.get("rounds") or []
-    attempts = (rounds[n - 1].get("attempts") or []) if n and 0 < n <= len(rounds) else []
-    last = attempts[-1] if attempts else None
-    if not last or "ended" in last:
-        return None
-    if last.get("pid") and pid_alive(last["pid"]):
-        return f"review attempt {last.get('n')} is still running (pid {last['pid']})"
-    # no live recorded launcher: a reviewer it started can still run, named by the attempt's own snapshot path
-    snapshot = ctl.dir / "rounds" / f"r{rounds[n - 1]['round']:02d}" / f"snapshot-{last.get('n')}"
-    live = [pid for spelling in ctl.directory_spellings(snapshot) for pid in processes_with(spelling)]
-    if live:
-        return f"review attempt {last.get('n')} is still running (pids {sorted(set(live))})"
-    return None
-
-
-def child_started(record):
-    return bool(record["claimed"] is not None or record["enrollments"])
-
-
-def child_eligibility_problem(chunk, record, attested):
-    """None when a declared child may be granted (or consume a grant) given the owner's attested pull requests;
-    otherwise why not."""
-    if child_started(record):
-        return f"child {chunk} has already enrolled ({started_summary(record)})"
-    if record["blocked_by"] is not None:
-        return (f"child {chunk} shares its host claim key with child {record['blocked_by']}, which holds it; it can "
-                "enroll only once that claim is released")
-    unattested = [n for n in record["unexplained_prs"] if n not in attested]
-    if unattested:
-        return (f"child {chunk}'s branch has pull request(s) {unattested} that no located enrollment explains; the owner "
-                f"attests them with --unstarted-pr {chunk}=<number> when no enrollment ever used them")
-    return None
-
-
-def started_summary(record):
-    return ", ".join(f"{e} ({', '.join(sources)})" for e, sources in record["enrollments"].items()) or "its host claim"
-
-
-def consumed_reference_problems(records, entries):
-    """Every enrollment admitted by an authorization (from any source) whose entry the history lacks."""
-    return [f"enrollment {enrollment} of child {chunk} (seq "
-            f"{reference.get('seq') if isinstance(reference, dict) else None})"
-            for chunk, record in records.items() for enrollment, reference in record["references"].items()
-            if workflow_reference_problem(entries, reference, chunk)]
-
-
-def installed_package(root):
-    """(fingerprint, manifest) of the installed controller package running at `root`. Only a package the installer
-    wrote qualifies: a MANIFEST that verifies every file and the fingerprint (load_workflow), names this directory's
-    own package digest under a versions/ folder, and records a clean source commit. A source checkout has no MANIFEST
-    and is refused, so no tree can vouch for itself."""
-    root = Path(root).resolve()
-    manifest_path = root / "MANIFEST.json"
-    try:
-        manifest_path.lstat()
-    except FileNotFoundError:
-        raise UsageError("run sprint-authorize-workflow from the installed controller package being authorized "
-                         "(<install dir>/versions/<package>/agent_review.py), not from a source checkout") from None
-    try:
-        fingerprint, hashes, _ = load_workflow(root)  # verifies every file and the fingerprint against the MANIFEST
-        manifest = read_json(manifest_path)
-    except (Stop, OSError, ValueError) as exc:
-        raise UsageError(f"the installed package at {root} does not verify: {getattr(exc, 'reason', exc)}") from exc
-    package = package_digest(hashes)
-    if (not isinstance(manifest, dict) or manifest.get("package") != package or root.name != package
-            or root.parent.name != "versions"):
-        raise UsageError(f"{root} is not an installed package directory (versions/<package digest>)")
-    if (manifest.get("source_dirty") is not False or not isinstance(manifest.get("source_commit"), str)
-            or not re.fullmatch(r"[0-9a-f]{40}", manifest["source_commit"])):
-        raise UsageError("the installed package does not record a clean source commit; install it from a clean, "
-                         "detached checkout of the reviewed source")
-    return fingerprint, manifest
-
-
-def package_source_problems(manifest, root, repo):
-    """Differences between an installed package's files and its recorded source: the workflow files under the
-    recorded prefix of the source commit's Git tree (selected by the installer's own rules) must be exactly the
-    package's files, and each installed file's bytes must equal that tree's immutable blob, read with
-    `git cat-file blob` (no checkout filter applies). The one accepted conversion is a text checkout's CRLF line
-    endings: the installed bytes with every CRLF replaced by LF must then equal the blob exactly."""
-    prefix = manifest.get("source_prefix")
-    if not isinstance(prefix, str) or prefix.startswith("/") or ".." in prefix.split("/"):
-        return ["its MANIFEST does not record the source path it was installed from (install it with this controller "
-                "version)"]
-    git = Git(repo)  # replacement objects are disabled: the reviewed IDs name exactly the objects stored under them
-    listing = git("--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", manifest["source_commit"], "--",
-                  prefix or ".")
-    if git("--no-replace-objects", "rev-parse", f"{manifest['source_commit']}^{{commit}}") != manifest["source_commit"]:
-        return ["the reviewed source commit cannot be read"]
-    algorithm = git("rev-parse", "--show-object-format") or "sha1"
-    tree = {}
-    for item in filter(None, listing.split("\0")):
-        meta, path = item.split("\t", 1)
-        _, kind, oid = meta.split()
-        rel = path[len(prefix):]
-        parts = rel.split("/")
-        if (kind != "blob" or not path.startswith(prefix) or "__pycache__" in parts or parts[-1].startswith("test_")
-                or parts[-1] == "MANIFEST.json" or Path(rel).suffix not in (".py", ".json", ".md")):
-            continue
-        tree[rel] = oid
-    files = manifest["files"]
-    problems = [f"{rel} is in the package but not in the reviewed tree" for rel in sorted(set(files) - set(tree))]
-    problems += [f"{rel} is in the reviewed tree but not in the package" for rel in sorted(set(tree) - set(files))]
-    for rel in sorted(set(files) & set(tree)):
-        blob = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "cat-file", "blob", tree[rel]],
-                              capture_output=True, check=True, timeout=60).stdout
-        if hashlib.new(algorithm, b"blob %d\0" % len(blob) + blob).hexdigest() != tree[rel]:
-            problems.append(f"{rel}: the reviewed blob {tree[rel]} does not hash to its own ID")
-            continue
-        installed = (Path(root) / rel).read_bytes()
-        if installed != blob and installed.replace(b"\r\n", b"\n") != blob:
-            problems.append(f"{rel} differs from the reviewed tree")
-    return problems
-
-
-def squash_carries(git, merge, archive):
-    """Whether a single-parent merge commit introduces exactly the reviewed PR's changes: every path the archive
-    changed relative to its merge base with the merge's parent has the archive's content in the merge, and the merge
-    changes no other path."""
-    parents = git("rev-list", "--parents", "-n", "1", merge).split()[1:]
-    if len(parents) != 1:
-        return False
-    base = git("merge-base", archive, parents[0])
-    reviewed = set(filter(None, git("diff", "--name-only", "-z", "--no-renames", base, archive).split("\0")))
-    introduced = set(filter(None, git("diff", "--name-only", "-z", "--no-renames", parents[0], merge).split("\0")))
-    if not introduced <= reviewed:
-        return False
-    for path in reviewed:
-        theirs = git("rev-parse", "-q", "--verify", f"{archive}:{path}", check=False)
-        ours = git("rev-parse", "-q", "--verify", f"{merge}:{path}", check=False)
-        if theirs != ours:
-            return False
-    return True
-
-
-def reviewed_source_evidence(enrollment_id, manifest, root, github=None):
-    """The independent evidence that an installed package is reviewed code: the named enrollment (the controller
-    change's own) is one physical enrollment whose owner-review handoff has exactly the package's source commit as its
-    reviewed source H; the package's files are exactly that commit's tree (package_source_problems); and the review
-    is still current (its draft is open with the handoff intact) or was merged as reviewed (the PR's head is the
-    archive A, A is in the target branch, and A adds nothing to H but the controller's own records). Returns
-    {"enrollment", "pr", "archive"}; UsageError otherwise."""
-    source_commit = manifest["source_commit"]
-    if not isinstance(enrollment_id, str) or not enrollment_id:
-        raise UsageError("name the controller change's enrollment (--reviewed-enrollment)")
-    try:
-        ctl = Controller(find_enrollment(enrollment_id), github=github, workflow_root=root)
-        state, handoff = ctl.state, ctl.state.get("handoff") or {}
-        if state.get("status") != "AWAITING_OWNER_REVIEW" or handoff.get("H") != source_commit:
-            raise UsageError(f"enrollment {enrollment_id} has no owner-review handoff whose reviewed source is the "
-                             f"installed package's source commit {source_commit}")
-        problem = ctl.guidance_target_problem(enrollment_id)
-        if not problem:
-            different = package_source_problems(manifest, root, state["repo_root"])
-            problem = ("the installed package is not the reviewed tree: " + "; ".join(different[:5])) if different \
-                else None
-        if not problem:
-            pr = ctl.gh.pr(state["pr"]["number"])
-            if pr.get("state") == "MERGED":
-                archive = handoff["A"]
-                target = ctl.git.fetch(state["target"])
-                outside = ctl.git("diff", "--name-only", source_commit, archive, "--", ".",
-                                  f":(exclude){ctl.cfg['transcript_dir'].strip('/')}")
-                merge = (pr.get("mergeCommit") or {}).get("oid") if isinstance(pr.get("mergeCommit"), dict) else None
-                merged_as_reviewed = ctl.git.is_ancestor(archive, target) or bool(
-                    merge and ctl.git.ok("cat-file", "-e", f"{merge}^{{commit}}") and ctl.git.is_ancestor(merge, target)
-                    and squash_carries(ctl.git, merge, archive))
-                if pr.get("headRefOid") != archive or not merged_as_reviewed or outside:
-                    problem = (f"the merged PR does not carry the reviewed archive {short(archive)} into "
-                               f"{state['target']} unchanged")
-                else:
-                    ctl.verify_transcript_delta(source_commit, archive)  # A adds only the controller's own records
-            else:
-                problem = ctl.handoff_superseded()
-    except (CommandError, OSError, ValueError, KeyError, TypeError, Stop) as exc:
-        problem = f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}"
-    if problem:
-        raise UsageError(f"enrollment {enrollment_id}'s owner-review handoff is not current evidence: {problem}")
-    return {"enrollment": enrollment_id, "pr": state["pr"]["number"], "archive": handoff["A"]}
-
-
-def authorize_sprint_workflow(args, root, github=None):
-    """`sprint-authorize-workflow`: the owner's authorization for the sprint's declared children that never enrolled
-    to enroll under this installed controller package. The package must be installed from a clean source commit that
-    the named enrollment's current owner-review handoff reviewed, and `--workflow` must be its fingerprint. Under the
-    sprint lock, every declared child's branch lock and every claimed child's helper lock, with one reading of the
-    plan, the authorization is appended to a plan-bound, digest-chained history beside the frozen plan. The plan, its
-    clock, extensions, contracts, dependencies and existing enrollments are unchanged; enrolled children stay pinned
-    until each is activated. A repeat for the same workflow returns the existing entry (one durable identity per
-    workflow), and no entry is added while any recorded enrollment refers to an entry the history lacks."""
-    workflow = (args.workflow or "").strip() if isinstance(args.workflow, str) else ""
-    reason = (args.reason or "").strip() if isinstance(args.reason, str) else ""
-    if not re.fullmatch(r"[0-9a-f]{64}", workflow):
-        raise UsageError("--workflow must be a full 64-hex workflow fingerprint")
-    if not reason:
-        raise UsageError("an authorization needs the owner's reason")
-    fingerprint, manifest = installed_package(root)
-    if workflow != fingerprint:
-        raise UsageError(f"this installed package's workflow is {fingerprint}; run sprint-authorize-workflow from the "
-                         "installed package being authorized")
-    path = foreground_sprint_path(args.id)
-    if not path.exists():
-        raise UsageError(f"foreground sprint {args.id} does not exist")
-    cfg, _ = load_project_effective(args.project, root)
-    command = "authorize foreground sprint workflow"
-    committed, problems, interrupted = None, [], False
-    try:
-        with contextlib.ExitStack() as held:
-            held.enter_context(Lock(path.with_suffix(".lock"), command))
-            sprint, digest = load_foreground_sprint(args.id)  # one reading, under the sprint lock, decides everything
-            if project_digest(cfg) != sprint["project_sha256"]:
-                raise UsageError("the sprint was captured for a different project configuration")
-            if workflow == sprint["workflow"]:
-                raise UsageError("this is the sprint's captured workflow; it needs no authorization")
-            branch_locks = {}  # each physical lock once: branch_key maps some distinct names to one file
-            for child in sprint["children"].values():  # enrollment and every child controller command hold these
-                path_ = host_dir() / "locks" / f"{branch_key(sprint['repository'], child['branch'])}.lock"
-                branch_locks.setdefault(str(path_).lower() if os.name == "nt" else str(path_), path_)
-            for path_ in branch_locks.values():
-                held.enter_context(Lock(path_, command))
-            try:
-                entries = load_workflow_authorizations(sprint, digest)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise UsageError(f"foreground sprint {args.id}'s workflow authorizations cannot be read: {exc}") from exc
-            gh = github or GitHub(cfg["repository"], cfg.get("gh", "gh"))
-            try:
-                events = load_child_events(sprint, digest)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise UsageError(f"foreground sprint {args.id}'s children ledger cannot be read: {exc}") from exc
-            roots = sorted({str(Path(expand(r)).resolve()) for r in getattr(args, "state_root", None) or []})
-            records = {chunk: sprint_child_record(sprint, digest, chunk, cfg, root, gh, events, roots)
-                       for chunk in sprint["children"]}
-            attested = {}
-            for item in getattr(args, "unstarted_pr", None) or []:
-                chunk_, _, number = str(item).partition("=")
-                if chunk_ not in sprint["children"] or not number.isdigit():
-                    raise UsageError(f"--unstarted-pr {item!r}: expected <declared child>=<pull request number>")
-                if int(number) not in records[chunk_]["unexplained_prs"]:
-                    raise UsageError(f"--unstarted-pr {item!r}: that pull request is not one of child {chunk_}'s "
-                                     "unexplained pull requests")
-                attested.setdefault(chunk_, set()).add(int(number))
-            missing = consumed_reference_problems(records, entries)
-            if missing:
-                raise UsageError(f"{', '.join(missing)} was admitted by a workflow authorization that "
-                                 f"{foreground_sprint_workflows_path(args.id).name} lacks; restore that file from "
-                                 "backup before authorizing. Nothing was written")
-            for chunk, record in records.items():
-                claimed = record["claimed"]
-                if claimed is not None:  # its push and verify helpers hold this lock: none runs during the grant
-                    held.enter_context(claimed.helper_lock(command))
-                    running = [name for name, live in claimed.unfinished_gate_runs() if live]
-                    if running:  # a gate can outlive the helper that held that lock
-                        raise UsageError(f"child {chunk}'s gate run(s) {running} are still running; let them finish. "
-                                         "Nothing was written")
-                    reviewing = live_reviewer_problem(claimed)  # so can a reviewer outlive its controller
-                    if reviewing:
-                        raise UsageError(f"child {chunk}'s {reviewing}; let it finish or be recovered. Nothing was "
-                                         "written")
-            existing = next((e for e in entries if e["workflow"] == workflow), None)
-            if existing is not None and existing["package"] != manifest["package"]:
-                raise UsageError(f"workflow {workflow[:12]} is already authorized as package {existing['package'][:12]};"
-                                 f" this is package {manifest['package'][:12]}, which is not authorized")
-            if existing is not None:  # a retry from the same package: the same durable authorization, nothing appended
-                committed = {"workflow_authorization": existing, "already_authorized": True}
-            else:
-                children = [chunk for chunk, record in records.items()
-                            if child_eligibility_problem(chunk, record, attested.get(chunk, ())) is None]
-                if not children:
-                    raise UsageError(f"foreground sprint {args.id} has no child that never enrolled")
-                if set(attested) - set(children):
-                    raise UsageError(f"--unstarted-pr names child(ren) {sorted(set(attested) - set(children))} that "
-                                     "cannot be granted")
-                reviewed = reviewed_source_evidence(getattr(args, "reviewed_enrollment", None), manifest, root,
-                                                    github)
-                entry = {"seq": len(entries) + 1, "workflow": workflow, "package": manifest["package"],
-                         "source_commit": manifest["source_commit"], "reviewed": reviewed, "children": children,
-                         "attested_prs": {c: sorted(n) for c, n in sorted(attested.items())}, "state_roots": roots,
-                         "reason": reason, "authorized_at": now_iso(),
-                         "previous_sha256": sprint_extension_digest(entries[-1]) if entries else None}
-                try:
-                    validate_workflow_authorizations(sprint, [*entries, entry])
-                except ValueError as exc:
-                    raise UsageError(f"foreground sprint {args.id} cannot authorize this workflow: {exc}") from exc
-                with deferred_interrupt():  # Ctrl-C between the replacement and this record is held until both
-                    with_sharing_retry(lambda: atomic_write_json(
-                        foreground_sprint_workflows_path(args.id),
-                        {"schema_version": SPRINT_WORKFLOWS_SCHEMA, "id": args.id, "plan_sha256": digest,
-                         "authorizations": [*entries, entry], "head_sha256": sprint_extension_digest(entry)}))
-                    committed = {"workflow_authorization": entry, "already_authorized": False,
-                                 "not_granted": {chunk: child_eligibility_problem(chunk, record,
-                                                                                  attested.get(chunk, ()))
-                                                 for chunk, record in records.items() if chunk not in children}}
-                if sha256_file(path) != digest:  # the plan itself is never touched
-                    problems.append(f"foreground sprint {args.id}'s frozen plan changed during the authorization")
-    except BaseException as exc:
-        if committed is None or committed.get("already_authorized"):
-            raise
-        problems.append(f"after the authorization was committed: {type(exc).__name__}: {exc}")
-        interrupted = not isinstance(exc, Exception)
-    return committed_outcome(committed, problems, interrupted, lambda: foreground_sprint_status(args.id),
-                             "the authorization above is committed; repeating it returns the same entry")
-
-
 def foreground_sprint_role(cfg, codex):
     developer = codex or cfg["developer"]
     return {"provider": "codex" if codex else "claude", "model": developer["model"], "effort": developer["effort"]}
@@ -9268,8 +8549,6 @@ def foreground_sprint_status(sprint_id):
     sprint, digest = load_foreground_sprint(sprint_id)
     try:  # one read of the history and one instant: every accounting figure below agrees with the others
         accounting = sprint_accounting(sprint, digest)
-        accounting["workflow_authorizations"] = load_workflow_authorizations(sprint, digest)
-        events = load_child_events(sprint, digest)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise UsageError(f"foreground sprint {sprint_id} cannot be read: {exc}") from exc
     children = []
@@ -9277,24 +8556,6 @@ def foreground_sprint_status(sprint_id):
         claim = registry_path(sprint["repository"], child["branch"])
         row = {"id": chunk, "branch": child["branch"], "acceptance_ids": child["acceptance_ids"],
                "contract_sha256": child["contract_sha256"], "after": child.get("after"), "enrollment": None}
-        recorded = {}
-        for event in (e for e in events if e["chunk"] == chunk):  # this version's enrollments, cancelled ones too
-            if event["event"] == "abandoned":
-                recorded.pop(event["enrollment"], None)
-                continue
-            item = {"enrollment": event["enrollment"], "pr": event["pr"], "workflow": event["workflow"]}
-            if event["authorization"] is not None:
-                problem = workflow_reference_problem(accounting["workflow_authorizations"], event["authorization"],
-                                                     chunk)
-                item["workflow_authorization"] = event["authorization"]
-                if problem:
-                    item["problem"] = problem
-            recorded[event["enrollment"]] = item
-        if recorded:
-            row["recorded_enrollments"] = list(recorded.values())
-            gaps = [f"enrollment {i['enrollment']}: {i['problem']}" for i in recorded.values() if "problem" in i]
-            if gaps:
-                row["problem"] = "; ".join(gaps)
         if claim.exists() or claim.is_symlink():
             try:
                 state = prior_claim_state(claim)
@@ -9303,16 +8564,8 @@ def foreground_sprint_status(sprint_id):
                     raise UsageError("the branch's enrollment is not bound to this child contract")
                 row["enrollment"] = state["enrollment_id"]
                 row["inspect"] = f"status --enrollment {state['enrollment_id']} --remote"
-                reference = binding.get("workflow_authorization")
-                if reference is None:
-                    row["enrolled_workflow"] = sprint["workflow"]
-                else:
-                    problem = workflow_reference_problem(accounting["workflow_authorizations"], reference, chunk)
-                    if problem:
-                        raise UsageError(f"enrollment {state['enrollment_id']}: {problem}")
-                    row["enrolled_workflow"] = reference["workflow"]
             except UsageError as exc:
-                row["problem"] = "; ".join(filter(None, [row.get("problem"), str(exc)]))
+                row["problem"] = str(exc)
         children.append(row)
     return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at", "developer",
                                    "allowance_seconds", "prior_active_seconds")} | {
@@ -9328,37 +8581,8 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
             or args.max_rounds is not None or args.mission is not None or args.target is not None):
         raise UsageError("--sprint and --chunk require foreground --plan single without --mission, --target or --max-rounds")
     sprint, digest = load_foreground_sprint(sprint_id)
-    if project_digest(cfg) != sprint["project_sha256"]:
+    if project_digest(cfg) != sprint["project_sha256"] or workflow_fingerprint(root) != sprint["workflow"]:
         raise UsageError("the sprint was captured for a different project configuration or workflow")
-    workflow = workflow_fingerprint(root)
-    authorization = None
-    if chunk in sprint["children"] and workflow != sprint["workflow"]:
-        try:
-            events = load_child_events(sprint, digest)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise UsageError(f"foreground sprint {sprint_id}'s children ledger cannot be read: {exc}") from exc
-        try:
-            entries = load_workflow_authorizations(sprint, digest)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise UsageError(f"foreground sprint {sprint_id}'s workflow authorizations cannot be read: {exc}") from exc
-        roots = [r for e in entries for r in e["state_roots"]]
-        records = {c: sprint_child_record(sprint, digest, c, cfg, root, gh, events, roots) for c in sprint["children"]}
-        if child_started(records[chunk]):
-            raise UsageError(f"child {chunk} has already enrolled ({started_summary(records[chunk])}); a later workflow "
-                             "reaches an enrolled child only by `activate --sprint-child-reason`")
-        authorization = sprint_child_workflow(sprint, digest, chunk, workflow)
-        problem = child_eligibility_problem(chunk, records[chunk], authorization["attested_prs"].get(chunk, ()))
-        if problem:
-            raise UsageError(f"{problem}; a later workflow reaches an enrolled child only by "
-                             "`activate --sprint-child-reason`")
-        missing = consumed_reference_problems(records, entries)  # every sibling's consumed grant, from any source
-        if missing:
-            raise UsageError(f"{', '.join(missing)} was admitted by a workflow authorization the sprint's history lacks;"
-                             " restore it before enrolling under a later workflow")
-        _, manifest = installed_package(root)  # the authorized package itself (its digest covers plans and projects)
-        if manifest["package"] != authorization["package"]:
-            raise UsageError(f"workflow {workflow[:12]} was authorized as package {authorization['package'][:12]}; this "
-                             f"is package {manifest['package'][:12]}. Enroll from the authorized installed package")
     if sprint_remaining(sprint) <= 0:
         raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
     child = sprint["children"].get(chunk)
@@ -9376,9 +8600,6 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
                 or prior.get("status") != "AWAITING_OWNER_REVIEW"):
             raise UsageError("the predecessor must have a current owner-review handoff for this sprint")
         predecessor_controller = Controller(Path(read_json(claim)["dir"]), github=gh, workflow_root=root)
-        problem = predecessor_workflow_problem(predecessor_controller, sprint)
-        if problem:
-            raise UsageError(f"the predecessor's sprint binding is not recognized: {problem}")
         if predecessor_controller.handoff_superseded() is not None:
             raise UsageError("the predecessor's owner-review handoff is no longer current")
         handoff = predecessor_controller.state["handoff"]
@@ -9398,23 +8619,7 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
                "parent_sha256": sprint["parent_sha256"]}
     if dependency:
         binding["dependency"] = dependency
-    if authorization is not None:  # enrolled under an owner-authorized later workflow: which one, and by which entry
-        binding["workflow_authorization"] = {"seq": authorization["seq"], "workflow": authorization["workflow"],
-                                             "sha256": sprint_extension_digest(authorization)}
     return binding, sprint_child_mission({**sprint, "base": base}, child)
-
-
-def predecessor_workflow_problem(predecessor, sprint):
-    """None when a sprint predecessor's workflow binding (captured, or an owner authorization still in the history,
-    then its audited transitions) resolves to the workflow its state is pinned to; otherwise why not."""
-    try:
-        resolved = predecessor.sprint_workflow(sprint)
-    except UsageError as exc:
-        return str(exc)
-    pinned = predecessor.state["workflow"]["fingerprint"]
-    if resolved != pinned:
-        return f"its binding resolves to workflow {resolved[:12]}, but it is pinned to {pinned[:12]}"
-    return None
 
 
 def prior_claim_state(claim: Path):
@@ -9501,7 +8706,6 @@ def enroll(args, github=None, root=HERE, developer=None):
             raise UsageError(f"mission not found: {mission}; pass --mission or enroll a declared sprint child")
         reg = registry_path(cfg["repository"], branch)
         marker = Path(git("rev-parse", "--absolute-git-dir")) / "agent-review-enrollment.json"
-        recover_partial_enrollment(reg, marker, branch, top)  # under the same lock its creation held
         for claim in (reg, marker):  # machine registry and the worktree's own marker (independent of the home)
             if claim.exists() or claim.is_symlink():
                 old = prior_claim_state(claim)  # refuses when ownership cannot be established
@@ -9525,85 +8729,9 @@ def enroll(args, github=None, root=HERE, developer=None):
         try:
             return _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root,
                                 foreground_session, machine, codex, sprint, mission_text)
-        except BaseException as exc:
-            # under the enrollment lock: first release any claim this attempt already wrote, so no claim is left
-            # pointing at deleted state; if one cannot be released, the state stays with it (one consistent, cancellable
-            # enrollment) and the error says so
-            if release_partial_claims((reg, marker), enrollment_id, exc):
-                shutil.rmtree(folder, ignore_errors=True)  # a refused enrollment leaves no partial state
-                if sprint is not None:
-                    abandon_recorded_enrollment(sprint, enrollment_id, exc)
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)  # a refused enrollment leaves no partial state
             raise
-
-
-def recover_partial_enrollment(reg, marker, branch, top):
-    """Before enrolling a branch again: an earlier enrollment of this branch and worktree whose creation stopped
-    between its host claim and its worktree marker (a process exit, or a claim its failure handler could not remove)
-    is rolled back when it provably never ran. Its host claim names it, its state is for this branch and worktree,
-    has no rounds, transitions, publications or evidence, and no worktree marker exists for it. Its host claim and
-    state are removed and a sprint child's ledger records it abandoned. Anything else is left for the ordinary
-    ownership checks."""
-    try:
-        if marker.exists() or not reg.is_file():
-            return
-        claim = read_json(reg)
-        folder = Path(claim["dir"])
-        state = read_json(folder / "state.json")
-        own_marker = Path(state["worktree_git_dir"]) / "agent-review-enrollment.json"
-        evidence = folder / "evidence"
-        pristine = (state.get("enrollment_id") == claim.get("enrollment_id") and state.get("branch") == branch
-                    and same_path(state.get("repo_root", ""), top) and state.get("status") == "ACTIVE"
-                    and not state.get("rounds") and not state.get("transitions") and not state.get("publications")
-                    and not own_marker.exists() and not (evidence.is_dir() and any(evidence.iterdir())))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return  # not provably partial: the ordinary checks below decide
-    if not pristine:
-        return
-    reg.unlink()
-    shutil.rmtree(folder, ignore_errors=True)
-    if state.get("sprint") is not None:
-        notice = UsageError("recovered partial enrollment")
-        abandon_recorded_enrollment(state["sprint"], state["enrollment_id"], notice)
-        if getattr(notice, "__notes__", None):
-            raise UsageError("the partial enrollment was rolled back, but " + "; ".join(notice.__notes__))
-
-
-def release_partial_claims(claims, enrollment_id, exc):
-    """Remove each of these ownership claims that names this failed enrollment. True when none remains; otherwise the
-    failure is noted on the original exception and the enrollment's state must be kept."""
-    for claim in claims:
-        try:
-            data = read_json(claim)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError) as read_exc:
-            add_note(exc, f"the claim {claim} could not be read after the failed enrollment ({read_exc!r}); the "
-                          "enrollment's state was kept with it")
-            return False
-        if isinstance(data, dict) and data.get("enrollment_id") == enrollment_id:
-            try:
-                claim.unlink()
-            except OSError as unlink_exc:
-                add_note(exc, f"the failed enrollment {enrollment_id}'s claim {claim} could not be removed "
-                              f"({unlink_exc!r}); its state was kept with it. Re-run the same enroll command: it "
-                              "rolls back an enrollment that never ran before enrolling again")
-                return False
-    return True
-
-
-def abandon_recorded_enrollment(binding, enrollment_id, exc):
-    """After a failed sprint-child enrollment: if the ledger already records it, record it as abandoned (its PR stays
-    accounted for). A failure here is noted on the original exception, which still propagates."""
-    try:
-        sprint, digest = load_foreground_sprint(binding["id"])
-        recorded = [e for e in load_child_events(sprint, digest) if e["enrollment"] == enrollment_id]
-        if recorded and recorded[-1]["event"] == "enrolled":
-            e = recorded[-1]
-            record_child_event(binding["id"], digest, "abandoned", e["chunk"], enrollment_id, e["pr"], e["workflow"],
-                               e["authorization"], e["state_dir"], e["git_dir"])
-    except Exception as record_exc:  # noqa: BLE001 - the enrollment's own failure stays the cause
-        add_note(exc, f"the failed enrollment {enrollment_id} could not be recorded as abandoned in the sprint's "
-                      f"children ledger ({record_exc!r}); the child reads as started until that is resolved")
 
 
 def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root, foreground_session,
@@ -9678,10 +8806,6 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     }
     if sprint:
         state.update(schema_version=SPRINT_STATE_SCHEMA, sprint=sprint)
-        # durable across agent homes and kept through cancellation; a failure below records it as abandoned
-        record_child_event(sprint["id"], sprint["sha256"], "enrolled", sprint["chunk"], enrollment_id, number,
-                           state["workflow"]["fingerprint"], sprint.get("workflow_authorization"), folder,
-                           state["worktree_git_dir"])
     ledger = records_ledger_path(cfg["repository"], number)
     if ledger.exists():  # records an earlier (cancelled) enrollment wrote for this PR stay recognized
         head = git.head()
@@ -9964,11 +9088,9 @@ def install(dest: Path, source: Path = HERE):
                 (staging / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source / rel, staging / rel)
             commit = run(["git", "-C", str(source), "rev-parse", "HEAD"], check=False).stdout.strip()
-            prefix = run(["git", "-C", str(source), "rev-parse", "--show-prefix"], check=False).stdout.strip()
             dirty = run(["git", "-C", str(source), "status", "--porcelain", "--", "."], check=False).stdout.strip() != ""
             atomic_write_json(staging / "MANIFEST.json", {"fingerprint": digest, "package": package, "files": hashes,
                                                           "source_commit": commit, "source_dirty": dirty,
-                                                          "source_prefix": prefix,
                                                           "installed_at": now_iso()})
             if load_workflow(staging)[1] != hashes:
                 raise UsageError("staged installation does not match its source")
@@ -10771,19 +9893,6 @@ def build_parser():
                         "all supported developers may take a sprint child regardless of these entries")
     p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
     p.add_argument("--id", required=True)
-    p = sub.add_parser("sprint-authorize-workflow",
-                       help="owner: let the sprint's still-unenrolled children enroll under this controller version")
-    p.add_argument("--id", required=True)
-    p.add_argument("--project", required=True, help="the sprint's project configuration")
-    p.add_argument("--workflow", required=True, help="this installed package's full workflow fingerprint (current.json)")
-    p.add_argument("--reviewed-enrollment", required=True,
-                   help="the controller change's enrollment whose current owner-review handoff reviewed this package's "
-                        "source commit")
-    p.add_argument("--reason", required=True, help="the owner's authorization, recorded in the history")
-    p.add_argument("--state-root", action="append", default=[],
-                   help="another state root where an earlier enrollment of a declared child may live (repeatable)")
-    p.add_argument("--unstarted-pr", action="append", default=[],
-                   help="<child>=<number>: the owner attests no enrollment ever used this pull request (repeatable)")
     p = sub.add_parser("sprint-extend", help="owner: add elapsed hours to an existing sprint (append-only history)")
     p.add_argument("--id", required=True)
     p.add_argument("--hours", required=True, type=int)
@@ -10973,10 +10082,9 @@ def dispatch(args, root=HERE):
             problems, facts = check_project(cfg, args.repo, machine)
             print(json.dumps({"project": args.project, "problems": problems, **facts}, indent=2))
             return EXIT_OK if not problems else EXIT_BLOCKED
-        if args.command in ("sprint-create", "sprint-status", "sprint-extend", "sprint-authorize-workflow"):
+        if args.command in ("sprint-create", "sprint-status", "sprint-extend"):
             result = (create_foreground_sprint(args, root) if args.command == "sprint-create"
                       else extend_foreground_sprint(args) if args.command == "sprint-extend"
-                      else authorize_sprint_workflow(args, root) if args.command == "sprint-authorize-workflow"
                       else foreground_sprint_status(args.id))
             print(json.dumps(result, indent=2))
             if isinstance(result, dict) and result.get("interrupted_after_commit"):
