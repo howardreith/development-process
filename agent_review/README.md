@@ -1635,5 +1635,17 @@ reviewer against a harmless temporary repository with simulated GitHub.
 in small batches across worker processes; every test isolates itself with
 its own temporary root and environment, so the batches cannot interfere. The
 bundled `unit` gate uses it. The `unit` GitHub Actions workflow runs it on
-Linux and Windows for every PR to `main` and every push to a `claude/`
-branch, so platform-specific failures show on the PR.
+Linux and Windows for every push to a `claude/` branch, archive commits
+included, and for every manual dispatch.
+
+It also runs for every pull request, stacked ones included, with one
+exception. A small `scope` job (`ci_scope.py`) skips the pull request's
+matrix only when both of these hold:
+
+- the merge tree is exactly the head tree;
+- a push run of the same workflow already has completed Linux and Windows
+  results for that exact head (scope waits for them).
+
+In every other case, including a failed or silent `scope`, both platforms
+run. So every reviewed source carries Linux and Windows results.
+`docs/CI-SCHEDULING.md` records the evidence.
