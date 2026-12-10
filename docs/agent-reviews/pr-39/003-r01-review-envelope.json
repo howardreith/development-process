@@ -1,0 +1,119 @@
+{
+  "B": "965cd46be15675ce732fd22261971efb5027c564",
+  "H": "ea528f627b7ee63330cf465a248702e5bbf9a2a8",
+  "M": "965cd46be15675ce732fd22261971efb5027c564",
+  "amendment_revision": null,
+  "amendment_sha256": "none",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 120.0,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.174.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.2-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.2-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 118784,
+        "input_tokens": 161669,
+        "output_tokens": 4857,
+        "reasoning_output_tokens": 2439,
+        "total_tokens": 166526
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.2-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a2617e-10b4-7952-98d0-8cfcdf83fdf9",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "dispatch-closeout-mission",
+    "sha256": "fa8fc1e46fc3e64b72ae4dc5cbdbcfc105dcb19e766bcd5e5040e0530648ccb5"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-data-apple-lab-20261210144019-38ce\\rounds\\r01\\envelope-1.json",
+  "pr": 39,
+  "project_sha256": "e553578daa0a64ae5953a7843b628e089ad1afb14d36d5277d079860d8802bdf",
+  "protocol": "agent-review.v1",
+  "publication": "r01-review",
+  "published": [
+    {
+      "comment_id": 7598387523,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/39#issuecomment-7598387523"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-data-apple-lab-20261210144019-38ce-r01-0d1cff",
+  "response_sha256": "0e2695ab6f3ff4268108280c52e7ebaf33c4f23ddb143160d75225dc89a1bebc",
+  "result": {
+    "candidate_commit": "ea528f627b7ee63330cf465a248702e5bbf9a2a8",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "ready_for_owner_review",
+    "decision_rationale": "The developer-start prompt supplies the DATA Apple runbook path independently of user settings. The operating guide covers dispatch, hardware leases, and reporting the actual target and evidence. The enrolled unit gate passed on the reviewed commit.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "The controller ran `python agent_review/run_tests.py` on ea528f627b7ee63330cf465a248702e5bbf9a2a8. The receipt records exit code 0, 315.4 seconds, and an unchanged worktree. The log reports 548 tests with 5 skipped.",
+        "I verified the snapshot HEAD against the request and the gate log's SHA-256 against the receipt."
+      ],
+      "inspected": [
+        "The enrolled mission, repository instructions, review protocol, developer report, foreground transcript, and prior-findings ledger.",
+        "The complete two-file diff, including agent_review/prompts/developer-start.md at line 17 and agent_review/README.md at line 27.",
+        "The fresh headless dispatch path, immutable-package installer, project gate configuration, unit receipt, and gate log."
+      ],
+      "limitations": [
+        "The developer's separate simulated-dispatch result appears only in the report. The foreground transcript supplies the unit gate receipt.",
+        "The verification target was the development-process controller checkout. Physical-device retesting and signing renewal were outside the mission."
+      ],
+      "required_gaps": [],
+      "source_inspection_only": [
+        "For a fresh headless session, the controller renders developer-start.md and passes it to the developer on standard input with user settings isolated.",
+        "The existing immutable-package installer includes both changed Markdown files."
+      ]
+    },
+    "findings": [],
+    "prior_finding_assessments": [],
+    "request_id": "devproc-claude-data-apple-lab-20261210144019-38ce-r01-0d1cff",
+    "round": 1,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "Dispatchers and fresh headless developers can find `C:\\Dev\\ios-automation\\README.md` for DATA Apple missions. The guide distinguishes the branch claim from desktop and device leases and calls for the actual verification target and evidence paths in the handoff.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "After the controller archives this review and delivers the handoff, decide whether to release PR #39 for production installation through the existing immutable-package installer."
+      ],
+      "scope_reviewed": "The complete two-file change, its delivery through the developer-start prompt, and the enrolled unit evidence for the fixed candidate.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 1,
+  "validated_at": "2026-12-10T19:48:21Z",
+  "workflow_fingerprint": "d78c0937cfef30c587f3d6b51dec76c044aef765c01f307e36765f7861e71808"
+}
