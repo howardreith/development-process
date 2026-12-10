@@ -15237,10 +15237,11 @@ class ForegroundSprintTests(unittest.TestCase):
         return Path(current["path"]), current["fingerprint"], first, first_gh
 
     def authorize(self, root, workflow, reason="owner authorizes the reviewed later controller (test)",
-                  sprint_id="tabletop-sprint", reviewed=None, github=None):
+                  sprint_id="tabletop-sprint", reviewed=None, github=None, state_root=(), unstarted_pr=()):
         project = str(Path(root) / "projects" / Path(self.env.args().project).name)
         args = argparse.Namespace(id=sprint_id, project=project, workflow=workflow, reason=reason,
-                                  reviewed_enrollment=reviewed or self.first.state["enrollment_id"])
+                                  reviewed_enrollment=reviewed or self.first.state["enrollment_id"],
+                                  state_root=[str(r) for r in state_root], unstarted_pr=list(unstarted_pr))
         return ar.authorize_sprint_workflow(args, root, github=github or self.first_gh)
 
     def enroll_under(self, root, chunk, **kwargs):
@@ -15310,7 +15311,25 @@ class ForegroundSprintTests(unittest.TestCase):
         extra_manifest = ar.read_json(extra_root / "MANIFEST.json")
         self.assertEqual((False, first.state["handoff"]["H"]),
                          (extra_manifest["source_dirty"], extra_manifest["source_commit"]))
+        prompts_tree = git(env.work, "rev-parse", f"{first.state['handoff']['H']}:ctl/prompts")
+        replacement = env.root / "replacement.md"
+        replacement.write_bytes(dirty_bytes + b"\nA rule only the replacement object carries.\n")
+        replacement_blob = git(env.work, "hash-object", "-w", str(replacement))
+        listing = git(env.work, "ls-tree", prompts_tree).splitlines()
+        swapped = "\n".join(line.replace(line.split()[2], replacement_blob) if line.endswith("\treviewer.md") else line
+                             for line in listing) + "\n"
+        replaced_tree = subprocess.run(["git", "-C", str(env.work), "mktree"], input=swapped.encode("utf-8"),
+                                       capture_output=True, check=True).stdout.decode("ascii").strip()
+        git(env.work, "replace", prompts_tree, replaced_tree)  # a local replacement for a reviewed object
+        replaced_checkout = env.root / "replaced-checkout"
+        git(env.work, "worktree", "add", "--detach", str(replaced_checkout), first.state["handoff"]["H"])
+        self.assertEqual(replacement.read_bytes(), (replaced_checkout / "ctl" / "prompts" / "reviewer.md").read_bytes())
+        self.assertEqual("", git(replaced_checkout, "status", "--porcelain"))  # the checkout reports clean
+        ar.install(env.root / "replaced-install", replaced_checkout / "ctl")
+        replaced_root = Path(ar.read_json(env.root / "replaced-install" / "current.json")["path"])
         refusals = [
+            (dict(root=replaced_root, workflow=ar.workflow_fingerprint(replaced_root)),
+             "not the reviewed tree: prompts/reviewer.md differs from the reviewed tree"),
             (dict(root=root, workflow="abc"), "full 64-hex"),
             (dict(root=root, workflow=fp, reason=" "), "owner's reason"),
             (dict(root=unreviewed, workflow=ar.workflow_fingerprint(unreviewed)), "not from a source checkout"),
@@ -15330,11 +15349,12 @@ class ForegroundSprintTests(unittest.TestCase):
         first_gh.pr_overrides["state"] = "CLOSED"  # the reviewed handoff is no longer current
         with self.assertRaisesRegex(ar.UsageError, "not current evidence"):
             self.authorize(root, fp)
+        self.assertFalse(ar.foreground_sprint_workflows_path("tabletop-sprint").exists())
         del first_gh.pr_overrides["state"]
         claim = ar.registry_path("owner/repo", self.second_branch)
         claim.parent.mkdir(parents=True, exist_ok=True)
         claim.write_bytes(b"{")  # a claim on child b's branch whose ownership cannot be established
-        with self.assertRaisesRegex(ar.UsageError, "cannot be verified"):
+        with self.assertRaisesRegex(ar.UsageError, "its ownership claim .* cannot be read: JSONDecodeError"):
             self.authorize(root, fp)
         claim.unlink()
         real_lstat = Path.lstat
@@ -15352,15 +15372,16 @@ class ForegroundSprintTests(unittest.TestCase):
                 self.authorize(root, fp)
         self.assertFalse(ar.foreground_sprint_workflows_path("tabletop-sprint").exists())
 
+        git(env.work, "replace", "-d", prompts_tree)  # the package matching the original reviewed object qualifies
         result = self.authorize(root, fp, "Owner authorizes the reviewed later controller for unstarted children")
         entry = result["workflow_authorization"]
         self.assertFalse(result["already_authorized"])
         self.assertEqual({"seq": 1, "workflow": fp, "package": root.name, "source_commit": first.state["handoff"]["H"],
                           "reviewed": {"enrollment": a["enrollment_id"], "pr": 7, "archive": first.state["handoff"]["A"]},
-                          "children": ["b"], "previous_sha256": None,
+                          "children": ["b"], "attested_prs": {}, "state_roots": [], "previous_sha256": None,
                           "reason": "Owner authorizes the reviewed later controller for unstarted children"},
                          {k: v for k, v in entry.items() if k != "authorized_at"})
-        self.assertIn("children ledger", result["started_children"]["a"])
+        self.assertIn("children ledger", result["not_granted"]["a"])
         self.assertEqual([entry], result["workflow_authorizations"])
         self.assertEqual(plan_bytes, plan.read_bytes())  # the frozen plan, its clock and its extensions: unchanged
         self.assertEqual(extension_bytes, extensions.read_bytes())
@@ -15471,23 +15492,36 @@ class ForegroundSprintTests(unittest.TestCase):
         self.assertEqual(fp, child_b.sprint_workflow(child_b.sprint_record()))
         self.assertEqual(b["enrollment_id"], ar.foreground_sprint_status("tabletop-sprint")["children"][1]["enrollment"])
 
-    def test_a_started_child_is_never_unstarted_across_homes_roots_or_a_lost_history(self):
-        """The project keeps state in the agent home's default root.
-        - b enrolls and is cancelled in home 1 (the children ledger records it).
-        - c's first enrollment fails after it was recorded (the ledger records it abandoned, with its PR); an earlier
-          version's enrollment (never in the ledger) then reuses that PR, is cancelled and moved to a custom root:
-          only the controller's comment markers on the PR show it.
-        - e's branch already has a draft PR with no controller markers: e is genuinely unstarted.
-        From home 2 on the same host directory, the grant lists d and e only; b and c cannot enroll under it, and e
-        enrolls exactly once. d enrolls in home 2; with its host claim lost, authorization from home 1 is refused
-        (d's recorded state is read where it lives), and so is a partial state object in a matching folder. d is then
-        cancelled in home 2 and the grant file lost: back in home 1, sprint-status names d, a reissue is refused, and
-        restoring the original bytes clears the problem."""
-        env = self.env
-        cfg_path = env.wf / "projects" / "test.json"
+    def use_home(self, name):
+        os.environ["AGENT_REVIEW_HOME"] = str(self.env.root / name)
+
+    def default_root_project(self):
+        cfg_path = self.env.wf / "projects" / "test.json"
         cfg = ar.read_json(cfg_path)
         cfg.pop("state_root", None)  # each agent home's default state root
         ar.atomic_write_json(cfg_path, cfg)
+
+    def drop_last_ledger_events(self, count):
+        """Fixture: the last `count` ledger events become an earlier version's enrollments (never recorded)."""
+        ledger = ar.foreground_sprint_children_path("tabletop-sprint")
+        record = ar.read_json(ledger)
+        kept = record["events"][:-count]
+        ar.atomic_write_json(ledger, {**record, "events": kept, "head_sha256": ar.sprint_extension_digest(kept[-1])})
+        return record["events"][-count:]
+
+    def test_a_started_child_is_never_unstarted_across_homes_roots_or_a_lost_history(self):
+        """The project keeps state in each agent home's default root.
+        - b enrolls and is cancelled in home 1 (the children ledger records it).
+        - c's first enrollment fails after it was recorded (abandoned, with PR 9). An earlier version's enrollment then
+          reuses PR 9, is cancelled (posting its marker) and moved to a custom state root.
+        - e's branch has a draft (PR 11) with no markers.
+        From home 2 on the same host: c's marker cannot be located, so the command is refused until the owner names
+        that root. Then the grant lists d, and e only once the owner attests PR 11; b and c are refused, and e enrolls
+        exactly once. d enrolls in home 2; with its host claim lost, authorization from home 1 is refused, as are a
+        partial state object and a second physical copy of d's enrollment. d is cancelled in home 2 and the grant
+        file lost: from home 1, sprint-status names d, a reissue is refused, and restoration clears the problem."""
+        env = self.env
+        self.default_root_project()
         c_work, c_branch = self.add_child("c")
         d_work, d_branch = self.add_child("d")
         e_work, e_branch = self.add_child("e")
@@ -15509,21 +15543,23 @@ class ForegroundSprintTests(unittest.TestCase):
         self.enroll("c", pr=9)  # fixture: an earlier version's enrollment reusing that PR (its event removed below)
         c_dir = env.dir
         env.controller().cancel("owner cancels child c")
-        ledger = ar.foreground_sprint_children_path("tabletop-sprint")
-        record = ar.read_json(ledger)
-        self.assertEqual([("a", "enrolled"), ("b", "enrolled"), ("c", "enrolled"), ("c", "abandoned"),
-                          ("c", "enrolled")], [(e["chunk"], e["event"]) for e in record["events"]])
-        kept = record["events"][:-1]
-        ar.atomic_write_json(ledger, {**record, "events": kept, "head_sha256": ar.sprint_extension_digest(kept[-1])})
-        (env.root / "legacy-root").mkdir()
-        shutil.move(str(c_dir), str(env.root / "legacy-root" / c_dir.name))  # a legacy custom state root
+        self.assertEqual([("c", "enrolled")], [(e["chunk"], e["event"]) for e in self.drop_last_ledger_events(1)])
+        legacy_root = env.root / "legacy-root"
+        legacy_root.mkdir()
+        shutil.move(str(c_dir), str(legacy_root / c_dir.name))  # a legacy custom state root
         BRANCH_PRS.setdefault((str(env.origin), e_branch), set()).add(11)  # a draft opened before any enrollment
-        os.environ["AGENT_REVIEW_HOME"] = str(env.root / "home2")  # another home on the same host
-        result = self.authorize(root, fp)
-        entry = result["workflow_authorization"]
-        self.assertEqual(["d", "e"], entry["children"])
-        self.assertIn("children ledger", result["started_children"]["b"])
-        self.assertIn("comment markers on pull request #9", result["started_children"]["c"])
+        self.use_home("home2")
+        with self.assertRaisesRegex(ar.UsageError, "carries the controller's markers for enrollment.*cannot be located"):
+            self.authorize(root, fp)
+        result = self.authorize(root, fp, state_root=[legacy_root])
+        self.assertEqual(["d"], result["workflow_authorization"]["children"])
+        self.assertIn("pull request(s) [11]", result["not_granted"]["e"])
+        self.assertIn("children ledger", result["not_granted"]["b"])
+        self.assertIn("legacy-root", result["not_granted"]["c"])
+        ar.foreground_sprint_workflows_path("tabletop-sprint").unlink()  # fixture: the owner re-decides with e attested
+        entry = self.authorize(root, fp, state_root=[legacy_root], unstarted_pr=["e=11"])["workflow_authorization"]
+        self.assertEqual((["d", "e"], {"e": [11]}, [str(legacy_root.resolve())]),
+                         (entry["children"], entry["attested_prs"], entry["state_roots"]))
         for chunk, work, branch, pr in (("b", self.second_work, self.second_branch, 8), ("c", c_work, c_branch, 9)):
             env.work, env.branch = work, branch
             with self.assertRaisesRegex(ar.UsageError, f"child {chunk} has already enrolled"):
@@ -15531,7 +15567,7 @@ class ForegroundSprintTests(unittest.TestCase):
         env.work, env.branch = e_work, e_branch
         e = self.enroll_under(root, "e", pr=11)
         self.assertEqual(entry["seq"], e["sprint"]["workflow_authorization"]["seq"])
-        env.controller().cancel("owner cancels child e")  # so a second enrollment attempt is not a claim conflict
+        env.controller().cancel("owner cancels child e")
         with self.assertRaisesRegex(ar.UsageError, "child e has already enrolled"):
             self.enroll_under(root, "e", pr=11)
         env.work, env.branch = d_work, d_branch
@@ -15542,32 +15578,95 @@ class ForegroundSprintTests(unittest.TestCase):
         d_claim = ar.registry_path("owner/repo", d_branch)
         d_claim_bytes = d_claim.read_bytes()
         d_claim.unlink()  # its state and worktree marker survive in home 2
-        os.environ["AGENT_REVIEW_HOME"] = str(env.root / "home")
+        self.use_home("home")
         with self.assertRaisesRegex(ar.UsageError, "is ACTIVE but holds no host claim"):
-            self.authorize(root, fp)
+            self.authorize(root, fp, state_root=[legacy_root])
         d_claim.write_bytes(d_claim_bytes)
         for content in ("[]", json.dumps({"project": {}, "enrollment_id": "x"})):  # malformed, partial
             bad = env.root / "home" / "state" / "t-codex-e-child-20261210000000-abcd"
             bad.mkdir(parents=True, exist_ok=True)
             (bad / "state.json").write_text(content, encoding="utf-8")
             with self.assertRaisesRegex(ar.UsageError, "is not a recognized enrollment"):
-                self.authorize(root, fp)
+                self.authorize(root, fp, state_root=[legacy_root])
             shutil.rmtree(bad)
+        copy = env.root / "home" / "state" / d_dir.name  # a restored copy of d's enrollment elsewhere
+        shutil.copytree(d_dir, copy)
+        with self.assertRaisesRegex(ar.UsageError, f"enrollment {d['enrollment_id']} has a second copy"):
+            self.authorize(root, fp, state_root=[legacy_root])
+        shutil.rmtree(copy)
         self.assertEqual(granted, workflows.read_bytes())
-        os.environ["AGENT_REVIEW_HOME"] = str(env.root / "home2")
+        self.use_home("home2")
         ar.Controller(d_dir, github=env.gh, reviewer=env.reviewer, developer=env.developer, sleep=lambda s: None,
                       workflow_root=root).cancel("owner cancels child d")
         workflows.unlink()  # the grant file is lost after its consumer was cancelled in home 2
-        os.environ["AGENT_REVIEW_HOME"] = str(env.root / "home")
+        self.use_home("home")
         rows = {row["id"]: row for row in ar.foreground_sprint_status("tabletop-sprint")["children"]}
         self.assertIn(d["enrollment_id"], rows["d"]["problem"])
-        self.assertIn("not in the sprint's authorization history", rows["d"]["problem"])
         with self.assertRaisesRegex(ar.UsageError, "lacks; restore that file from backup"):
-            self.authorize(root, fp, "a reissue after the loss")
+            self.authorize(root, fp, "a reissue after the loss", state_root=[legacy_root])
         self.assertFalse(workflows.exists())
-        workflows.write_bytes(granted)  # restored from backup
+        workflows.write_bytes(granted)
         rows = {row["id"]: row for row in ar.foreground_sprint_status("tabletop-sprint")["children"]}
         self.assertNotIn("problem", rows["d"])
+
+    def test_an_unmarked_legacy_enrollment_and_earlier_markers_need_the_owner(self):
+        """f: an earlier version's enrollment, cancelled before any review while the cancellation post failed, in
+        home 1: its PR carries no marker. g: a cancelled enrollment of g's branch made before the sprint (outside it),
+        whose markers remain. h: an active earlier-version enrollment in home 2 with a visible marker, a held helper
+        lock and no host claim. From home 2, h refuses the command (its marker cannot be located) with nothing
+        written; once h is resolved, f and g are not granted while their PRs are unattested, f cannot enroll, and the
+        owner's attestation of g's PR makes g eligible."""
+        env = self.env
+        self.default_root_project()
+        g_work, g_branch = self.add_child("g")
+        g_args = env.args(worktree=str(g_work), pr=13)  # before the sprint: an ordinary enrollment of g's branch
+        env.work, env.branch = g_work, g_branch
+        env.dir, _ = ar.enroll(g_args, github=env.gh, root=env.wf, developer=env.developer)
+        env.controller().cancel("owner cancels an enrollment that predates the sprint")
+        g_root = env.root / "g-root"  # it lives in a custom root of its own
+        g_root.mkdir()
+        shutil.move(str(env.dir), str(g_root / env.dir.name))
+        env.work, env.branch = env.root / "work", "codex/feature"
+        f_work, f_branch = self.add_child("f")
+        h_work, h_branch = self.add_child("h")
+        self.create()
+        self.enroll()
+        root, fp, _, _ = self.reviewed_package()
+        env.work, env.branch = f_work, f_branch
+        self.enroll("f", pr=12)
+        env.gh.fail_next = 100  # the cancellation's publication fails
+        env.controller().cancel("owner cancels child f before its first review")
+        env.gh.fail_next = 0
+        self.assertEqual(set(), env.gh.marked_enrollments(12, "owner"))
+        self.use_home("home2")
+        env.work, env.branch = h_work, h_branch
+        h = self.enroll("h", pr=14)
+        h_dir = env.dir
+        body = env.root / "h-review.md"
+        body.write_text(f"<!-- agent-review:v1 enrollment={h['enrollment_id']} key=r01-request part=1/1 sha256=x -->\n"
+                        "review request\n", encoding="utf-8")
+        env.gh.post_comment(14, body)
+        self.drop_last_ledger_events(2)  # f and h become an earlier version's enrollments
+        ar.registry_path("owner/repo", h_branch).unlink()
+        with ar.Lock(h_dir / "helper.lock", "verify"):
+            with self.assertRaisesRegex(ar.UsageError, "cannot be located"):
+                self.authorize(root, fp)
+        self.assertFalse(ar.foreground_sprint_workflows_path("tabletop-sprint").exists())
+        ar.Controller(h_dir, github=env.gh, reviewer=env.reviewer, developer=env.developer, sleep=lambda s: None,
+                      workflow_root=env.wf).cancel("owner resolves h")
+        roots = [env.root / "home2" / "state", g_root]  # where h and g's earlier enrollment live (not f's)
+        result = self.authorize(root, fp, state_root=roots)
+        self.assertEqual(["b"], result["workflow_authorization"]["children"])
+        self.assertIn("pull request(s) [12]", result["not_granted"]["f"])
+        self.assertIn("pull request(s) [13]", result["not_granted"]["g"])
+        env.work, env.branch = f_work, f_branch
+        with self.assertRaisesRegex(ar.UsageError, "not authorized by the owner for child f"):
+            self.enroll_under(root, "f", pr=12)  # it cannot enroll again
+        ar.foreground_sprint_workflows_path("tabletop-sprint").unlink()  # fixture: the owner re-decides
+        entry = self.authorize(root, fp, state_root=roots, unstarted_pr=["g=13"])["workflow_authorization"]
+        self.assertEqual((["b", "g"], {"g": [13]}), (entry["children"], entry["attested_prs"]))
+        with self.assertRaisesRegex(ar.UsageError, "not one of child f's unexplained"):
+            self.authorize(root, fp, state_root=roots, unstarted_pr=["f=99"])
 
     def test_a_failed_enrollment_releases_the_claim_it_wrote(self):
         """The worktree-marker write fails right after the real host-claim replacement: the attempt releases its own
@@ -15591,6 +15690,40 @@ class ForegroundSprintTests(unittest.TestCase):
         b = self.enroll("b", pr=8)  # a fresh retry, nothing edited by hand
         self.assertEqual(b["enrollment_id"], env.controller().state["enrollment_id"])
         env.controller().assert_claims()
+
+    def test_a_partial_enrollment_whose_claim_could_not_be_released_is_recovered_by_enrolling_again(self):
+        """The marker write fails after the host claim is durable, and the rollback cannot remove that claim: the state
+        stays with it and the error says to re-run enroll. A fresh process re-running the same enrollment rolls the
+        partial enrollment back (it never ran) and enrolls, with the ledger and both claims consistent."""
+        env = self.env
+        self.create()
+        self.enroll()
+        env.work, env.branch = self.second_work, self.second_branch
+        real_write, real_unlink = ar.atomic_write_json, Path.unlink
+        claim = ar.registry_path("owner/repo", self.second_branch)
+
+        def fail_marker(path, *args, **kwargs):
+            if Path(path).name == "agent-review-enrollment.json":
+                raise OSError(13, "simulated: the worktree marker cannot be written")
+            return real_write(path, *args, **kwargs)
+
+        def stuck_claim(path, *args, **kwargs):
+            if Path(path) == claim:
+                raise PermissionError(13, "simulated: the claim cannot be removed", str(path))
+            return real_unlink(path, *args, **kwargs)
+        with mock.patch.object(ar, "atomic_write_json", fail_marker), mock.patch.object(Path, "unlink", stuck_claim), \
+                self.assertRaises(OSError) as caught:
+            self.enroll("b", pr=8)
+        self.assertIn("Re-run the same enroll command", " ".join(getattr(caught.exception, "__notes__", [])))
+        partial = ar.read_json(claim)["enrollment_id"]
+        self.assertTrue((Path(ar.read_json(claim)["dir"]) / "state.json").exists())
+        b = self.enroll("b", pr=8)
+        self.assertNotEqual(partial, b["enrollment_id"])
+        env.controller().assert_claims()
+        events = ar.read_json(ar.foreground_sprint_children_path("tabletop-sprint"))["events"]
+        self.assertEqual([("a", "enrolled", None), ("b", "enrolled", partial), ("b", "abandoned", partial),
+                          ("b", "enrolled", b["enrollment_id"])],
+                         [(e["chunk"], e["event"], e["enrollment"] if e["chunk"] == "b" else None) for e in events])
 
     def test_a_grant_is_consumed_only_from_the_authorized_package(self):
         """A second installed package with the same behavioral fingerprint but a different single plan (plans are
@@ -15640,6 +15773,28 @@ class ForegroundSprintTests(unittest.TestCase):
             self.authorize(root, fp)  # the merge commit does not have the archive's tree
         first_gh.pr_overrides["mergeCommit"] = {"oid": squash}
         self.assertEqual(head, self.authorize(root, fp)["workflow_authorization"]["source_commit"])
+        ar.foreground_sprint_workflows_path("tabletop-sprint").unlink()  # fixture: anew, onto an advanced target
+        target = env.root / "target-checkout"
+        git(env.work, "worktree", "add", "-q", "--detach", str(target), master)
+        (target / "unrelated.txt").write_text("an unrelated change on the target\n", encoding="utf-8")
+        git(target, "add", "unrelated.txt")
+        git(target, "commit", "-q", "-m", "an unrelated target change")
+        advanced = git(target, "rev-parse", "HEAD")
+        git(target, "merge", "-q", "--squash", archive)
+        git(target, "commit", "-q", "-m", "squash merge onto the advanced target")
+        good_squash = git(target, "rev-parse", "HEAD")
+        record = next(p for p in git(target, "ls-files", "docs/agent-reviews").splitlines())
+        git(target, "reset", "-q", "--hard", advanced)
+        git(target, "merge", "-q", "--squash", archive)
+        git(target, "rm", "-q", "-f", record)  # a reviewed record missing from the squash
+        git(target, "commit", "-q", "-m", "squash merge missing a record")
+        bad_squash = git(target, "rev-parse", "HEAD")
+        git(env.work, "push", "-q", "-f", "origin", f"{good_squash}:refs/heads/master")
+        first_gh.pr_overrides["mergeCommit"] = {"oid": bad_squash}
+        with self.assertRaisesRegex(ar.UsageError, "does not carry the reviewed archive"):
+            self.authorize(root, fp)
+        first_gh.pr_overrides["mergeCommit"] = {"oid": good_squash}
+        self.assertEqual(head, self.authorize(root, fp)["workflow_authorization"]["source_commit"])
         ar.foreground_sprint_workflows_path("tabletop-sprint").unlink()  # fixture: the ancestry path below, anew
         git(env.work, "push", "-q", "-f", "origin", f"{archive}:refs/heads/master")  # a merge keeping A's ancestry
         first_gh.pr_overrides.pop("mergeCommit")
@@ -15665,6 +15820,8 @@ class ForegroundSprintTests(unittest.TestCase):
         root2, fp2, second, second_gh = self.reviewed_package("ctl2", {"B1": "second.txt at the candidate"})
         self.assertNotEqual(fp1, fp2)
         self.assertEqual(["c", "d"], self.authorize(root1, fp1)["workflow_authorization"]["children"])
+        sidecars = {path: path.read_bytes() for path in (ar.foreground_sprint_workflows_path("tabletop-sprint"),
+                                                         ar.foreground_sprint_children_path("tabletop-sprint"))}
         self.assertEqual(2, self.authorize(root2, fp2, reviewed=second.state["enrollment_id"],
                                            github=second_gh)["workflow_authorization"]["seq"])
         env.work, env.branch = c_work, c_branch
@@ -15678,6 +15835,12 @@ class ForegroundSprintTests(unittest.TestCase):
         with self.assertRaisesRegex(ar.UsageError, "admitted by a workflow authorization the sprint's history lacks"):
             self.enroll_under(root1, "d", pr=10)
         self.assertFalse(ar.registry_path("owner/repo", d_branch).exists())
+        ledger_now = ar.foreground_sprint_children_path("tabletop-sprint").read_bytes()
+        for path, data in sidecars.items():  # both sidecars restored from a backup taken after grant one
+            path.write_bytes(data)
+        with self.assertRaisesRegex(ar.UsageError, "admitted by a workflow authorization the sprint's history lacks"):
+            self.enroll_under(root1, "d", pr=10)  # c's claim and state still name grant two
+        ar.foreground_sprint_children_path("tabletop-sprint").write_bytes(ledger_now)
         ar.atomic_write_json(workflows, complete)
         self.assertEqual(1, self.enroll_under(root1, "d", pr=10)["sprint"]["workflow_authorization"]["seq"])
 
@@ -15733,9 +15896,40 @@ class ForegroundSprintTests(unittest.TestCase):
         with mock.patch.object(ar, "pid_alive", return_value=True):  # the ended attempt's number, now reused
             self.assertEqual(["c"], self.authorize(root, fp)["workflow_authorization"]["children"])
 
+    def test_a_reviewer_whose_launcher_exited_still_refuses_the_authorization(self):
+        """Child b's unended attempt records a launcher that has exited, while a reviewer process carrying the
+        attempt's snapshot path still runs: refused; after it ends and the attempt is recovered, granted."""
+        env = self.env
+        c_work, c_branch = self.add_child("c")
+        self.create()
+        self.enroll()
+        root, fp, _, _ = self.reviewed_package()
+        env.work, env.branch = self.second_work, self.second_branch
+        self.enroll("b", pr=8)
+        launcher = subprocess.Popen([sys.executable, "-c", "pass"])
+        launcher.wait(timeout=30)
+        child_b = env.controller()
+        snapshot = child_b.dir / "rounds" / "r01" / "snapshot-1"
+        reviewer = subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(120)", str(snapshot)])
+        self.addCleanup(lambda: (reviewer.poll() is None and reviewer.kill(), reviewer.wait(timeout=30)))
+        child_b.state["rounds"] = [{"round": 1, "attempts": [{"n": 1, "pid": launcher.pid, "started": ar.now_iso()}]}]
+        child_b.state["active_round"] = 1
+        child_b.save()
+        with mock.patch.object(ar, "pid_alive", side_effect=lambda pid: pid == reviewer.pid), \
+                self.assertRaisesRegex(ar.UsageError, f"review attempt 1 is still running \\(pids \\[{reviewer.pid}\\]\\)"):
+            self.authorize(root, fp)
+        self.assertFalse(ar.foreground_sprint_workflows_path("tabletop-sprint").exists())
+        reviewer.kill()
+        reviewer.wait(timeout=30)
+        recovered = env.controller()
+        recovered.reconcile_reviewer_attempt(recovered.state["rounds"][0], recovered.dir / "rounds" / "r01")
+        self.assertEqual(["c"], self.authorize(root, fp)["workflow_authorization"]["children"])
+
     def test_branches_sharing_a_host_lock_key_are_locked_once(self):
-        """codex/repair/a and codex/repair_a share one host lock file (and claim key). Both idle: the authorization
-        completes, listing both; a writer holding that shared lock still refuses it."""
+        """codex/repair/a and codex/repair_a share one host lock file (and claim key). A writer holding that shared lock
+        refuses the authorization; a claim in b's slot naming a distinct-key branch is refused as misplaced; once
+        slash holds the shared claim slot, under is not granted (it could not enroll while slash holds it), and the
+        grant and enrollment agree."""
         env = self.env
         self.add_child("slash", branch="codex/repair/a")
         self.add_child("under", branch="codex/repair_a")
@@ -15746,7 +15940,20 @@ class ForegroundSprintTests(unittest.TestCase):
         self.assertEqual(shared, ar.host_dir() / "locks" / f"{ar.branch_key('owner/repo', 'codex/repair_a')}.lock")
         with ar.Lock(shared, "enroll"), self.assertRaisesRegex(ar.UsageError, "locked by"):
             self.authorize(root, fp)
-        self.assertEqual(["b", "slash", "under"], self.authorize(root, fp)["workflow_authorization"]["children"])
+        misplaced = ar.registry_path("owner/repo", self.second_branch)  # b's claim slot, naming a distinct-key branch
+        misplaced.parent.mkdir(parents=True, exist_ok=True)
+        ar.atomic_write_json(misplaced, {"enrollment_id": "x", "dir": str(env.root), "branch": "codex/repair/a"})
+        with self.assertRaisesRegex(ar.UsageError, "a misplaced claim"):
+            self.authorize(root, fp)
+        misplaced.unlink()
+        env.work, env.branch = env.root / "slash-child", "codex/repair/a"
+        self.enroll("slash", pr=8)  # it now holds the claim slot both names share
+        result = self.authorize(root, fp)
+        self.assertEqual(["b"], result["workflow_authorization"]["children"])
+        self.assertIn("shares its host claim key with child slash", result["not_granted"]["under"])
+        env.work, env.branch = env.root / "under-child", "codex/repair_a"
+        with self.assertRaisesRegex(ar.UsageError, "not authorized by the owner for child under"):
+            self.enroll_under(root, "under", pr=9)  # consistent with the grant: no grant, and the slot is held
 
     def test_branches_whose_names_share_a_folder_prefix_keep_separate_histories(self):
         """codex/repair-one and codex/repair.one map to the same enrollment-folder prefix. With the first enrolled, the
