@@ -170,14 +170,17 @@ PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 class Stop(Exception):
     """A visible workflow stop: BLOCKED (impediment) or PAUSED (resumable)."""
 
-    def __init__(self, status: str, reason: str, persisted: bool = False, source_moved: bool = False):
+    def __init__(self, status: str, reason: str, persisted: bool = False, source_moved: bool = False,
+                 public: str = None):
         assert status in ("BLOCKED", "PAUSED")
         super().__init__(f"{status}: {reason}")
         # persisted: the stop and its public notice were already saved in the same transaction as the change that
         # caused it; the command path only reports it (no second transition or notice)
         # source_moved: the controller itself observed the branch at a commit other than the one it expected (a ref
         # comparison, never text from a command's output): the reviewed source may have changed
+        # public: the text PR messages may carry when the reason (local state) holds a command's private output
         self.status, self.reason, self.persisted, self.source_moved = status, reason, persisted, source_moved
+        self.public = reason if public is None else public
 
 
 class UsageError(Exception):
@@ -6125,9 +6128,10 @@ class Controller:
                                                  for a in gates[spec["gate"]]["argv"]] + spec["args"]))
                          for spec in specs if spec["gate"] in gates)
 
-    def scenario_receipt_problems(self, spec, data):
+    def scenario_receipt_problems(self, spec, data, marked):
         """Scenario-only conditions on a receipt: it ran exactly the scenario's command under the gate's current
-        settings (an older receipt that does not record them cannot establish them)."""
+        settings (an older receipt that does not record them cannot establish them), as its own start marker,
+        written before the run, also records them (marked: that marker's settings, from marker_settings)."""
         gate = (self.cfg.get("gates") or {}).get(spec["gate"])
         if not gate:
             return [f"gate {spec['gate']} is no longer declared by the project"]
@@ -6144,6 +6148,11 @@ class Controller:
         elif recorded != gate_settings_id(gate):
             problems.append("it ran under other gate settings than the current declaration (command, argument policy "
                             "or deadline)")
+        elif not marked:
+            problems.append("its run has no start marker recording the gate settings it ran under; run it again")
+        elif any(settings != recorded for settings in marked):
+            problems.append("its start marker records other gate settings than its receipt (an earlier controller or "
+                            "damage); run it again")
         return problems
 
     def scenario_instructions(self):
@@ -6178,6 +6187,7 @@ class Controller:
             return [], []
         gates, receipts = self.cfg.get("gates") or {}, self.gate_receipts(commit)
         attested = attested_settings(receipts)  # each run's settings as its own start marker records them
+        marks = marker_settings(receipts)
         receipts = settle_markers(receipts)  # validated run IDs: damage elsewhere stays local to its own run
         refs, problems = [], []
         for spec in specs:
@@ -6197,7 +6207,7 @@ class Controller:
                 ref, problem = scenario_evidence.resolve(
                 spec, runs,
                 lambda path, data, spec=spec: self.receipt_problems(path, data, commit)
-                + self.scenario_receipt_problems(spec, data),
+                + self.scenario_receipt_problems(spec, data, marks.get(path)),
                 lambda path, data: path.with_name(data["log"]).read_bytes(),
                 lambda path, data: {"receipt_sha256": sha256_file(path), "run_id": run_id_of(data),
                                     "candidate": data.get("candidate"),
@@ -6230,7 +6240,11 @@ class Controller:
             data = json.loads(raw)
         except ValueError:
             return f"its bound receipt {name} is unreadable"
-        problems = self.receipt_problems(path, data, commit) + self.scenario_receipt_problems(spec, data)
+        try:
+            marked = marker_settings(self.gate_receipts(commit)).get(path)
+        except OSError:
+            marked = None  # unreadable: nothing attests its settings (fail closed)
+        problems = self.receipt_problems(path, data, commit) + self.scenario_receipt_problems(spec, data, marked)
         if problems:
             return f"its bound receipt {name} is not valid evidence: " + "; ".join(problems)
         if data.get("log") != ref.get("log") or data.get("log_sha256") != ref.get("log_sha256"):
@@ -7599,18 +7613,29 @@ class Controller:
         once and superseded, one whose delivery is still uncertain keeps a retirement obligation, a PR edit that may
         have landed is corrected, and the intent is cleared, all in one save. Evidence that still verifies
         leaves the intent to finalization, which re-checks it. Status and stop are unchanged."""
-        if not self.state.get("handoff_receipt_at"):
+        archive = self.state.get("handoff_receipt_at")
+        if not archive:
             return
+        why = None
+        try:  # the source the intent names: the branch observed elsewhere (a ref comparison) means it is not current
+            remote = self.git.remote_head(self.state["branch"])
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            remote = archive  # unobserved: a failed lookup decides nothing (the evidence check below still applies)
+        if remote != archive:
+            why = f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive {short(archive)}"
         ready = self.state.get("ready_review")
         lost = self.ready_scenario_problems(ready) if ready else ["no ready review is recorded"]
-        if not lost:
+        if lost:
+            why = "; ".join(filter(None, [why, "the ready review's scenario evidence cannot be verified: "
+                                         + "; ".join(lost)]))
+        if not why:
             return
-        why = "the ready review's scenario evidence cannot be verified: " + "; ".join(lost)
         self.save()  # the deliveries recorded so far persist on their own
         with self.txn():  # the retractions, the PR correction and the cleared intent: one save
             if self.state.get("handoff_edit_at"):  # no PR read needed: the obligation is recorded
                 self.queue_public_op("pr_body", text=f"not ready for owner review ({why}).")
             self.queue_receipt_retractions("Not ready for owner review: " + why, confirmed_only=True)
+            self.close_unsent_receipts()  # a receipt known never delivered has nothing to retract
             self.state.pop("handoff_edit_at", None)
             self.state.pop("handoff_receipt_at", None)
             self.state.setdefault("notes", []).append(f"{now_iso()} settle-publications retired the handoff intent of "
@@ -8070,16 +8095,25 @@ class Controller:
                     detail = ""
                 except (UsageError, CommandError) as exc:
                     detail = str(exc)
-            if detail or self.git.remote_head(self.state["branch"]) != commit:
-                try:
-                    after = self.git.remote_head(self.state["branch"])
-                except (CommandError, OSError, subprocess.TimeoutExpired):  # unobserved: retryable (resume checks again)
-                    after = pending["parent"]
-                if after not in (commit, pending["parent"]):  # observed: the branch moved while the push ran
-                    raise Stop("BLOCKED", f"remote branch moved to {short(after)} during archive", source_moved=True)
-                # the wrapper's own words are kept for diagnosis only: they never decide that the source moved
-                raise Stop("PAUSED", f"guarded push of archive commit {short(commit)} failed (resume retries it): "
-                                     f"{detail}")
+            unobserved = object()  # a failed lookup observes nothing; an observed ref is never replaced by one
+            observed = unobserved
+            if not detail:
+                observed = self.git.remote_head(self.state["branch"])
+            if detail or observed != commit:
+                if observed is unobserved:
+                    try:
+                        observed = self.git.remote_head(self.state["branch"])
+                    except (CommandError, OSError, subprocess.TimeoutExpired):  # retryable: resume checks again
+                        pass
+                if observed is not unobserved and observed not in (commit, pending["parent"]):
+                    where = short(observed) if observed else "no commit (the branch is gone)"
+                    raise Stop("BLOCKED", f"remote branch moved to {where} during archive",
+                               source_moved=True)  # observed: the branch moved while the push ran
+                # the push's own output stays in local state (the reason) for diagnosis: it never decides that the
+                # source moved and never reaches the PR (public), whatever paths or diagnostics it contains
+                public = f"guarded push of archive commit {short(commit)} failed (resume retries it)"
+                raise Stop("PAUSED", f"{public}: {detail}" if detail else public,
+                           public=public + ("; the local `status` reason has the push output" if detail else ""))
         archived = self.state.setdefault("archived", {})
         archived.update(expected)
         ledger = records_ledger_path(self.cfg["repository"], self.state["pr"]["number"])
@@ -8267,6 +8301,18 @@ class Controller:
                                              f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
                 pub["state"] = "superseded"
                 pub.pop("retire_when_delivered", None)
+            elif not any(part.get("posting_since") for part in pub["parts"]):  # every part known never delivered
+                pub["state"] = "superseded"  # (for example confirmed absent): nothing to retract, nothing to send
+                pub.pop("retire_when_delivered", None)
+
+    def close_unsent_receipts(self):
+        """Inside a transaction: a handoff receipt that is not current and that no part of ever reached GitHub (none
+        delivered, none uncertain) is closed without a correction, so it is neither pending nor sent later."""
+        for key, pub in self.state.get("publications", {}).items():
+            if key.startswith("final-status-") and VERDICT_KEY_RE.match(key) and pub["state"] == "pending" and \
+                    not any(part.get("comment_id") or part.get("posting_since") for part in pub["parts"]):
+                pub["state"] = "superseded"
+                pub.pop("retire_when_delivered", None)
 
     def retract_handoff(self, why, status, reason, invalidate=False, pr_text=None):
         """A late or restarted handoff failure, persisted in one save before any delivery: the held cause, one
@@ -8369,6 +8415,18 @@ class Controller:
         raise Stop("PAUSED", f"material change after the ready review ({why}); the new candidate needs a developer "
                              "report and a fresh review")
 
+    def archive_stop(self, stop):
+        """A stop from archiving during finalization (the first attempt or the completion of a pending one); always
+        raises. Observed source movement (a ref mismatch, never text) invalidates the ready review durably: the stop,
+        its cause, the retractions, the PR correction and the invalidation in one save. Any other stop retires the
+        receipts and stays retryable. PR text uses the stop's public description, never a command's output."""
+        if stop.persisted:
+            raise stop
+        if stop.source_moved:
+            self.retract_handoff(f"handoff not current: {stop.public}", stop.status, stop.public, invalidate=True)
+        self.retire_receipts(f"Handoff not current: {stop.public}")  # e.g. a failed archive push: resume retries
+        raise stop
+
     def finalize(self):
         self.check_stop_request()
         self.settle_publications()
@@ -8376,7 +8434,10 @@ class Controller:
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
         if self.state.get("archive_pending"):
-            self.complete_archive(self.state["archive_pending"])  # finish an interrupted archive transaction first
+            try:
+                self.complete_archive(self.state["archive_pending"])  # finish an interrupted archive transaction first
+            except Stop as stop:  # a retry that observes the branch elsewhere invalidates like the first attempt
+                self.archive_stop(stop)
         head = self.git.head()
         ok, why = check_archive_only(self.git, ready["H"], head, self.cfg["transcript_dir"], self.state["pr"]["number"],
                                      self.state.get("archived", {}))
@@ -8396,13 +8457,7 @@ class Controller:
             else:
                 raise Stop("PAUSED", "older handoff receipts could not be retired and archived; retry finalize")
         except Stop as stop:
-            if stop.persisted:
-                raise
-            if stop.source_moved:  # material source movement the controller observed (a ref mismatch, not text):
-                # the stop, its cause, the retractions, the PR correction and the invalidation in one save
-                self.retract_handoff(f"handoff not current: {stop.reason}", stop.status, stop.reason, invalidate=True)
-            self.retire_receipts(f"Handoff not current: {stop.reason}")  # e.g. a failed archive push: resume retries
-            raise
+            self.archive_stop(stop)
         lost = self.ready_scenario_problems(ready)
         reasons, notes = self.readiness(archive_head)  # also with a loss: independent blockers are carried, not dropped
         lost = lost or (self.ready_scenario_problems(ready) if reasons else None)  # or lost while readiness ran
@@ -8441,6 +8496,9 @@ class Controller:
         current = self.state.get("publications", {}).get(f"final-status-{short(archive_head)}")
         if current:  # readiness was just re-established for this receipt: an earlier obligation no longer applies
             current.pop("retire_when_delivered", None)
+            if current["state"] in ("superseded", "withdrawn") and not any(
+                    part.get("comment_id") or part.get("posting_since") for part in current["parts"]):
+                current["state"] = "pending"  # closed while known never delivered: nothing public to contradict
         self.save()
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
@@ -8891,12 +8949,11 @@ def under_other_settings(path, data, gate, attested):
         and attested.get(path) == recorded
 
 
-def attested_settings(receipts):
-    """{receipt path: settings digest} for receipts whose run's start marker (the same invocation from both file
-    names, the same well-formed run ID and the same start time, read from the marker file) records exactly the
-    receipt's well-formed gate-settings digest. Markers are written before the gate starts and never deleted; a
-    marker that does not record settings (an earlier controller), or that disagrees with the receipt, attests
-    nothing."""
+def marker_settings(receipts):
+    """{receipt path: [the settings each of its run's own start markers records]} for receipts with a well-formed
+    run ID whose run has a start marker: the same invocation from both file names, the same well-formed run ID and
+    the same start time, read from the marker file. A marker that records no settings (an earlier controller)
+    contributes None; a receipt without its own marker is absent."""
     starts = {}
     for path, data, ident in receipts:
         if not data.get("pending"):
@@ -8907,17 +8964,29 @@ def attested_settings(receipts):
             continue
         if not isinstance(body, dict) or not run_id_of(body) or not isinstance(body.get("started"), str):
             continue
+        settings = body.get("gate_settings_sha256")
         starts.setdefault((ident["gate"], ident["argv"], run_id_of(body)), []).append(
-            (body["started"], body.get("gate_settings_sha256")))
+            (body["started"], settings if isinstance(settings, str) else None))
     out = {}
     for path, data, ident in receipts:
-        recorded = data.get("gate_settings_sha256")
-        if data.get("pending") or not run_id_of(data) or not isinstance(recorded, str) or \
-                not SHA256_RE.fullmatch(recorded):
+        if data.get("pending") or not run_id_of(data):
             continue
         own = [settings for started, settings in starts.get((ident["gate"], ident["argv"], run_id_of(data)), [])
                if started == data.get("started")]
-        if own and all(settings == recorded for settings in own):
+        if own:
+            out[path] = own
+    return out
+
+
+def attested_settings(receipts):
+    """{receipt path: settings digest} for receipts whose own start markers (marker_settings) all record exactly the
+    receipt's well-formed gate-settings digest. Markers are written before the gate starts and never deleted; a
+    marker that records no settings, or one that disagrees with the receipt, attests nothing."""
+    out, marks = {}, marker_settings(receipts)
+    for path, data, _ in receipts:
+        recorded = data.get("gate_settings_sha256")
+        own = marks.get(path)
+        if isinstance(recorded, str) and SHA256_RE.fullmatch(recorded) and own and all(s == recorded for s in own):
             out[path] = recorded
     return out
 
@@ -10665,7 +10734,7 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
         except (Stop, CommandError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as exc:
             stop = exc if isinstance(exc, Stop) else Stop(
                 "PAUSED", f"operational failure during {command}: {exception_detail(exc)}")
-            public = stop.reason
+            public = stop.public  # a stop's reason may hold a command's private output; its public text never does
             if isinstance(exc, CommandError):  # its output stays in local state: the command and exit status only
                 public = (f"operational failure during {command}: {exc.command} exited {exc.returncode}; the local "
                           "`status` reason has its output")

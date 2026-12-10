@@ -628,6 +628,64 @@ class ArchiveRecoveryTests(Base):
         self.assertFalse(restarted.state.get("archive_pending"))
         self.assertEqual(reviews, len(env.reviewer.calls))  # no further review
 
+    def fail_archive_push(self, wrapper_code):
+        """Through the public `finalize` command: the configured push wrapper fails, leaving the archive pending."""
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        good_push = list(ctl.cfg["push_command"])
+        ctl.cfg["push_command"] = [sys.executable, "-c", wrapper_code]  # SIMULATED transient wrapper failure
+        ctl.save()
+        enrollment = ctl.state["enrollment_id"]
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        state = env.controller().state
+        self.assertTrue(state["archive_pending"]["commit"] and state.get("ready_review"))
+        return enrollment, good_push
+
+    def restore_push(self, good_push):
+        ctl = self.env.controller()
+        ctl.cfg["push_command"] = good_push
+        ctl.save()
+
+    def test_a_branch_moved_before_the_archive_retry_invalidates_through_resume(self):  # R20-F4
+        env = self.env
+        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")
+        reviews = len(env.reviewer.calls)
+        other = env.root / "other"
+        subprocess.run(["git", "clone", "--quiet", "-b", env.branch, str(env.origin), str(other)], check=True)
+        (other / "moved.txt").write_text("x", encoding="utf-8")
+        git(other, "add", "moved.txt")
+        git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "material change")
+        git(other, "push", "--quiet", "origin", env.branch)  # the remote moves to a third commit before resume
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive push"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state  # what was saved
+        self.assertEqual("BLOCKED", state["status"])
+        self.assertIn("remote branch moved", state["status_reason"])
+        self.assertIsNone(state.get("ready_review"))  # the ready binding is superseded
+        self.assertEqual(("develop", "needs_report"), (state["phase"], state["develop_context"]))  # a fresh report
+        self.assertTrue(state.get("superseded_ready"))
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_push_output_never_reaches_the_pr(self):  # R20-F5
+        env = self.env
+        sentinel = "PRIVATE-SENTINEL-" + uuid.uuid4().hex
+        enrollment, good_push = self.fail_archive_push(
+            f"import sys; sys.stderr.write('{sentinel} C:/Users/someone/private'); sys.exit(1)")
+        state = env.controller().state
+        self.assertIn(sentinel, state["status_reason"])  # the local diagnostic keeps the wrapper's output
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive push"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"])  # the unchanged-branch retry
+        public = [c["body"] for c in env.gh.comments_list] + [env.gh.body]
+        public += [p.read_text(encoding="utf-8") for p in (env.dir / "outbox").rglob("*") if p.is_file()]
+        public += [p.read_text(encoding="utf-8") for p in (env.work / "docs").rglob("*") if p.is_file()]
+        self.assertTrue(any("guarded push of archive commit" in text for text in public))  # the failure is visible
+        self.assertFalse([text[:200] for text in public if sentinel in text])  # its output is not
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""

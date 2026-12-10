@@ -3034,6 +3034,53 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"])
         self.assertEqual(1, len([c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]))
 
+    def test_standalone_settlement_retires_an_interrupted_receipt_when_the_branch_moved(self):  # R20-F2
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)  # the bound log stays intact
+        other = env.root / "other"
+        subprocess.run(["git", "clone", "--quiet", "-b", env.branch, str(env.origin), str(other)], check=True)
+        (other / "x.txt").write_text("x", encoding="utf-8")
+        t.git(other, "add", "x.txt")
+        t.git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "material")
+        t.git(other, "push", "--quiet", "origin", env.branch)  # beyond the advertised archive
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertTrue(any(p.get("comment_id") for k in receipts for p in state["publications"][k]["parts"]))
+        self.assertTrue(all(state["publications"][k]["state"] == "superseded" for k in receipts))
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+        self.assertIsNone(state.get("handoff"))
+        self.assertIsNone(state.get("handoff_receipt_at"))
+
+    def test_a_never_stored_interrupted_receipt_is_closed_once_confirmed_absent(self):  # R20-F3
+        env = self.ready_fixture()
+        post = env.gh.post_comment
+
+        def end_before_storing(number, body_file):  # SIMULATED: the controller ends before GitHub stores it
+            if "awaiting owner review" in Path(body_file).read_text(encoding="utf-8"):
+                env.gh.post_comment = post
+                raise KeyboardInterrupt("simulated termination before the receipt was stored")
+            return post(number, body_file)
+        env.gh.post_comment = end_before_storing
+        enrollment = env.controller().state["enrollment_id"]
+        with self.assertRaises(KeyboardInterrupt):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state
+        receipts = [k for k in state["publications"] if k.startswith("final-status-") and ar.VERDICT_KEY_RE.match(k)]
+        self.assertTrue(any(p.get("posting_since") for k in receipts for p in state["publications"][k]["parts"]))
+        for log in (env.controller().dir / "evidence").glob("gate-smoke-*.log"):
+            log.unlink()
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])  # still uncertain: an obligation
+        state = env.controller().state
+        self.assertTrue(any(state["publications"][k].get("retire_when_delivered") for k in receipts))
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment, "--confirm-absent"])
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])  # reloaded, settled again
+        ctl = env.controller()
+        self.assertEqual([], ctl.pending_publications())
+        self.assertFalse(any(ctl.state["publications"][k].get("retire_when_delivered") for k in receipts))
+        self.assertEqual(0, len([c for c in env.gh.comments_list
+                                 if "awaiting owner review" in c["body"] or "is not current" in c["body"]]))
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""
@@ -3254,6 +3301,30 @@ class ReceiptIdentityTests(unittest.TestCase):
         code, out = self.review(env)
         self.assertEqual(0, code, out)
         self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_a_passing_receipt_must_agree_with_its_start_marker(self):  # R20-F1
+        env = self.make(SAVE_LOAD)
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.commit("slow-save-load", "x\n", "the scenario takes three seconds")
+        env.push()
+        ctl = env.controller()
+        passed = ctl.run_gate("smoke", ["--scenario", "save_load"])  # under the long deadline
+        self.assertTrue(passed["passed"])
+        self.assertGreater(passed["duration_s"], 2)
+        ctl.state["project"]["gates"]["smoke"]["timeout_minutes"] = 0.02  # SIMULATED refresh: 1.2 s, too short
+        ctl.save()
+        ctl = env.controller()
+        path = ctl.dir / "evidence" / (passed["log"][:-len(".log")] + ".json")
+        data = ar.read_json(path)
+        data["gate_settings_sha256"] = ar.gate_settings_id(ctl.cfg["gates"]["smoke"])  # SIMULATED: claims the new
+        ar.atomic_write_json(path, data)
+        markers = [p for p in (ctl.dir / "evidence").glob("gate-smoke-*.pending")
+                   if ar.read_json(p).get("run_id") == passed["run_id"]]
+        self.assertEqual(1, len(markers))  # its genuine start marker, which records the long deadline
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual((ar.EXIT_USAGE, 0), (code, len(env.reviewer.calls)), out)
+        self.assertIn("start marker records other gate settings", str(out))
 
     def test_a_scenario_receipt_needs_a_valid_run_identity(self):  # R3-F2 (round 4)
         env = self.make(SAVE_LOAD)
