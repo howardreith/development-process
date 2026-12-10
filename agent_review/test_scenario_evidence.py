@@ -2988,6 +2988,52 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertNotIsInstance(seen["round"], bool)
         self.assertIs(1, seen["required_scenarios"][0]["observations"][0]["line"])
 
+    def interrupt_during_receipt_post(self, env):
+        """SIMULATED: GitHub stores the handoff receipt and the controller ends before recording the response (no
+        command guard runs)."""
+        def store_then_end(record):
+            if "awaiting owner review" in record["body"]:
+                env.gh.on_post = None
+                raise KeyboardInterrupt("simulated termination during the receipt POST")
+        env.gh.on_post = store_then_end
+        enrollment = env.controller().state["enrollment_id"]
+        with self.assertRaises(KeyboardInterrupt):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state  # reloaded: what the interrupted finalization left
+        receipts = [k for k in state["publications"] if k.startswith("final-status-") and ar.VERDICT_KEY_RE.match(k)]
+        self.assertTrue(state.get("handoff_receipt_at") and receipts)
+        self.assertFalse(any(state["publications"][k].get("retire_when_delivered") for k in receipts))  # no guard ran
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]))
+        return enrollment, receipts
+
+    def test_standalone_settlement_retires_an_interrupted_receipt_whose_evidence_is_gone(self):  # R19-F1
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        for log in (env.controller().dir / "evidence").glob("gate-smoke-*.log"):
+            log.unlink()  # the bound scenario log disappears before standalone settlement
+        for _ in (1, 2):  # without resuming finalization
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state  # reloaded
+        self.assertTrue(all(state["publications"][k]["state"] == "superseded" for k in receipts))
+        self.assertTrue(any(p.get("comment_id") for k in receipts for p in state["publications"][k]["parts"]))
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+        self.assertIsNone(state.get("handoff"))
+        self.assertIsNone(state.get("handoff_receipt_at"))
+
+    def test_standalone_settlement_leaves_a_supported_interrupted_receipt_to_finalize(self):  # R19-F1
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        for _ in (1, 2):  # the evidence still verifies: authenticated delivery is recorded, nothing is retracted
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual("posted", state["publications"][receipts[-1]]["state"])
+        self.assertTrue(state.get("handoff_receipt_at"))
+        self.assertEqual(0, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])  # finalization re-checks and completes
+        self.assertEqual(0, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"])
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]))
+
 
 class ReceiptIdentityTests(unittest.TestCase):
     """Gate settings, file names and log lines of scenario evidence (round-1 findings R1-F4, R1-F5, R1-F6)."""
@@ -3177,6 +3223,34 @@ class ReceiptIdentityTests(unittest.TestCase):
         data["run_id"] = ["not", "a", "run id"]  # SIMULATED damage on another gate's receipt
         ar.atomic_write_json(path, data)
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_a_one_digit_settings_change_cannot_hide_a_newer_failure(self):  # R19-F2
+        env = self.make(SAVE_LOAD)
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        self.assertTrue(ctl.run_gate("smoke", ["--scenario", "save_load"])["passed"])  # unchanged settings: pass,
+        (env.root / "fail-save-load").write_text("x", encoding="utf-8")
+        failed = ctl.run_gate("smoke", ["--scenario", "save_load"])  # then fail
+        self.assertFalse(failed["passed"])
+        (env.root / "fail-save-load").unlink()
+        path = ctl.dir / "evidence" / (failed["log"][:-len(".log")] + ".json")
+        data = ar.read_json(path)
+        digest = data["gate_settings_sha256"]
+        data["gate_settings_sha256"] = digest[:-1] + ("0" if digest[-1] != "0" else "1")  # SIMULATED: one hex digit
+        ar.atomic_write_json(path, data)
+        markers = [p for p in (ctl.dir / "evidence").glob("gate-smoke-*.pending")
+                   if ar.read_json(p).get("run_id") == failed["run_id"]]
+        self.assertEqual(1, len(markers))  # its real start marker is retained
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual((ar.EXIT_USAGE, 0), (code, len(env.reviewer.calls)), out)  # the failure stays newest
+        self.assertEqual(digest, ar.read_json(markers[0])["gate_settings_sha256"])  # the marker attests the real one
+        ctl = env.controller()
+        self.assertTrue(ctl.run_gate("smoke", ["--scenario", "save_load"])["passed"])  # a fresh pass
         code, out = self.review(env)
         self.assertEqual(0, code, out)
         self.assertEqual(1, len(env.reviewer.calls))

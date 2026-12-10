@@ -402,10 +402,13 @@ How the controller checks a scenario:
 - **Evidence that counts.** It uses only the newest controller-written
   receipt, on the candidate, of that gate under its current settings (command,
   argument policy, deadline and every other declared field) and with exactly
-  those arguments; a run recorded under other settings is history, while an
-  unfinished or damaged run, one from before settings were recorded, or one
-  whose settings, run identity or log name is malformed still counts as newest
-  and blocks (damage stays local to its own receipt and invocation; a
+  those arguments; a run recorded under other settings is history only when
+  its own start marker, written before the gate started, records the same
+  settings as its receipt. An unfinished or damaged run, one from before
+  settings were recorded (in the receipt or its marker), one whose receipt and
+  marker disagree, or one whose settings, run identity or log name is
+  malformed still counts as newest and blocks, so editing a receipt's settings
+  field never revives an older pass (damage stays local to its own receipt and invocation; a
   supplemental gate's damaged or unreadable receipt never blocks another
   gate's scenario). A run's start marker is settled only by the receipt of the
   same invocation, run and start (a marker restored under another start's name
@@ -511,9 +514,17 @@ How the controller checks a scenario:
   moment the receipt itself may be posted. Which receipts to retract is decided
   from the recorded delivery state, so no GitHub read can roll the stop back;
   source movement on a replay (including a remote-only push found by the
-  archive step) takes the same durable path. A receipt whose POST outcome was
+  archive step) takes the same durable path. Movement is what the controller
+  observes by comparing refs; a push wrapper's failure text, whatever it says,
+  is a retryable push failure that keeps the ready review and the pending
+  archive. A receipt whose POST outcome was
   ambiguous keeps its retirement obligation until reconciliation records it as
-  delivered (then it is retracted once) or confirms it absent. Request
+  delivered (then it is retracted once) or confirms it absent. When the
+  controller ended during the receipt's POST, `settle-publications` uses the
+  recorded handoff intent: if the ready review's scenario evidence no longer
+  verifies, the receipt is retracted once (or keeps a retirement obligation
+  while its delivery is uncertain) and a possibly landed PR edit is corrected;
+  evidence that still verifies leaves the receipt to `finalize`. Request
   identities and scenario references are compared as JSON values, so `true`
   never stands in for `1`. Command labels in
   public text carry only the program and its subcommand words. `settle-publications` treats an undecodable PR response
@@ -1576,7 +1587,9 @@ activation, the new fingerprint and the recovery step (exit 3).
 **`settle-publications` (owner recovery).** `python $ar settle-publications --enrollment <id> [--confirm-absent]`
 completes public records without resuming the task. Under the writer and helper locks it records every uncertain
 part an authenticated read finds on the PR, then sends queued corrections and completes queued public operations in
-one pass. With `--confirm-absent` (the owner checked the PR), every part still absent is recorded as never delivered:
+one pass. A handoff receipt left by a finalization that ended abruptly is retracted (or kept under a retirement
+obligation while its delivery is uncertain) when the ready review's scenario evidence no longer verifies; otherwise
+it is left for `finalize`. With `--confirm-absent` (the owner checked the PR), every part still absent is recorded as never delivered:
 a superseded or withdrawn record is never sent again, an obsolete review request becomes a known-unsent part that
 activation withdraws without sending, and a still-required correction is sent again. It never sends a review request
 or verdict and never launches a reviewer, and the status, its reason, any stop request and the counters are

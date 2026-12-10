@@ -603,6 +603,31 @@ class ArchiveRecoveryTests(Base):
         names = [p.name for p in (env.work / "docs/agent-reviews/pr-7").iterdir()]
         self.assertEqual(len(names), len({n[4:] for n in names}))  # no record archived twice
 
+    def test_push_wrapper_wording_never_invalidates_an_unchanged_candidate(self):  # R19-F3
+        """A wrapper that fails and mentions branch movement, with the remote unchanged: a retryable push failure."""
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ready = dict(ctl.state["ready_review"])
+        good_push = list(ctl.cfg["push_command"])
+        parent = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        ctl.cfg["push_command"] = [sys.executable, "-c", "import sys; sys.stderr.write('could not determine whether "
+                                   "the branch moved'); sys.exit(1)"]  # SIMULATED transient wrapper failure
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.finalize()
+        self.assertIn("resume retries", stop.exception.reason)
+        self.assertIn("could not determine whether the branch moved", stop.exception.reason)  # kept for diagnosis
+        self.assertEqual(parent, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # the remote is unchanged
+        restarted = env.controller()  # what was saved
+        self.assertEqual(ready["H"], (restarted.state.get("ready_review") or {}).get("H"))  # the ready binding survives
+        self.assertIsNotNone(restarted.state["archive_pending"]["commit"])
+        self.assertFalse(stop.exception.source_moved)  # a push failure, not observed movement
+        restarted.cfg["push_command"] = good_push
+        self.assertEqual("AWAITING_OWNER_REVIEW", restarted.finalize())  # the pending archive completes
+        self.assertFalse(restarted.state.get("archive_pending"))
+        self.assertEqual(reviews, len(env.reviewer.calls))  # no further review
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""
