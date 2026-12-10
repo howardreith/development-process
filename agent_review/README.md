@@ -106,7 +106,45 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   (recording the reviewer's PID included), it ends the reviewer and its
   process group before the interrupt propagates. On POSIX that is the group
   set up at launch, signalled even when the launcher itself has already
-  exited and left children behind. Its inputs (mission, diff, prior findings, report,
+  exited and left children behind. POSIX reviewer launch and cleanup are
+  otherwise unchanged by the Windows containment below.
+
+  On Windows the reviewer runs inside a kill-on-close job object from before
+  its first instruction: it is created suspended, put in the job, confirmed a
+  member, then resumed, so every process it starts joins the job, including one
+  created while the tree is being ended. Ctrl-C is held back from creation until
+  the reviewer is owned by the controller's cleanup guard, then delivered through
+  the SIGINT disposition installed before (nothing if it was ignored). If Windows
+  refuses a containment step, the suspended process is ended and that is
+  confirmed through its handle; once a resume was attempted, the whole job must
+  be confirmed empty instead. The error (or the held-back interrupt) carries its
+  PID and whether its end was confirmed, a cleanup failure is noted on the
+  original interrupt rather than replacing it, and "ended before it ran" is said
+  only when no resume was attempted. When a launch fails after creating a
+  process that may still run, or that was resumed, the review attempt saves its
+  PID (so it counts as launched), the diagnosis and whether its end was
+  confirmed (`cleanup`), in one save with Ctrl-C held from the failure until that
+  record is written; a confirmed end also closes the attempt (it is finished
+  for `watch` and recovery), while an unresolved one keeps it open so recovery
+  still checks whether it runs. The original error still propagates, with any
+  held interrupt noted on it rather than replacing it. Ending the reviewer (stopped, timed out, interrupted, or
+  after it exits on its own, so nothing it left running survives) terminates
+  its job and waits until the job has no active process, under one 30-second
+  deadline set before the first termination attempt and kept through any retry.
+  An uncontained Windows process falls back to `taskkill /T` without captured
+  output, bounded (its shutdown included) by the same deadline; only its
+  success counts, since a missing target says nothing about descendants. A tree
+  that cannot be confirmed ended fails the run. The original exception always
+  propagates with the cleanup outcome and PID attached. Once the reviewer's
+  process is bound, any failure or Ctrl-C that ends it also saves the outcome
+  on the review attempt, under the same hold: the PID and `cleanup` (with
+  whether the end was confirmed). A confirmed end closes the attempt, so `watch`
+  and recovery treat it as finished and never consult that PID again; an
+  unconfirmed one adds `cleanup_unconfirmed`, keeps the attempt open, and is
+  reported in its interrupted record when the controller recovers it. The saved
+  attempt is where the PID is always found: the local `status` reason carries
+  the error and its notes, which name the PID only when the failure does.
+  Only the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.
@@ -466,6 +504,36 @@ governing acceptance scope and the parent document as context. The sprint ID
 cannot be recreated. The shared allowance charges continuous elapsed time
 from capture, plus prior active seconds, through tool waits, retries, idle time
 and controller restarts.
+An owner can authorize more elapsed time without changing the frozen plan:
+
+```powershell
+python $ar sprint-extend --id <sprint-id> --hours 72 --reason "<the owner's authorization>"
+```
+
+The plan file (and so every bound child's digest) is never modified. Each
+extension is appended to `<sprint-id>.extensions.json` beside it, with its
+reason, time, the elapsed seconds then, and the cumulative allowance before and
+after it, chained by digest to the previous entry. The allowance is the plan's
+own plus every extension; elapsed time keeps counting from capture.
+`sprint-status` shows the history and the effective allowance, all from one
+reading at one instant; `sprint-extend` reports the grant it committed even if
+the status reading that follows fails, or Ctrl-C arrives after the commit (it
+prints the committed entry marked `interrupted_after_commit`, then exits as
+interrupted); do not repeat it. The chain detects an
+entry whose fields are missing, mistyped or inconsistent (including an elapsed
+time that disagrees with its own authorization instant and the capture), an
+edited or reordered earlier entry (the next entry's link no longer matches), a
+dropped first entry, an existing record with an empty history, and a record
+bound to another plan: each makes the sprint unreadable rather than changing
+its allowance. It does not detect, and the controller cannot prevent, changes
+made directly to the file by someone with write access to the host's
+controller state: an edit to the latest entry's free-text reason, removing the
+latest entries (rolling back to a valid earlier prefix, which lowers the
+allowance), or deleting the file (which reads as a sprint never extended, back
+to the plan's own allowance). Like the plan, the history is protected by that
+directory's access.
+Enrollments pinned to an earlier controller version keep that
+version's accounting until they are activated to a version with extensions.
 Check `sprint-status` before starting a work chunk or using a project's
 external push wrapper. Keep enough time for verification and handoff.
 Exhaustion refuses new substantive controller work. In-flight operations

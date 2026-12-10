@@ -9,12 +9,14 @@ exchange.
 Run: python -m unittest discover -s agent_review -p "test_*.py" -v
 """
 import argparse
+import datetime as dt
 import contextlib
 import io
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -152,7 +154,7 @@ class FakeReviewer:
         return {"model": "gpt-6.2-astra", "effort": self.effort, "sandbox": "read-only"}
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
-            on_start=None):
+            on_start=None, on_cleanup=None):
         if on_start:
             on_start(None)  # simulated: no OS process
         item = self.script.pop(0)
@@ -1412,7 +1414,8 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(["-a", "never", "exec"], argv[1:4])
         self.assertEqual("read-only", argv[argv.index("--sandbox") + 1])
 
-    def reviewer_shim(self, name, records, linger_s, finish, read_after_s=0.0, child_marker=None, received=None):
+    def reviewer_shim(self, name, records, linger_s, finish, read_after_s=0.0, child_marker=None, received=None,
+                      start_marker=None):
         """A simulated Codex `exec` (the external boundary). It reads its prompt (optionally only after a delay,
         recording how many bytes arrived), starts a thread, writes that thread's rollout in the configured home with
         the given records, optionally starts a child process that writes a marker after 3 s, then either finishes the
@@ -1425,6 +1428,7 @@ class MachinePortabilityTests(unittest.TestCase):
                  f"pathlib.Path({str(child_marker)!r}).write_text('the child kept working')") if child_marker else None
         return self.command_shim(self.env.root / name, "codex", [
             "import json, os, subprocess, sys, time",
+            *([f"open({str(start_marker)!r}, 'w').write('the reviewer ran')"] if start_marker else []),
             f"time.sleep({read_after_s})",
             "data = sys.stdin.buffer.read()",
             *([f"open({str(received)!r}, 'w').write(str(len(data)))"] if received else []),
@@ -1527,6 +1531,694 @@ class MachinePortabilityTests(unittest.TestCase):
             self.run_shim(shim, "unrecorded", on_start=record)
         time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
         self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_reviewer_that_exits_leaves_no_process_running(self):
+        """The reviewer finishes its turn and exits while a child it started is still running: that child is ended
+        with it, so no reviewer work continues after the run returns."""
+        marker = self.env.root / "child-after-exit.txt"
+        shim = self.reviewer_shim("exits", [self.turn_context(approval_policy="never")], 0, True, child_marker=marker)
+        info = self.run_shim(shim, "exits")
+        self.assertTrue(info["completed"])
+        time.sleep(4.5)  # past the moment the child would have written its marker
+        self.assertFalse(marker.exists())
+
+    @staticmethod
+    def windows_alive(pid):
+        """Whether a Windows process is still running (observed through its own handle, never signalled)."""
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+
+    def capture_popen(self):
+        """Record every real process subprocess.Popen creates (so its handle can be observed afterwards)."""
+        created, real = [], subprocess.Popen
+
+        def recording(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+
+            def teardown(proc=proc):  # registered at capture: runs even if the test fails before its own cleanup
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=30)
+            self.addCleanup(teardown)
+            return proc
+        return created, mock.patch.object(ar.subprocess, "Popen", recording)
+
+    def acceptance(self, case, **observed):
+        print(f"ACCEPTANCE {case}: " + ", ".join(f"{k}={v}" for k, v in observed.items()), file=sys.stderr, flush=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_reviewer_that_cannot_be_contained_never_runs(self):
+        """Windows refuses to put the suspended reviewer into its job: its real process handle is signaled (it ended
+        before its first instruction), the containment error says so, and nothing it would have done happens."""
+        started = self.env.root / "reviewer-started.txt"
+        marker = self.env.root / "child-of-uncontained.txt"
+        shim = self.reviewer_shim("uncontained", [self.turn_context(approval_policy="never")], 30, False,
+                                  child_marker=marker, start_marker=started)
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        created, recording = self.capture_popen()
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", refuse), \
+                self.assertRaises(ar.ContainmentError) as caught:
+            self.run_shim(shim, "uncontained")
+        self.assertTrue(caught.exception.confirmed_ended)
+        self.assertIn("ended before it ran", str(caught.exception))  # no resume was attempted
+        self.assertEqual(1, len(created))
+        self.assertIsNotNone(created[0].poll())  # the real handle is signaled
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.acceptance("failed-setup", pid=created[0].pid, exit_code=created[0].returncode, confirmed=True)
+        time.sleep(4.5)
+        self.assertFalse(started.exists())
+        self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_unconfirmed_containment_rollback_is_reported_with_its_identity(self):
+        """The production rollback cannot confirm the refused reviewer's end within the bound (its kill does not
+        take effect): the error names its PID and says it is unconfirmed, and the PID reaches on_start, the
+        controller's attempt recorder, before the failure propagates."""
+        shim = self.reviewer_shim("unconfirmed-rollback", [self.turn_context(approval_policy="never")], 30, False)
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        created, recording = self.capture_popen()
+        recorded = []
+        work = self.env.root / "review-work-unconfirmed-rollback"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with mock.patch.object(subprocess.Popen, "kill", lambda proc: None), recording, \
+                mock.patch.object(ar.WindowsJob, "adopt", refuse), mock.patch.object(ar, "TREE_END_WAIT_S", 1), \
+                self.assertRaises(ar.ContainmentError) as caught:
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True,
+                    on_cleanup=lambda pid, detail, confirmed: recorded.append(pid if not confirmed else None))
+        try:
+            self.assertFalse(caught.exception.confirmed_ended)
+            self.assertIn(f"suspended process {created[0].pid} could not be confirmed ended", str(caught.exception))
+            self.assertEqual([created[0].pid], recorded)
+            self.assertIsNone(created[0].poll())  # truly still there (suspended): the report is accurate
+            self.acceptance("unconfirmed-rollback", pid=created[0].pid, recorded=recorded, confirmed=False)
+        finally:
+            created[0].kill()  # the real suspended process the refused kill left
+            created[0].wait(timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupt_during_creation_never_loses_the_reviewer(self):
+        """Ctrl-C arrives while the reviewer process is being created: it is held back until the process is owned
+        by its job, then the reviewer is ended (its real handle is signaled) and the interrupt propagates."""
+        shim = self.reviewer_shim("interrupted-creation", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)  # Ctrl-C between native creation and ownership
+            return proc
+        with mock.patch.object(ar.subprocess, "Popen", creating), self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-creation")
+        self.assertIsNotNone(created[0].poll())
+        notes = " ".join(getattr(caught.exception, "__notes__", []))
+        self.assertIn("confirmed ended", notes)  # by the launch itself, or by the run's guard once it owns the reviewer
+        self.assertNotIn("NOT confirmed", notes)
+        self.assertTrue(caught.exception.confirmed_ended)
+        self.acceptance("interrupted-creation", pid=created[0].pid, exit_code=created[0].returncode, confirmed=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_second_interrupt_during_launch_cleanup_keeps_the_pid(self):
+        """Ctrl-C held back during creation is delivered once the reviewer is owned; a second interrupt arrives
+        during that cleanup: the PID and an unconfirmed outcome survive, reach on_start and the private record, and
+        closing the job still ends the reviewer."""
+        shim = self.reviewer_shim("second-interrupt", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def interrupted_cleanup(*args, **kwargs):
+            raise KeyboardInterrupt  # the second interrupt
+        recorded, unconfirmed = [], []
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", interrupted_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high",
+                                    "executable": str(shim)})
+            work = self.env.root / "review-work-second-interrupt"
+            work.mkdir()
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True, on_start=recorded.append,
+                    on_cleanup=lambda pid, detail, confirmed: unconfirmed.append((pid, detail, confirmed)))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertIn(recorded, ([], [created[0].pid]))  # the interrupt may precede the ordinary start notice
+        self.assertEqual(created[0].pid, unconfirmed[0][0])  # the PID and outcome are recorded together regardless
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+        self.acceptance("second-interrupt", pid=created[0].pid, recorded=recorded, exit_code=created[0].returncode)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_the_launch_handoff_is_inside_the_cleanup_guard(self):
+        """Ctrl-C arrives as the launch returns, before the run loop: it is held until the reviewer is bound inside
+        the cleanup guard, which then ends it."""
+        shim = self.reviewer_shim("handoff", [self.turn_context(approval_policy="never")], 30, False)
+        real, launched = ar.popen_contained, []
+
+        def launch_then_interrupt(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            launched.append(proc)
+            signal.raise_signal(signal.SIGINT)  # held back by the guard's own section
+            return proc
+        with mock.patch.object(ar, "popen_contained", launch_then_interrupt), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "handoff")
+        self.assertIsNotNone(launched[0].returncode)  # ended and reaped by the guard
+        self.assertIn("confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_unconfirmed_cleanup_under_ctrl_c_persists_in_the_saved_enrollment(self):
+        """Ctrl-C reaches the controller while a real reviewer runs through the controller's own review attempt,
+        and its tree cannot be confirmed ended: the interrupt propagates. Reloading the enrollment from disk shows the
+        attempt's recorded reviewer PID and the unconfirmed cleanup outcome, and the controller's recovery of that
+        attempt reports it instead of a generic interrupted record."""
+        env = self.env
+        shim = self.reviewer_shim("ctrl-c-unconfirmed", [self.turn_context(approval_policy="never")], 30, False)
+        ctl = env.controller()
+        ctl._reviewer = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high",
+                                          "executable": str(shim)})  # the real reviewer class, on the Codex shim
+        ctl.accept_report(report(env, "phase-1"))
+        ctl.transition("review", "t")
+        calls = []
+
+        def interrupt_on_second_poll(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt  # what the terminal's Ctrl-C raises in the controller
+            return None
+        with mock.patch.object(ar, "reviewer_launch_problem", side_effect=interrupt_on_second_poll), \
+                mock.patch.object(ar, "REVIEWER_LAUNCH_POLL_S", 0.2), self.unconfirmed_cleanup(), \
+                self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        saved = env.controller().state  # reloaded from the enrollment's state file
+        rnd = saved["rounds"][-1]
+        attempt = rnd["attempts"][-1]
+        self.assertIn("pid", attempt)
+        gap = attempt["cleanup_unconfirmed"]
+        self.assertEqual(attempt["pid"], gap["pid"])
+        self.assertIn(f"reviewer process tree (pid {attempt['pid']}) NOT confirmed ended (KeyboardInterrupt)",
+                      gap["detail"])
+        self.assertNotIn("ended", attempt)  # no end record yet: recovery decides
+        recovered = env.controller()
+        recovered.reconcile_reviewer_attempt(recovered.state["rounds"][-1],
+                                             recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+        record = env.controller().state["rounds"][-1]["attempts"][-1]  # reloaded again after recovery saved it
+        self.assertIn("interrupted", record["reasons"][0])
+        self.assertIn(f"not confirmed ended when the controller stopped (pid {attempt['pid']}",
+                      " ".join(record["reasons"]))
+        self.acceptance("ctrl-c-persisted", pid=attempt["pid"], cleanup_unconfirmed=gap["detail"],
+                        recovered_reasons=len(record["reasons"]))
+    def assert_confirmed_end_saved(self, reviewer):
+        """The real reviewer ended; the reloaded attempt keeps its PID and the confirmed cleanup and is closed; recovery
+        leaves it unchanged even when the old PID now belongs to another process."""
+        self.assertIsNotNone(reviewer.poll())  # its job was terminated and that was confirmed
+        attempt = self.env.controller().state["rounds"][-1]["attempts"][-1]  # reloaded from the state file
+        self.assertEqual(reviewer.pid, attempt["pid"])
+        self.assertEqual((reviewer.pid, True), (attempt["cleanup"]["pid"], attempt["cleanup"]["confirmed"]))
+        self.assertIn(f"(pid {reviewer.pid}) confirmed ended (KeyboardInterrupt)", attempt["cleanup"]["detail"])
+        self.assertNotIn("cleanup_unconfirmed", attempt)
+        self.assertEqual((False, False), (attempt["ok"], attempt["fatal"]))
+        self.assertIn("ended", attempt)
+        recovered = self.env.controller()
+        rnd = recovered.state["rounds"][-1]
+        before = (recovered.dir / "state.json").read_bytes()
+        with mock.patch.object(ar, "pid_alive", return_value=True):  # the old number, reused by another process
+            recovered.reconcile_reviewer_attempt(rnd, recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+        self.assertEqual(before, (recovered.dir / "state.json").read_bytes())
+        return attempt
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_at_the_launch_handoff_saves_the_confirmed_end(self):
+        """Ctrl-C arrives as a successful launch hands its process over, before the start record: it is held until the
+        process is bound, then the reviewer's job is ended and confirmed, and that outcome is saved with its PID."""
+        ctl = self.controller_review_with("handoff-confirmed")
+        created, recording = self.capture_popen()
+        real_launch = ar.popen_contained
+
+        def launch_then_interrupt(*args, **kwargs):
+            proc = real_launch(*args, **kwargs)
+            signal.raise_signal(signal.SIGINT)  # held by the launch's own section until `proc` is bound
+            return proc
+        with recording, mock.patch.object(ar, "popen_contained", launch_then_interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        reviewer = next(p for p in created if "handoff-confirmed" in " ".join(map(str, p.args)))
+        attempt = self.assert_confirmed_end_saved(reviewer)
+        self.acceptance("handoff-confirmed", pid=reviewer.pid, confirmed=attempt["cleanup"]["confirmed"],
+                        ended="ended" in attempt)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_during_a_running_review_saves_the_confirmed_end(self):
+        """Ctrl-C reaches the controller while a real reviewer runs through the controller's own review attempt and its
+        tree is confirmed ended: the PID and the confirmed outcome are saved and close the attempt."""
+        ctl = self.controller_review_with("running-confirmed")
+        created, recording = self.capture_popen()
+        calls = []
+
+        def interrupt_on_second_poll(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt  # what the terminal's Ctrl-C raises in the controller
+            return None
+        with recording, mock.patch.object(ar, "reviewer_launch_problem", side_effect=interrupt_on_second_poll), \
+                mock.patch.object(ar, "REVIEWER_LAUNCH_POLL_S", 0.2), self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        reviewer = next(p for p in created if "running-confirmed" in " ".join(map(str, p.args)))
+        attempt = self.assert_confirmed_end_saved(reviewer)
+        self.acceptance("running-confirmed", pid=reviewer.pid, confirmed=attempt["cleanup"]["confirmed"],
+                        ended="ended" in attempt)
+
+    def controller_review_with(self, name, on_start_hook=None):
+        """A real controller review attempt (review_round) whose reviewer is the real CodexReviewer on a shim."""
+        env = self.env
+        shim = self.reviewer_shim(name, [self.turn_context(approval_policy="never")], 30, False)
+        ctl = env.controller()
+        ctl._reviewer = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high",
+                                          "executable": str(shim)})
+        ctl.accept_report(report(env, "phase-1"))
+        ctl.transition("review", "t")
+        return ctl
+
+    def failed_launch_through_the_controller(self, label, interrupt_at):
+        """A real controller review attempt whose containment is refused and whose rollback cannot confirm the end
+        (the kill does not take effect). Ctrl-C is raised at `interrupt_at`: "handoff" (as the failed launch leaves
+        the launch and before the recorder runs) or "save" (while the record is being saved). Returns the propagated
+        exception and the real reviewer process."""
+        ctl = self.controller_review_with(label)
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        created, recording = self.capture_popen()
+        real_launch, real_save, raised = ar.popen_contained, ar.Controller.save, []
+
+        def launch(*args, **kwargs):
+            try:
+                return real_launch(*args, **kwargs)
+            except ar.ContainmentError:
+                if interrupt_at == "handoff":
+                    raised.append("handoff")
+                    signal.raise_signal(signal.SIGINT)  # after the launch's own section, before the recorder
+                raise
+
+        def save(controller, *args, **kwargs):
+            attempts = controller.state.get("rounds", [{}])[-1].get("attempts") or [{}]
+            if interrupt_at == "save" and "cleanup" in attempts[-1] and not raised:
+                raised.append("save")
+                signal.raise_signal(signal.SIGINT)  # while the record is being saved
+            return real_save(controller, *args, **kwargs)
+        with mock.patch.object(subprocess.Popen, "kill", lambda proc: None), recording, \
+                mock.patch.object(ar.WindowsJob, "adopt", refuse), mock.patch.object(ar, "TREE_END_WAIT_S", 1), \
+                mock.patch.object(ar, "popen_contained", launch), mock.patch.object(ar.Controller, "save", save), \
+                self.assertRaises(BaseException) as caught:
+            ctl.review_round()
+        self.assertEqual([interrupt_at], raised)
+        reviewer = next(p for p in created if label in " ".join(map(str, p.args)))
+        return caught.exception, reviewer
+
+    def assert_failed_launch_recorded(self, exc, reviewer):
+        self.assertIsInstance(exc, ar.ContainmentError)  # the original cause, never a held interrupt
+        self.assertEqual((reviewer.pid, False), (exc.pid, exc.confirmed_ended))
+        self.assertIn("simulated: AssignProcessToJobObject failed", str(exc))
+        self.assertIn("held back", " ".join(getattr(exc, "__notes__", [])))
+        reviewer.kill()  # end it through its real handle, so recovery uses the production liveness check
+        reviewer.wait(timeout=30)
+        saved = self.env.controller().state  # reloaded from the enrollment's state file
+        attempt = saved["rounds"][-1]["attempts"][-1]
+        self.assertEqual(reviewer.pid, attempt["pid"])
+        self.assertEqual((reviewer.pid, False), (attempt["cleanup"]["pid"], attempt["cleanup"]["confirmed"]))
+        self.assertEqual(reviewer.pid, attempt["cleanup_unconfirmed"]["pid"])
+        recovered = self.env.controller()
+        rnd = recovered.state["rounds"][-1]
+        recovered.reconcile_reviewer_attempt(rnd, recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+        reasons = " ".join(self.env.controller().state["rounds"][-1]["attempts"][-1]["reasons"])
+        self.assertIn(f"not confirmed ended when the controller stopped (pid {reviewer.pid}", reasons)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_between_a_failed_launch_and_its_record_is_held(self):
+        """Ctrl-C arrives as the failed launch (rollback unconfirmed) leaves the launch, before the recorder runs:
+        it is held until the PID and unresolved outcome are saved, then noted on the containment error, which keeps
+        propagating with its cause, PID and unconfirmed outcome."""
+        exc, reviewer = self.failed_launch_through_the_controller("handoff-interrupt", "handoff")
+        self.assert_failed_launch_recorded(exc, reviewer)
+        self.acceptance("handoff-interrupt", pid=reviewer.pid, propagated=type(exc).__name__)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_during_the_failure_record_never_replaces_the_cause(self):
+        """Ctrl-C arrives while the failed launch's record is being saved: the record completes, and the original
+        containment error (not a fresh KeyboardInterrupt) propagates with its PID, unconfirmed outcome and a note."""
+        exc, reviewer = self.failed_launch_through_the_controller("save-interrupt", "save")
+        self.assert_failed_launch_recorded(exc, reviewer)
+        self.acceptance("save-interrupt", pid=reviewer.pid, propagated=type(exc).__name__)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_during_a_started_reviewers_record_never_replaces_the_cause(self):
+        """An already-started reviewer: recording its PID fails with a distinguishable error and its cleanup cannot be
+        confirmed; Ctrl-C arrives while that outcome is recorded. The original error propagates (with the PID, the
+        unconfirmed outcome and the held interrupt noted) and the record is complete."""
+        shim = self.reviewer_shim("started-record", [self.turn_context(approval_policy="never")], 5, False)
+        records = []
+
+        def record(pid):
+            raise OSError("disk full")
+
+        def on_cleanup(pid, detail, confirmed):
+            signal.raise_signal(signal.SIGINT)
+            records.append((pid, confirmed))
+        work = self.env.root / "review-work-started-record"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with self.unconfirmed_cleanup(), self.assertRaises(OSError) as caught:
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True, on_start=record, on_cleanup=on_cleanup)
+        self.assertEqual("disk full", str(caught.exception))
+        self.assertFalse(caught.exception.confirmed_ended)
+        notes = " ".join(getattr(caught.exception, "__notes__", []))
+        self.assertIn("NOT confirmed ended", notes)
+        self.assertIn("held back", notes)
+        self.assertEqual([(caught.exception.pid, False)], records)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_resumed_reviewer_is_recorded_as_launched_even_when_its_end_is_confirmed(self):
+        """Containment fails at the resume return boundary of a real controller review attempt, and rollback confirms
+        the whole job ended: the saved attempt still records the reviewer's PID (launched), the containment diagnosis
+        and the confirmed cleanup, instead of a never-launched attempt."""
+        ctl = self.controller_review_with("resumed-confirmed")
+        real_adopt = ar.WindowsJob.adopt
+
+        def adopt_then_fail(job, proc):
+            real_adopt(job, proc)  # assigned and resumed: it may have run
+            time.sleep(0.5)
+            raise OSError("simulated failure at the resume return boundary")
+        created, recording = self.capture_popen()
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", adopt_then_fail), \
+                self.assertRaises(BaseException):
+            ctl.review_round()
+        reviewer = next(p for p in created if "resumed-confirmed" in " ".join(map(str, p.args)))
+        self.assertIsNotNone(reviewer.poll())
+        attempt = self.env.controller().state["rounds"][-1]["attempts"][-1]
+        self.assertEqual(reviewer.pid, attempt["pid"])
+        self.assertIsNot(False, attempt.get("launched"))
+        self.assertTrue(attempt["cleanup"]["confirmed"])
+        self.assertIn("could not be contained", attempt["cleanup"]["detail"])
+        self.assertIn("may have run briefly", attempt["cleanup"]["detail"])
+        self.assertNotIn("cleanup_unconfirmed", attempt)
+        self.assertTrue(attempt.get("ended"))  # finished: its end is established
+        self.assertIn("confirmed ended", " ".join(attempt["reasons"]))
+        lines = []
+        ar.watch_enrollment(self.env.dir, emit=lines.append, once=True)  # watch reports the execution as finished
+        self.assertFalse([line for line in lines if "reviewer Codex, round" in line and "running" in line.lower()])
+        self.assertTrue(any("no agent running" in line for line in lines), lines)
+        recovered = self.env.controller()
+        rnd = recovered.state["rounds"][-1]
+        with mock.patch.object(ar, "pid_alive", return_value=True):  # its old number now belongs to another process
+            recovered.reconcile_reviewer_attempt(rnd, recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+        self.assertEqual(attempt, self.env.controller().state["rounds"][-1]["attempts"][-1])  # unchanged
+        self.acceptance("resumed-confirmed", pid=reviewer.pid, launched=attempt.get("launched", True),
+                        confirmed=attempt["cleanup"]["confirmed"], ended=bool(attempt.get("ended")))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_cleanup_failure_never_replaces_the_deferred_launch_interrupt(self):
+        """Ctrl-C held back inside the launch is delivered once the process is owned, and the cleanup it triggers
+        fails with a distinguishable error: KeyboardInterrupt still propagates from the launch, carrying the PID and an
+        unconfirmed outcome, with the cleanup failure noted; closing the job still ends the real process."""
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def failing_cleanup(*args, **kwargs):
+            raise OSError("simulated cleanup failure")
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", failing_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            ar.popen_contained([sys.executable, "-c", "import time; time.sleep(60)"], kill_on_close=True)
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertIn("simulated cleanup failure", " ".join(getattr(caught.exception, "__notes__", [])))
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_cleanup_failure_after_a_held_launch_interrupt_keeps_the_interrupt_and_the_pid(self):
+        """The same, through the reviewer run, whose guard holds Ctrl-C until the reviewer is bound: the interrupt
+        propagates with the PID and an unconfirmed outcome, the cleanup failure is noted, and the PID reaches the
+        unconfirmed-cleanup recorder."""
+        shim = self.reviewer_shim("cleanup-error", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def failing_cleanup(*args, **kwargs):
+            raise OSError("simulated cleanup failure")
+        unconfirmed = []
+        work = self.env.root / "review-work-cleanup-error"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", failing_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True,
+                    on_cleanup=lambda pid, detail, confirmed: unconfirmed.append((pid, detail, confirmed)))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertIn("simulated cleanup failure", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.assertEqual(created[0].pid, unconfirmed[0][0])
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+
+    def resume_boundary_failure(self, label, accounting=None):
+        """Containment fails at the resume return boundary (the real job assignment and resume ran) for a real
+        launcher that starts a child: returns (exception, launcher)."""
+        shim = self.reviewer_shim(label, [self.turn_context(approval_policy="never")], 30, False,
+                                  child_marker=self.env.root / f"{label}-child.txt")
+        real_adopt = ar.WindowsJob.adopt
+
+        def adopt_then_fail(job, proc):
+            real_adopt(job, proc)  # assigned and resumed: it may run and start processes
+            time.sleep(0.5)
+            raise OSError("simulated failure at the resume return boundary")
+        created, recording = self.capture_popen()
+        patches = [mock.patch.object(ar.WindowsJob, "adopt", adopt_then_fail)]
+        if accounting is not None:
+            patches.append(mock.patch.object(ar.WindowsJob, "active_processes", accounting))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(recording)
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(ar, "TREE_END_WAIT_S", 2))
+            with self.assertRaises(ar.ContainmentError) as caught:
+                self.run_shim(shim, label)
+        return caught.exception, created[0]
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_rollback_after_a_resume_attempt_confirms_the_whole_job(self):
+        """Once resume was attempted, rollback ends the whole job: it is confirmed only when the job is empty, and
+        never said to have ended before it ran. With job accounting unavailable it stays unconfirmed, even though the
+        launcher itself has exited."""
+        exc, launcher = self.resume_boundary_failure("resume-boundary")
+        self.assertTrue(exc.confirmed_ended)
+        self.assertIn("it may have run briefly", str(exc))
+        self.assertIsNotNone(launcher.poll())
+        exc, launcher = self.resume_boundary_failure("resume-boundary-unaccounted", accounting=lambda job: None)
+        self.assertFalse(exc.confirmed_ended)
+        self.assertIn(f"process {launcher.pid} could not be confirmed ended", str(exc))
+        self.assertIsNotNone(launcher.wait(timeout=30))  # the launcher exited; the job could not be shown empty
+        self.acceptance("resume-boundary", unavailable_accounting_confirmed=exc.confirmed_ended,
+                        launcher_exit=launcher.returncode)
+
+    def test_a_held_interrupt_follows_the_installed_sigint_disposition(self):
+        """A Ctrl-C held back during the critical section is delivered through the disposition installed before:
+        ignored stays ignored, and a custom handler runs (and its own exception propagates) instead of a forced
+        KeyboardInterrupt."""
+        previous = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        with ar.deferred_interrupt():
+            signal.raise_signal(signal.SIGINT)
+        self.assertEqual(signal.SIG_IGN, signal.getsignal(signal.SIGINT))  # nothing raised; disposition kept
+
+        class Custom(Exception):
+            pass
+        calls = []
+
+        def custom(signum, frame):
+            calls.append(signum)
+            raise Custom("the caller's own handler")
+        signal.signal(signal.SIGINT, custom)
+        with self.assertRaises(Custom):
+            with ar.deferred_interrupt():
+                signal.raise_signal(signal.SIGINT)
+        self.assertEqual([signal.SIGINT], calls)
+        self.assertIs(custom, signal.getsignal(signal.SIGINT))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupted_containment_ends_the_suspended_reviewer(self):
+        """Ctrl-C arrives while the suspended reviewer is being put in its job: it is ended (its real handle is
+        signaled) and the interrupt propagates with that outcome noted."""
+        shim = self.reviewer_shim("interrupted-setup", [self.turn_context(approval_policy="never")], 30, False)
+
+        def interrupted(job, proc):
+            raise KeyboardInterrupt
+        created, recording = self.capture_popen()
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", interrupted), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-setup")
+        self.assertIsNotNone(created[0].poll())
+        self.assertIn("it was ended before it ran", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertTrue(caught.exception.confirmed_ended)
+
+    @staticmethod
+    def unconfirmed_cleanup():
+        """Patch the platform's reviewer cleanup so it really ends the tree (nothing leaks into later tests) but
+        reports the end as unconfirmed."""
+        real = ar.kill_tree
+
+        def ended_but_unconfirmed(*args, **kwargs):
+            real(*args, **kwargs)
+            return False
+        return mock.patch.object(ar, "kill_tree", ended_but_unconfirmed)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_cleanup_failure_reaches_the_controller_status_with_its_cause(self):
+        """Recording the PID fails and the reviewer's tree cannot be confirmed ended: through the controller's command
+        guard, the saved status names the original cause, the reviewer's PID and the unconfirmed cleanup."""
+        shim = self.reviewer_shim("unconfirmed-cleanup", [self.turn_context(approval_policy="never")], 5, False)
+        def record(pid):
+            raise OSError("disk full")
+        ctl = self.env.controller()
+        with self.unconfirmed_cleanup(), contextlib.redirect_stdout(io.StringIO()):
+            code = ar.guarded(ctl, "review", lambda: self.run_shim(shim, "unconfirmed-cleanup", on_start=record))
+        self.assertEqual(ar.EXIT_PAUSED, code)
+        reason = self.env.controller().state["status_reason"]
+        self.assertIn("disk full", reason)
+        self.assertRegex(reason, r"reviewer process tree \(pid \d+\) NOT confirmed ended")
+        self.acceptance("cleanup-status", status_reason=reason)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupted_cleanup_continues_under_its_first_deadline(self):
+        """The first cleanup attempt is interrupted after part of its budget: the handler continues under the same
+        deadline (it never restarts the 30-second budget), and the run returns within that one budget."""
+        shim = self.reviewer_shim("interrupted-cleanup", [self.turn_context(approval_policy="on-request")], 60, False)
+        name = "kill_tree"
+        real, deadlines = getattr(ar, name), []
+
+        def interrupted_once(proc, *args, **kwargs):
+            deadlines.append(kwargs.get("deadline", args[-1] if args else None))
+            if len(deadlines) == 1:
+                time.sleep(1)
+                raise KeyboardInterrupt
+            return real(proc, *args, **kwargs)
+        began = time.monotonic()
+        with mock.patch.object(ar, name, interrupted_once), mock.patch.object(ar, "TREE_END_WAIT_S", 5), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-cleanup")
+        elapsed = time.monotonic() - began
+        self.assertEqual(2, len(deadlines))
+        self.assertEqual(deadlines[0], deadlines[1])  # one deadline, kept through the retry
+        self.assertIn("confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.acceptance("interrupted-cleanup", bound_s=5, elapsed_s=round(elapsed, 2), attempts=len(deadlines))
+
+    @unittest.skipUnless(os.name == "nt", "Windows cleanup")
+    def test_a_missing_taskkill_target_does_not_confirm_its_children(self):
+        """The uncontained fallback is asked to end a parent that already exited while its child is still running:
+        `taskkill` finds no target, and that is not reported as an ended tree."""
+        parent = subprocess.Popen([sys.executable, "-c", "import subprocess, sys; print(subprocess.Popen("
+                                   "[sys.executable, '-c', 'import time; time.sleep(60)']).pid, flush=True)"],
+                                  stdout=subprocess.PIPE, text=True)
+        child = int(parent.stdout.readline())
+        parent.wait(timeout=30)
+        parent.stdout.close()
+        try:
+            self.assertTrue(self.windows_alive(child))
+            result = ar.kill_tree(parent)
+            self.assertFalse(result)
+            self.assertTrue(self.windows_alive(child))  # the fallback ended nothing: it says so
+            self.acceptance("missing-target", result=result, child_alive=self.windows_alive(child))
+        finally:
+            subprocess.run(["taskkill", "/PID", str(child), "/F"], capture_output=True, timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows cleanup")
+    def test_a_stalled_taskkill_is_bounded_through_its_shutdown(self):
+        """A real helper that never finishes, whose termination is also delayed (its kill does not take effect): the
+        fallback returns an unconfirmed result at the caller's deadline, helper shutdown included."""
+        target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (target.kill(), target.wait()))
+        stalled = [sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', "
+                   "'import time; time.sleep(5)']); time.sleep(5)"]
+        began = time.monotonic()
+        with mock.patch.object(ar, "TASKKILL_ARGV", stalled), mock.patch.object(subprocess.Popen, "kill",
+                                                                              lambda proc: None):
+            result = ar.kill_tree(target, wait_s=1)
+        elapsed = time.monotonic() - began
+        self.assertFalse(result)
+        self.assertLess(elapsed, 1 + 0.5)
+        self.acceptance("stalled-taskkill", bound_s=1, elapsed_s=round(elapsed, 2), result=result)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_job_that_cannot_be_emptied_is_reported_within_the_bound(self):
+        """A real contained process whose job termination is refused: the job keeps an active process, and cleanup
+        reports that within its bound; once termination works, the same tree is confirmed ended."""
+        proc = ar.popen_contained([sys.executable, "-c", "import time; time.sleep(60)"], kill_on_close=True)
+        self.addCleanup(lambda: (ar.release_job(proc), proc.wait(timeout=30)))
+        began = time.monotonic()
+        with mock.patch.object(ar.WindowsJob, "terminate", lambda job: None):  # simulated refusal
+            result = ar.kill_tree(proc, wait_s=1)
+        elapsed = time.monotonic() - began
+        self.assertFalse(result)
+        self.assertLess(elapsed, 1 + 5)
+        self.assertIsNone(proc.poll())
+        self.assertTrue(ar.kill_tree(proc, wait_s=30))
+        self.assertIsNotNone(proc.wait(timeout=30))
+        self.acceptance("job-bound", bound_s=1, elapsed_s=round(elapsed, 2), result=result, then_ended=True)
+
+    def test_reviewer_cleanup_spares_an_unrelated_process(self):
+        """Ending a reviewer (stopped early, or after its PID could not be recorded) ends only its own tree: an
+        unrelated process started by this test keeps running."""
+        sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(lambda: (sentinel.kill(), sentinel.wait()))
+        stopped = self.run_shim(self.reviewer_shim("stopped", [self.turn_context(approval_policy="on-request")], 60,
+                                                   False), "stopped")
+        self.assertIn("stopped_early", stopped)
+
+        def record(pid):
+            raise OSError("disk full")
+        with self.assertRaises(OSError):
+            self.run_shim(self.reviewer_shim("unrecorded-2", [self.turn_context(approval_policy="never")], 60,
+                                             False), "unrecorded-2", on_start=record)
+        self.assertIsNone(sentinel.poll())
+        self.acceptance("sentinel", pid=sentinel.pid, alive=sentinel.poll() is None)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_reviewer_whose_tree_cannot_be_confirmed_ended_is_an_operational_failure(self):
+        """A stopped reviewer whose process tree cannot be confirmed ended fails the run, instead of continuing as
+        if the reviewer were gone."""
+        shim = self.reviewer_shim("unconfirmed", [self.turn_context(approval_policy="on-request")], 3, False)
+        with self.unconfirmed_cleanup(), self.assertRaisesRegex(OSError, "could not be confirmed ended"):
+            self.run_shim(shim, "unconfirmed")
 
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_an_interrupt_as_the_reviewer_exits_still_ends_the_processes_it_started(self):
@@ -14207,6 +14899,348 @@ class ForegroundSprintTests(unittest.TestCase):
         error = ctl.admit_report(data, "simulated foreground submission")
         self.assertIsNone(error)
         return ctl.review_round()
+
+    def extend(self, hours, reason="owner authorization (test)", sprint_id="tabletop-sprint"):
+        return ar.extend_foreground_sprint(argparse.Namespace(id=sprint_id, hours=hours, reason=reason))
+
+    def test_an_owner_extension_reopens_an_exhausted_sprint_without_touching_its_plan(self):
+        """On the production clock: a sprint with ten seconds left binds a child, then really expires and the child's
+        admission is refused. The owner extends it: the frozen plan's bytes (and the child's binding digest) are
+        unchanged, the authorization's elapsed seconds agree with its own instant and the sprint's capture, a second
+        extension chains to the first, and the same child is admitted again."""
+        env = self.env
+        created = self.create(hours=1, prior=3590)
+        child = self.enroll()
+        plan = ar.foreground_sprint_path("tabletop-sprint")
+        plan_bytes = plan.read_bytes()
+        deadline = time.monotonic() + 30
+        while True:  # let the real allowance run out
+            try:
+                env.controller().require_sprint_time()
+            except ar.Stop as stop:
+                self.assertIn("exhausted its shared work allowance", stop.reason)
+                break
+            self.assertLess(time.monotonic(), deadline, "the sprint never expired")
+            time.sleep(0.5)
+        self.assertEqual(0, ar.foreground_sprint_status("tabletop-sprint")["remaining_seconds"])
+        first = self.extend(72, "Owner decision 2026-12-09: extend by 72 elapsed hours")
+        self.assertEqual(plan_bytes, plan.read_bytes())  # the frozen plan is never modified
+        self.assertEqual(child["sprint"]["sha256"], first["sprint_sha256"])
+        entry = first["committed_extension"]
+        self.assertEqual([entry], first["extensions"])
+        self.assertEqual((1, 72, 72 * 3600, None), (entry["seq"], entry["hours"], entry["seconds"],
+                                                     entry["previous_sha256"]))
+        sprint, _ = ar.load_foreground_sprint("tabletop-sprint")
+        self.assertEqual(ar.sprint_elapsed_at(sprint, entry["authorized_at"]), entry["elapsed_at_authorization"])
+        self.assertGreaterEqual(entry["elapsed_at_authorization"], 3600)  # authorized after the real expiry
+        self.assertEqual((3600, 3600 + 72 * 3600), (entry["allowance_before"], entry["allowance_after"]))
+        self.assertEqual(3600, first["allowance_seconds"])  # the plan's own figure, as captured
+        self.assertEqual(3600 + 72 * 3600, first["effective_allowance_seconds"])
+        env.controller().require_sprint_time()  # the same bound child is admitted again
+        second = self.extend(2)
+        self.assertEqual([entry], second["extensions"][:1])
+        later = second["extensions"][1]
+        self.assertEqual((2, ar.sprint_extension_digest(entry)), (later["seq"], later["previous_sha256"]))
+        self.assertEqual(entry["allowance_after"], later["allowance_before"])
+        self.assertEqual(3600 + 74 * 3600, second["effective_allowance_seconds"])
+        self.assertEqual(created["started_at"], second["started_at"])
+        self.assertEqual(plan_bytes, plan.read_bytes())
+
+    def refuse_everywhere(self, record):
+        """A history record that status, a bound child's admission and a further extension all refuse."""
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        ar.atomic_write_json(path, record)
+        with self.assertRaisesRegex(ar.UsageError, "cannot be read"):
+            ar.foreground_sprint_status("tabletop-sprint")
+        with self.assertRaises(ar.UsageError):
+            self.env.controller().require_sprint_time()
+        with self.assertRaises(ar.UsageError):
+            self.extend(1)
+
+    def test_inconsistent_authorization_times_are_refused(self):
+        """With nonzero prior active time: an impossible elapsed value (negative, Boolean, or one that disagrees
+        with the authorization instant and the capture), an instant before the capture, and a first entry missing a
+        field are each refused by status, by a bound child's admission and by another extension."""
+        self.create(hours=1, prior=180)
+        self.enroll()
+        self.extend(4)
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        original = ar.read_json(path)
+        entry = original["extensions"][0]
+        incomplete = {k: v for k, v in entry.items() if k != "previous_sha256"}
+        for changed in ({**entry, "elapsed_at_authorization": -5}, {**entry, "elapsed_at_authorization": True},
+                        {**entry, "elapsed_at_authorization": entry["elapsed_at_authorization"] + 3600},
+                        {**entry, "authorized_at": "2001-01-01T00:00:00Z"}, incomplete):
+            self.refuse_everywhere({**original, "extensions": [changed]})
+        ar.atomic_write_json(path, original)
+        self.env.controller().require_sprint_time()
+
+    def test_a_refused_extension_writes_nothing_and_a_committed_one_is_always_reported(self):
+        """A Boolean `hours` is refused with the history byte-identical. A valid grant whose status reading then fails
+        (a malformed child binding) is reported as the single committed grant, never as a failure to retry."""
+        env = self.env
+        self.create(hours=1, prior=0)
+        self.enroll()
+        self.extend(3)
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ar.UsageError, "positive whole number"):
+            self.extend(True)
+        self.assertEqual(before, path.read_bytes())
+        ctl = env.controller()
+        state = ar.read_json(ctl.state_path)
+        state["sprint"] = "malformed binding"  # what the child scan in sprint-status trips over
+        ar.atomic_write_json(ctl.state_path, state)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ar.main(["sprint-extend", "--id", "tabletop-sprint", "--hours", "2", "--reason", "owner via CLI"])
+        self.assertEqual(ar.EXIT_OK, code)
+        printed = json.loads(out.getvalue())
+        self.assertEqual(2, printed["committed_extension"]["seq"])
+        self.assertIn("status_unavailable", printed)
+        self.assertIn("do not repeat it", printed["note"])
+        self.assertEqual(2, len(ar.read_json(path)["extensions"]))  # exactly one grant committed
+
+    @unittest.skipUnless(os.name == "nt", "a Windows file held open cannot be deleted")
+    def test_a_lock_cleanup_failure_never_hides_the_committed_grant(self):
+        """The lock's holder file is held open by another handle when the extension releases its lock, so the real
+        holder cleanup fails: the CLI still prints a parseable response with the committed sequence and allowance and
+        the cleanup error, and exactly one entry was added."""
+        self.create(hours=1, prior=0)
+        history = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        holder = ar.foreground_sprint_path("tabletop-sprint").with_suffix(".lock")
+        holder = holder.with_name(holder.name + ".holder.json")
+        real_write, held = ar.atomic_write_json, []
+
+        def write_then_hold(path, obj, *args, **kwargs):
+            real_write(path, obj, *args, **kwargs)
+            if Path(path) == history and not held:
+                held.append(open(holder, "rb"))  # the holder cannot be deleted while this handle is open
+        out = io.StringIO()
+        try:
+            with mock.patch.object(ar, "atomic_write_json", write_then_hold), contextlib.redirect_stdout(out):
+                code = ar.main(["sprint-extend", "--id", "tabletop-sprint", "--hours", "5", "--reason", "owner"])
+        finally:
+            for handle in held:
+                handle.close()
+        self.assertTrue(held)
+        self.assertEqual(ar.EXIT_OK, code)
+        printed = json.loads(out.getvalue())
+        self.assertEqual(1, printed["committed_extension"]["seq"])
+        self.assertEqual(3600 + 5 * 3600, printed["effective_allowance_seconds"])
+        self.assertTrue(any("after the extension was committed" in p and "PermissionError" in p
+                            for p in printed["post_commit_problems"]), printed)
+        self.assertIn("do not repeat it", printed["note"])
+        self.assertEqual(1, len(ar.read_json(history)["extensions"]))
+
+    def test_an_inconclusive_history_lookup_never_reads_as_no_extensions(self):
+        """With a committed extension already funding a bound child, more extensions are appended while status and the
+        child's admission are read concurrently: every successful status contains that first entry, and the funded
+        child is never refused as exhausted."""
+        env = self.env
+        self.create(hours=1, prior=3590)
+        self.enroll()
+        first = self.extend(1)["committed_extension"]
+        done, problems, writer_errors = threading.Event(), [], []
+
+        def extend_repeatedly():
+            try:
+                for _ in range(5):
+                    self.extend(1)
+            except Exception as exc:  # noqa: BLE001 - reported by the assertions below, never lost with the thread
+                writer_errors.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                done.set()
+        writer = threading.Thread(target=extend_repeatedly)
+        writer.start()
+        reads = 0
+        while not done.is_set() or reads < 5:
+            status = ar.foreground_sprint_status("tabletop-sprint")
+            reads += 1
+            if not status["extensions"] or status["extensions"][0] != first:
+                problems.append(("history", status["extensions"][:1]))
+            try:
+                env.controller().require_sprint_time()
+            except ar.Stop as stop:
+                problems.append(("admission", stop.reason))
+        writer.join(timeout=60)
+        self.assertFalse(writer.is_alive(), "the concurrent writer did not finish")
+        self.assertEqual([], writer_errors)
+        self.assertEqual([], problems)
+        history = ar.foreground_sprint_status("tabletop-sprint")["extensions"]
+        self.assertEqual(first, history[0])  # the original seed, then every concurrent grant
+        self.assertEqual([1, 2, 3, 4, 5, 6], [e["seq"] for e in history])
+
+    def test_an_authorization_dated_after_now_is_never_credited(self):
+        """A history whose final entry is dated an hour ahead (its elapsed seconds consistent with that date) is
+        refused by status, by a bound child's admission and by another extension, and its bytes are preserved."""
+        self.create(hours=1, prior=60)
+        self.enroll()
+        self.extend(2)
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        record = ar.read_json(path)
+        sprint, _ = ar.load_foreground_sprint("tabletop-sprint")
+        future = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = {**record["extensions"][0], "authorized_at": future,
+                 "elapsed_at_authorization": ar.sprint_elapsed_at(sprint, future)}
+        ar.atomic_write_json(path, {**record, "extensions": [entry]})
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ar.UsageError, "cannot be read"):
+            ar.foreground_sprint_status("tabletop-sprint")
+        with self.assertRaises(ar.UsageError):
+            self.env.controller().require_sprint_time()
+        with self.assertRaises(ar.UsageError):
+            self.extend(1)
+        self.assertEqual(before, path.read_bytes())
+
+    def test_status_is_self_consistent_during_concurrent_extensions(self):
+        """Status read while extensions are appended in another thread: every response's history, effective
+        allowance, elapsed and remaining seconds agree with one another."""
+        self.create(hours=1, prior=0)
+        done, problems, granted, writer_errors = threading.Event(), [], [], []
+
+        def extend_repeatedly():
+            try:
+                for _ in range(6):
+                    granted.append(self.extend(1)["committed_extension"]["seq"])
+            except Exception as exc:  # noqa: BLE001 - reported by the assertions below, never lost with the thread
+                writer_errors.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                done.set()
+        writer = threading.Thread(target=extend_repeatedly)
+        writer.start()
+        responses = 0
+        while not done.is_set() or responses < 5:
+            status = ar.foreground_sprint_status("tabletop-sprint")
+            responses += 1
+            total = status["allowance_seconds"] + sum(e["seconds"] for e in status["extensions"])
+            if status["effective_allowance_seconds"] != total:
+                problems.append(("allowance", status["effective_allowance_seconds"], total))
+            if status["remaining_seconds"] != max(0, total - status["elapsed_seconds"]):
+                problems.append(("remaining", status["remaining_seconds"], total, status["elapsed_seconds"]))
+        writer.join(timeout=60)
+        self.assertFalse(writer.is_alive(), "the concurrent writer did not finish")
+        self.assertEqual([], writer_errors)
+        self.assertEqual([1, 2, 3, 4, 5, 6], granted)  # the writer completed every grant, in order
+        self.assertEqual([], problems)
+        self.assertEqual(6, len(ar.foreground_sprint_status("tabletop-sprint")["extensions"]))
+
+    def test_a_rewritten_extension_history_is_refused(self):
+        """An extension history with an inconsistent entry, an edited earlier entry (its successor's chain link no
+        longer matches), no entries, or a binding to another plan never changes the allowance: the sprint becomes
+        unreadable and no further extension is accepted."""
+        self.create(hours=1, prior=0)
+        self.extend(4)
+        self.extend(2)
+        path = ar.foreground_sprint_extensions_path("tabletop-sprint")
+        original = ar.read_json(path)
+        first, second = original["extensions"]
+        tampered = [
+            {**original, "extensions": [{**first, "hours": 40}, second]},  # hours that the seconds do not match
+            {**original, "extensions": [{**first, "hours": 40, "seconds": 40 * 3600,
+                                         "allowance_after": 3600 + 40 * 3600}, second]},  # an edited earlier entry
+            {**original, "extensions": [{**first, "reason": "rewritten later"}, second]},
+            {**original, "extensions": [second]},  # an entry dropped from the front
+            {**original, "extensions": []},
+            {**original, "plan_sha256": "0" * 64},
+        ]
+        for record in tampered:
+            ar.atomic_write_json(path, record)
+            with self.assertRaisesRegex(ar.UsageError, "cannot be read"):
+                ar.foreground_sprint_status("tabletop-sprint")
+            with self.assertRaises(ar.UsageError):
+                self.extend(1)
+        ar.atomic_write_json(path, original)
+        self.assertEqual(3600 + 6 * 3600, ar.foreground_sprint_status("tabletop-sprint")["effective_allowance_seconds"])
+
+    def test_an_extension_needs_a_sprint_positive_hours_and_a_reason(self):
+        self.create(hours=1, prior=0)
+        for hours, reason, message in ((0, "r", "positive"), (-3, "r", "positive"), (2, "   ", "reason")):
+            with self.assertRaisesRegex(ar.UsageError, message):
+                self.extend(hours, reason)
+        with self.assertRaisesRegex(ar.UsageError, "does not exist"):
+            self.extend(2, sprint_id="no-such-sprint")
+        self.assertFalse(ar.foreground_sprint_extensions_path("tabletop-sprint").exists())
+
+    def test_sprint_extend_is_an_owner_cli_command(self):
+        """The command line path records the same history and prints the status."""
+        self.create(hours=1, prior=0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ar.main(["sprint-extend", "--id", "tabletop-sprint", "--hours", "3", "--reason", "owner via CLI"])
+        self.assertEqual(ar.EXIT_OK, code)
+        printed = json.loads(out.getvalue())
+        self.assertEqual("owner via CLI", printed["committed_extension"]["reason"])
+        self.assertEqual("owner via CLI", printed["extensions"][0]["reason"])
+        self.assertEqual(3600 + 3 * 3600, printed["effective_allowance_seconds"])
+
+    def test_a_grant_interrupted_after_its_commit_is_still_identified(self):
+        """Ctrl-C after a real CLI extension was written, during the sprint lock's release or the status reading: the
+        command prints the committed entry (marked interrupted) before exiting as interrupted, and the history holds
+        exactly one new entry each time."""
+        self.create(hours=1, prior=0)
+        real_exit = ar.Lock.__exit__
+
+        def release_then_interrupt(lock, *exc):
+            real_exit(lock, *exc)
+            if lock.command == "extend foreground sprint":
+                raise KeyboardInterrupt
+        real_replace = ar.os.replace
+
+        def replace_then_interrupt(src, dst, *args, **kwargs):
+            real_replace(src, dst, *args, **kwargs)
+            if str(dst).endswith(".extensions.json"):
+                signal.raise_signal(signal.SIGINT)  # immediately after the durable replacement
+        cases = (("history replacement", mock.patch.object(ar.os, "replace", replace_then_interrupt)),
+                 ("lock release", mock.patch.object(ar.Lock, "__exit__", release_then_interrupt)),
+                 ("status reading", mock.patch.object(ar, "foreground_sprint_status", side_effect=KeyboardInterrupt)))
+        for seq, (label, interruption) in enumerate(cases, start=1):
+            out = io.StringIO()
+            with self.subTest(label):
+                with interruption, contextlib.redirect_stdout(out), self.assertRaises(KeyboardInterrupt):
+                    ar.main(["sprint-extend", "--id", "tabletop-sprint", "--hours", "1", "--reason", f"owner ({label})"])
+                printed = json.loads(out.getvalue())
+                self.assertEqual((seq, f"owner ({label})"), (printed["committed_extension"]["seq"],
+                                                             printed["committed_extension"]["reason"]))
+                self.assertTrue(printed["interrupted_after_commit"])
+                self.assertIn("do not repeat it", printed["note"])
+                history = ar.read_json(ar.foreground_sprint_extensions_path("tabletop-sprint"))["extensions"]
+                self.assertEqual(list(range(1, seq + 1)), [e["seq"] for e in history])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(ar.UsageError):  # a refusal before any commit
+            ar.extend_foreground_sprint(argparse.Namespace(id="tabletop-sprint", hours=0, reason="owner"))
+        self.assertEqual("", out.getvalue())
+        self.assertEqual(3, len(ar.read_json(ar.foreground_sprint_extensions_path("tabletop-sprint"))["extensions"]))
+
+    def assert_enrollment_survives_a_lost_marker(self, enroll_again, refusal):
+        """A completed enrollment, before its first gate or review, loses its worktree marker; enrolling the same
+        branch again is refused and leaves its original ID, state file and host claim byte-identical."""
+        env = self.env
+        ctl = env.controller()
+        self.assertEqual(([], {}), (ctl.state["rounds"], ctl.state.get("publications") or {}))
+        state_before = (env.dir / "state.json").read_bytes()
+        claim = ar.registry_path("owner/repo", env.branch)
+        claim_before = claim.read_bytes()
+        marker = ctl.worktree_claim()
+        marker.unlink()  # lost before the first gate or review
+        with self.assertRaisesRegex(ar.UsageError, refusal):
+            enroll_again()
+        self.assertEqual(state_before, (env.dir / "state.json").read_bytes())
+        self.assertEqual(claim_before, claim.read_bytes())
+        self.assertEqual(ctl.state["enrollment_id"], ar.read_json(claim)["enrollment_id"])
+        self.assertFalse(marker.exists())
+
+    def test_an_ordinary_enrollment_survives_a_repeated_enrollment_after_losing_its_marker(self):
+        env = self.env
+        env.dir, _ = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+        self.assert_enrollment_survives_a_lost_marker(
+            lambda: ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer),
+            "already has an active enrollment")
+
+    def test_a_sprint_enrollment_survives_a_repeated_enrollment_after_losing_its_marker(self):
+        self.create()
+        self.enroll()
+        self.assert_enrollment_survives_a_lost_marker(lambda: self.enroll(), "already has an enrollment")
 
     def test_child_contract_and_shared_clock_bind_independent_worktrees(self):
         first = self.create()

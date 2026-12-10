@@ -42,6 +42,7 @@ PROTOCOL = "agent-review.v1"
 STATE_SCHEMA = "agent-review.state.v1"
 SPRINT_STATE_SCHEMA = "agent-review.foreground-sprint-state.v1"
 SPRINT_PLAN_SCHEMA = "agent-review.foreground-sprint-plan.v1"
+SPRINT_EXTENSIONS_SCHEMA = "agent-review.foreground-sprint-extensions.v1"
 SPRINT_ID = r"[a-z0-9][a-z0-9-]{0,79}"
 DIAGNOSIS_FIELDS = ("underlying_blocker", "why_repairs_failed", "required_property", "changed_approach", "new_evidence")
 REVIEW_SCHEMA_FILE = "review-result.v1.schema.json"
@@ -508,15 +509,292 @@ def session_processes(session_id):
     return processes_with(session_id)
 
 
-def kill_tree(proc, own_group=False):
-    """Terminate a process and the processes it started: the whole tree on Windows; on POSIX, the process group when
-    the process leads its own (launched with start_new_session), otherwise the process itself. own_group: the caller
-    launched it with start_new_session, so its group ID is its PID, established at launch. That group is signalled even
-    after the process itself exited and was reaped (its children keep the group alive), when its group can no longer be
-    looked up."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+CREATE_SUSPENDED = 0x00000004
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+TREE_END_WAIT_S = 30  # the longest any cleanup waits for a process tree to be confirmed gone
+
+
+class WindowsJob:
+    """A Windows job object holding one launched process tree (see popen_contained). Every process the launched
+    process starts joins the job, so terminating the job reaches a descendant that `taskkill /T` can miss: one created
+    while the tree was being enumerated, or one whose parent already exited. kill_on_close: closing the last handle
+    (including when this controller dies) ends the tree; used for the read-only reviewer only."""
+
+    def __init__(self, kill_on_close=False):
+        import ctypes
+        from ctypes import wintypes
+        self._ctypes, self._wintypes = ctypes, wintypes
+        k32 = self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+        k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+        k32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+                                                  wintypes.LPVOID)
+        self.handle = k32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if kill_on_close:
+            class Basic(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class Extended(ctypes.Structure):
+                _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            info = Extended()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                error = ctypes.get_last_error()
+                self.close()
+                raise ctypes.WinError(error)
+
+    def adopt(self, proc):
+        """Put a process created suspended into this job, confirm it is a member, then let it run."""
+        ctypes, wintypes = self._ctypes, self._wintypes
+        handle = int(proc._handle)
+        if not self._k32.AssignProcessToJobObject(self.handle, handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        member = wintypes.BOOL()
+        if not self._k32.IsProcessInJob(handle, self.handle, ctypes.byref(member)) or not member.value:
+            raise OSError("the launched process is not in its job")
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        proc._agent_review_resume_attempted = True  # from here on it may have run
+        status = ntdll.NtResumeProcess(handle)
+        if status != 0:
+            raise OSError(f"the launched process could not be resumed (NTSTATUS {status & 0xFFFFFFFF:#010x})")
+
+    def active_processes(self):
+        """The number of processes active in the job, or None when it cannot be read."""
+        ctypes = self._ctypes
+        info = (ctypes.c_uint32 * 12)()  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (48 bytes): ActiveProcesses at 40
+        if not self.handle or not self._k32.QueryInformationJobObject(self.handle, 1, ctypes.byref(info),
+                                                                      ctypes.sizeof(info), None):
+            return None
+        return int(info[10])
+
+    def terminate(self):
+        if self.handle and not self._k32.TerminateJobObject(self.handle, 1):
+            raise self._ctypes.WinError(self._ctypes.get_last_error())
+
+    def close(self):
+        handle, self.handle = self.handle, None
+        if handle:
+            self._k32.CloseHandle(handle)
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self.close()
+
+
+class ContainmentError(OSError):
+    """A Windows process tree could not be contained. pid: the process created suspended for it (None if none was
+    created); confirmed_ended: whether its end was confirmed; resume_attempted: whether it may have run."""
+    pid = None
+    confirmed_ended = False
+    resume_attempted = False
+
+
+def add_note(exc, text):
+    """Attach a note to an exception that is propagating (shown with its traceback); never raises."""
+    with contextlib.suppress(Exception):
+        exc.add_note(text)
+
+
+def exception_detail(exc):
+    """An exception's text with its notes (for example a cleanup outcome), for the local status reason."""
+    return "; ".join([str(exc)] + [str(n) for n in getattr(exc, "__notes__", [])])
+
+
+@contextlib.contextmanager
+def deferred_interrupt():
+    """Hold back Ctrl-C (SIGINT) for a short critical section in the main thread, then deliver it through the
+    disposition installed before (its handler; nothing if SIGINT was ignored): a process handed from creation to its
+    owner is never lost between the two. Elsewhere (another thread) it does nothing."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
         return
+    pending = []
+    previous = signal.signal(signal.SIGINT, lambda signum, frame: pending.append(signum))
+    try:
+        yield
+    except BaseException as exc:  # the section's own failure stays the cause; a held-back interrupt is noted on it
+        signal.signal(signal.SIGINT, previous)
+        if pending:
+            add_note(exc, "an interrupt (Ctrl-C) arrived during this step and was held back")
+        raise
+    signal.signal(signal.SIGINT, previous)
+    if pending:  # delivered through the disposition that was installed before: its handler, or nothing if ignored
+        if callable(previous):
+            previous(signal.SIGINT, None)
+        elif previous != signal.SIG_IGN:
+            raise KeyboardInterrupt
+
+
+def wait_by(proc, deadline):
+    """Wait, at most until the monotonic deadline, for proc to exit (reaping it); whether it exited. A wait error is
+    an unconfirmed result, never an escape."""
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return True
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def rollback_suspended(proc, deadline):
+    """End a process that was created suspended but could not be contained. Returns (ended, problem): ended only
+    when its handle is observed signaled by the deadline; a kill or wait error is a problem, never an escape."""
+    problem = None
+    try:
+        proc.kill()
+    except OSError as exc:
+        problem = exc
+    if wait_by(proc, deadline):
+        return True, None
+    return False, problem or "its handle was not signaled within the cleanup bound"
+
+
+def popen_contained(command, kill_on_close=False, **kwargs):
+    """subprocess.Popen, with the process tree held in a Windows job object (WindowsJob) from before its first
+    instruction: the process is created suspended, put in the job, confirmed a member, then resumed, so none of its
+    descendants can escape. Creation through adoption runs with Ctrl-C held back, so the new process is never lost
+    between being created and being owned. If Windows refuses a step, the process is ended and that is confirmed through
+    its handle within the cleanup bound. ContainmentError (or a held-back interrupt, delivered afterwards) carries the
+    PID and whether its end was confirmed as `pid` / `confirmed_ended`; "ended before it ran" is said only when no
+    resume was attempted. Nothing runs uncontained. Elsewhere it is an ordinary Popen."""
+    if os.name != "nt":
+        return subprocess.Popen(command, **kwargs)
+    try:
+        job = WindowsJob(kill_on_close)
+    except OSError as exc:
+        raise ContainmentError(f"the job object could not be created ({exc})") from exc
+    owned = None
+    try:
+        with deferred_interrupt():
+            owned = _create_and_adopt(job, command, kwargs)
+    except KeyboardInterrupt as exc:
+        if owned is not None:  # held back until the reviewer was owned: end it now, then let the interrupt through
+            with contextlib.suppress(Exception):  # known before any cleanup step can be interrupted
+                exc.pid, exc.confirmed_ended = owned.pid, False
+            ended = False
+            try:
+                deadline = time.monotonic() + TREE_END_WAIT_S
+                ended = kill_tree(owned, deadline=deadline) and wait_by(owned, deadline)
+            except BaseException as again:  # a cleanup failure or a second interrupt: the first interrupt stays the
+                ended = False                 # cause, with the secondary failure and the unresolved outcome on it
+                add_note(exc, f"reviewer {owned.pid} was started; its cleanup failed or was interrupted "
+                              f"({again!r}): NOT confirmed ended")
+            finally:
+                job.close()  # kill-on-close: whatever is still in the job ends with it
+            add_note(exc, f"reviewer {owned.pid} was started and then " +
+                     ("confirmed ended" if ended else "NOT confirmed ended"))
+            with contextlib.suppress(Exception):
+                exc.confirmed_ended = ended
+        raise
+    return owned
+
+
+def _create_and_adopt(job, command, kwargs):
+    """popen_contained's critical section (Ctrl-C held back): create suspended, adopt, or roll back."""
+    try:
+        proc = subprocess.Popen(command, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) |
+                                            CREATE_SUSPENDED})
+    except BaseException:
+        job.close()
+        raise
+    try:
+        job.adopt(proc)
+    except BaseException as exc:
+        ran = getattr(proc, "_agent_review_resume_attempted", False)
+        deadline = time.monotonic() + TREE_END_WAIT_S
+        if ran:  # it may have run and started processes: the whole job must be confirmed empty, not just the launcher
+            proc._agent_review_job = job
+            try:
+                ended = kill_tree(proc, deadline=deadline)
+            except Exception:  # noqa: BLE001 - unconfirmed
+                ended = False
+            launcher_ended, problem = rollback_suspended(proc, deadline)
+            ended = ended and launcher_ended
+            problem = problem or (None if ended else "its job could not be confirmed empty within the cleanup bound")
+        else:
+            ended, problem = rollback_suspended(proc, deadline)
+        job.close()
+        outcome = (("it was ended (it may have run briefly)" if ran else "it was ended before it ran") if ended
+                   else f"the {'' if ran else 'suspended '}process {proc.pid} could not be confirmed ended "
+                        f"({problem})")
+        if not isinstance(exc, Exception):
+            add_note(exc, f"reviewer containment was interrupted: {outcome}")
+            with contextlib.suppress(Exception):
+                exc.pid, exc.confirmed_ended, exc.resume_attempted = proc.pid, ended, ran
+            raise
+        error = ContainmentError(f"the process could not be contained ({exc}); {outcome}")
+        error.pid, error.confirmed_ended, error.resume_attempted = proc.pid, ended, ran
+        raise error from exc
+    proc._agent_review_job = job
+    return proc
+
+
+def release_job(proc):
+    """Close a contained process's job handle (a kill-on-close job then ends whatever is left in it)."""
+    job = getattr(proc, "_agent_review_job", None)
+    if job is not None:
+        job.close()
+
+
+TASKKILL_ARGV = ["taskkill"]
+
+
+def taskkill_tree(pid, deadline):
+    """The uncontained Windows fallback: `taskkill /T /F`, bounded through its own shutdown by the caller's deadline
+    (no captured pipe can keep a wait open). Only its success (exit status 0) counts: a missing target (128) says
+    nothing about the descendants it would have ended, and a helper still running at the deadline is unconfirmed."""
+    try:
+        helper = subprocess.Popen(TASKKILL_ARGV + ["/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    if wait_by(helper, deadline):
+        return helper.returncode == 0
+    with contextlib.suppress(OSError):
+        helper.kill()  # no further wait: the deadline is spent
+    return False
+
+
+def kill_tree(proc, own_group=False, wait_s=TREE_END_WAIT_S, deadline=None):
+    """Terminate a process and the processes it started.
+
+    Windows: a process launched with popen_contained is ended by terminating its job, confirmed when the job has no
+    active process by the deadline (default: wait_s from now); no `taskkill` follows. Any other process falls back to
+    taskkill_tree, bounded by the same deadline and success-only. Returns whether the tree is confirmed ended.
+
+    POSIX (unchanged): the process group when the process leads its own (launched with start_new_session), otherwise
+    the process itself. own_group: the caller launched it with start_new_session, so its group ID is its PID,
+    established at launch. That group is signalled even after the process itself exited and was reaped (its children
+    keep the group alive), when its group can no longer be looked up."""
+    if os.name == "nt":
+        deadline = time.monotonic() + wait_s if deadline is None else deadline
+        job = getattr(proc, "_agent_review_job", None)
+        if job is None:
+            return taskkill_tree(proc.pid, deadline)
+        try:
+            job.terminate()
+        except OSError:
+            return False
+        while True:
+            if job.active_processes() == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
     if own_group:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -1554,7 +1832,7 @@ class CodexReviewer:
         return args + ["-C", str(workdir), "--output-schema", str(schema), "-o", str(result), "--json", "-"]
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
-            on_start=None):
+            on_start=None, on_cleanup=None):
         started = time.monotonic()
         # The prompt is written in full before launch and handed over as the child's stdin file, so how fast the
         # reviewer reads it never depends on this loop's polling.
@@ -1564,10 +1842,45 @@ class CodexReviewer:
             stdin.flush()
             stdin.seek(0)
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=stdin,
-                                    stdout=out, stderr=err, env=self.env(), creationflags=flags,
-                                    start_new_session=os.name != "nt")  # POSIX: its own group, killed as a whole
+            proc, cleanup, windows = None, {}, os.name == "nt"
+
+            def end_reviewer():
+                """Windows: end the reviewer's job under one deadline, set before the first termination attempt and
+                kept through any retry (re-entry continues, never restarts); the outcome is cached for every caller."""
+                if "ended" in cleanup:
+                    return cleanup["ended"]
+                deadline = cleanup.setdefault("deadline", time.monotonic() + TREE_END_WAIT_S)  # set once
+                ended = kill_tree(proc, own_group=True, deadline=deadline) and wait_by(proc, deadline)
+                cleanup["ended"] = ended
+                return ended
+
+            def record_cleanup(pid, exc, detail, confirmed):
+                """Save, in private state, a reviewer process that existed and how its cleanup ended (the PID, the
+                diagnosis and whether its end was confirmed: one record), before the cause propagates. The caller holds
+                Ctrl-C around this and re-raises the original exception inside that hold, so a held interrupt is
+                noted on it and never replaces it."""
+                if on_cleanup:
+                    try:
+                        on_cleanup(pid, detail, confirmed)
+                    except Exception as record_exc:  # noqa: BLE001 - the original cause stays the cause
+                        add_note(exc, f"the reviewer {pid}'s cleanup could not be recorded ({record_exc!r})")
             try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
+                # Windows: a kill-on-close job holds the whole tree from before the first instruction (read-only, so
+                # always safe to end), and Ctrl-C is held back until `proc` is bound inside this guard, or, if the
+                # launch fails, until the process it created is recorded. POSIX (unchanged): its own process group,
+                # killed as a whole.
+                with deferred_interrupt() if windows else contextlib.nullcontext():
+                    try:
+                        proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
+                                               stdin=stdin, stdout=out, stderr=err, env=self.env(),
+                                               creationflags=flags, start_new_session=not windows)
+                    except BaseException as launch_exc:  # still held: a created process is recorded before anything
+                        pid = getattr(launch_exc, "pid", None)  # can unwind this call
+                        confirmed = getattr(launch_exc, "confirmed_ended", False)
+                        if windows and pid and (not confirmed or getattr(launch_exc, "resume_attempted", False)):
+                            record_cleanup(pid, launch_exc, f"launch failed after process {pid} was created: "
+                                                            f"{launch_exc}", confirmed)
+                        raise
                 timed_out, stopped_early, seen = False, None, {}
                 requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
                 if on_start:
@@ -1581,18 +1894,50 @@ class CodexReviewer:
                         stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
                         if stopped_early or time.monotonic() - started >= timeout_s:
                             timed_out = not stopped_early
-                            kill_tree(proc, own_group=True)  # read-only: safe to end, with every process it started
-                            proc.wait()
+                            if not windows:
+                                kill_tree(proc, own_group=True)  # read-only: safe to end, with every process it started
+                                proc.wait()
                             break
-            except BaseException:
-                # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it would
-                # not receive the terminal's signal; end it and every process it started before propagating
-                with contextlib.suppress(Exception):
-                    kill_tree(proc, own_group=True)  # also when the launcher already exited (and was reaped), leaving
-                    # children in the group it led
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=30)
-                raise
+                # Windows: stopped, timed out, or exited on its own, its job (anything it left running included) is
+                # ended and that is confirmed
+                if windows and not end_reviewer():
+                    raise OSError(f"the reviewer's process tree (pid {proc.pid}) could not be confirmed ended")
+            except BaseException as exc:
+                if not windows:
+                    if proc is None:
+                        raise
+                    # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it
+                    # would not receive the terminal's signal; end it and every process it started before propagating
+                    with contextlib.suppress(Exception):
+                        kill_tree(proc, own_group=True)  # also when the launcher already exited (and was reaped),
+                        # leaving children in the group it led
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=30)
+                    raise
+                if proc is None:  # the launch failed: anything it created was already recorded under the hold
+                    raise
+                # an interrupt (Ctrl-C) or any failure here: end the reviewer's job (Ctrl-C held, under its deadline),
+                # keep the outcome with the PID on the original exception, save an unresolved one, and re-raise the
+                # original inside the hold so a further interrupt is noted on it, never substituted for it
+                with deferred_interrupt():
+                    try:
+                        ended = end_reviewer()
+                    except BaseException as cleanup_exc:  # the original cause still propagates
+                        ended = False
+                        add_note(exc, f"reviewer cleanup (pid {proc.pid}) failed: {cleanup_exc!r}")
+                    else:
+                        add_note(exc, f"reviewer process tree (pid {proc.pid}) "
+                                      + ("confirmed ended" if ended else "NOT confirmed ended"))
+                    with contextlib.suppress(Exception):  # the propagating exception carries the identity and outcome
+                        exc.pid, exc.confirmed_ended = proc.pid, ended
+                    # saved either way: a confirmed end closes the attempt, so recovery never consults the old PID
+                    record_cleanup(proc.pid, exc, f"reviewer process tree (pid {proc.pid}) "
+                                                  + ("confirmed ended" if ended else "NOT confirmed ended")
+                                                  + f" ({type(exc).__name__})", ended)
+                    raise
+            finally:
+                if proc is not None:
+                    release_job(proc)  # kill-on-close: nothing of the reviewer outlives its job
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
                 **({"stopped_early": stopped_early} if stopped_early else {}),
                 "duration_s": round(time.monotonic() - started, 1)}
@@ -4462,13 +4807,25 @@ class Controller:
                 self.live.line(f"review round {rnd['round']} attempt {n}: Codex {req.get('model')}/"
                                f"{req.get('effort')} (read-only) is reviewing candidate {short(rnd['H'])}; its "
                                "activity follows")
+            def on_cleanup(pid, detail, confirmed):  # the attempt keeps it, even when Ctrl-C then propagates
+                attempt.setdefault("pid", pid)  # a process existed: counted as launched, in the same save
+                record = {"pid": pid, "detail": detail, "confirmed": confirmed, "at": now_iso()}
+                attempt["cleanup"] = record
+                if confirmed:  # its end is established: the attempt is finished (watch, recovery and status agree),
+                    # and recovery never consults the number it once had
+                    attempt.update(ended=record["at"], ok=False, fatal=False,
+                                   reasons=[f"the reviewer stopped with an error; its process tree was confirmed "
+                                            f"ended by the controller's cleanup: {detail}"])
+                else:  # unresolved: the attempt stays open, so recovery keeps checking whether it still runs
+                    attempt["cleanup_unconfirmed"] = {k: record[k] for k in ("pid", "detail", "at")}
+                self.save()
             events = rnd_dir / f"events-{n}.jsonl"
             tail = EventTail(events, self.live, render_codex_event)
             tail.start()
             try:
                 info = reviewer.run(prompt, snapshot, schema, result_path, events,
                                     rnd_dir / f"stderr-{n}.txt", self.cfg["reviewer"]["timeout_minutes"] * 60,
-                                    on_start=on_start)
+                                    on_start=on_start, on_cleanup=on_cleanup)
             except OSError as exc:  # stream setup or process creation failed before any process started
                 if "pid" in attempt:
                     raise
@@ -4509,9 +4866,13 @@ class Controller:
                 live += [pid for pid in processes_with(spelling) if pid not in live]
         if live:
             raise Stop("PAUSED", f"reviewer attempt {last['n']} is still running (pids {live})")
-        last.update(ended=now_iso(), ok=False, fatal=False,
-                    reasons=["interrupted: the controller exited during this attempt; output without an exit status "
-                             "is not trusted"])
+        reasons = ["interrupted: the controller exited during this attempt; output without an exit status is not "
+                   "trusted"]
+        if last.get("cleanup_unconfirmed"):  # recorded when the controller stopped: never folded into the generic text
+            gap = last["cleanup_unconfirmed"]
+            reasons.append(f"its process tree was not confirmed ended when the controller stopped (pid {gap.get('pid')}, "
+                           f"{gap.get('at')}): {gap.get('detail')}")
+        last.update(ended=now_iso(), ok=False, fatal=False, reasons=reasons)
         snapshot = rnd_dir / f"snapshot-{last['n']}"
         if getattr(self, "_deferred_removals", None) is not None:
             self._deferred_removals.append(snapshot)  # removed only once the enclosing activation has committed
@@ -7883,8 +8244,193 @@ def sprint_elapsed(sprint):
     return int((now - started).total_seconds()) + sprint["prior_active_seconds"]
 
 
+def foreground_sprint_extensions_path(sprint_id):
+    """The owner's append-only extensions of a sprint's allowance, kept beside (never inside) the frozen plan, whose
+    bytes and digest every bound child keeps verifying."""
+    return foreground_sprint_path(sprint_id).with_name(f"{sprint_id}.extensions.json")
+
+
+SHARING_RETRY_S = 2  # Windows: how long a history reader or writer retries a sharing violation from the other
+
+
+def with_sharing_retry(operation):
+    """Run a file operation, retrying (bounded) the transient Windows sharing violation that occurs while the other
+    side opens or replaces the same history file; any other error, or one that outlasts the bound, is raised."""
+    deadline = time.monotonic() + SHARING_RETRY_S
+    while True:
+        try:
+            return operation()
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def sprint_extension_digest(entry):
+    return sha256_text(json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+def sprint_elapsed_at(sprint, instant):
+    """Elapsed seconds charged to the sprint at an ISO instant: from its capture, plus its prior active seconds."""
+    started, at = parse_iso(sprint["started_at"]), parse_iso(instant)
+    if started is None or at is None or at < started:
+        raise ValueError("the instant is invalid or precedes the sprint's capture")
+    return int((at - started).total_seconds()) + sprint["prior_active_seconds"]
+
+
+EXTENSION_FIELDS = {"seq", "hours", "seconds", "reason", "authorized_at", "elapsed_at_authorization",
+                    "allowance_before", "allowance_after", "previous_sha256"}
+
+
+def strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_sprint_extensions(sprint, entries):
+    """Raise ValueError unless `entries` is exactly the history the controller writes for this frozen sprint: every
+    field present and of its type, numbered in order, each chained by digest to the entry before it, its elapsed
+    seconds derived from its own authorization instant (so neither can disagree with the plan's capture), instants in
+    order, and its cumulative allowance continuing the previous one."""
+    allowance, previous, last_at = sprint["allowance_seconds"], None, None
+    for seq, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict) or set(entry) != EXTENSION_FIELDS:
+            raise ValueError(f"the sprint's extension {seq} is not a complete extension entry")
+        hours = entry["hours"]
+        at = parse_iso(entry["authorized_at"]) if isinstance(entry["authorized_at"], str) else None
+        try:
+            derived = sprint_elapsed_at(sprint, entry["authorized_at"]) if at is not None else None
+        except ValueError:
+            derived = None
+        if (not strict_int(entry["seq"]) or entry["seq"] != seq or entry["previous_sha256"] != previous
+                or not strict_int(hours) or hours <= 0 or not strict_int(entry["seconds"])
+                or entry["seconds"] != hours * 3600
+                or not isinstance(entry["reason"], str) or not entry["reason"].strip()
+                or at is None or derived is None or (last_at is not None and at < last_at)
+                or not strict_int(entry["elapsed_at_authorization"]) or entry["elapsed_at_authorization"] != derived
+                or not strict_int(entry["allowance_before"]) or entry["allowance_before"] != allowance
+                or not strict_int(entry["allowance_after"])
+                or entry["allowance_after"] != allowance + entry["seconds"]):
+            raise ValueError(f"the sprint's extension {seq} is not a recognized continuation of its history")
+        allowance, previous, last_at = entry["allowance_after"], sprint_extension_digest(entry), at
+
+
+def load_sprint_extensions(sprint, plan_sha256):
+    """The validated extension entries of a sprint ([] when it has no extension record). An existing record must
+    name this sprint and the frozen plan's digest and hold a non-empty history that validate_sprint_extensions
+    accepts; anything else is refused, so a damaged history never silently changes the allowance."""
+    path = foreground_sprint_extensions_path(sprint["id"])
+
+    def present():  # only "no such file" is an absent history; any other inspection error is raised (or retried)
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+    if not with_sharing_retry(present):
+        return []
+    record = json.loads(with_sharing_retry(path.read_bytes), object_pairs_hook=_no_duplicate_keys)
+    if (not isinstance(record, dict) or set(record) != {"schema_version", "id", "plan_sha256", "extensions"}
+            or record["schema_version"] != SPRINT_EXTENSIONS_SCHEMA
+            or record["id"] != sprint["id"] or record["plan_sha256"] != plan_sha256
+            or not isinstance(record["extensions"], list) or not record["extensions"]):
+        raise ValueError("the sprint's extension record does not belong to this frozen plan")
+    validate_sprint_extensions(sprint, record["extensions"])
+    return record["extensions"]
+
+
+def sprint_accounting(sprint, plan_sha256=None, instant=None):
+    """One consistent reading of a sprint's clock: its validated extension history (read once), the cumulative
+    allowance, and the elapsed and remaining seconds, all at one instant."""
+    if plan_sha256 is None:
+        plan_sha256 = sha256_file(foreground_sprint_path(sprint["id"]))
+    entries = load_sprint_extensions(sprint, plan_sha256)
+    instant = instant or now_iso()
+    if entries and parse_iso(entries[-1]["authorized_at"]) > parse_iso(instant):
+        raise ValueError("the sprint's latest extension is dated after the current time")
+    allowance = sprint["allowance_seconds"] + sum(e["seconds"] for e in entries)
+    elapsed = sprint_elapsed_at(sprint, instant)
+    return {"extensions": entries, "effective_allowance_seconds": allowance, "elapsed_seconds": elapsed,
+            "remaining_seconds": max(0, allowance - elapsed)}
+
+
+def sprint_allowance(sprint):
+    """The cumulative allowance: the frozen plan's own, plus every owner extension recorded for it."""
+    return sprint_accounting(sprint)["effective_allowance_seconds"]
+
+
 def sprint_remaining(sprint):
-    return max(0, sprint["allowance_seconds"] - sprint_elapsed(sprint))
+    return sprint_accounting(sprint)["remaining_seconds"]
+
+
+def extend_foreground_sprint(args):
+    """`sprint-extend`: the owner's authorization of more elapsed hours for an existing sprint. The frozen plan is
+    never modified; the authorization is appended to its extension history (reason, the authorization instant and the
+    elapsed seconds derived from it, allowance before and after, chained to the previous entry), after the complete
+    proposed history has been validated. The committed grant is reported even if a later status reading fails."""
+    if not strict_int(args.hours) or args.hours <= 0:
+        raise UsageError("an extension must add a positive whole number of hours")
+    reason = (args.reason or "").strip() if isinstance(args.reason, str) else ""
+    if not reason:
+        raise UsageError("an extension needs the owner's reason")
+    path = foreground_sprint_path(args.id)
+    if not path.exists():
+        raise UsageError(f"foreground sprint {args.id} does not exist")
+    committed, problems, interrupted = None, [], False
+    try:
+        with Lock(path.with_suffix(".lock"), "extend foreground sprint"):
+            sprint, digest = load_foreground_sprint(args.id)  # validates the plan and any existing extension history
+            try:
+                entries = load_sprint_extensions(sprint, digest)
+                instant = now_iso()  # one instant for both the authorization time and the elapsed seconds
+                if entries and parse_iso(entries[-1]["authorized_at"]) > parse_iso(instant):
+                    raise ValueError("the sprint's latest extension is dated after the current time")
+                before = sprint["allowance_seconds"] + sum(e["seconds"] for e in entries)
+                entry = {"seq": len(entries) + 1, "hours": args.hours, "seconds": args.hours * 3600,
+                         "reason": reason, "authorized_at": instant,
+                         "elapsed_at_authorization": sprint_elapsed_at(sprint, instant),
+                         "allowance_before": before, "allowance_after": before + args.hours * 3600,
+                         "previous_sha256": sprint_extension_digest(entries[-1]) if entries else None}
+                validate_sprint_extensions(sprint, [*entries, entry])  # the exact history about to be written
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise UsageError(f"foreground sprint {args.id} cannot be extended: {exc}") from exc
+            with deferred_interrupt():  # Ctrl-C between the replacement and this record is held until both
+                with_sharing_retry(lambda: atomic_write_json(
+                    foreground_sprint_extensions_path(args.id),
+                    {"schema_version": SPRINT_EXTENSIONS_SCHEMA, "id": args.id, "plan_sha256": digest,
+                     "extensions": [*entries, entry]}))
+                committed = {"committed_extension": entry, "effective_allowance_seconds": entry["allowance_after"]}
+            if sha256_file(path) != digest:  # the plan itself is never touched; report it, the grant is written
+                problems.append(f"foreground sprint {args.id}'s frozen plan changed during the extension")
+    except BaseException as exc:
+        if committed is None:  # nothing was written: an ordinary refusal or failure
+            raise
+        problems.append(f"after the extension was committed: {type(exc).__name__}: {exc}")  # e.g. lock release
+        interrupted = not isinstance(exc, Exception)
+    return committed_outcome(committed, problems, interrupted, lambda: foreground_sprint_status(args.id),
+                             "the extension above is committed; do not repeat it")
+
+
+def committed_outcome(committed, problems, interrupted, status_of, note):
+    """The caller-visible result of an owner grant already written: the committed entry, any problem after the commit
+    and the sprint's status when it can be read. An interrupt (Ctrl-C) after the commit, during lock release or the
+    status reading, never hides the committed entry: the result says so (`interrupted_after_commit`), the command
+    prints it, and only then exits as interrupted."""
+    result = dict(committed)
+    if problems:
+        result["post_commit_problems"] = problems
+    if not interrupted:
+        try:
+            result.update(status_of())
+        except BaseException as exc:  # noqa: BLE001 - the grant above is committed: say so, never invite a duplicate
+            result["status_unavailable"] = f"{type(exc).__name__}: {exc}"
+            interrupted = not isinstance(exc, Exception)
+    else:
+        result["status_unavailable"] = "interrupted after the commit; run sprint-status"
+    if interrupted:
+        result["interrupted_after_commit"] = True
+    if problems or "status_unavailable" in result:
+        result["note"] = note
+    return result
 
 
 def foreground_sprint_role(cfg, codex):
@@ -8001,6 +8547,10 @@ def create_foreground_sprint(args, root=HERE):
 
 def foreground_sprint_status(sprint_id):
     sprint, digest = load_foreground_sprint(sprint_id)
+    try:  # one read of the history and one instant: every accounting figure below agrees with the others
+        accounting = sprint_accounting(sprint, digest)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise UsageError(f"foreground sprint {sprint_id} cannot be read: {exc}") from exc
     children = []
     for chunk, child in sprint["children"].items():
         claim = registry_path(sprint["repository"], child["branch"])
@@ -8020,8 +8570,7 @@ def foreground_sprint_status(sprint_id):
     return {k: sprint[k] for k in ("id", "repository", "target", "base", "workflow", "parent_sha256", "started_at", "developer",
                                    "allowance_seconds", "prior_active_seconds")} | {
         "permitted_developers": sprint_permitted_roles(sprint), "developer_preferences_enforced": False,
-        "sprint_sha256": digest,
-        "elapsed_seconds": sprint_elapsed(sprint), "remaining_seconds": sprint_remaining(sprint), "children": children}
+        "sprint_sha256": digest, **accounting, "children": children}
 
 
 def bind_foreground_sprint(args, cfg, git, root, gh):
@@ -9161,7 +9710,8 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
                 controller.save()
             raise
         except (Stop, CommandError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as exc:
-            stop = exc if isinstance(exc, Stop) else Stop("PAUSED", f"operational failure during {command}: {exc}")
+            stop = exc if isinstance(exc, Stop) else Stop(
+                "PAUSED", f"operational failure during {command}: {exception_detail(exc)}")
             public = stop.reason
             if isinstance(exc, OSError):  # its text names local paths: the full diagnostic stays in local state
                 public = (f"operational failure during {command}: {type(exc).__name__}"
@@ -9343,6 +9893,10 @@ def build_parser():
                         "all supported developers may take a sprint child regardless of these entries")
     p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
     p.add_argument("--id", required=True)
+    p = sub.add_parser("sprint-extend", help="owner: add elapsed hours to an existing sprint (append-only history)")
+    p.add_argument("--id", required=True)
+    p.add_argument("--hours", required=True, type=int)
+    p.add_argument("--reason", required=True, help="the owner's authorization, recorded in the extension history")
     p = sub.add_parser("list", help="read-only: every enrollment registered on this machine, with its status")
     p.add_argument("--check-prs", action="store_true",
                    help="also read each PR's state from GitHub and mark enrollments whose PR is merged or closed")
@@ -9528,10 +10082,13 @@ def dispatch(args, root=HERE):
             problems, facts = check_project(cfg, args.repo, machine)
             print(json.dumps({"project": args.project, "problems": problems, **facts}, indent=2))
             return EXIT_OK if not problems else EXIT_BLOCKED
-        if args.command in ("sprint-create", "sprint-status"):
+        if args.command in ("sprint-create", "sprint-status", "sprint-extend"):
             result = (create_foreground_sprint(args, root) if args.command == "sprint-create"
+                      else extend_foreground_sprint(args) if args.command == "sprint-extend"
                       else foreground_sprint_status(args.id))
             print(json.dumps(result, indent=2))
+            if isinstance(result, dict) and result.get("interrupted_after_commit"):
+                raise KeyboardInterrupt  # printed first: the committed grant is identified before the exit
             return EXIT_OK
         if args.command == "list":
             check = getattr(args, "check_prs", False)
