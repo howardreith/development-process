@@ -24,6 +24,8 @@ Behavioral specification: [../docs/GITHUB-AGENT-REVIEW-PROTOCOL.md](../docs/GITH
 
 ## Onboarded repositories
 
+For a mission that tests or deploys Apple software on DATA, include `C:\Dev\ios-automation\README.md` in the mission brief before dispatch. Headless developers may have isolated user settings. The runbook supplies live availability checks, desktop and device leases, evidence collection and the recovery procedure. The controller's branch claim and the lab's hardware lease are independent. Record the actual verification target and private evidence paths in the handoff.
+
 Every primary repository under `C:\Dev` except nima has a project config in
 [projects/](projects/), validated with `check-project` on 2026-11-20:
 

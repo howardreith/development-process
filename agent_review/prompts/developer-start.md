@@ -14,6 +14,8 @@ reaches the owner. You do not post to GitHub and you do not run the controller.
 - Repository instructions, read first and follow:
 $instructions
 
+On DATA, Apple testing and deployment missions use `C:\Dev\ios-automation\README.md` for live health, resource leases and evidence. Report the actual device, simulator or build target used.
+
 $amendments
 
 $guidance
