@@ -44,6 +44,8 @@ Scope: $checkpoint_scope
 Exit conditions:
 $exit_conditions
 
+$acceptance_scope
+
 Later checkpoints (work not yet due; record it as pending, never as a defect
 or a reason to stop):
 $later_checkpoints
@@ -65,7 +67,9 @@ Those choices are outside the review criteria.
 2. Distinguish executed verification you can confirm from source inspection.
    A developer's success summary or a passing build does not prove native or
    runtime behavior. If required evidence is absent, raise an `evidence_gap`
-   finding that names the observation needed.
+   finding that names the observation needed. A regression test should drive
+   the public entry point and check the relevant output or persisted state,
+   with failure-path or recovery evidence in proportion to the actual risk.
 3. Report every supported actionable finding within this checkpoint's scope in
    one review. For a blocker, identify the requirement, a credible trigger,
    the practical consequence, the evidence and the observation that would
@@ -79,6 +83,36 @@ Those choices are outside the review criteria.
    a redesign or serious risk requires wider inspection, explain why.
    Keep optional polish (`optional_polish`,
    `blocks_readiness: false`) separate from defects and required work.
+   Give every finding a `scope_basis`. A blocking finding, and a non-blocking
+   `defect` that is not a follow-up (the candidate must still resolve it),
+   must rest on one of these, and the controller rejects the whole result
+   otherwise:
+   - `acceptance_criterion`: the acceptance IDs it fails, listed in
+     `acceptance_ids`, with `reference` listing exactly those IDs and nothing
+     else (for example `A1, A2`). Put the description in `evidence`. Only
+     the IDs this candidate owns qualify (stated above): a sprint child's
+     assigned IDs, an intermediate checkpoint's declared `acceptance_ids`, or
+     at the final checkpoint every ID the plan declares. Mission and amendment
+     prose declares no IDs (headings, labels and tables included). A sprint
+     child can block only on its own IDs, and a mission passage cannot stand
+     in for them.
+   - `mission_passage` (not for a sprint child): `reference` quotes the
+     governing passage verbatim, in source order (use `...` for an omission),
+     from the sources stated above for this checkpoint.
+   - `repository_rule`: `reference` quotes a standing rule from the applicable
+     repository instructions verbatim, as they were before this change.
+   - `regression`: behavior this change broke, including an unchanged caller
+     it now calls differently. `reference` names the changed file it is
+     attributed to and the affected caller or behavior, `location` points at
+     the affected place, and `evidence` gives the observation.
+   In `evidence`, state the observation that establishes the problem. Use
+   `trigger`, `expected`, `actual` and `requested_evidence` for the credible
+   trigger, the affected required behavior, the consequence and the
+   observation that would settle it. Unrelated pre-existing defects and
+   optional design preferences are follow-ups: `kind: follow_up`,
+   `blocks_readiness: false`. They never block and the candidate need not
+   resolve them. A restated open blocker keeps its recorded basis unless you
+   give a valid new one.
    Readiness depends on correctness and required acceptance, not on priority:
    a missed required behavior blocks readiness even if you label it P2.
 4. Finding IDs must be stable. Reuse the existing ID when the same issue is

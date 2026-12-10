@@ -46,6 +46,9 @@ $developer_self_review
 - Implement the checkpoint, run the appropriate focused validation under the
   current validation policy, and record actual commands, durations, results and
   limits. Native/runtime claims need native evidence; a build is not proof.
+  A regression test drives the public entry point (the command or API a user
+  calls) and checks the relevant output or persisted state, with failure-path
+  or recovery evidence in proportion to the actual risk.
 - Commit coherent work, then push only through the guarded wrapper:
   `$push_command`
 - Required validation gates for this checkpoint: $required_gates. After the

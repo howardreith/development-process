@@ -1,0 +1,171 @@
+{
+  "B": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "H": "cceb690ec2485cd9bc91083d48264c254b96d5f5",
+  "M": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "amendment_revision": 1,
+  "amendment_sha256": "38f429e3226ccec957d43f6b08fef0d2faecd756e208214c4a717d811e8f3d2f",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 595.7,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.174.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.2-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.2-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 609152,
+        "input_tokens": 689767,
+        "output_tokens": 19504,
+        "reasoning_output_tokens": 14035,
+        "total_tokens": 709271
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.2-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a253b2-7f12-7900-94c9-2fdb73b91bdf",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "verdict-scope",
+    "sha256": "91c402d935a3d2365cd54fccf9c9bdb3fa75b5b7e316e34b64cf5b592a9ce846"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-factory-verdict-scope-20261207100446-d6c0\\rounds\\r13\\envelope-1.json",
+  "pr": 28,
+  "project_sha256": "e553578daa0a64ae5953a7843b628e089ad1afb14d36d5277d079860d8802bdf",
+  "protocol": "agent-review.v1",
+  "publication": "r13-review",
+  "published": [
+    {
+      "comment_id": 7504972442,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/28#issuecomment-7504972442"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-factory-verdict-scope-20261207100446-d6c0-r13-08232b",
+  "response_sha256": "833e5e92b79c696370b6a8adfcb25e8d935d23bc3d52aef9699f8faa68fa41e7",
+  "result": {
+    "candidate_commit": "cceb690ec2485cd9bc91083d48264c254b96d5f5",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "changes_required",
+    "decision_rationale": "Both prior findings meet their closure conditions. Two issues still prevent readiness. A nonblocking question can publish a criterion or quotation the owner never supplied, and the latest supplied Windows push result failed.\n\n## Continuation for Claude\n\nCheck the contractual citation on a nonblocking question through the ordinary verdict path. An explicit criterion must exist in structured contract data, and a prose citation must quote the governing text. Preserve ordinary follow-ups and the existing quotation-matching rules. For hosted validation, supply the successful terminal push result for the submitted SHA. If the source changes, bind the local gate and hosted results to the new candidate.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "The controller receipt for H records `python agent_review/run_tests.py` exiting 0 after 395.2 seconds with the worktree unchanged. The log reports 563 tests and 7 skips. Its SHA-256 matches the receipt.",
+        "The supplied hosted record shows pull-request run 47974376809 completed successfully at H. Windows job 147168039599 and Ubuntu job 147168039896 both passed.",
+        "The same record shows push run 47974371220 completed with failure at H. Ubuntu job 147168021546 passed and Windows job 147168021211 failed."
+      ],
+      "inspected": [
+        "The fixed request, mission, OWNER AMENDMENT 1, developer report, transcript and pending ledger entries. The mission and amendment digests match the request.",
+        "The round 12 repair diff, verdict admission and publication paths, reviewer instructions, and affected behavior tests.",
+        "The candidate-bound unit receipt and log, `.github/workflows/unit.yml`, and the hosted run and job records in Git blob `93eb2fc788e555b43eb94626e0d67eac81139944`."
+      ],
+      "limitations": [
+        "The unit log reports batch outcomes. The individual fixture assertions were inspected in source. The reviewer and GitHub boundaries in those fixtures are simulated.",
+        "The supplied hosted record ends with the failed push attempt. The developer reports a rerun and attributes the failure to a Windows process-cleanup race. The packet contains neither the rerun conclusion nor the failing job log."
+      ],
+      "required_gaps": [
+        "A successful terminal Windows push check bound to the candidate submitted for final review."
+      ],
+      "source_inspection_only": [
+        "For a new nonblocking question, `scope_problems` skips structured criterion and quotation validation after checking whether a `mission_passage` has IDs. The ledger and review comment retain the supplied citation. The two invalid citations in R13-F1 were traced through this path without a runtime reproduction."
+      ]
+    },
+    "findings": [
+      {
+        "acceptance_ids": [
+          "R1"
+        ],
+        "actual": "At line 383 the new question takes the non-obligating branch and continues before `_basis_problem` checks either criterion membership or the quotation. `finish_round` stores the submitted finding, and `review_body` prints its ID and scope reference.",
+        "blocking_rationale": "OWNER AMENDMENT 1 requires structured data to supply acceptance IDs and a verbatim quotation to support a prose-only criterion. An accepted review can still attribute an invented criterion or altered requirement to the owner.",
+        "blocks_readiness": true,
+        "category": "defect",
+        "expected": "Admission retries either invalid citation. The question can cite the actual seven-day requirement as `mission_passage` with an empty ID list.",
+        "id": "R13-F1",
+        "location": {
+          "file": "agent_review/verdict_scope.py",
+          "line": 383
+        },
+        "priority": "P2",
+        "requested_correction": "Validate the claimed criterion or quotation when a question explicitly uses `acceptance_criterion` or `mission_passage`. Use the structured declarations and existing quotation matcher. Keep explicit follow-ups available.",
+        "requested_evidence": "Submit both invalid citations through an otherwise passing final review. Check the retry reasons, then show that the accepted ledger entry and published comment carry the genuine quotation with no ID.",
+        "title": "A nonblocking question can publish a nonexistent contract citation",
+        "trigger": "A final plan declares only A1. Its mission has an EX7 heading above \u201cKeep receipts for seven days.\u201d A new nonblocking question either cites EX7 as an `acceptance_criterion` or supplies \u201cKeep receipts for seven years.\u201d as a `mission_passage` with empty `acceptance_ids`."
+      },
+      {
+        "acceptance_ids": [],
+        "actual": "The supplied record shows Windows push job 147168021211 and its parent run 47974371220 concluded with failure. It contains no later successful push result.",
+        "blocking_rationale": "The mission explicitly requires each candidate to satisfy the repository's hosted checks. The controller's handoff check also reports a failing check on the reviewed source.",
+        "blocks_readiness": true,
+        "category": "evidence_gap",
+        "expected": "The push workflow has a successful terminal result for the reviewed source on both configured platforms.",
+        "id": "R13-F2",
+        "location": {
+          "file": ".github/workflows/unit.yml",
+          "line": 4
+        },
+        "priority": "P2",
+        "requested_correction": "Supply the terminal result of the Windows push rerun for the candidate under review. An existing successful rerun on that SHA is sufficient.",
+        "requested_evidence": "A provider or controller record identifying the repository, head SHA, push run and attempt, Windows job ID and successful terminal conclusion.",
+        "title": "The latest recorded Windows push check failed",
+        "trigger": "Final review of cceb690 uses the hosted results supplied for its push and pull-request workflows."
+      }
+    ],
+    "prior_finding_assessments": [
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R11-F1",
+        "rationale": "The empty-ID guard now runs before the nonblocking-question shortcut. The ordinary-verdict fixture checks that an owned A1 attached to `mission_passage` triggers a retry, the corrected question is stored with an empty list, and its published comment omits the A1 label."
+      },
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R12-F1",
+        "rationale": "Pull-request run 47974376809 identifies the exact candidate and successful terminal results for both platforms, including Windows job 147168039599. This supplies the pull-request observation R12-F1 requested. R13-F2 concerns the separate push run."
+      }
+    ],
+    "request_id": "devproc-claude-factory-verdict-scope-20261207100446-d6c0-r13-08232b",
+    "round": 13,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "The controller rejects a `mission_passage` carrying acceptance IDs at any finding weight. The correction fixture checks the retry, persisted question, published comment and accompanying follow-up.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "Final acceptance of draft PR #28 and any merge or installation decision after verified handoff."
+      ],
+      "scope_reviewed": "R1 under OWNER AMENDMENT 1, focused on the round 12 repair, the adjacent nonblocking admission branch and validation at H. For plans with structured IDs, the initial reviewer prompt leaves the empty-list instruction implicit. The retry states it explicitly.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 13,
+  "validated_at": "2026-12-08T03:38:52Z",
+  "workflow_fingerprint": "8239db9610e6a19406f33b7f477136f710975eadba2272f9946598d6ee9d8fca"
+}

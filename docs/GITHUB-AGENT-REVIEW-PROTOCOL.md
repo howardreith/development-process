@@ -167,7 +167,7 @@ authority.
 |---|---|
 | Controller envelope | Protocol version, request/round/checkpoint IDs, repository/PR, H/B/M, mission identity, workflow versions, timestamps, invocation/model metadata, exit/parse outcome, response hash, and published comment identifiers. |
 | Review decision | `changes_required`, `checkpoint_passed` for an intermediate checkpoint, `ready_for_owner_review` for a final checkpoint, or `blocked`. |
-| Findings | Stable finding ID, priority, whether it blocks readiness and why, concrete triggering behavior, expected/actual behavior, relevant file location, affected acceptance IDs, and requested correction/evidence. |
+| Findings | Stable finding ID, priority, whether it blocks readiness and why, concrete triggering behavior, expected/actual behavior, relevant file location, affected acceptance IDs, scope basis (section 6), and requested correction/evidence. |
 | Evidence assessment | Tests/observations inspected, required gaps, limitations, and explicit distinction between executed verification and source inspection. |
 | Summary | Delivered behavior, scope reviewed, unresolved questions, and exact remaining owner review. |
 
@@ -197,6 +197,56 @@ The reviewer should report all supported actionable findings discovered within
 the requested scope in a coherent review. It must not expand the mission into
 speculative refactors or a whole-project audit. Required corrections should
 receive the failing reproduction and affected-neighbor checks first.
+
+Every finding carries a `scope_basis` (`kind`, `reference`, `evidence`). A finding that blocks readiness, or that
+would become a correctness obligation of the candidate (a non-blocking `defect` that is not a follow-up), is
+admitted only on a basis the controller can check against the enrolled contract. Otherwise the whole result is
+invalid, and the bounded attempt handling retries or stops with every unresolved finding preserved. The controller
+never downgrades the reviewer's judgment itself.
+
+| Kind | Admitted when |
+|---|---|
+| `acceptance_criterion` | Structured. `acceptance_ids` names the criteria the finding fails, and the basis `reference` lists exactly those IDs (comma- or space-separated) and nothing else; the description goes in `evidence`. Acceptance IDs come only from structured contract data (owner amendment, 2026-12-07): a sprint child's frozen assigned IDs (authenticated against the enrollment's binding), and a plan's or checkpoint's `acceptance_ids` (validated at enrollment and before every dispatch). An intermediate checkpoint owns its declared IDs; the final checkpoint answers for the whole mission and owns every ID the plan declares. Mission and amendment prose declares no IDs in any Markdown form; a criterion stated only in prose is quoted (`mission_passage`) with empty `acceptance_ids`. |
+| `mission_passage` | Not for a sprint child, whose criteria are its IDs. `reference` quotes the governing passage of original text verbatim. The final checkpoint answers for the whole effective task: its contract, the mission, the plan notes and each owner amendment message as the owner wrote it (never the controller's framing; the bound amendments document must split exactly into the selected revision's recorded messages, or the verdict is refused as an input-integrity failure; a leading byte-order mark is ignored). Markdown structure is never interpreted to assign prose to checkpoints: where the plan enumerates IDs, an intermediate checkpoint answers for its own contract (scope and exit conditions) only, so the mission, notes and amendments govern at the final checkpoint; in a plan without IDs the whole task applies at every checkpoint, with later checkpoints listed to the reviewer as not yet due. A restatement that becomes blocking is checked against the current checkpoint's sources. Fragments separated by `...` must appear in order without overlapping. Markdown marks, case and wrapping are ignored. The quotation needs at least 20 characters unless it is one complete logical sentence (ending at `.`, `!` or `?`) or paragraph as the controller's Markdown reading finds it (soft-wrapped lines join; a quoted paragraph continues through marked and lazy continuation lines until a blank line or a block start; a heading, table row or fenced block is a unit of its own). Gaps in that reading are follow-ups, not blockers (owner amendment, 2026-12-07). |
+| `repository_rule` | `reference` quotes a configured instruction file, with the same quotation rules, as the file stood at the merge base. A candidate cannot cite a rule it adds. Native separators, and on Windows a letter-case variant of a tracked path, are resolved to the tracked file. |
+| `regression` | `location` names the broken behavior or unchanged caller. The reference or evidence cites, as a complete path, a file the candidate changed (merge base to candidate) or, for an eligible correction, a file the repair changed. A complete path is a whole quoted span (`` `...` ``, `"..."`, or `'...'` opening and closing at a word boundary, so the apostrophe of `doesn't` delimits nothing and `'owner's settings.json'` is one path) or a whole whitespace-separated token without its surrounding punctuation, so `settings.json` is not cited by `settings.json.example` or by `` `default settings.json` ``. Paths come unquoted from Git. |
+| `follow_up` | Never blocks and imposes nothing. It records unrelated pre-existing defects and optional preferences. |
+
+The `optional_polish` category never blocks. On any finding that blocks or must be
+resolved, `acceptance_ids` is empty or holds only IDs this candidate owns, whatever
+its basis, including a restatement that becomes blocking; only an open obligation
+carried non-blocking with its recorded IDs is exempt. A resolved finding's ID is
+closed: a different or recurring defect takes a new ID. A finding assessed `fix_verified`, `rebuttal_accepted` or
+`deferral_accepted` cannot be restated in the same result; a different defect
+takes a new ID. The reviewer's prompt states the acceptance IDs this checkpoint
+or child owns and the passage sources, matching what admission enforces.
+
+Every new blocker must also state:
+- its trigger;
+- the affected required behavior (`expected`);
+- its consequence (`actual`);
+- the evidence (`scope_basis.evidence`);
+- the observation that would settle it (`requested_evidence`).
+
+An open blocker or correctness obligation restated under its stable ID can keep
+its recorded basis, or it can carry a new basis that passes the same checks. A
+finding ID that is or was a correctness obligation (by the same rule the ledger
+persists, older records included) cannot be restated or reused as a follow-up or
+non-obligating finding; an unrelated follow-up takes a new ID. In both cases, follow-ups
+and polish never block, and only owned IDs block. An earlier version may have
+recorded an open blocking polish item. Such an item can be restated only as a
+non-blocking follow-up, and a pass can follow.
+
+Every verdict, passing or not, is admitted only against the round's
+authenticated inputs. The reviewer receives the verified enrolled mission
+bytes, re-checked after they are written. A missing, unreadable or altered mission snapshot or
+bound amendment is a fatal input-integrity failure recorded with the attempt,
+never a silent omission.
+
+The published review lists blocking findings, non-blocking findings that must
+still be resolved (they cannot be deferred), and follow-ups separately. A
+retry is told why its predecessor's result was rejected, as a JSON array of
+data strings.
 
 The developer cannot lower the acceptance bar, remove a required behavior,
 rewrite the mission, or weaken validation to obtain a clean review. A necessary

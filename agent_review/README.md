@@ -169,12 +169,18 @@ GitHub afterwards.
    `agent-review.review.v1`, echoed identity, decision vs checkpoint type,
    finding/evidence consistency (no pass with blocking findings or required
    gaps; a `required_gap` must block; open blocking findings stay blocking),
-   prior-finding assessments (unique, pending, compatible with the
-   disposition, no deferral of blocking items, rejections restated) and
-   provenance from the Codex rollout (model and effort per turn, read-only
-   sandbox, approval `never`, no sub-agents). Failed attempts retry with
-   backoff and never count as rounds; wrong model or effort and usage limits
-   stop at once. A valid attempt is promoted atomically, its envelope bound by
+   review scope (`verdict_scope.py`: a blocker or a mandatory non-blocking
+   defect rests on an acceptance ID the contract enumerates and the
+   candidate owns (a sprint child's IDs, or a plan's declared
+   `acceptance_ids`), a verbatim mission passage, a verbatim standing
+   repository rule, or a regression attributed by complete path; optional
+   polish and follow-ups never block; protocol section 6), prior-finding assessments
+   (unique, pending, compatible with the disposition, no deferral of blocking
+   items, rejections restated) and provenance from the Codex rollout (model
+   and effort per turn, read-only sandbox, approval `never`, no sub-agents).
+   Failed attempts retry with backoff and never count as rounds; a retry's
+   prompt names why the previous result was rejected. Wrong model or effort
+   and usage limits stop at once. A valid attempt is promoted atomically, its envelope bound by
    digest and workflow version.
 5. Before and after publishing, the controller re-checks PR head, branch head
    and merge base; a move makes the review HISTORICAL with a visible
@@ -625,7 +631,11 @@ iterations need no owner relay.
    CLI-recorded transcript (next paragraph) and refuses, creating nothing, if
    the session identity or permissions cannot be verified. `status` shows the same check as
    `foreground_session`.
-2. Complete the checkpoint and perform a bounded self-review: inspect the full
+2. Regression evidence drives the public entry point (the command or API a
+   user calls) and checks the relevant output or persisted state, with
+   failure-path or recovery evidence in proportion to the actual risk. The
+   role prompts state the same rule.
+   Complete the checkpoint and perform a bounded self-review: inspect the full
    proposed diff on its first submission; on corrections, inspect the repair,
    affected behavior and new evidence. Fix concrete issues and recheck the
    affected behavior. Commit, push through the project's push route
