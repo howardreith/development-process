@@ -187,6 +187,15 @@ class UsageError(Exception):
     """Refused: bad input, wrong target or lock held. Nothing is published."""
 
 
+class RemoteMoved(UsageError):
+    """The built-in push observed the remote branch at a commit it cannot fast-forward (or, after pushing, at a commit
+    other than the one pushed): observed is that ref (None when the branch is absent)."""
+
+    def __init__(self, message, observed):
+        super().__init__(message)
+        self.observed = observed
+
+
 class LockUnavailable(UsageError):
     """A lock file could not be opened at all (not contention): a setup refusal."""
 
@@ -7578,7 +7587,9 @@ class Controller:
                         unresolved.append(f"{key} part {index + 1}")
                 if pub["state"] == "pending" and pub.get("parts") and all(q.get("comment_id") for q in pub["parts"]):
                     pub.update(state="posted", posted_at=now_iso())
-            self.retire_interrupted_handoff_intent()  # an interrupted finalization's receipt, if no longer supported
+            unchecked = self.retire_interrupted_handoff_intent()  # an interrupted finalization's receipt, if obsolete
+            if unchecked:  # its branch could not be verified: reported as unresolved, never as settled
+                unresolved.append(unchecked)
             self.honor_receipt_obligations()  # recorded as delivered: its retraction is queued and sent below
             self.save()
             sent = []
@@ -7611,35 +7622,42 @@ class Controller:
         handoff_edit_at once the PR edit may have landed) is resolved the way a guarded stop would have resolved it
         when the ready review's scenario evidence no longer verifies: a receipt recorded as delivered is retracted
         once and superseded, one whose delivery is still uncertain keeps a retirement obligation, a PR edit that may
-        have landed is corrected, and the intent is cleared, all in one save. Evidence that still verifies
-        leaves the intent to finalization, which re-checks it. Status and stop are unchanged."""
+        have landed is corrected, and the intent is cleared, all in one save. The branch is read only from the
+        approved origin; a branch observed beyond the intent's archive, or lost evidence, makes the receipt obsolete.
+        When neither does, the intent is left to finalization, and an unavailable branch check is returned for the
+        caller to report as unresolved (never as settled). Status and stop are unchanged."""
         archive = self.state.get("handoff_receipt_at")
         if not archive:
-            return
-        why = None
-        try:  # the source the intent names: the branch observed elsewhere (a ref comparison) means it is not current
-            remote = self.git.remote_head(self.state["branch"])
-        except (CommandError, OSError, subprocess.TimeoutExpired):
-            remote = archive  # unobserved: a failed lookup decides nothing (the evidence check below still applies)
-        if remote != archive:
-            why = f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive {short(archive)}"
+            return None
+        why, unavailable = None, None
+        try:  # the source the intent names, read only from the enrolled (approved) repository
+            if self.git.remote_url() not in self.cfg["allowed_remote_urls"]:
+                unavailable = "the worktree's origin is not an approved remote for this project"
+            else:
+                remote = self.git.remote_head(self.state["branch"])
+                if remote != archive:  # observed elsewhere (a ref comparison): the handoff is not current
+                    why = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
+                           f"{short(archive)}")
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            unavailable = f"the enrolled branch could not be read ({type(exc).__name__})"
         ready = self.state.get("ready_review")
         lost = self.ready_scenario_problems(ready) if ready else ["no ready review is recorded"]
-        if lost:
+        if lost:  # independent of the branch check: lost bound evidence alone makes the receipt obsolete
             why = "; ".join(filter(None, [why, "the ready review's scenario evidence cannot be verified: "
                                          + "; ".join(lost)]))
-        if not why:
-            return
+        if not why:  # nothing establishes that the receipt is obsolete; an unchecked branch is reported, not passed
+            return (f"handoff receipt for archive {short(archive)} left for finalize: {unavailable}"
+                    if unavailable else None)
         self.save()  # the deliveries recorded so far persist on their own
         with self.txn():  # the retractions, the PR correction and the cleared intent: one save
             if self.state.get("handoff_edit_at"):  # no PR read needed: the obligation is recorded
                 self.queue_public_op("pr_body", text=f"not ready for owner review ({why}).")
             self.queue_receipt_retractions("Not ready for owner review: " + why, confirmed_only=True)
-            self.close_unsent_receipts()  # a receipt known never delivered has nothing to retract
             self.state.pop("handoff_edit_at", None)
             self.state.pop("handoff_receipt_at", None)
             self.state.setdefault("notes", []).append(f"{now_iso()} settle-publications retired the handoff intent of "
                                                       f"an interrupted finalization: {why}")
+        return None
 
     def settle_after_activation(self):
         if self.state.get("public_ops") or any(p["state"] == "pending" for p in self.state.get("publications", {}).values()):
@@ -8083,20 +8101,24 @@ class Controller:
         remote = self.git.remote_head(self.state["branch"])
         if remote != commit:
             if remote != pending["parent"]:
-                raise Stop("BLOCKED", f"remote branch moved to {short(remote)} during archive", source_moved=True)
+                raise Stop("BLOCKED", "remote branch moved to "
+                           + (short(remote) if remote else "no commit (the branch is gone)") + " during archive",
+                           source_moved=True)
             if self.cfg.get("push_command"):
                 argv = [a.replace("{repo_root}", self.state["repo_root"]).replace("{branch}", self.state["branch"])
                         for a in self.cfg["push_command"]]
                 proc = run(argv, cwd=self.state["repo_root"], check=False, timeout=600)
                 detail = (proc.stderr or proc.stdout).strip()[-400:] if proc.returncode else ""
-            else:
+            unobserved = object()  # a failed lookup observes nothing; an observed ref is never replaced by one
+            observed = unobserved
+            if not self.cfg.get("push_command"):
                 try:
                     guarded_push(self.state, self.cfg)
                     detail = ""
+                except RemoteMoved as exc:  # the built-in push's own observation of the branch is kept
+                    detail, observed = str(exc), exc.observed
                 except (UsageError, CommandError) as exc:
                     detail = str(exc)
-            unobserved = object()  # a failed lookup observes nothing; an observed ref is never replaced by one
-            observed = unobserved
             if not detail:
                 observed = self.git.remote_head(self.state["branch"])
             if detail or observed != commit:
@@ -8114,6 +8136,14 @@ class Controller:
                 public = f"guarded push of archive commit {short(commit)} failed (resume retries it)"
                 raise Stop("PAUSED", f"{public}: {detail}" if detail else public,
                            public=public + ("; the local `status` reason has the push output" if detail else ""))
+        self.register_archive(pending, commit)
+        self.state["archive_pending"] = None
+        self.save()
+        return commit
+
+    def register_archive(self, pending, commit):
+        """Record an archive commit's exact record inventory as archived (state and host ledger)."""
+        expected = {f["rel"]: f["sha256"] for f in pending["files"]}
         archived = self.state.setdefault("archived", {})
         archived.update(expected)
         ledger = records_ledger_path(self.cfg["repository"], self.state["pr"]["number"])
@@ -8123,9 +8153,41 @@ class Controller:
         self.state["archived_keys"] = sorted(set(self.state.get("archived_keys", [])) | {f["key"] for f in pending["files"]})
         self.state.setdefault("archive_commits", []).append({"commit": commit, "source": pending["parent"],
                                                              "reason": pending["reason"]})
+
+    def obsolete_archive_resolution(self):
+        """For a pending archive whose source was observed to move: whether its commit reached the branch. Read before
+        the invalidating transaction (a fetch, no state change): 'landed' (the branch contains the archive commit and
+        the commit passes its exact-inventory check), 'unlanded' (no commit, or the branch does not contain it), or
+        'unknown' (the branch could not be read, or a landed commit failed its check). None without a pending archive."""
+        pending = self.state.get("archive_pending")
+        if not pending:
+            return None
+        if not pending.get("commit"):
+            return "unlanded"
+        try:
+            fetched = self.git.fetch(self.state["branch"])
+            landed = fetched == pending["commit"] or self.git.is_ancestor(pending["commit"], fetched)
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        if not landed:
+            return "unlanded"
+        expected = {f["rel"]: f["sha256"] for f in pending["files"]}
+        return "unknown" if self.archive_commit_problems(pending["parent"], pending["commit"], expected) else "landed"
+
+    def retire_archive_intent(self, resolution):
+        """Inside a transaction: a pending archive superseded by observed source movement is closed. Records that
+        reached the branch are registered (their exact inventory), so the next candidate's transcript check accepts
+        them; records that did not are archived again later from the publications. An unknown outcome registers
+        nothing (a landed, unregistered record then blocks the next handoff, fail closed)."""
+        pending = self.state.get("archive_pending")
+        if not pending:
+            return
+        if resolution == "landed":
+            self.register_archive(pending, pending["commit"])
+        self.state.setdefault("superseded_archive_intents", []).append(
+            {"parent": pending["parent"], "commit": pending.get("commit"), "reason": pending["reason"],
+             "resolution": resolution, "at": now_iso()})
         self.state["archive_pending"] = None
-        self.save()
-        return commit
 
     def readiness(self, archive_head, receipt=None, status_section=None):
         ready = self.state.get("ready_review")
@@ -8268,8 +8330,9 @@ class Controller:
     def queue_receipt_retractions(self, why, keep=None, confirmed_only=False):
         """Inside a transaction: one retraction per receipt that was, or may have been, delivered (from the recorded
         delivery state alone: no GitHub read can fail or roll the save back), each receipt then superseded. With
-        confirmed_only (a stop recorded by the command guard), only receipts recorded as delivered are retracted; one
-        whose own POST failed or has an unknown outcome is left to authenticated reconciliation and activation."""
+        confirmed_only (a stop recorded by the command guard, or standalone settlement), only receipts recorded as
+        delivered are retracted; one whose POST has an unknown outcome keeps a retirement obligation for authenticated
+        reconciliation, and one known never delivered is withdrawn without a correction."""
         for key, pub in list(self.state.get("publications", {}).items()):
             if not key.startswith("final-status-") or not VERDICT_KEY_RE.match(key) or pub["state"] == "superseded" \
                     or key == keep:
@@ -8278,6 +8341,9 @@ class Controller:
             if confirmed_only and not delivered:
                 if any(part.get("posting_since") for part in pub["parts"]):  # an ambiguous POST: resolved later
                     pub["retire_when_delivered"] = why
+                else:  # known never delivered (for example a definitively rejected POST): withdrawn, nothing to
+                    pub["state"] = "withdrawn"  # retract; finalize revives it if readiness returns for its archive
+                    pub.pop("retire_when_delivered", None)
                 continue
             pub.pop("retire_when_delivered", None)
             attempted = any(part.get("comment_id") or part.get("posting_since") for part in pub["parts"])
@@ -8302,19 +8368,10 @@ class Controller:
                 pub["state"] = "superseded"
                 pub.pop("retire_when_delivered", None)
             elif not any(part.get("posting_since") for part in pub["parts"]):  # every part known never delivered
-                pub["state"] = "superseded"  # (for example confirmed absent): nothing to retract, nothing to send
+                pub["state"] = "withdrawn"  # (for example confirmed absent): nothing to retract, nothing to send
                 pub.pop("retire_when_delivered", None)
 
-    def close_unsent_receipts(self):
-        """Inside a transaction: a handoff receipt that is not current and that no part of ever reached GitHub (none
-        delivered, none uncertain) is closed without a correction, so it is neither pending nor sent later."""
-        for key, pub in self.state.get("publications", {}).items():
-            if key.startswith("final-status-") and VERDICT_KEY_RE.match(key) and pub["state"] == "pending" and \
-                    not any(part.get("comment_id") or part.get("posting_since") for part in pub["parts"]):
-                pub["state"] = "superseded"
-                pub.pop("retire_when_delivered", None)
-
-    def retract_handoff(self, why, status, reason, invalidate=False, pr_text=None):
+    def retract_handoff(self, why, status, reason, invalidate=False, pr_text=None, archive_resolution=None):
         """A late or restarted handoff failure, persisted in one save before any delivery: the held cause, one
         retraction per receipt, a PR status correction whenever a handoff edit may have landed (no PR read needed),
         the invalidated ready result when asked, and the stop itself with its notice. Delivery is then attempted;
@@ -8331,6 +8388,8 @@ class Controller:
                 ready = self.state.get("ready_review")
                 self.state.setdefault("superseded_ready", []).append({**(ready or {}), "why": why, "at": now_iso()})
                 self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report")
+            if archive_resolution:  # the superseded source's pending archive: closed with the invalidation
+                self.retire_archive_intent(archive_resolution)
             self.state.update(status=status, status_reason=reason)
             self.transition("develop" if invalidate else self.state["phase"], f"{status}: {reason}", save=False)
             self.queue_status(status, reason)
@@ -8422,10 +8481,21 @@ class Controller:
         receipts and stays retryable. PR text uses the stop's public description, never a command's output."""
         if stop.persisted:
             raise stop
-        if stop.source_moved:
-            self.retract_handoff(f"handoff not current: {stop.public}", stop.status, stop.public, invalidate=True)
+        if stop.source_moved:  # the pending archive of the superseded source is resolved in the same save
+            self.retract_handoff(f"handoff not current: {stop.public}", stop.status, stop.public, invalidate=True,
+                                 archive_resolution=self.obsolete_archive_resolution())
         self.retire_receipts(f"Handoff not current: {stop.public}")  # e.g. a failed archive push: resume retries
         raise stop
+
+    def archive_command(self):
+        """The public `archive` command. Retrying a pending final archive (a ready review exists) handles observed
+        source movement exactly as finalization does: the ready review is invalidated durably."""
+        try:
+            return self.archive("manual")
+        except Stop as stop:
+            if stop.source_moved and not stop.persisted and self.state.get("ready_review"):
+                self.archive_stop(stop)
+            raise
 
     def finalize(self):
         self.check_stop_request()
@@ -9120,7 +9190,7 @@ def guarded_push(state, cfg):
     head = git.head()
     remote = git.remote_head(branch)
     if remote and not git.is_ancestor(remote, head):
-        raise UsageError("the remote branch is not an ancestor; reconcile without force")
+        raise RemoteMoved("the remote branch is not an ancestor; reconcile without force", remote)
     git.fetch(state["target"])
     outgoing = [line.split(" ", 1) for line in
                 git("rev-list", "--objects", head, "--not", "--remotes=origin").splitlines() if line.strip()]
@@ -9143,8 +9213,9 @@ def guarded_push(state, cfg):
         git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", "origin", f"{head}:refs/heads/{branch}")
     except CommandError as exc:
         raise UsageError(f"git push failed: {exc}")
-    if git.remote_head(branch) != head:
-        raise UsageError("remote verification failed after push")
+    after = git.remote_head(branch)
+    if after != head:
+        raise RemoteMoved("remote verification failed after push", after)
     return head
 
 
@@ -11230,7 +11301,7 @@ def dispatch(args, root=HERE):
                 return controller.finalize()
             return guarded(controller, "finalize", _finalize, honor_stop=True)
         if args.command == "archive":
-            return guarded(controller, "archive", lambda: controller.archive("manual"))
+            return guarded(controller, "archive", controller.archive_command)
         if args.command == "cancel":
             return guarded(controller, "cancel", lambda: controller.cancel(args.reason), mutate=False,
                            extra=lambda _: ({"cleanup_incomplete": controller.cleanup_incomplete}

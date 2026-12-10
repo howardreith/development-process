@@ -3052,6 +3052,92 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertIsNone(state.get("handoff"))
         self.assertIsNone(state.get("handoff_receipt_at"))
 
+    @staticmethod
+    def corrections(env):
+        return len([c for c in env.gh.comments_list if "is not current" in c["body"]])
+
+    def test_standalone_settlement_never_trusts_an_unapproved_origin(self):  # R21-F2
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)  # log intact, branch still at the archive
+        stranger = env.root / "stranger.git"  # SIMULATED: the worktree now points at an unrelated repository
+        subprocess.run(["git", "init", "--quiet", "--bare", str(stranger)], check=True)
+        approved = t.git(env.work, "remote", "get-url", "origin")
+        t.git(env.work, "remote", "set-url", "origin", str(stranger))
+        for _ in (1, 2):
+            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+            self.assertEqual("incomplete", out["result"], out)  # an unchecked branch is never reported as settled
+            self.assertTrue(any("not an approved remote" in u for u in out["unresolved"]), out)
+        state = env.controller().state
+        self.assertEqual(0, self.corrections(env))  # no false correction on the real PR
+        self.assertEqual("posted", state["publications"][receipts[-1]]["state"])  # authenticated delivery recorded
+        self.assertTrue(state.get("handoff_receipt_at"))
+        t.git(env.work, "remote", "set-url", "origin", approved)
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("settled", out["result"], out)  # verified: still at the archive, evidence intact
+        self.assertEqual(0, self.corrections(env))
+
+    def test_an_unavailable_branch_is_reported_then_a_real_advance_retracts_once(self):  # R21-F2
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        other = env.root / "other"
+        subprocess.run(["git", "clone", "--quiet", "-b", env.branch, str(env.origin), str(other)], check=True)
+        (other / "x.txt").write_text("x", encoding="utf-8")
+        t.git(other, "add", "x.txt")
+        t.git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "material")
+        t.git(other, "push", "--quiet", "origin", env.branch)
+
+        def unreachable(git_, branch):  # SIMULATED: the enrolled branch cannot be read
+            raise ar.CommandError(["git", "ls-remote"], argparse.Namespace(stderr="unreachable", stdout="",
+                                                                           returncode=128))
+        with mock.patch.object(ar.Git, "remote_head", unreachable):
+            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out["result"], out)
+        self.assertTrue(any("could not be read" in u for u in out["unresolved"]), out)
+        self.assertEqual(0, self.corrections(env))
+        for _ in (1, 2):  # access restored after the real advance
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertTrue(all(state["publications"][k]["state"] == "superseded" for k in receipts))
+        self.assertEqual(1, self.corrections(env))
+        self.assertIsNone(state.get("handoff_receipt_at"))
+
+    def reject_receipts(self, env, switch):
+        post = env.gh.post_comment
+
+        def reject(number, body_file):  # SIMULATED: GitHub definitively rejects the receipt (nothing stored)
+            if switch["on"] and "awaiting owner review" in Path(body_file).read_text(encoding="utf-8"):
+                raise ar.NotDelivered("simulated HTTP 422: the receipt was rejected")
+            return post(number, body_file)
+        env.gh.post_comment = reject
+
+    def test_a_rejected_receipt_is_closed_when_its_intent_is_cleared(self):  # R21-F3
+        env = self.ready_fixture()
+        self.reject_receipts(env, {"on": True})  # every attempt
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual(0, code, out)
+        for log in (env.controller().dir / "evidence").glob("gate-smoke-*.log"):
+            log.unlink()
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment, "--confirm-absent"])
+        ctl = env.controller()  # reloaded
+        self.assertEqual([], ctl.pending_publications())
+        self.assertEqual(0, len([c for c in env.gh.comments_list
+                                 if "awaiting owner review" in c["body"] or "is not current" in c["body"]]))
+
+    def test_a_rejected_receipt_is_retried_when_the_handoff_is_still_supported(self):  # R21-F3 control
+        env = self.ready_fixture()
+        switch = {"on": True}
+        self.reject_receipts(env, switch)
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual(0, code, out)
+        switch["on"] = False  # GitHub accepts it again; the evidence is intact
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the handoff"])
+        self.assertEqual(0, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"])
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]))
+
     def test_a_never_stored_interrupted_receipt_is_closed_once_confirmed_absent(self):  # R20-F3
         env = self.ready_fixture()
         post = env.gh.post_comment

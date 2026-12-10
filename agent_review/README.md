@@ -517,8 +517,12 @@ How the controller checks a scenario:
   moment the receipt itself may be posted. Which receipts to retract is decided
   from the recorded delivery state, so no GitHub read can roll the stop back;
   source movement on a replay (including a remote-only push found by the
-  archive step, or by the retry of a pending archive) takes the same durable
-  path. Movement is what the controller observes by comparing refs (an
+  archive step, or by the retry of a pending archive through `finalize`,
+  `resume` or `archive`) takes the same durable path, and closes the
+  superseded source's pending archive in the same save: records that reached
+  the branch are registered (their exact inventory), records that did not are
+  archived again for the next candidate. Movement is what the controller
+  observes by comparing refs, including the built-in push's own reading (an
   observed ref is never replaced by a later failed lookup); a push wrapper's
   failure, whatever it says, is a retryable push failure that keeps the ready
   review and the pending archive, and its output stays in the local `status`
@@ -526,12 +530,16 @@ How the controller checks a scenario:
   ambiguous keeps its retirement obligation until reconciliation records it as
   delivered (then it is retracted once) or confirms it absent. When the
   controller ended during the receipt's POST, `settle-publications` uses the
-  recorded handoff intent: if the branch is observed beyond the handoff's
-  archive, or the ready review's scenario evidence no longer verifies, the
+  recorded handoff intent: if the branch, read only from the approved origin,
+  is observed beyond the handoff's archive, or the ready review's scenario
+  evidence no longer verifies, the
   receipt is retracted once (or keeps a retirement obligation while its
   delivery is uncertain, or is closed without a correction once it is known
   never to have been delivered) and a possibly landed PR edit is corrected;
-  otherwise the receipt is left to `finalize`. Request
+  otherwise the receipt is left to `finalize`, and a branch that could not be
+  checked is reported as unresolved. Whenever a stop clears the handoff intent,
+  a receipt known never delivered (for example a rejected POST) is withdrawn;
+  `finalize` sends it again if readiness returns for the same archive. Request
   identities and scenario references are compared as JSON values, so `true`
   never stands in for `1`. Command labels in
   public text carry only the program and its subcommand words. `settle-publications` treats an undecodable PR response
@@ -1595,9 +1603,10 @@ activation, the new fingerprint and the recovery step (exit 3).
 completes public records without resuming the task. Under the writer and helper locks it records every uncertain
 part an authenticated read finds on the PR, then sends queued corrections and completes queued public operations in
 one pass. A handoff receipt left by a finalization that ended abruptly is retracted (or kept under a retirement
-obligation while its delivery is uncertain) when the branch has moved beyond its archive or the ready review's
-scenario evidence no longer verifies; otherwise it is left for `finalize`. An obsolete receipt confirmed never
-delivered is closed without a correction. With `--confirm-absent` (the owner checked the PR), every part still absent is recorded as never delivered:
+obligation while its delivery is uncertain) when the branch, read from the approved origin, has moved beyond its
+archive or the ready review's scenario evidence no longer verifies; otherwise it is left for `finalize`, and a branch
+that cannot be checked is listed under `unresolved` (`result: incomplete`). An obsolete receipt confirmed never
+delivered is withdrawn without a correction. With `--confirm-absent` (the owner checked the PR), every part still absent is recorded as never delivered:
 a superseded or withdrawn record is never sent again, an obsolete review request becomes a known-unsent part that
 activation withdraws without sending, and a still-required correction is sent again. It never sends a review request
 or verdict and never launches a reviewer, and the status, its reason, any stop request and the counters are

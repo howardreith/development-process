@@ -648,26 +648,111 @@ class ArchiveRecoveryTests(Base):
         ctl.cfg["push_command"] = good_push
         ctl.save()
 
-    def test_a_branch_moved_before_the_archive_retry_invalidates_through_resume(self):  # R20-F4
+    def advance_remote(self, name):
+        """SIMULATED: another clone pushes a material commit to the enrolled branch."""
         env = self.env
-        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")
-        reviews = len(env.reviewer.calls)
-        other = env.root / "other"
+        other = env.root / name
         subprocess.run(["git", "clone", "--quiet", "-b", env.branch, str(env.origin), str(other)], check=True)
-        (other / "moved.txt").write_text("x", encoding="utf-8")
-        git(other, "add", "moved.txt")
+        (other / f"{name}.txt").write_text("x", encoding="utf-8")
+        git(other, "add", f"{name}.txt")
         git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "material change")
-        git(other, "push", "--quiet", "origin", env.branch)  # the remote moves to a third commit before resume
-        self.restore_push(good_push)
-        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive push"])
-        self.assertNotEqual(ar.EXIT_OK, code, out)
-        state = env.controller().state  # what was saved
+        git(other, "push", "--quiet", "origin", env.branch)
+        return git(other, "rev-parse", "HEAD")
+
+    def assert_superseded_for_a_fresh_report(self, reviews):
+        state = self.env.controller().state  # what was saved
         self.assertEqual("BLOCKED", state["status"])
         self.assertIn("remote branch moved", state["status_reason"])
         self.assertIsNone(state.get("ready_review"))  # the ready binding is superseded
         self.assertEqual(("develop", "needs_report"), (state["phase"], state["develop_context"]))  # a fresh report
         self.assertTrue(state.get("superseded_ready"))
-        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertIsNone(state.get("archive_pending"))  # the superseded source's archive intent is closed
+        self.assertEqual(reviews, len(self.env.reviewer.calls))
+        return state
+
+    def reach_a_fresh_handoff(self, enrollment):
+        """The developer reconciles with the branch, the owner resumes, and the new candidate is reviewed and
+        handed off through the ordinary commands (no direct edits to enrollment state)."""
+        env = self.env
+        git(env.work, "fetch", "--quiet", "origin")
+        git(env.work, "reset", "--quiet", "--hard", f"origin/{env.branch}")
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "continue on the moved branch"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        ctl = env.controller()
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, "final"))
+        self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+        state = env.controller().state
+        self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), state["handoff"]["A"])
+        names = [p.name for p in (env.work / "docs/agent-reviews/pr-7").iterdir()]
+        self.assertEqual(len(names), len({n[4:] for n in names}))  # every record archived once
+        return state
+
+    def test_a_branch_moved_before_the_archive_retry_invalidates_through_resume(self):  # R20-F4, R21-F1
+        env = self.env
+        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")  # the archive never landed
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("moved")  # the remote moves to a third commit before resume
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive push"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)
+        self.assertEqual("unlanded", state["superseded_archive_intents"][-1]["resolution"])
+        self.reach_a_fresh_handoff(enrollment)  # its records are archived again for the new candidate
+
+    def test_a_landed_obsolete_archive_is_registered_and_the_next_candidate_reaches_handoff(self):  # R21-F1
+        env = self.env
+        enrollment, good_push = self.fail_archive_push(  # the wrapper pushes, then fails
+            "import subprocess, sys; subprocess.run(['git', '-C', r'{repo_root}', 'push', '--quiet', 'origin', "
+            "'HEAD:refs/heads/{branch}'], check=True); sys.stderr.write('wrapper failed after pushing'); sys.exit(1)")
+        pending = env.controller().state["archive_pending"]
+        self.assertEqual(pending["commit"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # landed
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("on-top")  # a material commit on top of the landed archive
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))  # registered
+        self.reach_a_fresh_handoff(enrollment)  # its records pass the new candidate's transcript check
+
+    def test_the_built_in_push_keeps_its_observation_of_a_moved_branch(self):  # R20-F4
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ctl.cfg.pop("push_command")  # the controller's built-in guarded push
+        ctl.save()
+        real_push, real_head = ar.guarded_push, ar.Git.remote_head
+        unavailable = {"on": False}
+
+        def moving_push(state, cfg):  # the branch moves just before the built-in push reads it
+            self.advance_remote("raced")
+            try:
+                return real_push(state, cfg)
+            finally:
+                unavailable["on"] = True  # every later lookup of the branch fails
+
+        def head_or_fail(git_, branch):
+            if unavailable["on"]:
+                raise ar.CommandError(["git", "ls-remote"], argparse.Namespace(stderr="unreachable", stdout="",
+                                                                               returncode=128))
+            return real_head(git_, branch)
+        with mock.patch.object(ar, "guarded_push", moving_push), mock.patch.object(ar.Git, "remote_head", head_or_fail):
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assert_superseded_for_a_fresh_report(reviews)
+
+    def test_a_pending_final_archive_retried_by_the_archive_command_invalidates(self):  # R20-F4
+        env = self.env
+        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("moved")
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assert_superseded_for_a_fresh_report(reviews)
 
     def test_push_output_never_reaches_the_pr(self):  # R20-F5
         env = self.env
