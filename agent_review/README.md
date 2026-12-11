@@ -560,10 +560,11 @@ How the controller checks a scenario:
   retry verifies it, while any independently established failure (for
   example the branch, as the approved repository reports it, observed
   beyond the handoff's archive after any wait for the PR view, or lost
-  bound scenario evidence) still retires it; a branch or target read, or a
-  target merge-base comparison, that fails or cannot be attributed is
-  itself inconclusive, and its public description names only the failed
-  operation. A shallow repository is likewise
+  bound scenario evidence) still retires it; a branch or target read, the
+  reviewed-source-to-archive comparison (an unreadable commit or tree is
+  never read as "not an ancestor") or a target merge-base comparison that
+  fails or cannot be attributed is itself inconclusive, and its public
+  description names only the failed operation. A shallow repository is likewise
   inconclusive for the reviewed-source-to-archive comparison when its
   boundary hides the ancestry itself: it holds the handoff (or pauses
   finalization); a readable interval that proves a source edit still

@@ -1904,7 +1904,7 @@ class ArchiveRecoveryTests(Base):
         self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])
         self.assertEqual(reviews, len(env.reviewer.calls))
 
-    def upload_service_route(self):
+    def upload_service_route(self, multiline=False):
         """SIMULATED access: origin's approved URL is only reachable through its own per-remote upload and receive
         services (remote.origin.uploadpack / receivepack), which serve the disposable repository."""
         env = self.env
@@ -1914,7 +1914,8 @@ class ArchiveRecoveryTests(Base):
                           encoding="utf-8")
         url = str(env.root / "reachable-only-through-origin.git")
         command = f'"{Path(sys.executable).as_posix()}" "{helper.resolve().as_posix()}"'
-        git(env.work, "config", "remote.origin.uploadpack", f"{command} upload-pack")
+        prefix = "FIXTURE_SERVICE=1\n" if multiline else ""  # a stable two-line service command
+        git(env.work, "config", "remote.origin.uploadpack", f"{prefix}{command} upload-pack")
         git(env.work, "config", "remote.origin.receivepack", f"{command} receive-pack")
         git(env.work, "remote", "set-url", "origin", url)
         ctl = env.controller()
@@ -1923,8 +1924,16 @@ class ArchiveRecoveryTests(Base):
         return url
 
     def test_per_remote_access_settings_still_finalize_and_reverify(self):  # R29-F2 (round 30)
+        self.per_remote_access_settings_still_finalize_and_reverify()
+
+    def test_a_multiline_per_remote_setting_is_carried_whole(self):  # R29-F2 (round 31)
         env = self.env
-        url = self.upload_service_route()
+        self.per_remote_access_settings_still_finalize_and_reverify(multiline=True)
+        self.assertIn("\n", git(env.work, "config", "remote.origin.uploadpack"))
+
+    def per_remote_access_settings_still_finalize_and_reverify(self, multiline=False):
+        env = self.env
+        url = self.upload_service_route(multiline)
         self.assertTrue(git(env.work, "ls-remote", "--heads", "origin"))  # normal Git access works
         self.assertNotEqual(0, subprocess.run(["git", "-C", str(env.work), "ls-remote", url],
                                               capture_output=True).returncode)  # only through origin's settings
@@ -1938,6 +1947,44 @@ class ArchiveRecoveryTests(Base):
         code, out = self.resume_cli(ctl.state["enrollment_id"])
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
         self.assertEqual(reviews, len(env.reviewer.calls))
+
+
+    def test_an_unreadable_reviewed_commit_leaves_the_handoff_unknown(self):  # R31-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        loose = (common if common.is_absolute() else env.work / common) / "objects" / handoff["H"][:2] / handoff["H"][2:]
+        self.assertTrue(loose.is_file())
+        hidden = loose.with_name(loose.name + ".away")
+        loose.rename(hidden)  # SIMULATED: the reviewed commit cannot be read locally; A, its records and the PR stay
+        try:
+            self.assertNotEqual(0, subprocess.run(["git", "-C", str(env.work), "cat-file", "-e", handoff["H"]],
+                                                  capture_output=True).returncode)
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertTrue(str(out["handoff_current"]).startswith("unknown"), out)
+            code, out = self.resume_cli(enrollment)
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("the handoff is unchanged", out["refused"])
+            self.assertEqual(handoff, env.controller().state["handoff"])
+            self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        finally:
+            hidden.rename(loose)
+        code, out = self.resume_cli(enrollment)  # restored: the same handoff verifies
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(handoff, env.controller().state["handoff"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_target_name_ending_in_a_nonbreaking_space_is_read_exactly(self):  # R31-F2
+        env = self.env
+        ctl = env.controller()
+        target = "release\u00a0"
+        git(env.work, "push", "--quiet", "origin", f"master:refs/heads/{target}")
+        sha = git(env.work, "rev-parse", "master")
+        self.assertEqual(sha, ctl.branch_head(target))  # the advertised SHA under the exact name
+        self.assertIsNone(ctl.branch_head("release"))  # a name without the character is a different, absent branch
+        self.assertEqual(sha, ctl.fetch_attributed(target))  # and its history is observed
+        self.assertEqual(sha, ar.Git(str(env.work)).remote_head(target))
 
 
 class StaleCandidateTests(Base):
