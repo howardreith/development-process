@@ -520,16 +520,30 @@ How the controller checks a scenario:
   archive step, or by the retry of a pending archive through `finalize`,
   `resume` or `archive`) takes the same durable path, and in the same save the
   superseded source's pending archive stops being pending with its exact
-  inventory kept. Whether it landed is established afterwards and retried
-  before any later transcript check (a failed fetch or ledger write never
-  undoes the recorded movement): records that reached the branch are
-  registered, records that did not are archived again for the next candidate,
-  and records whose landing is still unknown pause the check until the branch
-  can be read. The built-in archive push pushes exactly the verified archive
-  commit, only while the local branch is at it and the remote branch exists at
-  the recorded parent. After a completed handoff, `archive` refuses without
-  changes when the advertised archive is still current (local-only commits),
-  and reopens the review when the branch is observed elsewhere. Movement is
+  inventory kept. Whether it landed is established afterwards, only by a
+  command holding the enrollment's writer lock (`resume`, `review`, `archive`,
+  `finalize`), from the approved origin URL itself: records that reached the
+  branch are registered (state and host ledger in one save), and records that
+  did not are archived again for the next candidate. Only Git's own answers
+  decide; a failed fetch, an unreadable object, a failed ancestry test or an
+  unwritable ledger leaves the landing unknown, never undoes the recorded
+  movement, and is retried by the next locked command. While any landing is
+  unknown, every transcript check refuses (review admission, archiving and
+  handoff pause), whatever files the candidate holds. Observation never
+  reconciles: `status --remote` and a sprint successor's predecessor check
+  report an unknown landing without writing enrollment state or the ledger.
+  The built-in archive push pushes exactly the verified archive commit, only
+  while the local branch is at it and the remote branch was last observed (at
+  the approved URL) at the recorded parent. That observation precedes the push
+  and is not atomic with it: the push carries no expected old ref (never
+  force or force-with-lease), so a branch deleted after the observation and
+  before Git's push negotiation can be created again at the archive commit.
+  Atomic archive publication is tracked in issue #40. After a completed
+  handoff, `archive` never archives: one read of the branch at the approved
+  URL decides; a branch observed elsewhere reopens the review (one receipt
+  retraction, a PR correction, the handoff cleared), and otherwise, or when
+  the branch cannot be read, it refuses without changes (records delivered
+  later are archived by the next finalization). Movement is
   what the controller observes by comparing refs, including the built-in
   push's own reading (an observed ref is never replaced by a later failed
   lookup); a push wrapper's

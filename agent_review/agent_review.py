@@ -1419,8 +1419,24 @@ class Git:
         self("fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
         return self("rev-parse", f"refs/remotes/origin/{branch}")
 
+    def fetch_at(self, url, branch):
+        """The branch fetched from exactly this URL into a controller-only local ref (never re-resolving a remote
+        name); a failed fetch, including an absent branch, raises CommandError."""
+        local = f"refs/agent-review/observed/{branch}"
+        self("fetch", "--quiet", "--no-tags", "--", url, f"+refs/heads/{branch}:{local}")
+        return self("rev-parse", "--verify", f"{local}^{{commit}}")
+
     def is_ancestor(self, a, b) -> bool:
         return self.ok("merge-base", "--is-ancestor", a, b)
+
+    def ancestry(self, a, b) -> bool:
+        """Whether a is an ancestor of b as Git establishes it (exit 0 or 1); any other outcome (an unreadable or
+        missing object) raises CommandError, so a failed operation is never taken for a negative answer."""
+        argv = ["git", "-C", self.root, "merge-base", "--is-ancestor", a, b]
+        proc = run(argv, check=False)
+        if proc.returncode not in (0, 1):
+            raise CommandError(argv, proc)
+        return proc.returncode == 0
 
     def blob_sha256(self, commit, path):
         proc = subprocess.run(["git", "-C", self.root, "show", f"{commit}:{path}"], capture_output=True)
@@ -1433,6 +1449,21 @@ class Git:
 
     def tree_files(self, commit, folder):
         return [p for p in self("ls-tree", "-r", "--name-only", commit, "--", folder).splitlines() if p]
+
+
+class StrictGit(Git):
+    """Git reads for deciding an archive's landing: an ancestry test or a read of an object the history names that
+    fails raises CommandError instead of answering no, so only Git's own answers decide (failures stay retryable)."""
+
+    def is_ancestor(self, a, b) -> bool:
+        return self.ancestry(a, b)
+
+    def blob_sha256(self, commit, path):
+        argv = ["git", "-C", self.root, "show", f"{commit}:{path}"]
+        proc = subprocess.run(argv, capture_output=True)
+        if proc.returncode != 0:
+            raise CommandError(argv, proc)
+        return sha256_bytes(proc.stdout)
 
 
 def same_path(a, b) -> bool:
@@ -2885,6 +2916,27 @@ class MultiLock:
         self.acquired.close()
 
 
+class WriterHold:
+    """An enrollment's writer lock, recording on its controller while held (Controller.writer_held): durable
+    reconciliation that must never run from an observational command checks it."""
+
+    def __init__(self, controller, lock):
+        self.controller, self.lock = controller, lock
+
+    @property
+    def holder(self):
+        return self.lock.holder
+
+    def __enter__(self):
+        self.lock.__enter__()
+        self.controller._writer_depth = getattr(self.controller, "_writer_depth", 0) + 1
+        return self
+
+    def __exit__(self, *exc):
+        self.controller._writer_depth -= 1
+        return self.lock.__exit__(*exc)
+
+
 def writer_lock(repository, branch, worktree, command):
     """Writer exclusion anchored both to the machine home and to the physical worktree, so controllers using
     different AGENT_REVIEW_HOME values still cannot own the same worktree at once."""
@@ -3278,7 +3330,12 @@ class Controller:
                                  f"{' and '.join(sorted(WORKTREELESS_COMMANDS))} work for this enrollment")
             return MultiLock([Lock(host_dir() / "locks" / f"{branch_key(self.cfg['repository'], self.state['branch'])}"
                                    ".lock", command)])
-        return writer_lock(self.cfg["repository"], self.state["branch"], self.state["repo_root"], command)
+        return WriterHold(self, writer_lock(self.cfg["repository"], self.state["branch"], self.state["repo_root"],
+                                            command))
+
+    def writer_held(self) -> bool:
+        """Whether this controller currently holds its enrollment's writer lock (entered through lock())."""
+        return getattr(self, "_writer_depth", 0) > 0
 
     def refuse_without_worktree(self, command):
         """Refuse (exit 4, nothing changed) a command that needs the enrolled worktree when its folder is gone."""
@@ -3300,6 +3357,18 @@ class Controller:
         return self.state["rounds"][-1]["round"] if self.state.get("rounds") else 0
 
     # -- identity checks -----------------------------------------------------
+    def approved_origin(self):
+        """The worktree origin's URL, only when it is an approved remote for this project (UsageError otherwise).
+        Archive observations use this URL itself, never the name `origin` resolved again later."""
+        url = self.git.remote_url()
+        if url not in self.cfg["allowed_remote_urls"]:
+            raise UsageError("origin is not an approved remote for this project")
+        return url
+
+    def branch_head(self):
+        """The enrolled branch's head read from the approved endpoint (None when the branch is absent there)."""
+        return self.git.remote_head_at(self.approved_origin(), self.state["branch"])
+
     def viewer(self):
         self._viewer = self.gh.viewer()  # refreshed at every check; the gh login may change during a long run
         return self._viewer
@@ -4321,20 +4390,23 @@ class Controller:
         return reasons
 
     def verify_transcripts(self, commit):
-        """Records the controller archived must be intact; no other records may appear."""
+        """Records the controller archived must be intact; no other records may appear. Observation only: it never
+        writes state or the records ledger (reconcile_archives does that, under the writer lock). While any superseded
+        archive's landing is unestablished the records inventory is incomplete, so nothing is verified against it:
+        whatever files the candidate holds, review admission and handoff wait (retryable)."""
         folder = f"{self.cfg['transcript_dir'].strip('/')}/pr-{self.state['pr']['number']}"
-        with contextlib.suppress(*RECOVERY_FAILURES):  # a superseded archive that landed is registered first
-            self.resolve_superseded_archives()
+        unresolved = self.unresolved_superseded_archives()
+        if unresolved:
+            raise Stop("PAUSED", f"whether the archive commit(s) "
+                                 f"{', '.join(short(i.get('commit')) for i in unresolved)} of a superseded source "
+                                 "landed on the branch is not yet established, so the records inventory is incomplete; "
+                                 "a writer-locked resume, review, archive or finalize establishes it once the enrolled "
+                                 "branch and its objects can be read from the approved repository")
         archived = self.state.get("archived", {})
         for rel, digest in archived.items():
             if self.git.blob_sha256(commit, rel) != digest:
                 raise Stop("BLOCKED", f"archived record {rel} was modified or removed in {short(commit)}")
         foreign = [p for p in self.git.tree_files(commit, folder) if p not in archived]
-        unknown = [p for p in foreign if p in self.unresolved_superseded_records()]
-        if unknown:
-            raise Stop("PAUSED", "records of a superseded archive are in the candidate, but whether that archive "
-                                 "landed could not be established yet (the branch could not be read); retry once it "
-                                 "can: " + ", ".join(unknown[:5]))
         if foreign:
             raise Stop("BLOCKED", "unapproved transcript records in the candidate: " + ", ".join(foreign[:5]))
         for line in filter(None, self.git("ls-tree", "-r", commit, "--", folder).splitlines()):
@@ -4750,6 +4822,7 @@ class Controller:
         candidate = self.capture_candidate()
         if "sprint" in self.state and candidate["M"] != self.state["sprint"]["base"]:
             raise Stop("BLOCKED", "foreground sprint child no longer has its recorded merge base")
+        self.reconcile_archives()  # under the writer lock: a superseded archive's landing, before the records check
         self.verify_transcripts(candidate["H"])
         self.verify_transcript_delta(candidate["M"], candidate["H"])
         contract = {"workflow": self.state["workflow"]["fingerprint"], "project": project_digest(self.cfg)}
@@ -7710,6 +7783,7 @@ class Controller:
                         part.pop("posting_since")
                         self.state.setdefault("notes", []).append(f"{now_iso()} owner cleared uncertain delivery of {key}")
             self.save()
+        self.reconcile_archives()  # under the writer lock, before the handoff or a successor is judged
         if self.state["status"] == "AWAITING_OWNER_REVIEW" or self.state["phase"] == "done":
             moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
             if not moved:
@@ -7968,8 +8042,9 @@ class Controller:
         if not self.git.clean():
             raise Stop("PAUSED", "cannot archive records: developer worktree has uncommitted changes")
         head = self.git.head()
-        if self.git.remote_head(self.state["branch"]) != head:
+        if self.branch_head() != head:
             raise Stop("PAUSED", "cannot archive records: local branch is not the pushed head", source_moved=True)
+        self.reconcile_archives()
         self.verify_transcripts(head)
         rel_dir = self.transcript_folder()
         folder = Path(self.state["repo_root"]) / rel_dir
@@ -8068,13 +8143,14 @@ class Controller:
             raise Stop("BLOCKED", f"archive destination {rel} resolves outside the worktree")
         return path
 
-    def archive_commit_problems(self, parent, commit, expected):
-        parents = self.git("rev-list", "--parents", "-n", "1", commit).split()[1:]
-        added = {ln.partition("\t")[2] for ln in self.git("diff", "--raw", "--no-renames", parent, commit).splitlines() if ln}
+    def archive_commit_problems(self, parent, commit, expected, git=None):
+        git = git or self.git
+        parents = git("rev-list", "--parents", "-n", "1", commit).split()[1:]
+        added = {ln.partition("\t")[2] for ln in git("diff", "--raw", "--no-renames", parent, commit).splitlines() if ln}
         problems = [] if parents == [parent] else ["the archive commit's parent is not the recorded parent"]
         if added != set(expected):
             problems.append("the archive commit does not contain exactly the intended records")
-        ok, reasons = check_archive_only(self.git, parent, commit, self.cfg["transcript_dir"],
+        ok, reasons = check_archive_only(git, parent, commit, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], expected)
         return problems + reasons
 
@@ -8115,7 +8191,7 @@ class Controller:
         reasons = self.archive_commit_problems(pending["parent"], commit, expected)
         if reasons:
             raise Stop("BLOCKED", "archive commit failed its exact-inventory check: " + "; ".join(reasons))
-        remote = self.git.remote_head(self.state["branch"])
+        remote = self.branch_head()
         if remote != commit:
             if remote != pending["parent"]:
                 raise Stop("BLOCKED", "remote branch moved to "
@@ -8140,12 +8216,12 @@ class Controller:
                 except (UsageError, CommandError) as exc:
                     detail = str(exc)
             if not detail:
-                observed = self.git.remote_head(self.state["branch"])
+                observed = self.branch_head()
             if detail or observed != commit:
                 if observed is unobserved:
                     try:
-                        observed = self.git.remote_head(self.state["branch"])
-                    except (CommandError, OSError, subprocess.TimeoutExpired):  # retryable: resume checks again
+                        observed = self.branch_head()
+                    except (CommandError, UsageError, OSError, subprocess.TimeoutExpired):  # retryable: resume checks again
                         pass
                 if observed is not unobserved and observed not in (commit, pending["parent"]):
                     where = short(observed) if observed else "no commit (the branch is gone)"
@@ -8177,7 +8253,7 @@ class Controller:
     def retire_archive_intent(self):
         """Inside a transaction: a pending archive superseded by observed source movement stops being pending. Its
         exact inventory is kept, unresolved, in superseded_archive_intents (no I/O here, so recording the movement
-        never depends on it); resolve_superseded_archives later establishes whether it landed."""
+        never depends on it); reconcile_archives, under the writer lock, later establishes whether it landed."""
         pending = self.state.get("archive_pending")
         if not pending:
             return
@@ -8186,42 +8262,52 @@ class Controller:
         self.state["archive_pending"] = None
 
     def archive_landing(self, intent):
-        """Whether a superseded archive reached the branch: 'landed' (the fetched branch contains its commit and the
-        commit passes its exact-inventory check), 'unlanded' (no commit, or the branch does not contain it),
-        'mismatch' (it landed but fails its inventory check), or None when the branch cannot be read (unknown)."""
+        """Whether a superseded archive reached the branch, as Git establishes it from the approved endpoint:
+        'landed' (the fetched branch contains its commit and the commit passes its exact-inventory check), 'unlanded'
+        (no archive commit was made, or the branch does not contain it), 'mismatch' (it landed but fails the
+        inventory check on readable content), or None (unknown: an unapproved origin, an absent branch, a failed fetch
+        or an unreadable object; retryable, never a disposition)."""
         if not intent.get("commit"):
             return "unlanded"
+        strict = StrictGit(self.state["repo_root"])
         try:
-            fetched = self.git.fetch(self.state["branch"])
-            landed = fetched == intent["commit"] or self.git.is_ancestor(intent["commit"], fetched)
-        except (CommandError, OSError, subprocess.TimeoutExpired):
+            fetched = strict.fetch_at(self.approved_origin(), self.state["branch"])
+            if fetched != intent["commit"] and not strict.ancestry(intent["commit"], fetched):
+                return "unlanded"
+            expected = {f["rel"]: f["sha256"] for f in intent["files"]}
+            problems = self.archive_commit_problems(intent["parent"], intent["commit"], expected, git=strict)
+        except (CommandError, UsageError, OSError, subprocess.TimeoutExpired):
             return None
-        if not landed:
-            return "unlanded"
-        expected = {f["rel"]: f["sha256"] for f in intent["files"]}
-        return "mismatch" if self.archive_commit_problems(intent["parent"], intent["commit"], expected) else "landed"
+        return "mismatch" if problems else "landed"
 
-    def resolve_superseded_archives(self):
-        """Settle every superseded archive whose landing is not yet established: a landed one's inventory is
+    def reconcile_archives(self):
+        """Durable archive reconciliation, only under this controller's writer lock (resume, review, archive,
+        finalize): every superseded archive whose landing Git now establishes is settled, a landed one's inventory
         registered (state and host ledger) together with its resolution in one save; an unlanded one's records are
-        archived again from the publications. A failed read or ledger write leaves it unresolved for the next call
-        (it is retried before any transcript check); the failure propagates to the caller."""
-        for index, intent in enumerate(self.state.get("superseded_archive_intents") or []):
-            if intent.get("resolution") or "files" not in intent:
-                continue
-            landing = self.archive_landing(intent)
+        archived again from the publications. An unknown landing, or a failed registration (for example an
+        unwritable ledger, which rolls the save back), leaves it unresolved for the next locked command; meanwhile
+        verify_transcripts refuses every candidate. Never raises for those failures."""
+        pending = [i for i, intent in enumerate(self.state.get("superseded_archive_intents") or [])
+                   if not intent.get("resolution") and "files" in intent]
+        if not pending:
+            return
+        if not self.writer_held():
+            raise RuntimeError("archive reconciliation runs only under the enrollment's writer lock")
+        for index in pending:
+            landing = self.archive_landing(self.state["superseded_archive_intents"][index])
             if landing is None:
                 continue
-            with self.txn():
-                entry = self.state["superseded_archive_intents"][index]
-                if landing == "landed":
-                    self.register_archive(entry, entry["commit"])
-                entry.update(resolution=landing, resolved_at=now_iso())
+            with contextlib.suppress(*RECOVERY_FAILURES):
+                with self.txn():
+                    entry = self.state["superseded_archive_intents"][index]
+                    if landing == "landed":
+                        self.register_archive(entry, entry["commit"])
+                    entry.update(resolution=landing, resolved_at=now_iso())
 
-    def unresolved_superseded_records(self):
-        """Record paths of superseded archives whose landing is not yet established."""
-        return {f["rel"] for intent in self.state.get("superseded_archive_intents") or []
-                if not intent.get("resolution") for f in intent.get("files", [])}
+    def unresolved_superseded_archives(self):
+        """Superseded archive intents whose landing is not yet established."""
+        return [intent for intent in self.state.get("superseded_archive_intents") or []
+                if not intent.get("resolution") and "files" in intent]
 
     def readiness(self, archive_head, receipt=None, status_section=None):
         ready = self.state.get("ready_review")
@@ -8427,8 +8513,6 @@ class Controller:
             self.state.update(status=status, status_reason=reason)
             self.transition("develop" if invalidate else self.state["phase"], f"{status}: {reason}", save=False)
             self.queue_status(status, reason)
-        with contextlib.suppress(*RECOVERY_FAILURES):  # after the stop is saved: a failure here never undoes it
-            self.resolve_superseded_archives()
         with contextlib.suppress(*RECOVERY_FAILURES):
             self.settle_publications()
         raise Stop(status, reason, persisted=True)
@@ -8524,28 +8608,29 @@ class Controller:
         raise stop
 
     def archive_command(self):
-        """The public `archive` command, by recorded state. After a completed handoff, the advertised archive decides:
-        a branch still at it with only local commits refuses and changes nothing (the handoff stays current); a
-        branch observed elsewhere supersedes the handoff through reopen (receipt retraction and PR correction). With a
-        ready review awaiting finalization, observed movement invalidates it durably exactly as finalization does.
-        Otherwise observed movement closes a pending archive (its inventory kept and its landing resolved) and the
-        stop stands."""
+        """The public `archive` command, by recorded state. A completed handoff is never archived past: one read of
+        the branch from the approved endpoint decides. A branch observed elsewhere supersedes the handoff through
+        reopen (receipt retraction, PR correction, cleared handoff); otherwise, or when the branch cannot be read,
+        the command refuses and changes nothing (any later records are archived by the next finalization). With a
+        ready review awaiting finalization, observed movement invalidates it durably exactly as finalization does;
+        otherwise observed movement closes a pending archive (its inventory kept, unresolved, for reconciliation)."""
         handoff = self.state.get("handoff") or {}
         if self.state.get("phase") == "done" and handoff.get("A"):
             try:
-                remote = self.git.remote_head(self.state["branch"])
-            except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
-                raise RefusedUnchanged(f"archive refused; nothing was changed: the branch could not be read "
-                                       f"({type(exc).__name__})") from exc
+                remote, local = self.branch_head(), self.git.head()
+            except (CommandError, UsageError, OSError, subprocess.TimeoutExpired) as exc:
+                raise RefusedUnchanged(f"archive refused; nothing was changed: the enrolled branch could not be read "
+                                       f"from the approved repository ({type(exc).__name__})") from exc
             if remote != handoff["A"]:
                 moved = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
                          f"{short(handoff['A'])}")
                 self.reopen(moved)
                 return f"REOPENED: handoff superseded ({moved}); nothing was archived"
-            if self.git.head() != handoff["A"]:
-                raise RefusedUnchanged("archive refused; nothing was changed: the handoff for archive "
-                                       f"{short(handoff['A'])} is current, and the local branch has commits that are "
-                                       "not pushed (push them, then resume, for a new review)")
+            raise RefusedUnchanged(f"archive refused; nothing was changed: the handoff for archive {short(handoff['A'])} "
+                                   "is current and is never archived past"
+                                   + ("" if local == handoff["A"] else
+                                      " (the local branch has commits that are not pushed: push them, then resume, "
+                                      "for a new review)"))
         try:
             return self.archive("manual")
         except Stop as stop:
@@ -8556,13 +8641,12 @@ class Controller:
             if self.state.get("archive_pending"):
                 with self.txn():  # the superseded source's pending archive: inventory kept, no longer pending
                     self.retire_archive_intent()
-                with contextlib.suppress(*RECOVERY_FAILURES):
-                    self.resolve_superseded_archives()
             raise
 
     def finalize(self):
         self.check_stop_request()
         self.settle_publications()
+        self.reconcile_archives()
         ready = self.state.get("ready_review")
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
@@ -9230,7 +9314,10 @@ def guarded_push(state, cfg, commit=None, parent=None):
     """Built-in guarded push for repositories without their own wrapper: enrolled branch only,
     clean tree, approved origin, fast-forward, no credentials in the feature diff, never force.
     With commit and parent (an archive push), exactly the verified commit is pushed, only while the local branch
-    is at it (HeadMoved otherwise) and the remote branch exists at the recorded parent (RemoteMoved otherwise)."""
+    is at it (HeadMoved otherwise) and the remote branch was last observed at the recorded parent (RemoteMoved
+    otherwise). That observation precedes the push and is not atomic with it: the push names no expected old ref
+    (never force or force-with-lease), so a branch deleted after the observation and before Git's push negotiation
+    can be created again at the archive commit. Atomic archive publication is tracked separately (issue #40)."""
     if cfg.get("push_command"):
         raise UsageError("this project requires its own push wrapper; the built-in helper is not a push route here")
     git = Git(state["repo_root"])
@@ -9247,7 +9334,8 @@ def guarded_push(state, cfg, commit=None, parent=None):
             raise UsageError(f"unfinished Git operation: {marker}")
     if not git.clean():
         raise UsageError("push requires a clean worktree")
-    if git.remote_url() not in cfg["allowed_remote_urls"]:
+    url = git.remote_url()
+    if url not in cfg["allowed_remote_urls"]:
         raise UsageError("origin is not an approved remote")
     push_urls = [u for u in git("remote", "get-url", "--push", "--all", "origin").splitlines() if u.strip()]
     if not push_urls or any(u not in cfg["allowed_remote_urls"] for u in push_urls):
@@ -9256,8 +9344,8 @@ def guarded_push(state, cfg, commit=None, parent=None):
     if commit is not None and head != commit:
         raise HeadMoved(f"the local branch moved away from the verified archive commit {short(commit)}; nothing was "
                         "pushed")
-    remote = git.remote_head(branch)
-    if parent is not None and remote != parent:  # including an absent branch: never recreated by an archive push
+    remote = git.remote_head_at(url, branch)  # the approved URL itself, never the name resolved again
+    if parent is not None and remote != parent:  # an absent branch included (a pre-push observation only)
         raise RemoteMoved("the remote branch is not at the archive's recorded parent", remote)
     if remote and not git.is_ancestor(remote, head):
         raise RemoteMoved("the remote branch is not an ancestor; reconcile without force", remote)
@@ -9286,7 +9374,7 @@ def guarded_push(state, cfg, commit=None, parent=None):
         git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", "origin", f"{head}:refs/heads/{branch}")
     except CommandError as exc:
         raise UsageError(f"git push failed: {exc}")
-    after = git.remote_head(branch)
+    after = git.remote_head_at(url, branch)
     if after != head:
         raise RemoteMoved("remote verification failed after push", after)
     return head

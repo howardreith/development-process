@@ -670,6 +670,12 @@ class ArchiveRecoveryTests(Base):
         self.assertEqual(reviews, len(self.env.reviewer.calls))
         return state
 
+    def public_review(self, enrollment):
+        """The foreground developer's public `review --report` for the final checkpoint."""
+        path = self.env.root / f"report-{uuid.uuid4().hex[:8]}.json"
+        ar.atomic_write_json(path, report(self.env, "final"))
+        return run_cli(self.env, ["review", "--enrollment", enrollment, "--report", str(path)])
+
     def reach_a_fresh_handoff(self, enrollment):
         """The developer reconciles with the branch, the owner resumes, and the new candidate is reviewed and
         handed off through the ordinary commands (no direct edits to enrollment state)."""
@@ -678,10 +684,13 @@ class ArchiveRecoveryTests(Base):
         git(env.work, "reset", "--quiet", "--hard", f"origin/{env.branch}")
         code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "continue on the moved branch"])
         self.assertEqual(ar.EXIT_OK, code, out)
-        ctl = env.controller()
+        reviews = len(env.reviewer.calls)
         env.reviewer.script += [{"decision": "ready_for_owner_review"}]
-        self.assertEqual("ready_for_owner_review", self.submit(ctl, "final"))
-        self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+        code, out = self.public_review(enrollment)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
         state = env.controller().state
         self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), state["handoff"]["A"])
         names = [p.name for p in (env.work / "docs/agent-reviews/pr-7").iterdir()]
@@ -697,8 +706,9 @@ class ArchiveRecoveryTests(Base):
         code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive push"])
         self.assertNotEqual(ar.EXIT_OK, code, out)
         state = self.assert_superseded_for_a_fresh_report(reviews)
-        self.assertEqual("unlanded", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])  # settled by a later locked command
         self.reach_a_fresh_handoff(enrollment)  # its records are archived again for the new candidate
+        self.assertEqual("unlanded", self.env.controller().state["superseded_archive_intents"][-1]["resolution"])
 
     def test_a_landed_obsolete_archive_is_registered_and_the_next_candidate_reaches_handoff(self):  # R21-F1
         env = self.env
@@ -712,10 +722,11 @@ class ArchiveRecoveryTests(Base):
         self.restore_push(good_push)
         code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
         self.assertNotEqual(ar.EXIT_OK, code, out)
-        state = self.assert_superseded_for_a_fresh_report(reviews)
+        self.assert_superseded_for_a_fresh_report(reviews)
+        self.reach_a_fresh_handoff(enrollment)  # registered under the writer lock; the new candidate passes its check
+        state = env.controller().state
         self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
         self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))  # registered
-        self.reach_a_fresh_handoff(enrollment)  # its records pass the new candidate's transcript check
 
     LAND_THEN_FAIL = ("import subprocess, sys; subprocess.run(['git', '-C', r'{repo_root}', 'push', '--quiet', "
                       "'origin', 'HEAD:refs/heads/{branch}'], check=True); sys.stderr.write('failed after pushing'); "
@@ -792,8 +803,9 @@ class ArchiveRecoveryTests(Base):
         self.assertNotEqual(ar.EXIT_OK, code, out)
         state = env.controller().state
         self.assertIsNone(state.get("archive_pending"))
-        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertIsNotNone(state["superseded_archive_intents"][-1])
         self.reach_a_fresh_handoff(enrollment)  # the next report is admitted and handed off
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
         self.assert_one_authenticated_copy(pending)
 
     def handed_off(self):
@@ -882,7 +894,7 @@ class ArchiveRecoveryTests(Base):
         reviews = len(env.reviewer.calls)
         ctl.cfg.pop("push_command")  # the controller's built-in guarded push
         ctl.save()
-        real_push, real_head = ar.guarded_push, ar.Git.remote_head
+        real_push, real_head = ar.guarded_push, ar.Git.remote_head_at
         unavailable = {"on": False}
 
         def moving_push(state, cfg, *args, **kwargs):  # the branch moves just before the built-in push reads it
@@ -892,12 +904,13 @@ class ArchiveRecoveryTests(Base):
             finally:
                 unavailable["on"] = True  # every later lookup of the branch fails
 
-        def head_or_fail(git_, branch):
+        def head_or_fail(git_, url, branch):
             if unavailable["on"]:
                 raise ar.CommandError(["git", "ls-remote"], argparse.Namespace(stderr="unreachable", stdout="",
                                                                                returncode=128))
-            return real_head(git_, branch)
-        with mock.patch.object(ar, "guarded_push", moving_push), mock.patch.object(ar.Git, "remote_head", head_or_fail):
+            return real_head(git_, url, branch)
+        with mock.patch.object(ar, "guarded_push", moving_push), \
+                mock.patch.object(ar.Git, "remote_head_at", head_or_fail):
             code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
         self.assertNotEqual(ar.EXIT_OK, code, out)
         self.assert_superseded_for_a_fresh_report(reviews)
@@ -928,6 +941,309 @@ class ArchiveRecoveryTests(Base):
         public += [p.read_text(encoding="utf-8") for p in (env.work / "docs").rglob("*") if p.is_file()]
         self.assertTrue(any("guarded push of archive commit" in text for text in public))  # the failure is visible
         self.assertFalse([text[:200] for text in public if sentinel in text])  # its output is not
+
+    # -- round 24: reconciliation only under the writer lock; inconclusive reads stay retryable (R21-F1, R23-F2)
+    def moved_and_reset(self):
+        """A landed final archive is superseded by another clone's commit; the movement is recorded through public
+        `resume` while the branch cannot be fetched, and the developer resets onto the moved branch. The superseded
+        intent is left unresolved (by this controller and by earlier ones alike)."""
+        env = self.env
+        enrollment, pending, reviews = self.land_then_advance()
+        real_fetch = ar.Git.fetch
+
+        def branch_unfetchable(git_, branch):  # SIMULATED: the enrolled branch cannot be fetched for now
+            if branch == env.branch:
+                raise ar.CommandError(["git", "fetch"], argparse.Namespace(stderr="unreachable", stdout="",
+                                                                           returncode=128))
+            return real_fetch(git_, branch)
+        with mock.patch.object(ar.Git, "fetch", branch_unfetchable):
+            code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])
+        git(env.work, "fetch", "--quiet", "origin")
+        git(env.work, "reset", "--quiet", "--hard", f"origin/{env.branch}")
+        return enrollment, pending, reviews
+
+    def resume_cli(self, enrollment):
+        return run_cli(self.env, ["resume", "--enrollment", enrollment, "--reason", "continue"])
+
+    def test_an_unregistrable_landed_archive_blocks_a_successor_that_removed_its_records(self):  # R21-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        git(env.work, "rm", "--quiet", "--", *[f["rel"] for f in pending["files"]])  # the successor drops them
+        git(env.work, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "drop records")
+        env.push()
+        ledger = ar.records_ledger_path(env.controller().cfg["repository"], env.controller().state["pr"]["number"])
+        real_write = ar.atomic_write_json
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the host records ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):
+            self.resume_cli(enrollment)
+            code, out = self.public_review(enrollment)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))  # no reviewer for an unverifiable candidate
+        state = env.controller().state
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])  # retryable, not decided
+        self.assertIn("not yet established", state["status_reason"])
+        self.resume_cli(enrollment)  # the ledger is writable again: registered under the writer lock
+        code, out = self.public_review(enrollment)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))  # the removed records are now known: still no review
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertIn("was modified or removed", state["status_reason"])
+
+    def fail_git_once(self, match):
+        """SIMULATED: one Git read made after a successful fetch fails (an object that cannot be read now)."""
+        real_run, real_sub = ar.run, ar.subprocess.run
+        armed = {"on": True, "hits": 0}
+
+        def failing(argv):
+            if armed["on"] and match([str(a) for a in argv]):
+                armed["hits"] += 1
+                return subprocess.CompletedProcess(argv, 128, "", "fatal: simulated unreadable object")
+            return None
+
+        def run_(argv, *args, **kwargs):
+            return failing(argv) or real_run(argv, *args, **kwargs)
+
+        def sub_run(argv, *args, **kwargs):
+            done = failing(argv)
+            if done is not None and kwargs.get("capture_output") and not kwargs.get("text"):
+                return subprocess.CompletedProcess(argv, 128, b"", b"fatal: simulated unreadable object")
+            return done or real_sub(argv, *args, **kwargs)
+        return armed, contextlib.ExitStack(), run_, sub_run
+
+    def recover_after_a_failed_read(self, match):
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        armed, stack, run_, sub_run = self.fail_git_once(match)
+        with mock.patch.object(ar, "run", run_), mock.patch.object(ar.subprocess, "run", sub_run):
+            self.resume_cli(enrollment)
+            code, out = self.public_review(enrollment)
+        self.assertTrue(armed["hits"])  # the read really failed
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertIn("not yet established", env.controller().state["status_reason"])  # the landing is unknown
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not decided
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.resume_cli(enrollment)  # the read works again: the admitted report's review proceeds
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), state["handoff"]["A"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_an_unreadable_archive_record_after_the_fetch_stays_retryable(self):  # R21-F1
+        def show_of_a_record(argv):
+            return len(argv) > 4 and argv[3] == "show" and "docs/agent-reviews/" in argv[4]
+        self.recover_after_a_failed_read(show_of_a_record)
+
+    def test_a_failed_ancestry_test_is_never_a_negative_answer(self):  # R21-F1
+        def ancestry(argv):
+            return argv[3:5] == ["merge-base", "--is-ancestor"]
+        self.recover_after_a_failed_read(ancestry)
+
+    def test_a_remote_status_check_never_writes_under_another_writer(self):  # R23-F2
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        ctl = env.controller()
+        last = ctl.state["archive_commits"][-1]
+        files = []
+        for line in git(env.work, "diff", "--name-only", last["source"], last["commit"]).splitlines():
+            text = git(env.work, "show", f"{last['commit']}:{line}")
+            files.append({"rel": line, "key": Path(line).name, "text": text,
+                          "sha256": ar.sha256_bytes(subprocess.run(["git", "-C", str(env.work), "show",
+                                                                   f"{last['commit']}:{line}"],
+                                                                  capture_output=True).stdout)})
+        # SIMULATED: an enrollment saved by the round-23 controller, whose manual archive could leave a completed
+        # handoff carrying an unresolved (now resolvable: it landed) superseded archive intent
+        ctl.state["superseded_archive_intents"] = [{"commit": last["commit"], "parent": last["source"],
+                                                    "files": files, "reason": "manual", "resolution": None}]
+        ctl.save()
+        ledger = ar.records_ledger_path(ctl.cfg["repository"], ctl.state["pr"]["number"])
+        before = ((env.dir / "state.json").read_bytes(), ledger.read_bytes() if ledger.exists() else None)
+        with env.controller().lock("review"):  # another command owns the writer lock
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertIsNot(True, out["handoff_current"])  # observed as not verifiable, never settled by status
+        self.assertIn("not yet established", out.get("handoff_superseded_by", ""))
+        after = ((env.dir / "state.json").read_bytes(), ledger.read_bytes() if ledger.exists() else None)
+        self.assertEqual(before, after)  # neither the enrollment nor the ledger was written
+        code, out = self.resume_cli(enrollment)  # the locked recovery records the resolution
+        self.assertEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff), (state["status"], state["handoff"]))
+
+    # -- R22-F1: a completed handoff is never archived past
+    def test_archive_after_a_handoff_never_advances_past_it_after_a_dirty_stop(self):  # R22-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        before = (env.dir / "state.json").read_bytes()
+        (env.work / "scratch.txt").write_text("uncommitted\n", encoding="utf-8")  # a dirty worktree
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("nothing was changed", out["refused"])
+        (env.work / "scratch.txt").unlink()  # clean retry
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        for _ in (1, 2):
+            run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(handoff["A"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # advertised = actual
+        self.assertEqual(handoff["A"], git(env.work, "rev-parse", "HEAD"))
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff), (state["status"], state["handoff"]))
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+
+    def test_a_branch_moved_after_the_archive_read_reopens_on_the_next_observation(self):  # R22-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        real = ar.Controller.branch_head
+        moved = {}
+
+        def read_then_move(ctl):  # SIMULATED: another clone pushes right after the command's read
+            head = real(ctl)
+            moved.setdefault("sha", self.advance_remote("after-read"))
+            return head
+        with mock.patch.object(ar.Controller, "branch_head", read_then_move):
+            code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)  # current when observed: nothing archived, nothing changed
+        self.assertEqual(moved["sha"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # not advanced by us
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])  # the next observation sees it
+        self.assertEqual(ar.EXIT_OK, code, out)
+        for _ in (1, 2):
+            run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        section = env.gh.body.split("agent-review:status:start")[-1].split("agent-review:status:end")[0]
+        self.assertNotIn("awaiting owner review", section)
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+
+    # -- R23-F1: archive observations use the approved endpoint
+    def stranger(self, with_branch):
+        """SIMULATED: an unrelated repository (optionally holding a same-named branch with unrelated history)."""
+        env = self.env
+        stranger = env.root / f"stranger-{uuid.uuid4().hex[:6]}.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(stranger)], check=True)
+        if with_branch:
+            seed = env.root / f"seed-{uuid.uuid4().hex[:6]}"
+            subprocess.run(["git", "init", "--quiet", str(seed)], check=True)
+            (seed / "other.txt").write_text("unrelated\n", encoding="utf-8")
+            git(seed, "add", "other.txt")
+            git(seed, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "unrelated")
+            git(seed, "push", "--quiet", str(stranger), f"HEAD:refs/heads/{env.branch}")
+        return stranger
+
+    def switch_origin_after_the_guard(self, stranger, approver="verify_inputs"):
+        """SIMULATED: the worktree's origin changes right after its URL is approved (by the command guard, or by the
+        archive observation's own approval)."""
+        env, switched = self.env, {"n": 0}
+        real = ar.Git.remote_url
+
+        def approve_then_switch(git_):
+            url = real(git_)
+            if not switched["n"] and any(f.function == approver for f in __import__("inspect").stack()):
+                git(env.work, "remote", "set-url", "origin", str(stranger))
+                switched["n"] += 1
+            return url
+        return switched, mock.patch.object(ar.Git, "remote_url", approve_then_switch)
+
+    def test_a_completed_handoff_is_judged_only_from_the_approved_repository(self):  # R23-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        approved = git(env.work, "remote", "get-url", "origin")
+        before = (env.dir / "state.json").read_bytes()
+        switched, patch = self.switch_origin_after_the_guard(self.stranger(with_branch=False))
+        with patch:
+            code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)  # never reopened by another repository's missing branch
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        self.assertEqual(handoff, env.controller().state["handoff"])
+
+    def test_a_landed_archive_is_never_decided_by_another_repository(self):  # R23-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)  # its same-named branch has unrelated history
+        switched, patch = self.switch_origin_after_the_guard(stranger)
+        with patch:  # changed after the command guard's check: observed as unavailable, nothing decided
+            code, out = self.resume_cli(enrollment)
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not "unlanded"
+        switched, patch = self.switch_origin_after_the_guard(stranger, approver="approved_origin")
+        with patch:  # changed after the observation's own approval: the approved URL itself is read
+            code, out = self.resume_cli(enrollment)
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.public_review(enrollment)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+
+    def test_the_outstanding_recovery_cases_together(self):  # R21-F1, R22-F1, R23-F1, R23-F2 interacting
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()  # landing unknown after the recorded movement
+        ledger = ar.records_ledger_path(env.controller().cfg["repository"], env.controller().state["pr"]["number"])
+        snapshot = lambda: ((env.dir / "state.json").read_bytes(), ledger.read_bytes() if ledger.exists() else None)
+        before = snapshot()
+        with env.controller().lock("review"):  # another writer: an observation writes nothing
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(before, snapshot())
+        approved = git(env.work, "remote", "get-url", "origin")
+        switched, patch = self.switch_origin_after_the_guard(self.stranger(with_branch=True))
+        with patch:  # another repository after approval: nothing decided
+            self.resume_cli(enrollment)
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        real_write = ar.atomic_write_json
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):  # landed, but not registrable yet
+            self.resume_cli(enrollment)
+            code, out = self.public_review(enrollment)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))  # never admitted while the inventory is incomplete
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.resume_cli(enrollment)  # everything readable again: registered, then reviewed once
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assert_one_authenticated_copy(pending)
+        handoff = env.controller().state["handoff"]
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])  # never archived past the handoff
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        self.assertIs(True, out["handoff_current"], out)
+        self.assertEqual(handoff["A"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))
+        self.assertEqual(1, len([k for k, p in env.controller().state["publications"].items()
+                                 if k.startswith("final-status-") and p["state"] == "posted"]))
+
 
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
