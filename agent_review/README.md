@@ -524,7 +524,9 @@ How the controller checks a scenario:
   superseded source's pending archive stops being pending with its exact
   inventory kept. Whether it landed is established afterwards, only by a
   command holding the enrollment's writer lock (`resume`, `review`, `archive`,
-  `finalize`), from the approved origin URL itself: records that reached the
+  `finalize`), from the approved origin URL itself (refused when Git would
+  rewrite that URL again, for example by an `insteadOf` rule, so another
+  repository can never answer): records that reached the
   branch are registered (state and host ledger in one save), and records that
   did not are archived again for the next candidate. Only Git's own answers
   decide, from complete history: membership is read from a complete walk of
@@ -538,8 +540,10 @@ How the controller checks a scenario:
   alone is never taken for a superseded handoff: `resume` of a completed
   handoff refuses with the handoff and its accepted review unchanged until a
   retry verifies it, while any independently established failure (for
-  example the branch observed beyond the handoff's archive) still retires
-  it. Observation never reconciles: `status --remote` reports the
+  example the branch, read at the approved URL, observed beyond the
+  handoff's archive) still retires it. A shallow repository is likewise
+  inconclusive for the reviewed-source-to-archive comparison: it holds the
+  handoff (or pauses finalization) instead of reporting a material change. Observation never reconciles: `status --remote` reports the
   handoff as unknown, and a sprint successor's predecessor check refuses,
   without writing enrollment state or the ledger.
   The built-in archive push pushes exactly the verified archive commit, only

@@ -1485,6 +1485,74 @@ class ArchiveRecoveryTests(Base):
         self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
 
 
+    # -- round 27
+    def test_a_rewritten_approved_url_never_decides_a_landing(self):  # R26-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)  # a same-named branch with unrelated history
+        git(env.work, "config", f"url.{approved}.insteadOf", "enrolled-alias:")
+        git(env.work, "remote", "set-url", "origin", "enrolled-alias:")  # expands to the approved URL
+        git(env.work, "config", f"url.{stranger}.insteadOf", approved)  # SIMULATED: which Git would rewrite again
+        self.assertEqual(approved, git(env.work, "remote", "get-url", "origin"))
+        self.resume_cli(enrollment)  # the locked reconciliation: the URL it would read is not the approved one
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not unlanded
+        git(env.work, "config", "--unset", f"url.{stranger}.insteadOf")  # the stray rewrite is removed
+        self.reach_a_fresh_handoff(enrollment)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_changed_origin_cannot_retract_a_handoff_during_an_unknown_landing(self):  # R26-F1
+        env = self.env
+        enrollment, handoff = self.seed_unresolved_landed_intent()
+        ready = env.controller().state["ready_review"]
+        reviews = len(env.reviewer.calls)
+        stranger = self.stranger(with_branch=False)
+        git(env.work, "push", "--quiet", str(stranger), "master:refs/heads/master")  # the same target, no feature
+        approved = git(env.work, "remote", "get-url", "origin")
+        switched, patch = self.switch_origin_after_the_guard(stranger, approver="resume")
+        with patch:
+            code, out = self.resume_cli(enrollment)
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual((handoff, ready), (state["handoff"], state["ready_review"]))
+        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        code, out = self.resume_cli(enrollment)  # the enrolled repository: registered, the same handoff current
+        self.assertEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff["H"], handoff["A"]),
+                         (state["status"], state["handoff"]["H"], state["handoff"]["A"]))
+
+    def test_a_shallow_boundary_at_the_handoff_keeps_it_unchanged(self):  # R26-F2
+        env = self.env
+        enrollment, handoff = self.seed_unresolved_landed_intent()
+        ready = env.controller().state["ready_review"]
+        reviews = len(env.reviewer.calls)
+        shallow = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (shallow if shallow.is_absolute() else env.work / shallow) / "shallow"
+        shallow.write_text(handoff["A"] + "\n", encoding="utf-8")  # SIMULATED: the boundary is the archive A
+        try:
+            self.assertEqual(0, subprocess.run(["git", "-C", str(env.work), "cat-file", "-e", handoff["H"]],
+                                               capture_output=True).returncode)  # its parent H stays readable
+            code, out = self.resume_cli(enrollment)
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("the handoff is unchanged", out["refused"])
+        finally:
+            shallow.unlink()
+        state = env.controller().state
+        self.assertEqual((handoff, ready), (state["handoff"], state["ready_review"]))
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        code, out = self.resume_cli(enrollment)  # full history: the same handoff verifies
+        self.assertEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff["H"], handoff["A"]),
+                         (state["status"], state["handoff"]["H"], state["handoff"]["A"]))
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""

@@ -3372,6 +3372,9 @@ class Controller:
         url = self.git.remote_url()
         if url not in self.cfg["allowed_remote_urls"]:
             raise UsageError("origin is not an approved remote for this project")
+        if self.git("ls-remote", "--get-url", "--", url) != url:  # Git would rewrite it again when used directly
+            raise UsageError("origin's approved URL is rewritten by Git (insteadOf) when used directly; the repository "
+                             "it would reach is not the approved one")
         return url
 
     def branch_head(self):
@@ -8338,12 +8341,16 @@ class Controller:
             return ["no accepted final review with decision ready_for_owner_review"], notes
         if self.state["plan"]["checkpoints"][self.state["checkpoint_index"]]["type"] != "final":
             reasons.append("the active checkpoint is not the final checkpoint")
+        inconclusive = []
         ok, why = check_archive_only(self.git, ready["H"], archive_head, self.cfg["transcript_dir"],
                                      self.state["pr"]["number"], self.state.get("archived", {}))
-        if not ok:
+        if not ok and self.git.shallow():  # truncated history cannot show that H..A changed material
+            inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} cannot be established in a "
+                                "shallow repository")
+        elif not ok:
             reasons.append("material change after the reviewed candidate: " + "; ".join(why))
         pr = self.pr_view()
-        if pr["headRefOid"] != archive_head and self.git.remote_head(self.state["branch"]) == archive_head:
+        if pr["headRefOid"] != archive_head and self.branch_head() == archive_head:
             # the branch is already at A: GitHub's PR view lags a push by seconds; wait a bounded time for it
             for _ in range(int(self.limits.get("pr_view_wait_attempts", 12))):
                 self.sleep(self.limits.get("pr_view_wait_seconds", 5))
@@ -8366,7 +8373,7 @@ class Controller:
         if unresolved:
             reasons.append("delivery not yet resolved for " + ", ".join(unresolved)
                            + " (resume with --resend-undelivered after checking the PR)")
-        live = self.git.remote_head(self.state["branch"])
+        live = self.branch_head()  # the approved endpoint; an unapproved or rewritten origin decides nothing
         if live != archive_head:  # the PR view can lag a push; the branch itself is authoritative
             reasons.append(f"branch head {short(live)} is not {short(archive_head)}")
         if pr.get("reviewRequests"):
@@ -8384,11 +8391,10 @@ class Controller:
             reasons.append("a runtime transaction lock is present (" + ", ".join(self.cfg.get("runtime_lock_paths", []))
                            + f"); the developer reported restoration '{report.get('runtime_restoration')}'")
         missing = self.missing_publications(include_receipt=receipt)
-        unknown = None
         try:
             self.verify_transcripts(archive_head)  # every recorded record present and intact at the handoff head
         except LandingUnknown as exc:  # inconclusive on its own: decided below, after every independent check
-            unknown = exc
+            inconclusive.append(exc.reason)
         except Stop as stop:
             reasons.append(stop.reason)
         accepted = next((r for r in self.state["rounds"] if r["round"] == ready["round"]), {})
@@ -8470,10 +8476,10 @@ class Controller:
             failed = [c["name"] for c in results if c["conclusion"] in ("failure", "error", "timed_out", "cancelled")]
             if failed:
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
-        if unknown is not None:
-            if not reasons:
-                raise unknown  # held: neither ready nor superseded until the landing is established
-            notes.append(unknown.reason)  # independent failures already decide; the unknown landing is noted
+        if inconclusive:
+            if not reasons:  # held: neither ready nor superseded until history can establish it
+                raise LandingUnknown("PAUSED", "; ".join(inconclusive))
+            notes.extend(inconclusive)  # independent failures already decide; the inconclusive checks are noted
         return reasons, notes
 
     def queue_receipt_retractions(self, why, keep=None, confirmed_only=False):
@@ -8691,6 +8697,9 @@ class Controller:
         head = self.git.head()
         ok, why = check_archive_only(self.git, ready["H"], head, self.cfg["transcript_dir"], self.state["pr"]["number"],
                                      self.state.get("archived", {}))
+        if not ok and self.git.shallow():  # truncated history: retryable, never an invalidation
+            raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} cannot be established in a shallow "
+                                 "repository; retry with complete history")
         if not ok:
             self.invalidate_ready_durably("; ".join(why))
         try:
