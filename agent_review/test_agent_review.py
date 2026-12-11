@@ -2102,6 +2102,42 @@ class ArchiveRecoveryTests(Base):
         self.hold_then_verify(enrollment, handoff, reviews, grafts.unlink)
 
 
+    def test_a_graft_adding_a_parent_holds_the_handoff_unchanged(self):  # R33-F3 (round 34)
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        # SIMULATED: a static graft keeps H as A's first parent and adds another, so A looks like a merge
+        grafts.write_text(f"{handoff['A']} {handoff['H']} {env.base_root}\n", encoding="utf-8")
+        self.assertEqual(0, subprocess.run(["git", "-C", str(env.work), "merge-base", "--is-ancestor", handoff["H"],
+                                            handoff["A"]], capture_output=True).returncode)
+        self.hold_then_verify(enrollment, handoff, reviews, grafts.unlink)
+
+    def test_a_replacement_cannot_add_records_to_the_recorded_archive(self):  # R34-F3
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        folder = env.controller().transcript_folder()
+        git(env.work, "checkout", "--quiet", "--detach", handoff["A"])
+        (env.work / folder / "999-r99-review.md").write_text("an extra record\n", encoding="utf-8")
+        git(env.work, "add", folder)
+        git(env.work, "commit", "--quiet", "-m", "replacement view with an extra record")
+        replacement = git(env.work, "rev-parse", "HEAD")
+        git(env.work, "checkout", "--quiet", env.branch)
+        git(env.work, "replace", handoff["A"], replacement)  # SIMULATED: a static replacement for archive A
+        self.assertIn("999-r99-review.md", git(env.work, "ls-tree", "-r", "--name-only", handoff["A"], "--", folder))
+        try:
+            code, out = self.resume_cli(enrollment)  # the recorded archive decides: still current
+            self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+            self.assertEqual(handoff, env.controller().state["handoff"])
+            self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        finally:
+            git(env.work, "replace", "-d", handoff["A"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""
@@ -5451,6 +5487,36 @@ class DevProcRoundOneTests(CrashFixture, Base):
         with self.assertRaises(ar.Stop) as stop:
             again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))
         self.assertIn("was modified or removed", stop.exception.reason)
+
+    def test_carried_records_under_an_accented_directory_survive_default_quoting(self):  # R34-F2
+        env = Env("foreground", cfg_overrides={"transcript_dir": "docs/r\u00e9visions"})
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        try:
+            git(env.work, "config", "core.quotePath", "false")  # the earlier enrollment archived with quoting off
+            ctl = env.controller()
+            self.to_finalize(ctl)
+            self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+            ctl.cancel("start over")
+            git(env.work, "config", "--unset", "core.quotePath")  # default display quoting from here on
+            self.assertIn('"', git(env.work, "ls-tree", "-r", "--name-only", "HEAD"))  # Git now quotes those paths
+            project = env.wf / "projects" / "test.json"
+            cfg = ar.read_json(project)
+            cfg["transcript_dir"] = "docs/agent-transcripts"
+            ar.atomic_write_json(project, cfg)
+            folder, state = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+            self.assertTrue(all(rel.startswith("docs/r\u00e9visions/") for rel in state["archived"]))
+            again = ar.Controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                                  sleep=lambda s: None, workflow_root=env.wf)
+            again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))  # intact carried records pass
+            carried = sorted(state["archived"])[0]
+            (env.work / carried).write_text("altered\n", encoding="utf-8")
+            git(env.work, "commit", "--quiet", "-am", "alter a carried record")
+            with self.assertRaises(ar.Stop) as stop:
+                again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))
+            self.assertIn("was modified or removed", stop.exception.reason)
+        finally:
+            self.env = original
 
 class DevProcRoundTwoTests(CrashFixture, Base):
     """Regressions for the development-process round-2 review findings (reuses the crash fixture)."""

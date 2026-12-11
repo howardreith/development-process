@@ -3277,6 +3277,47 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual("settled", out["result"], out)
         self.assertEqual(0, self.corrections(env))
 
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a carriage return")
+    def test_settlement_never_reads_an_endpoint_differing_by_a_carriage_return(self):  # R33-F1 (round 34)
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
+        approved = t.git(env.work, "remote", "get-url", "origin")
+        lookalike = approved + "\r"  # a repository without the branch, differing only by a terminal carriage return
+        subprocess.run(["git", "init", "--quiet", "--bare", lookalike], check=True)
+        subprocess.run(["git", "-C", str(env.work), "remote", "set-url", "origin", lookalike], check=True)
+        for _ in (1, 2):
+            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+            self.assertEqual("incomplete", out["result"], out)
+        self.assertEqual(0, self.corrections(env))
+        self.assertEqual("posted", env.controller().state["publications"][receipts[-1]]["state"])
+        t.git(env.work, "remote", "set-url", "origin", approved)
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("settled", out["result"], out)
+        self.assertEqual(0, self.corrections(env))
+
+    def test_an_interrupted_finalization_with_hidden_ancestry_holds_or_reopens(self):  # R34-F1
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)  # the archive is recorded; finalization was interrupted
+        head = t.git(env.work, "rev-parse", "HEAD")
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(head + "\n", encoding="utf-8")  # SIMULATED: a static graft hides H behind archive A
+        try:
+            code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+            self.assertNotEqual(0, code, out)
+            state = env.controller().state
+            self.assertTrue(state.get("ready_review"))  # intact evidence: the verdict is held for retry
+            self.assertEqual("finalize", state["phase"])
+            self.bound_logs_removed(env)
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])
+        finally:
+            grafts.unlink()
+        state = env.controller().state
+        self.assertIsNone(state.get("ready_review"))  # lost evidence: development reopened for a new review
+        self.assertEqual("develop", state["phase"])
+        self.assert_handoff_retracted(env, enrollment)
+
     def test_settlement_with_a_stable_user_level_rewrite_reads_the_enrolled_repository(self):  # R26-F1 (r29)
         env = self.ready_fixture()
         enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive

@@ -537,10 +537,16 @@ How the controller checks a scenario:
   Membership, the reviewed-source-to-archive comparison and its fallback
   all read the recorded objects (replacement refs are ignored in every
   namespace; a shallow boundary or legacy graft that hides the ancestry
-  holds the handoff), and an unreadable archived record, wherever its
+  holds the handoff, and with a graft only a tree-level difference outside
+  the transcript records proves a material change), every transcript check
+  for a handoff (names, modes, contents, delivered parts) reads archive A's
+  recorded tree with literal path names, and during finalization an
+  inconclusive check holds the ready verdict unless its bound scenario
+  evidence is lost, which reopens development; an unreadable archived
+  record, wherever its
   recorded path lies (including an earlier enrollment's transcript
   directory), is inconclusive, never an altered transcript; origin's URL
-  is compared exactly as Git prints it; a worktree with legacy grafts or a shallow
+  is compared byte-exactly as Git prints it; a worktree with legacy grafts or a shallow
   boundary decides nothing, and the pause names the override, which the
   controller never changes. A movement the built-in push helper reads from
   origin (whose URLs it rechecks after the read) is re-read through such an

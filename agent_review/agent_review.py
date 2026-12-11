@@ -1427,8 +1427,15 @@ class Git:
     def remote_url(self):
         """origin's effective URL exactly as Git prints it (only the line terminator removed: a URL may end in any
         character, such as U+00A0, that str.strip() would drop)."""
-        out = run(["git", "-C", self.root, "remote", "get-url", "origin"]).stdout
-        return out[:-1] if out.endswith("\n") else out
+        argv = ["git", "-C", self.root, "remote", "get-url", "origin"]
+        proc = subprocess.run(argv, capture_output=True, timeout=300)  # bytes: no newline translation
+        if proc.returncode != 0:
+            raise CommandError(argv, proc)
+        out = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else proc.stdout
+        try:
+            return out.decode("utf-8")
+        except UnicodeDecodeError as exc:  # not comparable exactly with the allowlist: nothing is approved
+            raise UsageError("origin's URL cannot be compared exactly with the approved remotes") from exc
 
     def remote_head(self, branch):
         return exact_head(run(["git", "-C", self.root, "ls-remote", "--heads", "origin", f"refs/heads/{branch}"]).stdout,
@@ -1473,8 +1480,21 @@ class Git:
         proc = subprocess.run(["git", "-C", self.root, "show", f"{commit}:{path}"], capture_output=True)
         return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else None
 
-    def tree_files(self, commit, folder):
-        return [p for p in self("ls-tree", "-r", "--name-only", commit, "--", folder).splitlines() if p]
+    def tree_files(self, commit, *folders):
+        """Literal tree entry names (NUL-delimited, so Git's display quoting never alters a path)."""
+        out = run(["git", *getattr(self, "prefix", ()), "-C", self.root, "ls-tree", "-r", "-z", "--name-only", commit,
+                   "--", *folders]).stdout
+        return [p for p in out.split("\0") if p]
+
+    def tree_modes(self, commit, folder):
+        """{literal path: mode} for the tree entries under folder."""
+        out = run(["git", *getattr(self, "prefix", ()), "-C", self.root, "ls-tree", "-r", "-z", commit, "--",
+                   folder]).stdout
+        modes = {}
+        for entry in filter(None, out.split("\0")):  # "<mode> <type> <object>\t<path>"
+            meta, _, path = entry.partition("\t")
+            modes[path] = meta.split(" ")[0]
+        return modes
 
 
 class StrictGit(Git):
@@ -1483,9 +1503,10 @@ class StrictGit(Git):
     CommandError instead of answering no, so only Git's own answers decide (failures stay retryable). Legacy grafts,
     which --no-replace-objects does not disable, are detected separately (history_overrides)."""
 
+    prefix = ("--no-replace-objects",)
+
     def __call__(self, *args, check=True, input_text=None):
-        return run(["git", "--no-replace-objects", "-C", self.root, *args], check=check,
-                   input_text=input_text).stdout.strip()
+        return run(["git", *self.prefix, "-C", self.root, *args], check=check, input_text=input_text).stdout.strip()
 
     def ancestry(self, a, b) -> bool:
         argv = ["git", "--no-replace-objects", "-C", self.root, "merge-base", "--is-ancestor", a, b]
@@ -4491,9 +4512,9 @@ class Controller:
         try:  # a record proven absent or changed in a readable tree is a finding; an unreadable object is not
             # every recorded path, including records carried from an earlier enrollment's transcript directory
             dirs = sorted({rel.rpartition("/")[0] or "." for rel in archived})
-            present = {p for p in strict("ls-tree", "-r", "--name-only", commit, "--", *dirs).splitlines() if p} \
-                if archived else set()
+            present = set(strict.tree_files(commit, *dirs)) if archived else set()
             actual = {rel: strict.blob_sha256(commit, rel) for rel in archived if rel in present}
+            names, modes = strict.tree_files(commit, folder), strict.tree_modes(commit, folder)  # the recorded tree
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             raise LandingUnknown("PAUSED", f"the archived records cannot be read in {short(commit)} ("
                                            + observation_failure(exc) + "); retry once the repository's objects are "
@@ -4501,13 +4522,12 @@ class Controller:
         for rel, digest in archived.items():
             if actual.get(rel) != digest:
                 raise Stop("BLOCKED", f"archived record {rel} was modified or removed in {short(commit)}")
-        foreign = [p for p in self.git.tree_files(commit, folder) if p not in archived]
+        foreign = [p for p in names if p not in archived]
         if foreign:
             raise Stop("BLOCKED", "unapproved transcript records in the candidate: " + ", ".join(foreign[:5]))
-        for line in filter(None, self.git("ls-tree", "-r", commit, "--", folder).splitlines()):
-            mode, _, rest = line.partition(" ")
+        for path, mode in modes.items():
             if mode != "100644":
-                raise Stop("BLOCKED", f"transcript record {rest.partition(chr(9))[2]} has mode {mode}")
+                raise Stop("BLOCKED", f"transcript record {path} has mode {mode}")
 
     def verify_transcript_delta(self, base, head):
         """Everything the review diff excludes (the whole transcript tree, any PR) must be the controller's own
@@ -8126,13 +8146,14 @@ class Controller:
         self.transition(self.state["phase"], f"owner resume: {reason}{note}")
 
     # -- archive and readiness ---------------------------------------------------------
-    def unarchived_parts(self, pub, folder=None):
+    def unarchived_parts(self, pub, folder=None, commit="HEAD", git=None):
         """Delivered parts of a publication whose marker is in none of its committed records (read from the
-        committed tree at HEAD, not the working copy)."""
+        committed tree at commit, HEAD by default, not the working copy)."""
+        git = git or self.git
         rel_dir = self.transcript_folder()
-        names = [n for n in self.git("ls-tree", "-r", "--name-only", "HEAD", "--", rel_dir).splitlines()
+        names = [n for n in git.tree_files(commit, rel_dir)
                  if n.endswith((f"-{pub['key']}.md", f"-{pub['key']}-supplement.md", f"-{pub['key']}-envelope.json"))]
-        texts = "".join(self.git("show", f"HEAD:{n}") for n in names)
+        texts = "".join(git("show", f"{commit}:{n}") for n in names)
         return [q for q in pub["parts"] if q.get("comment_id") and q["marker"] not in texts]
 
     def transcript_folder(self):
@@ -8418,6 +8439,24 @@ class Controller:
         return [intent for intent in self.state.get("superseded_archive_intents") or []
                 if not intent.get("resolution") and "files" in intent]
 
+    def classify_comparison(self, git, source, head, ok, why):
+        """(hidden, why) for the reviewed-source-to-archive comparison read through git (canonical). A legacy graft
+        makes the parent walk unreliable, so only a tree-level difference outside the transcript records (independent
+        of parents) establishes a material change; otherwise the comparison is hidden. A shallow boundary hides it
+        when Git cannot establish the ancestry."""
+        if ok:
+            return False, why
+        if git.history_overrides():
+            prefix = self.cfg["transcript_dir"].strip("/") + "/"
+            changed = [p for p in git("diff", "--name-only", "-z", source, head).split("\0")
+                       if p and not p.startswith(prefix)]
+            if changed:
+                return False, ["source files differ from the reviewed candidate: " + ", ".join(changed[:5])]
+            return True, why
+        if git.shallow():
+            return not git.is_ancestor(source, head), why
+        return False, why
+
     def readiness(self, archive_head, receipt=None, status_section=None):
         ready = self.state.get("ready_review")
         reasons, notes = [], []
@@ -8430,8 +8469,7 @@ class Controller:
         try:  # an unreadable commit or tree raises instead of reading as "not an ancestor"
             ok, why = check_archive_only(canonical, ready["H"], archive_head, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], self.state.get("archived", {}))
-            hidden = not ok and (canonical.shallow() or bool(canonical.history_overrides())) \
-                and not canonical.is_ancestor(ready["H"], archive_head)  # a boundary or graft hides the ancestry
+            hidden, why = self.classify_comparison(canonical, ready["H"], archive_head, ok, why)
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # unreadable history: inconclusive
             self.state.setdefault("notes", []).append(f"{now_iso()} archive comparison failed: {exc}")  # local
             inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} could not be completed ("
@@ -8467,9 +8505,14 @@ class Controller:
             reasons.append(f"PR head {short(pr['headRefOid'])} is not {short(archive_head)}")
         unresolved = sorted(k for k, p in self.state.get("publications", {}).items()
                             if any(part.get("posting_since") and not part.get("comment_id") for part in p["parts"]))
-        uncovered = sorted(k for k, p in self.state.get("publications", {}).items()
-                           if k in set(self.state.get("archived_keys", [])) and p["state"] in ("superseded", "withdrawn")
-                           and self.unarchived_parts(p))
+        try:  # delivered parts must be in the recorded archive itself, read canonically
+            uncovered = sorted(k for k, p in self.state.get("publications", {}).items()
+                               if k in set(self.state.get("archived_keys", [])) and p["state"] in ("superseded", "withdrawn")
+                               and self.unarchived_parts(p, commit=archive_head, git=canonical))
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            inconclusive.append(f"the records at {short(archive_head)} could not be read ("
+                                + observation_failure(exc) + ")")
+            uncovered = []
         if uncovered:
             reasons.append("committed records lack delivered parts of " + ", ".join(uncovered))
         open_defects = sorted(fid for fid, e in self.state.get("findings", {}).items()  # follow-ups excluded
@@ -8801,6 +8844,14 @@ class Controller:
                     self.retire_archive_intent()
             raise
 
+    def hold_or_reopen(self, ready, reason):
+        """An inconclusive check during finalization: the ready verdict is held for retry (PAUSED) unless its bound
+        scenario evidence is independently lost, which reopens development for a new review."""
+        lost = self.ready_scenario_problems(ready)
+        if lost:
+            return self.scenario_reopen(lost)
+        raise Stop("PAUSED", reason)
+
     def finalize(self):
         self.check_stop_request()
         self.settle_publications()
@@ -8818,14 +8869,15 @@ class Controller:
         try:  # an unreadable commit or tree is a retryable pause, never an invalidation
             ok, why = check_archive_only(canonical, ready["H"], head, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], self.state.get("archived", {}))
-            hidden = not ok and (canonical.shallow() or bool(canonical.history_overrides())) \
-                and not canonical.is_ancestor(ready["H"], head)  # a boundary or graft hides the ancestry
+            hidden, why = self.classify_comparison(canonical, ready["H"], head, ok, why)
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
-            raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} could not be completed ("
-                                 + observation_failure(exc) + "); retry once the repository's objects are readable") from exc
-        if hidden:  # hidden ancestry: retry
-            raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} cannot be established in a "
-                                 "truncated or grafted history; retry once the recorded ancestry is visible")
+            return self.hold_or_reopen(ready, f"the comparison {short(ready['H'])}..{short(head)} could not be "
+                                              f"completed ({observation_failure(exc)}); retry once the repository's "
+                                              "objects are readable")
+        if hidden:  # hidden ancestry: retry, unless the bound scenario evidence is independently lost
+            return self.hold_or_reopen(ready, f"the comparison {short(ready['H'])}..{short(head)} cannot be "
+                                              "established in a truncated or grafted history; retry once the recorded "
+                                              "ancestry is visible")
         if not ok:
             self.invalidate_ready_durably("; ".join(why))
         try:
@@ -8844,7 +8896,10 @@ class Controller:
         except Stop as stop:
             self.archive_stop(stop)
         lost = self.ready_scenario_problems(ready)
-        reasons, notes = self.readiness(archive_head)  # also with a loss: independent blockers are carried, not dropped
+        try:
+            reasons, notes = self.readiness(archive_head)  # also with a loss: independent blockers are carried
+        except LandingUnknown as unknown:  # inconclusive alone holds; independently lost evidence still reopens
+            return self.hold_or_reopen(ready, unknown.reason)
         lost = lost or (self.ready_scenario_problems(ready) if reasons else None)  # or lost while readiness ran
         if lost:  # scenario evidence is gone or no longer satisfied: no retry makes this verdict current; a new review
             return self.scenario_reopen(lost, self.independent_blockers(reasons))
