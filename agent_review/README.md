@@ -526,17 +526,21 @@ How the controller checks a scenario:
   command holding the enrollment's writer lock (`resume`, `review`, `archive`,
   `finalize`), from an observation of the approved repository: each read
   runs in the enrolled worktree (so its repository-specific settings, such
-  as SSH authentication, apply) against origin's approved effective URL
-  through a fresh one-command alias (`-c url.<approved>.insteadOf=<alias>`),
-  so no stable local or user-level rewrite of that URL can redirect it, and
-  no configuration is written. Fetched history goes to a flat,
+  as SSH authentication, apply) through a temporary one-command remote that
+  carries origin's own access settings (upload service, proxy, ...) and
+  whose URL is a fresh alias for origin's approved effective URL
+  (`-c url.<approved>.insteadOf=<alias>`), so no stable local or user-level
+  rewrite of that URL can redirect it, and no configuration is written;
+  only the exact `refs/heads/<branch>` row of the advertisement counts. Fetched history goes to a flat,
   digest-named controller ref (never the tracking refs the push scan
-  trusts) and counts only when its tip is the head that read reports. A
-  worktree whose ancestry view is altered (replacement refs, legacy
-  grafts) or shallow decides nothing; the pause names the override, which
-  the controller never changes. A movement reported by the built-in push
-  helper's own lookup is confirmed by such an observation before it
-  invalidates anything. The controller assumes a cooperative local
+  trusts) and counts only when its tip is the head that read reports.
+  Membership is read from the recorded objects (replacement refs are
+  ignored in every namespace); a worktree with legacy grafts or a shallow
+  boundary decides nothing, and the pause names the override, which the
+  controller never changes. A movement the built-in push helper reads from
+  origin (whose URLs it rechecks after the read) is re-read through such an
+  observation; if that read is unavailable, the helper's established
+  reading still supersedes the ready review. The controller assumes a cooperative local
   environment: deliberately transient substitution of Git configuration,
   executables, hooks or history overrides during a single operation is
   outside its guarantees (owner amendment 2; issue #41). Anything

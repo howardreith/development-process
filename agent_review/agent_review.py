@@ -286,6 +286,16 @@ def public_failure(exc):
     return type(exc).__name__
 
 
+def exact_head(advertisement, branch):
+    """The commit of exactly refs/heads/<branch> in `ls-remote` output, which matches its pattern at any slash
+    boundary (refs/heads/backup/refs/heads/<branch> too); None when that exact ref is not advertised."""
+    for line in advertisement.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref.strip() == f"refs/heads/{branch}":
+            return sha.strip()
+    return None
+
+
 def observation_failure(exc):
     """Publication-safe text for a failed observation: the controller's own refusal, or the failed operation."""
     return str(exc) if isinstance(exc, UsageError) else public_failure(exc)
@@ -1418,8 +1428,7 @@ class Git:
         return self("remote", "get-url", "origin")
 
     def remote_head(self, branch):
-        out = self("ls-remote", "--heads", "origin", f"refs/heads/{branch}")
-        return out.split()[0] if out else None
+        return exact_head(self("ls-remote", "--heads", "origin", f"refs/heads/{branch}"), branch)
 
     def fetch(self, branch):
         self("fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
@@ -1429,11 +1438,9 @@ class Git:
         return self.ok("merge-base", "--is-ancestor", a, b)
 
     def history_overrides(self):
-        """Static overrides that change the ancestry Git presents (replacement refs, legacy info/grafts): their
-        descriptions, empty when the history Git walks is the recorded one."""
+        """Static overrides that change the ancestry Git presents even with replacement refs disabled (legacy
+        info/grafts): their descriptions, empty when the recorded history is what Git walks."""
         found = []
-        if self("for-each-ref", "--count=1", "refs/replace/"):
-            found.append("replacement refs (refs/replace/)")
         grafts = Path(self("rev-parse", "--git-path", "info/grafts"))
         grafts = grafts if grafts.is_absolute() else Path(self.root) / grafts
         if grafts.is_file() and grafts.read_text(encoding="utf-8", errors="replace").strip():
@@ -1467,14 +1474,27 @@ class Git:
 
 
 class StrictGit(Git):
-    """Git reads for deciding an archive's landing: an ancestry test or a read of an object the history names that
-    fails raises CommandError instead of answering no, so only Git's own answers decide (failures stay retryable)."""
+    """Git reads for deciding an archive's landing, on the recorded objects: replacement refs are ignored in every
+    namespace (--no-replace-objects), and an ancestry test or a read of an object the history names that fails raises
+    CommandError instead of answering no, so only Git's own answers decide (failures stay retryable). Legacy grafts,
+    which --no-replace-objects does not disable, are detected separately (history_overrides)."""
+
+    def __call__(self, *args, check=True, input_text=None):
+        return run(["git", "--no-replace-objects", "-C", self.root, *args], check=check,
+                   input_text=input_text).stdout.strip()
+
+    def ancestry(self, a, b) -> bool:
+        argv = ["git", "--no-replace-objects", "-C", self.root, "merge-base", "--is-ancestor", a, b]
+        proc = run(argv, check=False)
+        if proc.returncode not in (0, 1):
+            raise CommandError(argv, proc)
+        return proc.returncode == 0
 
     def is_ancestor(self, a, b) -> bool:
         return self.ancestry(a, b)
 
     def blob_sha256(self, commit, path):
-        argv = ["git", "-C", self.root, "show", f"{commit}:{path}"]
+        argv = ["git", "--no-replace-objects", "-C", self.root, "show", f"{commit}:{path}"]
         proc = subprocess.run(argv, capture_output=True)
         if proc.returncode != 0:
             raise CommandError(argv, proc)
@@ -3381,19 +3401,27 @@ class Controller:
 
     def observe(self, url, *args, git=None):
         """Run one Git read in the enrolled worktree (its repository-specific settings, such as authentication,
-        apply) against exactly this approved URL: a fresh opaque alias, mapped to the URL by a one-command
-        `-c url.<url>.insteadOf=<alias>`, is what Git resolves, so no stable rewrite of the URL itself can redirect
-        the read. "{remote}" in args stands for the alias. No configuration is written."""
-        alias = f"agent-review-observe-{uuid.uuid4().hex}:"
-        return (git or self.git)("-c", f"url.{url}.insteadOf={alias}",
-                                 *[alias if a == "{remote}" else a for a in args])
+        apply) against exactly this approved URL, through a temporary one-command remote that carries origin's own
+        access settings (uploadpack, proxy, ...) and whose URL is a fresh opaque alias mapped to the approved URL by
+        `-c url.<url>.insteadOf=<alias>`, so no stable rewrite of the URL itself can redirect the read. "{remote}" in
+        args stands for that remote. No configuration is written."""
+        token = uuid.uuid4().hex
+        alias, name = f"agent-review-observe-{token}:", f"agent-review-observe-{token}"
+        options = ["-c", f"url.{url}.insteadOf={alias}", "-c", f"remote.{name}.url={alias}"]
+        listed = run(["git", "-C", self.state["repo_root"], "config", "--get-regexp", r"^remote\.origin\."], check=False)
+        for line in listed.stdout.splitlines():  # origin's own access settings (uploadpack, proxy, ...) carry over
+            key, _, value = line.partition(" ")
+            setting = key[len("remote.origin."):]
+            if setting and setting not in ("url", "pushurl", "fetch", "push", "mirror"):
+                options += ["-c", f"remote.{name}.{setting}={value}"]
+        return (git or self.git)(*options, *[name if a == "{remote}" else a for a in args])
 
     def branch_head(self, branch=None):
         """A branch's head as the approved repository reports it: the observation that decides archive membership,
         handoff movement and receipt retirement (None when the branch is absent there)."""
-        out = self.observe(self.approved_url(), "ls-remote", "--heads", "--", "{remote}",
-                           f"refs/heads/{branch or self.state['branch']}")
-        return out.split()[0] if out else None
+        branch = branch or self.state["branch"]
+        return exact_head(self.observe(self.approved_url(), "ls-remote", "--heads", "--", "{remote}",
+                                       f"refs/heads/{branch}"), branch)
 
     def observation_ref(self, branch):
         """A flat, controller-only ref for an observed branch, named by a digest of the enrollment and branch, so
@@ -8263,7 +8291,7 @@ class Controller:
                 proc = run(argv, cwd=self.state["repo_root"], check=False, timeout=600)
                 detail = (proc.stderr or proc.stdout).strip()[-400:] if proc.returncode else ""
             unobserved = object()  # a failed lookup observes nothing; an observed ref is never replaced by one
-            observed = unobserved
+            observed = helper_saw = unobserved
             if not self.cfg.get("push_command"):
                 try:  # bound to the verified archive commit and its recorded parent
                     guarded_push(self.state, self.cfg, commit=commit, parent=pending["parent"])
@@ -8271,8 +8299,8 @@ class Controller:
                 except HeadMoved as exc:  # observed locally: the material commit stays unpushed
                     raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}",
                                source_moved=True) from exc
-                except RemoteMoved as exc:  # its named-origin reading is confirmed by an attributed observation below
-                    detail = str(exc)
+                except RemoteMoved as exc:  # a reading of the approved origin (the helper rechecks origin's URLs
+                    detail, helper_saw = str(exc), exc.observed  # after it); a later read confirms or supersedes it
                 except (UsageError, CommandError) as exc:
                     detail = str(exc)
             if not detail:
@@ -8281,8 +8309,8 @@ class Controller:
                 if observed is unobserved:
                     try:
                         observed = self.branch_head()
-                    except (CommandError, UsageError, OSError, subprocess.TimeoutExpired):  # retryable: resume checks again
-                        pass
+                    except (CommandError, UsageError, OSError, subprocess.TimeoutExpired):  # unavailable now: the
+                        observed = helper_saw  # helper's established reading stands (unobserved when there is none)
                 if observed is not unobserved and observed not in (commit, pending["parent"]):
                     where = short(observed) if observed else "no commit (the branch is gone)"
                     raise Stop("BLOCKED", f"remote branch moved to {where} during archive",
@@ -8382,8 +8410,14 @@ class Controller:
         if self.state["plan"]["checkpoints"][self.state["checkpoint_index"]]["type"] != "final":
             reasons.append("the active checkpoint is not the final checkpoint")
         inconclusive, unread = [], object()  # unread: the branch read was inconclusive (an absent branch is None)
-        ok, why = check_archive_only(self.git, ready["H"], archive_head, self.cfg["transcript_dir"],
-                                     self.state["pr"]["number"], self.state.get("archived", {}))
+        try:
+            ok, why = check_archive_only(self.git, ready["H"], archive_head, self.cfg["transcript_dir"],
+                                         self.state["pr"]["number"], self.state.get("archived", {}))
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # unreadable history: inconclusive
+            self.state.setdefault("notes", []).append(f"{now_iso()} archive comparison failed: {exc}")  # local
+            inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} could not be completed ("
+                                + observation_failure(exc) + ")")
+            ok, why = True, []
         if not ok and self.git.shallow() and not self.git.is_ancestor(ready["H"], archive_head):
             # a shallow boundary hides the ancestry itself; a readable H..A interval still proves a source change
             inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} cannot be established in a "
@@ -8505,7 +8539,7 @@ class Controller:
         if base_now:
             try:
                 merge_base = self.git("merge-base", ready["H"], base_now)
-            except CommandError as exc:  # hidden ancestry (for example a shallow boundary): inconclusive
+            except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # hidden ancestry, timeout: inconclusive
                 self.state.setdefault("notes", []).append(f"{now_iso()} target comparison failed: {exc}")  # local
                 inconclusive.append(f"the merge base of {short(ready['H'])} and target {short(base_now)} cannot be "
                                     "established (" + observation_failure(exc) + "); retry with complete history")
@@ -8957,10 +8991,10 @@ class Controller:
         try:
             reasons, _ = self.readiness(handoff["A"], receipt=f"final-status-{short(handoff['A'])}",
                                         status_section=handoff.get("status_section"))
-        except LandingUnknown:
+        except (LandingUnknown, CommandError, OSError, subprocess.TimeoutExpired):
             ready = self.state.get("ready_review")
             lost = self.ready_scenario_problems(ready) if ready else []
-            if lost:  # independent evidence that the handoff is stale still decides
+            if lost:  # independent evidence that the handoff is stale still decides, whatever Git could not
                 return "; ".join(lost)
             raise  # neither current nor superseded: the caller holds the handoff unchanged
         except Stop as stop:

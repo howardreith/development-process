@@ -2704,6 +2704,48 @@ class RecoveryPathTests(unittest.TestCase):
             shallow.unlink()
         self.assert_retired_once(env, enrollment, reviews)
 
+    def test_an_unreadable_comparison_tree_holds_or_retires_by_the_evidence(self):  # R27-F1 (round 30)
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        tree = t.git(env.work, "rev-parse", f"{handoff['H']}^{{tree}}")
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        loose = (common if common.is_absolute() else env.work / common) / "objects" / tree[:2] / tree[2:]
+        self.assertTrue(loose.is_file())
+        hidden = loose.with_name(loose.name + ".away")
+        loose.rename(hidden)  # SIMULATED: the reviewed source's tree cannot be read (a real Git failure)
+        try:
+            code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check"])
+            self.assertEqual(ar.EXIT_USAGE, code, out)  # inconclusive alone: held
+            self.assertEqual(handoff, env.controller().state["handoff"])
+            self.bound_logs_removed(env)
+            code, out = t.run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertIs(False, out["handoff_current"], out)
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check again"])
+        finally:
+            hidden.rename(loose)
+        self.assert_retired_once(env, enrollment, reviews)
+
+    def test_only_the_exact_branch_decides_a_receipt(self):  # R30-F1
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
+        other = env.root / "other"
+        subprocess.run(["git", "clone", "--quiet", "-b", env.branch, str(env.origin), str(other)], check=True)
+        (other / "x.txt").write_text("x", encoding="utf-8")
+        t.git(other, "add", "x.txt")
+        t.git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "elsewhere")
+        backup = f"refs/heads/backup/refs/heads/{env.branch}"  # a suffix-matching branch, listed first
+        t.git(other, "push", "--quiet", "origin", f"HEAD:{backup}")
+        listed = t.git(env.work, "ls-remote", "--heads", "origin", f"refs/heads/{env.branch}").splitlines()
+        self.assertEqual(backup, listed[0].split("\t")[1])
+        for _ in (1, 2):
+            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+            self.assertEqual("settled", out["result"], out)
+        self.assertEqual(0, self.corrections(env))
+        self.assertEqual("posted", env.controller().state["publications"][receipts[-1]]["state"])
+        t.git(other, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")  # the enrolled branch moves
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.corrections(env))
+
     def test_a_hidden_merge_base_never_hides_genuine_movement(self):  # R27-F1 (round 29)
         env, enrollment, handoff, reviews = self.handed_off_scenario()
         other = env.root / "other"
