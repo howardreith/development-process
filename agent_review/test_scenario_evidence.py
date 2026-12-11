@@ -3432,6 +3432,32 @@ class ReceiptIdentityTests(unittest.TestCase):
         self.assertEqual((ar.EXIT_USAGE, 0), (code, len(env.reviewer.calls)), out)
         self.assertIn("start marker records other gate settings", str(out))
 
+    def test_a_start_marker_must_record_its_receipts_invocation(self):  # R24-F1
+        for field in ("argv", "candidate"):
+            with self.subTest(field=field):
+                env = self.make(SAVE_LOAD)
+                env.commit("feature.txt", "fixed\n", "repair save/load")
+                env.push()
+                ctl = env.controller()
+                passed = ctl.run_gate("smoke", ["--scenario", "save_load"])
+                self.assertTrue(passed["passed"])
+                markers = [p for p in (ctl.dir / "evidence").glob("gate-smoke-*.pending")
+                           if ar.read_json(p).get("run_id") == passed["run_id"]]
+                self.assertEqual(1, len(markers))
+                body = ar.read_json(markers[0])
+                # SIMULATED: a recovered marker keeps its file name, run ID, start and settings digest, but its own
+                # record names another invocation (unfiltered smoke) or another candidate
+                body[field] = body["argv"][:-2] if field == "argv" else "0" * 40
+                ar.atomic_write_json(markers[0], body)
+                env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+                code, out = self.review(env)
+                self.assertEqual((ar.EXIT_USAGE, 0), (code, len(env.reviewer.calls)), out)
+                self.assertIn("start marker records another candidate, gate or argument list", str(out))
+                fresh = env.controller().run_gate("smoke", ["--scenario", "save_load"])  # a fresh matching run
+                code, out = self.review(env)
+                self.assertEqual((0, 1), (code, len(env.reviewer.calls)), out)
+                self.assertEqual(fresh["run_id"], env.reviewer.calls[0]["request"]["required_scenarios"][0]["run_id"])
+
     def test_a_scenario_receipt_needs_a_valid_run_identity(self):  # R3-F2 (round 4)
         env = self.make(SAVE_LOAD)
         env.commit("feature.txt", "fixed\n", "repair save/load")

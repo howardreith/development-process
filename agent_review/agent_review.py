@@ -187,6 +187,11 @@ class UsageError(Exception):
     """Refused: bad input, wrong target or lock held. Nothing is published."""
 
 
+class LandingUnknown(Stop):
+    """Transcript records cannot be verified yet because a superseded archive's landing is not established: an
+    inconclusive, retryable state, never evidence that a handoff or review was superseded."""
+
+
 class HeadMoved(UsageError):
     """The built-in archive push found the local branch away from the verified archive commit: nothing was pushed."""
 
@@ -1428,6 +1433,18 @@ class Git:
 
     def is_ancestor(self, a, b) -> bool:
         return self.ok("merge-base", "--is-ancestor", a, b)
+
+    def has_object(self, sha) -> bool:
+        """Whether the object exists here as Git establishes it (exit 0 or 1); any other outcome raises CommandError."""
+        argv = ["git", "-C", self.root, "cat-file", "-e", sha]
+        proc = run(argv, check=False)
+        if proc.returncode not in (0, 1):
+            raise CommandError(argv, proc)
+        return proc.returncode == 0
+
+    def shallow(self) -> bool:
+        """Whether this repository's history is truncated at a shallow boundary (ancestry answers 'no' there)."""
+        return self("rev-parse", "--is-shallow-repository") == "true"
 
     def ancestry(self, a, b) -> bool:
         """Whether a is an ancestor of b as Git establishes it (exit 0 or 1); any other outcome (an unreadable or
@@ -4397,7 +4414,7 @@ class Controller:
         folder = f"{self.cfg['transcript_dir'].strip('/')}/pr-{self.state['pr']['number']}"
         unresolved = self.unresolved_superseded_archives()
         if unresolved:
-            raise Stop("PAUSED", f"whether the archive commit(s) "
+            raise LandingUnknown("PAUSED", f"whether the archive commit(s) "
                                  f"{', '.join(short(i.get('commit')) for i in unresolved)} of a superseded source "
                                  "landed on the branch is not yet established, so the records inventory is incomplete; "
                                  "a writer-locked resume, review, archive or finalize establishes it once the enrolled "
@@ -6248,6 +6265,9 @@ class Controller:
                             "or deadline)")
         elif not marked:
             problems.append("its run has no start marker recording the gate settings it ran under; run it again")
+        elif OTHER_INVOCATION in marked:
+            problems.append("its start marker records another candidate, gate or argument list than its receipt; run "
+                            "it again")
         elif any(settings != recorded for settings in marked):
             problems.append("its start marker records other gate settings than its receipt (an earlier controller or "
                             "damage); run it again")
@@ -7785,7 +7805,10 @@ class Controller:
             self.save()
         self.reconcile_archives()  # under the writer lock, before the handoff or a successor is judged
         if self.state["status"] == "AWAITING_OWNER_REVIEW" or self.state["phase"] == "done":
-            moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
+            try:
+                moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
+            except LandingUnknown as unknown:  # retryable: the handoff and its accepted review are kept unchanged
+                raise RefusedUnchanged(f"resume refused; the handoff is unchanged: {unknown.reason}") from unknown
             if not moved:
                 self.state.update(status="AWAITING_OWNER_REVIEW", status_reason="handoff verified current on resume")
                 self.save()
@@ -8264,16 +8287,20 @@ class Controller:
     def archive_landing(self, intent):
         """Whether a superseded archive reached the branch, as Git establishes it from the approved endpoint:
         'landed' (the fetched branch contains its commit and the commit passes its exact-inventory check), 'unlanded'
-        (no archive commit was made, or the branch does not contain it), 'mismatch' (it landed but fails the
-        inventory check on readable content), or None (unknown: an unapproved origin, an absent branch, a failed fetch
-        or an unreadable object; retryable, never a disposition)."""
+        (no archive commit was made, or the complete fetched history does not contain it), 'mismatch' (it landed but
+        fails the inventory check on readable content), or None (unknown: an unapproved origin, an absent branch, a
+        failed fetch, an unreadable object, or a 'no' from history truncated at a shallow boundary; retryable, never a
+        disposition). Without a shallow boundary a fetch makes the branch's whole history present, so a commit missing
+        afterwards (for example an obsolete, pruned archive) is not in it."""
         if not intent.get("commit"):
             return "unlanded"
         strict = StrictGit(self.state["repo_root"])
         try:
             fetched = strict.fetch_at(self.approved_origin(), self.state["branch"])
-            if fetched != intent["commit"] and not strict.ancestry(intent["commit"], fetched):
-                return "unlanded"
+            if fetched != intent["commit"]:
+                complete = not strict.shallow()  # only complete history can answer "not contained"
+                if not strict.has_object(intent["commit"]) or not strict.ancestry(intent["commit"], fetched):
+                    return "unlanded" if complete else None
             expected = {f["rel"]: f["sha256"] for f in intent["files"]}
             problems = self.archive_commit_problems(intent["parent"], intent["commit"], expected, git=strict)
         except (CommandError, UsageError, OSError, subprocess.TimeoutExpired):
@@ -8364,6 +8391,8 @@ class Controller:
         missing = self.missing_publications(include_receipt=receipt)
         try:
             self.verify_transcripts(archive_head)  # every recorded record present and intact at the handoff head
+        except LandingUnknown:
+            raise  # inconclusive: readiness is held, never reported as a reason it is not current
         except Stop as stop:
             reasons.append(stop.reason)
         accepted = next((r for r in self.state["rounds"] if r["round"] == ready["round"]), {})
@@ -8617,15 +8646,19 @@ class Controller:
         handoff = self.state.get("handoff") or {}
         if self.state.get("phase") == "done" and handoff.get("A"):
             try:
-                remote, local = self.branch_head(), self.git.head()
+                remote = self.branch_head()
             except (CommandError, UsageError, OSError, subprocess.TimeoutExpired) as exc:
                 raise RefusedUnchanged(f"archive refused; nothing was changed: the enrolled branch could not be read "
                                        f"from the approved repository ({type(exc).__name__})") from exc
-            if remote != handoff["A"]:
+            if remote != handoff["A"]:  # confirmed movement decides before any local read
                 moved = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
                          f"{short(handoff['A'])}")
                 self.reopen(moved)
                 return f"REOPENED: handoff superseded ({moved}); nothing was archived"
+            try:  # only explains the refusal
+                local = self.git.head()
+            except (CommandError, OSError, subprocess.TimeoutExpired):
+                local = handoff["A"]
             raise RefusedUnchanged(f"archive refused; nothing was changed: the handoff for archive {short(handoff['A'])} "
                                    "is current and is never archived past"
                                    + ("" if local == handoff["A"] else
@@ -8851,6 +8884,8 @@ class Controller:
         try:
             reasons, _ = self.readiness(handoff["A"], receipt=f"final-status-{short(handoff['A'])}",
                                         status_section=handoff.get("status_section"))
+        except LandingUnknown:
+            raise  # neither current nor superseded: the caller holds the handoff unchanged
         except Stop as stop:
             return stop.reason
         ready = self.state.get("ready_review")
@@ -9166,11 +9201,23 @@ def under_other_settings(path, data, gate, attested):
         and attested.get(path) == recorded
 
 
+OTHER_INVOCATION = "other-invocation"  # marker_settings: the start marker records another invocation than its receipt
+
+
+def same_invocation(body, data):
+    """Whether a start marker's own body records its receipt's invocation: the same candidate, gate and exact argument
+    list (compared as JSON values). A marker without them attests nothing."""
+    return isinstance(body, dict) and isinstance(data, dict) and isinstance(body.get("argv"), list) and \
+        all(json.dumps(body.get(k), sort_keys=True) == json.dumps(data.get(k), sort_keys=True)
+            for k in ("candidate", "gate", "argv"))
+
+
 def marker_settings(receipts):
     """{receipt path: [the settings each of its run's own start markers records]} for receipts with a well-formed
     run ID whose run has a start marker: the same invocation from both file names, the same well-formed run ID and
     the same start time, read from the marker file. A marker that records no settings (an earlier controller)
-    contributes None; a receipt without its own marker is absent."""
+    contributes None; one whose body records another candidate, gate or argument list than the receipt contributes
+    OTHER_INVOCATION; a receipt without its own marker is absent."""
     starts = {}
     for path, data, ident in receipts:
         if not data.get("pending"):
@@ -9183,12 +9230,13 @@ def marker_settings(receipts):
             continue
         settings = body.get("gate_settings_sha256")
         starts.setdefault((ident["gate"], ident["argv"], run_id_of(body)), []).append(
-            (body["started"], settings if isinstance(settings, str) else None))
+            (body["started"], settings if isinstance(settings, str) else None, body))
     out = {}
     for path, data, ident in receipts:
         if data.get("pending") or not run_id_of(data):
             continue
-        own = [settings for started, settings in starts.get((ident["gate"], ident["argv"], run_id_of(data)), [])
+        own = [settings if same_invocation(body, data) else OTHER_INVOCATION
+               for started, settings, body in starts.get((ident["gate"], ident["argv"], run_id_of(data)), [])
                if started == data.get("started")]
         if own:
             out[path] = own
@@ -9213,7 +9261,7 @@ def settle_markers(receipts):
     names), the same well-formed run ID and the same start (the marker body's start time is the receipt's, and its
     file name records that start, which precedes the receipt's completion). That receipt is the run, whichever
     settings it ran under. Any other marker stays outstanding for the invocation its own file name identifies."""
-    answered = {(ident["gate"], ident["argv"], run_id_of(data)): (data.get("started"), ident["stamp"])
+    answered = {(ident["gate"], ident["argv"], run_id_of(data)): (data.get("started"), ident["stamp"], data)
                 for _, data, ident in receipts if not data.get("pending") and run_id_of(data)}
 
     def settled(path, data, ident):
@@ -9225,8 +9273,8 @@ def settle_markers(receipts):
             return False
         match = answered.get((ident["gate"], ident["argv"], run_id_of(body)))
         if not match or not isinstance(body, dict) or not isinstance(body.get("started"), str) or \
-                body.get("started") != match[0]:
-            return False  # an absent or different start: unverified, outstanding for this invocation only
+                body.get("started") != match[0] or not same_invocation(body, match[2]):
+            return False  # an absent or different start or invocation: unverified, outstanding for this invocation
         try:  # the file name's start stamp (microseconds) is the body's start (seconds), and precedes completion
             stamp = dt.datetime.strptime(ident["stamp"], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=dt.timezone.utc)
             started = parse_iso(body["started"])
@@ -9340,11 +9388,17 @@ def guarded_push(state, cfg, commit=None, parent=None):
     push_urls = [u for u in git("remote", "get-url", "--push", "--all", "origin").splitlines() if u.strip()]
     if not push_urls or any(u not in cfg["allowed_remote_urls"] for u in push_urls):
         raise UsageError(f"origin's effective push destination(s) {push_urls} are not all approved")
+    # the approved receiver itself: the parent observation, the push and its verification all address this one URL,
+    # so a later change of `origin` cannot redirect them (several push URLs keep the by-name route, never for archives)
+    receiver = push_urls[0] if len(push_urls) == 1 else None
+    if commit is not None and receiver is None:
+        raise UsageError(f"an archive push needs exactly one approved push destination, not {len(push_urls)}")
+    observe = receiver or url
     head = git.head()
     if commit is not None and head != commit:
         raise HeadMoved(f"the local branch moved away from the verified archive commit {short(commit)}; nothing was "
                         "pushed")
-    remote = git.remote_head_at(url, branch)  # the approved URL itself, never the name resolved again
+    remote = git.remote_head_at(observe, branch)  # the approved URL itself, never the name resolved again
     if parent is not None and remote != parent:  # an absent branch included (a pre-push observation only)
         raise RemoteMoved("the remote branch is not at the archive's recorded parent", remote)
     if remote and not git.is_ancestor(remote, head):
@@ -9371,10 +9425,11 @@ def guarded_push(state, cfg, commit=None, parent=None):
                             "push checks; nothing was pushed")
         raise UsageError("the worktree changed during the push checks; nothing was pushed")
     try:  # the verified object, never symbolic HEAD; tags never follow
-        git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", "origin", f"{head}:refs/heads/{branch}")
+        git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", receiver or "origin",
+            f"{head}:refs/heads/{branch}")
     except CommandError as exc:
         raise UsageError(f"git push failed: {exc}")
-    after = git.remote_head_at(url, branch)
+    after = git.remote_head_at(observe, branch)
     if after != head:
         raise RemoteMoved("remote verification failed after push", after)
     return head
@@ -9832,7 +9887,11 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
                 or prior.get("status") != "AWAITING_OWNER_REVIEW"):
             raise UsageError("the predecessor must have a current owner-review handoff for this sprint")
         predecessor_controller = Controller(Path(read_json(claim)["dir"]), github=gh, workflow_root=root)
-        if predecessor_controller.handoff_superseded() is not None:
+        try:
+            superseded = predecessor_controller.handoff_superseded()
+        except LandingUnknown as unknown:
+            raise UsageError(f"the predecessor's owner-review handoff cannot be verified yet: {unknown.reason}")
+        if superseded is not None:
             raise UsageError("the predecessor's owner-review handoff is no longer current")
         handoff = predecessor_controller.state["handoff"]
         base, archive = handoff["H"], handoff["A"]
