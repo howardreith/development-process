@@ -525,17 +525,19 @@ How the controller checks a scenario:
   inventory kept. Whether it landed is established afterwards, only by a
   command holding the enrollment's writer lock (`resume`, `review`, `archive`,
   `finalize`), from an observation of the approved repository: each read
-  runs in the enrolled worktree (so its repository-specific settings, such
-  as SSH authentication, apply) through a temporary one-command remote that
-  carries origin's own access settings (upload service, proxy, ...) and
-  whose URL is a fresh alias for origin's approved effective URL
-  (`-c url.<approved>.insteadOf=<alias>`), so no stable local or user-level
-  rewrite of that URL can redirect it, and no configuration is written;
-  only the exact `refs/heads/<branch>` row of the advertisement counts. Fetched history goes to a flat,
+  runs in the enrolled worktree through the named `origin` remote, so every
+  setting the enrolled remote uses (authentication, upload service, proxy,
+  URL rewriting) applies exactly as for ordinary Git access, and counts only
+  when origin's effective URL (`remote get-url`, the same single rewrite the
+  transport applies) is approved before the read and unchanged after it;
+  no configuration is written, and only the exact `refs/heads/<branch>` row
+  of the advertisement counts. Fetched history goes to a flat,
   digest-named controller ref (never the tracking refs the push scan
   trusts) and counts only when its tip is the head that read reports.
-  Membership is read from the recorded objects (replacement refs are
-  ignored in every namespace); a worktree with legacy grafts or a shallow
+  Membership, the reviewed-source-to-archive comparison and its shallow
+  fallback all read the recorded objects (replacement refs are ignored in
+  every namespace), and an unreadable archived record is inconclusive,
+  never an altered transcript; a worktree with legacy grafts or a shallow
   boundary decides nothing, and the pause names the override, which the
   controller never changes. A movement the built-in push helper reads from
   origin (whose URLs it rechecks after the read) is re-read through such an

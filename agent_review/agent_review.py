@@ -3400,33 +3400,27 @@ class Controller:
             raise UsageError("origin is not an approved remote for this project")
         return url
 
-    def observe(self, url, *args, git=None, raw=False):
-        """Run one Git read in the enrolled worktree (its repository-specific settings, such as authentication,
-        apply) against exactly this approved URL, through a temporary one-command remote that carries origin's own
-        access settings (uploadpack, proxy, ...) and whose URL is a fresh opaque alias mapped to the approved URL by
-        `-c url.<url>.insteadOf=<alias>`, so no stable rewrite of the URL itself can redirect the read. "{remote}" in
-        args stands for that remote. No configuration is written."""
-        token = uuid.uuid4().hex
-        alias, name = f"agent-review-observe-{token}:", f"agent-review-observe-{token}"
-        options = ["-c", f"url.{url}.insteadOf={alias}", "-c", f"remote.{name}.url={alias}"]
-        listed = run(["git", "-C", self.state["repo_root"], "config", "-z", "--get-regexp", r"^remote\.origin\."],
-                     check=False)
-        for record in filter(None, listed.stdout.split("\0")):  # origin's own access settings (uploadpack, proxy,
-            key, _, value = record.partition("\n")  # ...) carry over whole: -z keeps multiline values intact
-            setting = key[len("remote.origin."):]
-            if setting and setting not in ("url", "pushurl", "fetch", "push", "mirror"):
-                options += ["-c", f"remote.{name}.{setting}={value}"]
-        argv = [*options, *[name if a == "{remote}" else a for a in args]]
-        if raw:  # the output exactly as Git printed it
-            return run(["git", "-C", (git or self.git).root, *argv]).stdout
-        return (git or self.git)(*argv)
+    def observe(self, *args, git=None, raw=False):
+        """Run one Git read in the enrolled worktree through the named remote `origin`, so every setting the enrolled
+        remote uses (authentication, upload service, proxy, URL rewriting) applies natively, exactly as for ordinary
+        Git access. It counts only when origin's effective URL (`remote get-url`, which applies the same single
+        rewrite the transport does) is approved before the read and unchanged after it; nothing is written to
+        configuration. "{remote}" in args stands for origin. Deliberately transient substitution during the read is
+        outside the controller's guarantees (owner amendment 2)."""
+        url = self.approved_url()
+        argv = ["origin" if a == "{remote}" else a for a in args]
+        out = run(["git", "-C", (git or self.git).root, *argv]).stdout
+        if self.git.remote_url() != url:
+            raise UsageError("origin changed during the observation; nothing it returned is attributed to the enrolled "
+                             "repository")
+        return out if raw else out.strip()
 
     def branch_head(self, branch=None):
         """A branch's head as the approved repository reports it: the observation that decides archive membership,
         handoff movement and receipt retirement (None when the branch is absent there)."""
         branch = branch or self.state["branch"]
-        return exact_head(self.observe(self.approved_url(), "ls-remote", "--heads", "--", "{remote}",
-                                       f"refs/heads/{branch}", raw=True), branch)
+        return exact_head(self.observe("ls-remote", "--heads", "--", "{remote}", f"refs/heads/{branch}", raw=True),
+                          branch)
 
     def observation_ref(self, branch):
         """A flat, controller-only ref for an observed branch, named by a digest of the enrollment and branch, so
@@ -3443,8 +3437,8 @@ class Controller:
         if tip is None:
             raise UsageError(f"{branch} is absent from the approved repository")
         local = self.observation_ref(branch)
-        self.observe(self.approved_url(), "fetch", "--quiet", "--no-tags", "--refmap=", "{remote}",
-                     f"+refs/heads/{branch}:{local}", git=git)
+        self.observe("fetch", "--quiet", "--no-tags", "--refmap=", "{remote}", f"+refs/heads/{branch}:{local}",
+                     git=git)
         fetched = git("rev-parse", "--verify", f"{local}^{{commit}}")
         if fetched != tip:
             raise UsageError("the fetched history is not the approved repository's branch; nothing is attributed")
@@ -4490,8 +4484,16 @@ class Controller:
                                  + (" and its recorded ancestry is visible (this worktree's history is altered by "
                                     + ", ".join(overrides) + "; the controller never changes them)" if overrides else ""))
         archived = self.state.get("archived", {})
+        strict = StrictGit(self.state["repo_root"])
+        try:  # a record proven absent or changed in a readable tree is a finding; an unreadable object is not
+            present = set(strict.tree_files(commit, folder)) if archived else set()
+            actual = {rel: strict.blob_sha256(commit, rel) for rel in archived if rel in present}
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            raise LandingUnknown("PAUSED", f"the archived records cannot be read in {short(commit)} ("
+                                           + observation_failure(exc) + "); retry once the repository's objects are "
+                                           "readable") from exc
         for rel, digest in archived.items():
-            if self.git.blob_sha256(commit, rel) != digest:
+            if actual.get(rel) != digest:
                 raise Stop("BLOCKED", f"archived record {rel} was modified or removed in {short(commit)}")
         foreign = [p for p in self.git.tree_files(commit, folder) if p not in archived]
         if foreign:
@@ -7879,6 +7881,9 @@ class Controller:
                 moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
             except LandingUnknown as unknown:  # retryable: the handoff and its accepted review are kept unchanged
                 raise RefusedUnchanged(f"resume refused; the handoff is unchanged: {unknown.reason}") from unknown
+            except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # likewise an operational failure
+                raise RefusedUnchanged("resume refused; the handoff is unchanged: its verification could not be "
+                                       "completed (" + observation_failure(exc) + ")") from exc
             if not moved:
                 self.state.update(status="AWAITING_OWNER_REVIEW", status_reason="handoff verified current on resume")
                 self.save()
@@ -8415,16 +8420,17 @@ class Controller:
         if self.state["plan"]["checkpoints"][self.state["checkpoint_index"]]["type"] != "final":
             reasons.append("the active checkpoint is not the final checkpoint")
         inconclusive, unread = [], object()  # unread: the branch read was inconclusive (an absent branch is None)
-        try:  # strict: an unreadable commit or tree raises instead of reading as "not an ancestor"
-            ok, why = check_archive_only(StrictGit(self.state["repo_root"]), ready["H"], archive_head,
-                                         self.cfg["transcript_dir"], self.state["pr"]["number"],
-                                         self.state.get("archived", {}))
+        canonical = StrictGit(self.state["repo_root"])  # one view: recorded objects, failures raise
+        try:  # an unreadable commit or tree raises instead of reading as "not an ancestor"
+            ok, why = check_archive_only(canonical, ready["H"], archive_head, self.cfg["transcript_dir"],
+                                         self.state["pr"]["number"], self.state.get("archived", {}))
+            hidden = not ok and canonical.shallow() and not canonical.is_ancestor(ready["H"], archive_head)
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # unreadable history: inconclusive
             self.state.setdefault("notes", []).append(f"{now_iso()} archive comparison failed: {exc}")  # local
             inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} could not be completed ("
                                 + observation_failure(exc) + ")")
-            ok, why = True, []
-        if not ok and self.git.shallow() and not self.git.is_ancestor(ready["H"], archive_head):
+            ok, why, hidden = True, [], False
+        if hidden:
             # a shallow boundary hides the ancestry itself; a readable H..A interval still proves a source change
             inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} cannot be established in a "
                                 "shallow repository")
@@ -8799,13 +8805,15 @@ class Controller:
             except Stop as stop:  # a retry that observes the branch elsewhere invalidates like the first attempt
                 self.archive_stop(stop)
         head = self.git.head()
-        try:  # strict: an unreadable commit or tree is a retryable pause, never an invalidation
-            ok, why = check_archive_only(StrictGit(self.state["repo_root"]), ready["H"], head, self.cfg["transcript_dir"],
+        canonical = StrictGit(self.state["repo_root"])  # one view: recorded objects, failures raise
+        try:  # an unreadable commit or tree is a retryable pause, never an invalidation
+            ok, why = check_archive_only(canonical, ready["H"], head, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], self.state.get("archived", {}))
+            hidden = not ok and canonical.shallow() and not canonical.is_ancestor(ready["H"], head)
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} could not be completed ("
                                  + observation_failure(exc) + "); retry once the repository's objects are readable") from exc
-        if not ok and self.git.shallow() and not self.git.is_ancestor(ready["H"], head):  # hidden ancestry: retry
+        if hidden:  # hidden ancestry: retry
             raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} cannot be established in a shallow "
                                  "repository; retry with complete history")
         if not ok:

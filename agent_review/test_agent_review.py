@@ -1904,18 +1904,25 @@ class ArchiveRecoveryTests(Base):
         self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])
         self.assertEqual(reviews, len(env.reviewer.calls))
 
-    def upload_service_route(self, multiline=False):
+    def upload_service_route(self, multiline=False, carriage_return=False):
         """SIMULATED access: origin's approved URL is only reachable through its own per-remote upload and receive
         services (remote.origin.uploadpack / receivepack), which serve the disposable repository."""
         env = self.env
         helper = env.root / "fixture-service.py"
+        # the token as the platform's own named-origin Git passes it: POSIX shells keep the literal carriage return;
+        # Git for Windows' shell drops it for every route alike
+        expected = "marker" if os.name == "nt" else "mark\rer"
         helper.write_text("import subprocess, sys\n"
-                          f"sys.exit(subprocess.run(['git', sys.argv[1], {str(env.origin.resolve())!r}]).returncode)\n",
+                          + (f"if sys.argv[1] == 'upload-pack' and {expected!r} not in sys.argv: sys.exit(3)  # the exact token Git passes matters\n"
+                             if carriage_return else "")
+                          + f"sys.exit(subprocess.run(['git', sys.argv[1], {str(env.origin.resolve())!r}]).returncode)\n",
                           encoding="utf-8")
         url = str(env.root / "reachable-only-through-origin.git")
         command = f'"{Path(sys.executable).as_posix()}" "{helper.resolve().as_posix()}"'
         prefix = "FIXTURE_SERVICE=1\n" if multiline else ""  # a stable two-line service command
-        git(env.work, "config", "remote.origin.uploadpack", f"{prefix}{command} upload-pack")
+        suffix = " 'mark\rer'" if carriage_return else ""  # an argument holding a literal carriage return
+        subprocess.run(["git", "-C", str(env.work), "config", "remote.origin.uploadpack",
+                        f"{prefix}{command} upload-pack{suffix}"], check=True)
         git(env.work, "config", "remote.origin.receivepack", f"{command} receive-pack")
         git(env.work, "remote", "set-url", "origin", url)
         ctl = env.controller()
@@ -1931,9 +1938,22 @@ class ArchiveRecoveryTests(Base):
         self.per_remote_access_settings_still_finalize_and_reverify(multiline=True)
         self.assertIn("\n", git(env.work, "config", "remote.origin.uploadpack"))
 
-    def per_remote_access_settings_still_finalize_and_reverify(self, multiline=False):
+    def test_a_carriage_return_in_a_per_remote_setting_is_preserved(self):  # R29-F2 (round 32)
+        self.per_remote_access_settings_still_finalize_and_reverify(multiline=True, carriage_return=True)
+
+    def test_a_separate_git_config_file_does_not_hide_origin_settings(self):  # R29-F2 (round 32)
         env = self.env
-        url = self.upload_service_route(multiline)
+        other = env.root / "queries-only.gitconfig"
+        other.write_text("[user]\n\tname = someone\n", encoding="utf-8")
+        self.per_remote_access_settings_still_finalize_and_reverify(environment={"GIT_CONFIG": str(other)})
+
+    def per_remote_access_settings_still_finalize_and_reverify(self, multiline=False, carriage_return=False,
+                                                                environment=None):
+        env = self.env
+        url = self.upload_service_route(multiline, carriage_return)
+        patch = mock.patch.dict(os.environ, environment or {})
+        patch.start()
+        self.addCleanup(patch.stop)
         self.assertTrue(git(env.work, "ls-remote", "--heads", "origin"))  # normal Git access works
         self.assertNotEqual(0, subprocess.run(["git", "-C", str(env.work), "ls-remote", url],
                                               capture_output=True).returncode)  # only through origin's settings
@@ -1985,6 +2005,75 @@ class ArchiveRecoveryTests(Base):
         self.assertIsNone(ctl.branch_head("release"))  # a name without the character is a different, absent branch
         self.assertEqual(sha, ctl.fetch_attributed(target))  # and its history is observed
         self.assertEqual(sha, ar.Git(str(env.work)).remote_head(target))
+
+
+    def test_an_approved_url_containing_an_equals_sign_is_observed(self):  # R32-F2
+        env = self.env
+        equals = env.root / "with=equals" / "origin.git"
+        equals.parent.mkdir()
+        subprocess.run(["git", "clone", "--quiet", "--bare", str(env.origin), str(equals)], check=True)
+        env.origin = equals  # the simulated PR follows the same repository
+        git(env.work, "remote", "set-url", "origin", str(equals))
+        ctl = env.controller()
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {str(equals)})
+        ctl.save()
+        named = git(env.work, "ls-remote", "--heads", "origin", f"refs/heads/{env.branch}").split()[0]
+        self.assertEqual(named, env.controller().branch_head())  # the controller reads the same ref
+        self.to_finalize(env.controller())
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        code, out = run_cli(env, ["status", "--enrollment", ctl.state["enrollment_id"], "--remote"])
+        self.assertIs(True, out["handoff_current"], out)
+
+    def hold_then_verify(self, enrollment, handoff, reviews, restore):
+        env = self.env
+        try:
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertTrue(str(out["handoff_current"]).startswith("unknown"), out)
+            code, out = self.resume_cli(enrollment)
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("the handoff is unchanged", out["refused"])
+            self.assertEqual(handoff, env.controller().state["handoff"])
+            self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        finally:
+            restore()
+        code, out = self.resume_cli(enrollment)  # restored: the same handoff verifies
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(handoff, env.controller().state["handoff"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_an_unreadable_archive_tree_is_not_an_altered_transcript(self):  # R32-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        tree = git(env.work, "rev-parse", f"{handoff['A']}^{{tree}}")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        loose = (common if common.is_absolute() else env.work / common) / "objects" / tree[:2] / tree[2:]
+        self.assertTrue(loose.is_file())
+        hidden = loose.with_name(loose.name + ".away")
+        loose.rename(hidden)  # SIMULATED: A's root tree cannot be read locally; the branch and PR stay at A
+        self.hold_then_verify(enrollment, handoff, reviews, lambda: hidden.rename(loose))
+
+    def test_a_shallow_comparison_uses_one_canonical_view(self):  # R32-F3
+        env = self.env
+        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")
+        self.restore_push(good_push)
+        code, out = self.resume_cli(enrollment)  # completes the first archive and archives the stop notice too
+        self.assertEqual(ar.EXIT_OK, code, out)
+        handoff = env.controller().state["handoff"]
+        reviews = len(env.reviewer.calls)
+        between = git(env.work, "rev-list", "--reverse", f"{handoff['H']}..{handoff['A']}").split()
+        self.assertEqual(2, len(between))  # two archive commits after H
+        first = between[0]
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(first + "\n", encoding="utf-8")  # SIMULATED: canonical ancestry hidden at the first
+        git(env.work, "replace", "--graft", handoff["A"], handoff["H"])  # the ordinary view sees H again
+
+        def restore():
+            shallow.unlink()
+            git(env.work, "replace", "-d", handoff["A"])
+        self.hold_then_verify(enrollment, handoff, reviews, restore)
 
 
 class StaleCandidateTests(Base):

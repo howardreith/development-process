@@ -3251,11 +3251,14 @@ class RecoveryPathTests(unittest.TestCase):
         with mock.patch.object(ar.Git, "remote_url", approve_then_switch):
             code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
         t.git(env.work, "remote", "set-url", "origin", approved)
-        self.assertEqual("settled", out["result"], out)  # the approved repository answered: still at the archive
+        self.assertEqual("incomplete", out["result"], out)  # a detected identity change: retryable, nothing decided
         state = env.controller().state
         self.assertEqual(0, self.corrections(env))  # the valid receipt is left intact
         self.assertEqual("posted", state["publications"][receipts[-1]]["state"])
         self.assertTrue(state.get("handoff_receipt_at"))
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("settled", out["result"], out)  # the approved repository answers: still at the archive
+        self.assertEqual(0, self.corrections(env))
 
     def test_settlement_with_a_stable_user_level_rewrite_reads_the_enrolled_repository(self):  # R26-F1 (r29)
         env = self.ready_fixture()
