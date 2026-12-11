@@ -5,6 +5,7 @@ state, locks and publication ledger. Only the Codex reviewer and GitHub are simu
 FakeReviewer/FakeGitHub). The audit case: the smoke gate passes while the mission requires save/load.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -2627,35 +2628,96 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual(0, code, out)
         return env
 
-    def test_an_unreadable_branch_still_lets_lost_evidence_retire_a_handoff(self):  # R27-F1
+    def handed_off_scenario(self):
         env = self.ready_fixture()
         enrollment = env.controller().state["enrollment_id"]
         code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
         self.assertEqual((0, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
-        state = env.controller().state
-        handoff, reviews = state["handoff"], len(env.reviewer.calls)
+        return env, enrollment, env.controller().state["handoff"], len(env.reviewer.calls)
 
-        def unreadable(url, branch):  # SIMULATED: the approved transport fails for the feature and target refs alike
-            raise ar.CommandError(["git", "ls-remote"], argparse.Namespace(stderr="unreachable", stdout="",
-                                                                           returncode=128))
-        with mock.patch.object(ar, "isolated_remote_head", unreadable):
-            code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check"])
-        self.assertEqual(ar.EXIT_USAGE, code, out)  # the route alone: held, the handoff unchanged
-        self.assertEqual(handoff, env.controller().state["handoff"])
-        self.assertEqual(0, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
-        logs = [p for p in (env.controller().dir / "evidence").glob("gate-smoke-*.log")]
-        for log in logs:
+    @contextlib.contextmanager
+    def origin_unavailable(self, env):
+        """A real transport outage: the disposable bare origin is moved away (both the feature and target refs
+        become unreadable), while the simulated GitHub keeps serving its last PR view."""
+        real_pr, last, away = env.gh.pr, {}, env.origin.with_name("origin-away.git")
+
+        def pr(number):
+            if env.origin.exists():
+                last["data"] = real_pr(number)
+            return dict(last["data"])
+        env.gh.pr = pr
+        pr(env.controller().state["pr"]["number"])
+        env.origin.rename(away)
+        try:
+            yield
+        finally:
+            away.rename(env.origin)
+            env.gh.pr = real_pr
+
+    @staticmethod
+    def bound_logs_removed(env):
+        for log in (env.controller().dir / "evidence").glob("gate-smoke-*.log"):
             log.unlink()  # the completed handoff's bound save/load log is gone
-        with mock.patch.object(ar, "isolated_remote_head", unreadable):
-            code, out = t.run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
-            self.assertIs(False, out["handoff_current"], out)  # identified as stale despite the unreadable branch
-            code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check again"])
+
+    def assert_retired_once(self, env, enrollment, reviews):
         for _ in (1, 2):
             t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
         state = env.controller().state
         self.assertIsNone(state.get("handoff"))
         self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
         self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_an_unreadable_branch_still_lets_lost_evidence_retire_a_handoff(self):  # R27-F1, R29-F4
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        with self.origin_unavailable(env):
+            code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)  # the outage alone: held, the handoff unchanged
+        self.assertEqual(handoff, env.controller().state["handoff"])
+        self.assertEqual(0, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+        self.bound_logs_removed(env)
+        with self.origin_unavailable(env):
+            code, out = t.run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertIs(False, out["handoff_current"], out)  # stale despite the unreadable repository
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check again"])
+        self.assert_retired_once(env, enrollment, reviews)
+
+    def shallow_at(self, env, commit):
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        path = (common if common.is_absolute() else env.work / common) / "shallow"
+        path.write_text(commit + "\n", encoding="utf-8")  # SIMULATED: a real shallow boundary at this commit
+        return path
+
+    def test_a_hidden_merge_base_alone_holds_the_handoff(self):  # R27-F1 (round 29)
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        shallow = self.shallow_at(env, handoff["H"])  # the target tip stays readable; H's ancestry is hidden
+        try:
+            self.assertNotEqual(0, subprocess.run(["git", "-C", str(env.work), "merge-base", handoff["H"], "master"],
+                                                  capture_output=True).returncode)
+            code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check"])
+            self.assertEqual(ar.EXIT_USAGE, code, out)  # inconclusive alone: held
+            self.assertEqual(handoff, env.controller().state["handoff"])
+            self.bound_logs_removed(env)
+            code, out = t.run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertIs(False, out["handoff_current"], out)
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check again"])
+        finally:
+            shallow.unlink()
+        self.assert_retired_once(env, enrollment, reviews)
+
+    def test_a_hidden_merge_base_never_hides_genuine_movement(self):  # R27-F1 (round 29)
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        other = env.root / "other"
+        subprocess.run(["git", "clone", "--quiet", "-b", env.branch, str(env.origin), str(other)], check=True)
+        (other / "x.txt").write_text("x", encoding="utf-8")
+        t.git(other, "add", "x.txt")
+        t.git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "material")
+        t.git(other, "push", "--quiet", "origin", env.branch)
+        shallow = self.shallow_at(env, handoff["H"])
+        try:
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check"])
+        finally:
+            shallow.unlink()
+        self.assert_retired_once(env, enrollment, reviews)
 
     @staticmethod
     def alter_request(env):
@@ -3153,33 +3215,7 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual("posted", state["publications"][receipts[-1]]["state"])
         self.assertTrue(state.get("handoff_receipt_at"))
 
-    def test_a_temporary_origin_switch_during_the_read_cannot_retract(self):  # R26-F1 (round 28)
-        env = self.ready_fixture()
-        enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
-        stranger = env.root / "stranger.git"  # a repository without the branch
-        subprocess.run(["git", "init", "--quiet", "--bare", str(stranger)], check=True)
-        approved = t.git(env.work, "remote", "get-url", "origin")
-        real = ar.isolated_remote_head
-        switched = {"n": 0}
-
-        def switch_during_the_read(url, branch):  # SIMULATED: origin points elsewhere only while the read runs
-            t.git(env.work, "remote", "set-url", "origin", str(stranger))
-            try:
-                switched["n"] += 1
-                return real(url, branch)
-            finally:
-                t.git(env.work, "remote", "set-url", "origin", approved)
-        with mock.patch.object(ar, "isolated_remote_head", switch_during_the_read):
-            for _ in (1, 2):
-                code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
-                self.assertEqual("settled", out["result"], out)
-        self.assertTrue(switched["n"])
-        state = env.controller().state
-        self.assertEqual(0, self.corrections(env))  # the current receipt survives
-        self.assertEqual("posted", state["publications"][receipts[-1]]["state"])
-        self.assertTrue(state.get("handoff_receipt_at"))
-
-    def test_settlement_through_a_rewritten_route_reads_the_enrolled_repository(self):  # R26-F1 (round 27)
+    def test_settlement_with_a_stable_user_level_rewrite_reads_the_enrolled_repository(self):  # R26-F1 (r29)
         env = self.ready_fixture()
         enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
         stranger = env.root / "stranger.git"  # another repository without the branch
@@ -3187,17 +3223,17 @@ class RecoveryPathTests(unittest.TestCase):
         approved = t.git(env.work, "remote", "get-url", "origin")
         t.git(env.work, "config", f"url.{approved}.insteadOf", "enrolled-alias:")
         t.git(env.work, "remote", "set-url", "origin", "enrolled-alias:")
-        t.git(env.work, "config", f"url.{stranger}.insteadOf", approved)  # Git would rewrite the URL used directly
-        for _ in (1, 2):
-            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
-            self.assertEqual("settled", out["result"], out)
+        user = env.root / "user.gitconfig"  # a stable user-level rule that rewrites the approved URL when reused
+        quote = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        user.write_text(f"[url {quote(str(stranger))}]\n\tinsteadOf = {quote(approved)}\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(user)}):
+            for _ in (1, 2):
+                code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+                self.assertEqual("settled", out["result"], out)
         state = env.controller().state
-        self.assertEqual(0, self.corrections(env))  # the receipt and intent survive
+        self.assertEqual(0, self.corrections(env))  # the valid receipt and intent survive
         self.assertEqual("posted", state["publications"][receipts[-1]]["state"])
         self.assertTrue(state.get("handoff_receipt_at"))
-        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])  # the route still finalizes
-        self.assertEqual((0, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
-        self.assertEqual(0, self.corrections(env))
 
     def reject_receipts(self, env, switch):
         post = env.gh.post_comment

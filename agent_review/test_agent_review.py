@@ -1614,34 +1614,6 @@ class ArchiveRecoveryTests(Base):
         self.assertIn("material change", state["status_reason"])
 
 
-    def test_a_temporary_origin_switch_during_the_fetch_decides_nothing(self):  # R26-F1, R28-F1
-        env = self.env
-        enrollment, pending, reviews = self.moved_and_reset()
-        approved = git(env.work, "remote", "get-url", "origin")
-        stranger = self.stranger(with_branch=True)  # a same-named branch with unrelated history
-        tracking = f"refs/remotes/origin/{env.branch}"
-        before = git(env.work, "rev-parse", tracking)
-        real = ar.Git.__call__
-        switched = {"n": 0}
-
-        def switch_during_fetch(git_, *args, **kwargs):  # SIMULATED: origin points elsewhere only during the fetch
-            if args[:1] == ("fetch",) and not switched["n"]:
-                switched["n"] += 1
-                git(env.work, "remote", "set-url", "origin", str(stranger))
-                try:
-                    return real(git_, *args, **kwargs)
-                finally:
-                    git(env.work, "remote", "set-url", "origin", approved)
-            return real(git_, *args, **kwargs)
-        with mock.patch.object(ar.Git, "__call__", switch_during_fetch):
-            self.resume_cli(enrollment)
-        self.assertEqual(1, switched["n"])
-        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not unlanded
-        self.assertEqual(before, git(env.work, "rev-parse", tracking))  # the push scan's tracking ref is untouched
-        self.reach_a_fresh_handoff(enrollment)  # the approved observation registers it once
-        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
-        self.assert_one_authenticated_copy(pending)
-
     def test_readiness_rereads_the_branch_after_waiting_for_the_pr_view(self):  # R28-F2
         env = self.env
         ctl = env.controller()
@@ -1671,27 +1643,203 @@ class ArchiveRecoveryTests(Base):
                                        or {}).get("state"))
         self.assertFalse(any("awaiting owner review" in c["body"] for c in env.gh.comments_list))
 
-    def test_a_failed_branch_read_keeps_git_output_private(self):  # R28-F3
+    def test_the_landing_fetch_reads_the_approved_url_and_leaves_tracking_refs_alone(self):  # R28-F1, R26-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        tracking = f"refs/remotes/origin/{env.branch}"
+        before = git(env.work, "rev-parse", tracking)
+        self.resume_cli(enrollment)  # locked reconciliation through the one-command alias of the approved URL
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(before, git(env.work, "rev-parse", tracking))  # the push scan's tracking ref is untouched
+        self.assertEqual("", git(env.work, "for-each-ref", "refs/agent-review/"))  # no prefix-named refs either
+        self.reach_a_fresh_handoff(enrollment)
+        self.assert_one_authenticated_copy(pending)
+
+    def user_level_rewrite(self, rule_from, rule_to):
+        """A stable user-level Git configuration (GIT_CONFIG_GLOBAL) holding one URL rewrite."""
+        path = self.env.root / f"user-{uuid.uuid4().hex[:6]}.gitconfig"
+        quote = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'  # Git config escaping
+        path.write_text(f"[url {quote(rule_to)}]\n\tinsteadOf = {quote(rule_from)}\n", encoding="utf-8")
+        return mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(path)})
+
+    def test_a_stable_user_level_rewrite_never_decides_a_landing(self):  # R26-F1 (round 29)
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)  # a same-named branch with unrelated history
+        git(env.work, "config", f"url.{approved}.insteadOf", "enrolled-alias:")
+        git(env.work, "remote", "set-url", "origin", "enrolled-alias:")  # expands to the approved URL
+        with self.user_level_rewrite(approved, str(stranger)):  # which a user-level rule sends elsewhere if reused
+            self.assertEqual(approved, git(env.work, "remote", "get-url", "origin"))
+            self.resume_cli(enrollment)
+            state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])  # the enrolled repository
+        self.reach_a_fresh_handoff(enrollment)
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_named_origin_reading_from_the_push_helper_is_confirmed_before_it_decides(self):  # R26-F1 (round 29)
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ctl.cfg.pop("push_command")  # the built-in guarded push
+        ctl.save()
+        parent = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=False)
+        real = ar.Git.remote_head
+        switched = {"n": 0}
+
+        def other_repository_for_the_parent_read(git_, branch):  # SIMULATED: only the helper's parent lookup
+            if not switched["n"] and any(f.function == "guarded_push" for f in __import__("inspect").stack()):
+                switched["n"] += 1
+                git(env.work, "remote", "set-url", "origin", str(stranger))
+                try:
+                    return real(git_, branch)
+                finally:
+                    git(env.work, "remote", "set-url", "origin", approved)
+            return real(git_, branch)
+        with mock.patch.object(ar.Git, "remote_head", other_repository_for_the_parent_read):
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual(1, switched["n"])
+        self.assertEqual(ar.EXIT_PAUSED, code, out)  # unconfirmed: a retryable push failure
+        state = env.controller().state
+        self.assertTrue(state.get("ready_review") and state["archive_pending"]["commit"])  # review and inventory kept
+        self.assertEqual(parent, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))
+        self.assertEqual(0, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+        code, out = self.resume_cli(ctl.state["enrollment_id"])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def history_override_blocks_then_recovers(self, install, remove):
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        tip = git(env.work, "rev-parse", "HEAD")  # the successor; its parent is the landed archive
+        install(tip, pending["parent"])  # its local ancestry view now omits the archive
+        try:
+            self.assertNotIn(pending["commit"], git(env.work, "rev-list", tip).split())
+            self.resume_cli(enrollment)
+            state = env.controller().state
+            self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])  # never 'unlanded'
+            code, out = self.public_review(enrollment)
+            self.assertNotEqual(ar.EXIT_OK, code, out)
+            self.assertIn("history is altered", env.controller().state["status_reason"])  # actionable
+            self.assertEqual(reviews, len(env.reviewer.calls))
+        finally:
+            remove(tip)  # the developer removes the override; the controller never touches it
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.resume_cli(enrollment)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_replacement_ref_never_makes_a_landed_archive_unlanded(self):  # R29-F1
+        env = self.env
+        self.history_override_blocks_then_recovers(
+            lambda tip, parent: git(env.work, "replace", "--graft", tip, parent),
+            lambda tip: git(env.work, "replace", "-d", tip))
+
+    def test_a_legacy_graft_never_makes_a_landed_archive_unlanded(self):  # R29-F1
+        env = self.env
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+
+        def install(tip, parent):
+            grafts.parent.mkdir(parents=True, exist_ok=True)
+            grafts.write_text(f"{tip} {parent}\n", encoding="utf-8")
+        self.history_override_blocks_then_recovers(install, lambda tip: grafts.unlink())
+
+    def test_observation_refs_never_collide_across_branch_prefixes(self):  # R29-F3
+        env = self.env
+        ctl = env.controller()
+        git(env.work, "push", "--quiet", "origin", "master:refs/heads/release")
+        git(env.work, "update-ref", "refs/agent-review/observed/release", "HEAD")  # an earlier controller's ref
+        first = ctl.fetch_attributed("release")
+        git(env.work, "push", "--quiet", "origin", ":refs/heads/release")  # retired
+        git(env.work, "push", "--quiet", "origin", "master:refs/heads/release/next")  # a later target
+        git(env.work, "fetch", "--quiet", "--prune", "origin")
+        self.assertEqual(first, ctl.fetch_attributed("release/next"))  # no manual cleanup of controller refs
+        refs = git(env.work, "for-each-ref", "--format=%(refname)", "refs/agent-review-observed/").split()
+        self.assertEqual(2, len(refs))
+        self.assertTrue(all(r.count("/") == 2 for r in refs))  # flat digest names
+
+    def ssh_route(self):
+        """SIMULATED transport: an approved ssh:// URL reachable only through the worktree's own core.sshCommand
+        (a local helper that serves the disposable repository); nothing is configured outside the repository."""
+        env = self.env
+        helper = env.root / "fixture-ssh.py"
+        helper.write_text(
+            "import shlex, subprocess, sys\n"
+            "if '-G' in sys.argv: sys.exit(1)\n"
+            "parts = shlex.split(sys.argv[-1])\n"
+            "path = parts[1][1:] if parts[1][:1] == '/' and parts[1][2:3] == ':' else parts[1]\n"
+            "sys.exit(subprocess.run(['git', parts[0][4:], path]).returncode)\n", encoding="utf-8")
+        url = "ssh://fixture-host/" + env.origin.resolve().as_posix().lstrip("/")
+        git(env.work, "config", "core.sshCommand",
+            f'"{Path(sys.executable).as_posix()}" "{helper.resolve().as_posix()}"')
+        git(env.work, "remote", "set-url", "origin", url)
+        ctl = env.controller()
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {url})
+        ctl.save()
+        return url
+
+    def test_repository_scoped_authentication_still_finalizes_and_reverifies(self):  # R29-F2
+        env = self.env
+        url = self.ssh_route()
+        self.assertTrue(git(env.work, "ls-remote", "--heads", "origin"))  # normal Git access works
+        self.assertNotEqual(0, subprocess.run(["git", "ls-remote", url], cwd=str(env.root), capture_output=True)
+                            .returncode)  # and only through the repository's own setting
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        code, out = run_cli(env, ["status", "--enrollment", ctl.state["enrollment_id"], "--remote"])
+        self.assertIs(True, out["handoff_current"], out)
+        code, out = self.resume_cli(ctl.state["enrollment_id"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_real_branch_read_failure_keeps_git_output_private(self):  # R28-F3, R29-F4
         env = self.env
         ctl = env.controller()
         self.to_finalize(ctl)
         enrollment = ctl.state["enrollment_id"]
         marker = "PRIVATE-GIT-DIAGNOSTIC-" + uuid.uuid4().hex
-        real = ar.isolated_remote_head
-        failed = {"n": 0}
+        marked = env.root / f"origin-{marker}.git"  # the same repository at a path carrying a harmless marker
+        subprocess.run(["git", "clone", "--quiet", "--bare", str(env.origin), str(marked)], check=True)
+        git(env.work, "remote", "set-url", "origin", str(marked))
+        ctl = env.controller()
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {str(marked)})
+        ctl.save()
+        away = marked.with_name("moved-away.git")
+        real_pr, original = env.gh.pr, env.origin
+        env.origin = marked  # the simulated PR follows the marked repository
+        moved, last = {"n": 0}, {}
 
-        def fails_once_in_readiness(url, branch):  # SIMULATED: one transient branch read failure with private output
-            if branch == env.branch and not failed["n"] and \
-                    any(f.function == "readiness" for f in __import__("inspect").stack()):
-                failed["n"] += 1
-                raise ar.CommandError(["git", "ls-remote", url], argparse.Namespace(
-                    stderr=f"{marker} C:/Users/someone/private", stdout="", returncode=128))
-            return real(url, branch)
-        with mock.patch.object(ar, "isolated_remote_head", fails_once_in_readiness):
+        def pr_then_outage(number):  # the simulated GitHub stays available (its last view); the repository goes
+            if marked.exists():
+                last["data"] = real_pr(number)
+            data = dict(last["data"])
+            if not moved["n"] and any(f.function == "readiness" for f in __import__("inspect").stack()):
+                moved["n"] += 1
+                marked.rename(away)
+            return data
+        env.gh.pr = pr_then_outage
+        try:
             code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
-        self.assertEqual(1, failed["n"])
+        finally:
+            env.gh.pr, env.origin = real_pr, original
+            if away.exists():
+                away.rename(marked)
+        self.assertEqual(1, moved["n"])
         self.assertNotEqual(ar.EXIT_OK, code, out)
-        self.assertIn("could not be read", env.controller().state["status_reason"])  # actionable
+        state = env.controller().state
+        self.assertIn("could not be read", state["status_reason"])  # actionable
         public = [c["body"] for c in env.gh.comments_list] + [env.gh.body]
         public += [p.read_text(encoding="utf-8") for p in (env.dir / "outbox").rglob("*") if p.is_file()]
         self.assertFalse([text[:200] for text in public if marker in text])

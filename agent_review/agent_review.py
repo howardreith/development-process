@@ -286,17 +286,6 @@ def public_failure(exc):
     return type(exc).__name__
 
 
-def isolated_remote_head(url, branch):
-    """The branch's head as the repository at this URL reports it, read by `git ls-remote` run outside every
-    repository (a fresh empty directory, discovery stopped there), so no repository's remote settings or URL
-    rewrites can redirect the read. None when the branch is absent; CommandError when the read fails."""
-    with tempfile.TemporaryDirectory(prefix="agent-review-observe-") as neutral:
-        env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
-        env["GIT_CEILING_DIRECTORIES"] = str(Path(neutral).parent)
-        out = run(["git", "ls-remote", "--heads", "--", url, f"refs/heads/{branch}"], cwd=neutral, env=env).stdout.strip()
-    return out.split()[0] if out else None
-
-
 def observation_failure(exc):
     """Publication-safe text for a failed observation: the controller's own refusal, or the failed operation."""
     return str(exc) if isinstance(exc, UsageError) else public_failure(exc)
@@ -1438,6 +1427,18 @@ class Git:
 
     def is_ancestor(self, a, b) -> bool:
         return self.ok("merge-base", "--is-ancestor", a, b)
+
+    def history_overrides(self):
+        """Static overrides that change the ancestry Git presents (replacement refs, legacy info/grafts): their
+        descriptions, empty when the history Git walks is the recorded one."""
+        found = []
+        if self("for-each-ref", "--count=1", "refs/replace/"):
+            found.append("replacement refs (refs/replace/)")
+        grafts = Path(self("rev-parse", "--git-path", "info/grafts"))
+        grafts = grafts if grafts.is_absolute() else Path(self.root) / grafts
+        if grafts.is_file() and grafts.read_text(encoding="utf-8", errors="replace").strip():
+            found.append(f"legacy grafts ({grafts.name})")
+        return found
 
     def shallow(self) -> bool:
         """Whether this repository's history is truncated at a shallow boundary (ancestry answers 'no' there)."""
@@ -3378,23 +3379,39 @@ class Controller:
             raise UsageError("origin is not an approved remote for this project")
         return url
 
+    def observe(self, url, *args, git=None):
+        """Run one Git read in the enrolled worktree (its repository-specific settings, such as authentication,
+        apply) against exactly this approved URL: a fresh opaque alias, mapped to the URL by a one-command
+        `-c url.<url>.insteadOf=<alias>`, is what Git resolves, so no stable rewrite of the URL itself can redirect
+        the read. "{remote}" in args stands for the alias. No configuration is written."""
+        alias = f"agent-review-observe-{uuid.uuid4().hex}:"
+        return (git or self.git)("-c", f"url.{url}.insteadOf={alias}",
+                                 *[alias if a == "{remote}" else a for a in args])
+
     def branch_head(self, branch=None):
-        """A branch's head as the approved repository reports it (isolated_remote_head): the observation that decides
-        archive membership, handoff movement and receipt retirement. Local remote settings cannot redirect it."""
-        return isolated_remote_head(self.approved_url(), branch or self.state["branch"])
+        """A branch's head as the approved repository reports it: the observation that decides archive membership,
+        handoff movement and receipt retirement (None when the branch is absent there)."""
+        out = self.observe(self.approved_url(), "ls-remote", "--heads", "--", "{remote}",
+                           f"refs/heads/{branch or self.state['branch']}")
+        return out.split()[0] if out else None
+
+    def observation_ref(self, branch):
+        """A flat, controller-only ref for an observed branch, named by a digest of the enrollment and branch, so
+        branch names that are prefixes of one another (release, release/next) never collide."""
+        digest = sha256_text(f"{self.state['enrollment_id']}\0{branch}")[:40]
+        return f"refs/agent-review-observed/{digest}"
 
     def fetch_attributed(self, branch, git=None):
-        """The branch's history, fetched through origin into a controller-only ref (never the ordinary tracking refs
-        the push scan trusts), accepted only when its tip is the head the approved repository reports: commits are
-        content-addressed, so that tip's history is the enrolled repository's whoever served it. UsageError when the
-        fetched tip differs (the observation is not attributable)."""
+        """The branch's history, fetched from the approved URL (observe) into a controller-only ref, never the
+        ordinary tracking refs the push scan trusts, and accepted only when its tip is the head the approved
+        repository reports. UsageError when it is not (the observation is not attributable)."""
         git = git or self.git
         tip = self.branch_head(branch)
         if tip is None:
             raise UsageError(f"{branch} is absent from the approved repository")
-        local = f"refs/agent-review/observed/{branch}"
-        # --refmap= stops Git's opportunistic update of refs/remotes/origin/*, which the push scan trusts
-        git("fetch", "--quiet", "--no-tags", "--refmap=", "origin", f"+refs/heads/{branch}:{local}")
+        local = self.observation_ref(branch)
+        self.observe(self.approved_url(), "fetch", "--quiet", "--no-tags", "--refmap=", "{remote}",
+                     f"+refs/heads/{branch}:{local}", git=git)
         fetched = git("rev-parse", "--verify", f"{local}^{{commit}}")
         if fetched != tip:
             raise UsageError("the fetched history is not the approved repository's branch; nothing is attributed")
@@ -4428,11 +4445,17 @@ class Controller:
         folder = f"{self.cfg['transcript_dir'].strip('/')}/pr-{self.state['pr']['number']}"
         unresolved = self.unresolved_superseded_archives()
         if unresolved:
+            try:
+                overrides = self.git.history_overrides() + (["a shallow boundary"] if self.git.shallow() else [])
+            except (CommandError, OSError):
+                overrides = []
             raise LandingUnknown("PAUSED", f"whether the archive commit(s) "
                                  f"{', '.join(short(i.get('commit')) for i in unresolved)} of a superseded source "
                                  "landed on the branch is not yet established, so the records inventory is incomplete; "
                                  "a writer-locked resume, review, archive or finalize establishes it once the enrolled "
-                                 "branch and its objects can be read from the approved repository")
+                                 "branch and its objects can be read from the approved repository"
+                                 + (" and its recorded ancestry is visible (this worktree's history is altered by "
+                                    + ", ".join(overrides) + "; the controller never changes them)" if overrides else ""))
         archived = self.state.get("archived", {})
         for rel, digest in archived.items():
             if self.git.blob_sha256(commit, rel) != digest:
@@ -8248,8 +8271,8 @@ class Controller:
                 except HeadMoved as exc:  # observed locally: the material commit stays unpushed
                     raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}",
                                source_moved=True) from exc
-                except RemoteMoved as exc:  # the built-in push's own observation of the branch is kept
-                    detail, observed = str(exc), exc.observed
+                except RemoteMoved as exc:  # its named-origin reading is confirmed by an attributed observation below
+                    detail = str(exc)
                 except (UsageError, CommandError) as exc:
                     detail = str(exc)
             if not detail:
@@ -8311,8 +8334,8 @@ class Controller:
         strict = StrictGit(self.state["repo_root"])
         try:
             fetched = self.fetch_attributed(self.state["branch"], git=strict)
-            if strict.shallow():
-                return None  # truncated history: neither membership nor the recorded parent can be established
+            if strict.shallow() or strict.history_overrides():
+                return None  # truncated or overridden history: membership and the recorded parent cannot be established
             history = set(strict("rev-list", fetched).split())  # every commit of the branch, or CommandError
             if intent["commit"] not in history:
                 return "unlanded"
@@ -8478,7 +8501,15 @@ class Controller:
             inconclusive.append(f"the target {self.state['target']} could not be read from the approved repository ("
                                 + observation_failure(exc) + ")")
             base_now = None
-        merge_base = self.git("merge-base", ready["H"], base_now) if base_now else ready["M"]
+        merge_base = ready["M"]
+        if base_now:
+            try:
+                merge_base = self.git("merge-base", ready["H"], base_now)
+            except CommandError as exc:  # hidden ancestry (for example a shallow boundary): inconclusive
+                self.state.setdefault("notes", []).append(f"{now_iso()} target comparison failed: {exc}")  # local
+                inconclusive.append(f"the merge base of {short(ready['H'])} and target {short(base_now)} cannot be "
+                                    "established (" + observation_failure(exc) + "); retry with complete history")
+                base_now = None
         problem = self.sprint_dependency_problem(base_now) if base_now else None
         if problem:
             reasons.append("merge base moved or dependency stale: " + problem)

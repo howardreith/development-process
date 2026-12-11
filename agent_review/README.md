@@ -524,14 +524,23 @@ How the controller checks a scenario:
   superseded source's pending archive stops being pending with its exact
   inventory kept. Whether it landed is established afterwards, only by a
   command holding the enrollment's writer lock (`resume`, `review`, `archive`,
-  `finalize`), from an attributed observation: the branch head is read by
-  `git ls-remote` on origin's approved URL, run outside every repository,
-  so no repository's remote settings or URL rewrites can redirect it, and
-  fetched history (into a controller-only ref, never the tracking refs the
-  push scan trusts) counts only when its tip is that head; commits are
-  content-addressed, so that history is the enrolled repository's whoever
-  served it. Anything else is unattributable and decides nothing: records
-  that reached the
+  `finalize`), from an observation of the approved repository: each read
+  runs in the enrolled worktree (so its repository-specific settings, such
+  as SSH authentication, apply) against origin's approved effective URL
+  through a fresh one-command alias (`-c url.<approved>.insteadOf=<alias>`),
+  so no stable local or user-level rewrite of that URL can redirect it, and
+  no configuration is written. Fetched history goes to a flat,
+  digest-named controller ref (never the tracking refs the push scan
+  trusts) and counts only when its tip is the head that read reports. A
+  worktree whose ancestry view is altered (replacement refs, legacy
+  grafts) or shallow decides nothing; the pause names the override, which
+  the controller never changes. A movement reported by the built-in push
+  helper's own lookup is confirmed by such an observation before it
+  invalidates anything. The controller assumes a cooperative local
+  environment: deliberately transient substitution of Git configuration,
+  executables, hooks or history overrides during a single operation is
+  outside its guarantees (owner amendment 2; issue #41). Anything
+  unattributable decides nothing: records that reached the
   branch are registered (state and host ledger in one save), and records that
   did not are archived again for the next candidate. Only Git's own answers
   decide, from complete history: membership is read from a complete walk of
@@ -547,9 +556,10 @@ How the controller checks a scenario:
   retry verifies it, while any independently established failure (for
   example the branch, as the approved repository reports it, observed
   beyond the handoff's archive after any wait for the PR view, or lost
-  bound scenario evidence) still retires it; a branch or target read that
-  fails or cannot be attributed is itself inconclusive, and its public
-  description names only the failed operation. A shallow repository is likewise
+  bound scenario evidence) still retires it; a branch or target read, or a
+  target merge-base comparison, that fails or cannot be attributed is
+  itself inconclusive, and its public description names only the failed
+  operation. A shallow repository is likewise
   inconclusive for the reviewed-source-to-archive comparison when its
   boundary hides the ancestry itself: it holds the handoff (or pauses
   finalization); a readable interval that proves a source edit still
@@ -586,7 +596,7 @@ How the controller checks a scenario:
   delivered (then it is retracted once) or confirms it absent. When the
   controller ended during the receipt's POST, `settle-publications` uses the
   recorded handoff intent: if the branch, as the approved repository
-  reports it (the same attributed read), is observed beyond the
+  reports it (the same observation), is observed beyond the
   handoff's archive, or the ready review's scenario
   evidence no longer verifies, the
   receipt is retracted once (or keeps a retirement obligation while its
