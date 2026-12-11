@@ -188,8 +188,9 @@ class UsageError(Exception):
 
 
 class LandingUnknown(Stop):
-    """Transcript records cannot be verified yet because a superseded archive's landing is not established: an
-    inconclusive, retryable state, never evidence that a handoff or review was superseded."""
+    """A readiness check is inconclusive (a superseded archive's landing not established, the branch not readable
+    through the approved origin, or ancestry hidden by a shallow boundary): retryable, never evidence by itself that
+    a handoff or review was superseded."""
 
 
 class HeadMoved(UsageError):
@@ -1415,21 +1416,9 @@ class Git:
         out = self("ls-remote", "--heads", "origin", f"refs/heads/{branch}")
         return out.split()[0] if out else None
 
-    def remote_head_at(self, url, branch):
-        """The branch's head read from exactly this URL (never re-resolving a remote name)."""
-        out = self("ls-remote", "--heads", "--", url, f"refs/heads/{branch}")
-        return out.split()[0] if out else None
-
     def fetch(self, branch):
         self("fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
         return self("rev-parse", f"refs/remotes/origin/{branch}")
-
-    def fetch_at(self, url, branch):
-        """The branch fetched from exactly this URL into a controller-only local ref (never re-resolving a remote
-        name); a failed fetch, including an absent branch, raises CommandError."""
-        local = f"refs/agent-review/observed/{branch}"
-        self("fetch", "--quiet", "--no-tags", "--", url, f"+refs/heads/{branch}:{local}")
-        return self("rev-parse", "--verify", f"{local}^{{commit}}")
 
     def is_ancestor(self, a, b) -> bool:
         return self.ok("merge-base", "--is-ancestor", a, b)
@@ -3366,20 +3355,23 @@ class Controller:
         return self.state["rounds"][-1]["round"] if self.state.get("rounds") else 0
 
     # -- identity checks -----------------------------------------------------
-    def approved_origin(self):
-        """The worktree origin's URL, only when it is an approved remote for this project (UsageError otherwise).
-        Archive observations use this URL itself, never the name `origin` resolved again later."""
+    def through_origin(self, read):
+        """One observation through the named remote `origin`, the route the command guard approved (Git resolves the
+        name, its URL and any rewrite exactly as `remote get-url` reports). It is attributed to the enrolled
+        repository only when origin's effective URL is approved before the read and unchanged after it; otherwise
+        UsageError, and nothing the read returned decides anything (the caller keeps its state for a retry)."""
         url = self.git.remote_url()
         if url not in self.cfg["allowed_remote_urls"]:
             raise UsageError("origin is not an approved remote for this project")
-        if self.git("ls-remote", "--get-url", "--", url) != url:  # Git would rewrite it again when used directly
-            raise UsageError("origin's approved URL is rewritten by Git (insteadOf) when used directly; the repository "
-                             "it would reach is not the approved one")
-        return url
+        result = read()
+        if self.git.remote_url() != url:
+            raise UsageError("origin changed during the observation; nothing it returned is attributed to the enrolled "
+                             "repository")
+        return result
 
     def branch_head(self):
-        """The enrolled branch's head read from the approved endpoint (None when the branch is absent there)."""
-        return self.git.remote_head_at(self.approved_origin(), self.state["branch"])
+        """The enrolled branch's head through the approved origin (None when the branch is absent there)."""
+        return self.through_origin(lambda: self.git.remote_head(self.state["branch"]))
 
     def viewer(self):
         self._viewer = self.gh.viewer()  # refreshed at every check; the gh login may change during a long run
@@ -7736,15 +7728,13 @@ class Controller:
         if not archive:
             return None
         why, unavailable = None, None
-        try:  # the source the intent names, read only from the enrolled (approved) repository
-            url = self.git.remote_url()
-            if url not in self.cfg["allowed_remote_urls"]:
-                unavailable = "the worktree's origin is not an approved remote for this project"
-            else:  # the ref is read from exactly the URL approved here, never by re-resolving the name `origin`
-                remote = self.git.remote_head_at(url, self.state["branch"])
-                if remote != archive:  # observed elsewhere (a ref comparison): the handoff is not current
-                    why = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
-                           f"{short(archive)}")
+        try:  # the source the intent names, observed only through the approved origin (branch_head)
+            remote = self.branch_head()
+            if remote != archive:  # observed elsewhere (a ref comparison): the handoff is not current
+                why = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
+                       f"{short(archive)}")
+        except UsageError as exc:  # an unapproved or changed origin: nothing is attributed
+            unavailable = str(exc)
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             unavailable = f"the enrolled branch could not be read ({type(exc).__name__})"
         ready = self.state.get("ready_review")
@@ -8293,7 +8283,7 @@ class Controller:
             return "unlanded"
         strict = StrictGit(self.state["repo_root"])
         try:
-            fetched = strict.fetch_at(self.approved_origin(), self.state["branch"])
+            fetched = self.through_origin(lambda: strict.fetch(self.state["branch"]))
             if strict.shallow():
                 return None  # truncated history: neither membership nor the recorded parent can be established
             history = set(strict("rev-list", fetched).split())  # every commit of the branch, or CommandError
@@ -8341,16 +8331,22 @@ class Controller:
             return ["no accepted final review with decision ready_for_owner_review"], notes
         if self.state["plan"]["checkpoints"][self.state["checkpoint_index"]]["type"] != "final":
             reasons.append("the active checkpoint is not the final checkpoint")
-        inconclusive = []
+        inconclusive, unread = [], object()  # unread: the branch read was inconclusive (an absent branch is None)
         ok, why = check_archive_only(self.git, ready["H"], archive_head, self.cfg["transcript_dir"],
                                      self.state["pr"]["number"], self.state.get("archived", {}))
-        if not ok and self.git.shallow():  # truncated history cannot show that H..A changed material
+        if not ok and self.git.shallow() and not self.git.is_ancestor(ready["H"], archive_head):
+            # a shallow boundary hides the ancestry itself; a readable H..A interval still proves a source change
             inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} cannot be established in a "
                                 "shallow repository")
         elif not ok:
             reasons.append("material change after the reviewed candidate: " + "; ".join(why))
         pr = self.pr_view()
-        if pr["headRefOid"] != archive_head and self.branch_head() == archive_head:
+        try:  # through the approved origin; an unattributable or failed read is inconclusive, never a verdict
+            live = self.branch_head()
+        except (UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            live = unread
+            inconclusive.append(f"the enrolled branch could not be read through the approved origin ({exc})")
+        if pr["headRefOid"] != archive_head and live == archive_head:
             # the branch is already at A: GitHub's PR view lags a push by seconds; wait a bounded time for it
             for _ in range(int(self.limits.get("pr_view_wait_attempts", 12))):
                 self.sleep(self.limits.get("pr_view_wait_seconds", 5))
@@ -8373,8 +8369,7 @@ class Controller:
         if unresolved:
             reasons.append("delivery not yet resolved for " + ", ".join(unresolved)
                            + " (resume with --resend-undelivered after checking the PR)")
-        live = self.branch_head()  # the approved endpoint; an unapproved or rewritten origin decides nothing
-        if live != archive_head:  # the PR view can lag a push; the branch itself is authoritative
+        if live is not unread and live != archive_head:  # the PR view can lag a push; the branch is authoritative
             reasons.append(f"branch head {short(live)} is not {short(archive_head)}")
         if pr.get("reviewRequests"):
             reasons.append("human reviewers are requested on the PR; the workflow ends without review requests")
@@ -8697,7 +8692,7 @@ class Controller:
         head = self.git.head()
         ok, why = check_archive_only(self.git, ready["H"], head, self.cfg["transcript_dir"], self.state["pr"]["number"],
                                      self.state.get("archived", {}))
-        if not ok and self.git.shallow():  # truncated history: retryable, never an invalidation
+        if not ok and self.git.shallow() and not self.git.is_ancestor(ready["H"], head):  # hidden ancestry: retry
             raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} cannot be established in a shallow "
                                  "repository; retry with complete history")
         if not ok:

@@ -524,9 +524,12 @@ How the controller checks a scenario:
   superseded source's pending archive stops being pending with its exact
   inventory kept. Whether it landed is established afterwards, only by a
   command holding the enrollment's writer lock (`resume`, `review`, `archive`,
-  `finalize`), from the approved origin URL itself (refused when Git would
-  rewrite that URL again, for example by an `insteadOf` rule, so another
-  repository can never answer): records that reached the
+  `finalize`), through the named `origin` remote, the route the command
+  guard approved (Git resolves its URL and any rewrite exactly as
+  `remote get-url` reports); an observation counts only when origin's
+  effective URL is approved before the read and unchanged after it, so a
+  reconfigured or rewritten origin never answers for the enrolled
+  repository: records that reached the
   branch are registered (state and host ledger in one save), and records that
   did not are archived again for the next candidate. Only Git's own answers
   decide, from complete history: membership is read from a complete walk of
@@ -540,10 +543,13 @@ How the controller checks a scenario:
   alone is never taken for a superseded handoff: `resume` of a completed
   handoff refuses with the handoff and its accepted review unchanged until a
   retry verifies it, while any independently established failure (for
-  example the branch, read at the approved URL, observed beyond the
-  handoff's archive) still retires it. A shallow repository is likewise
-  inconclusive for the reviewed-source-to-archive comparison: it holds the
-  handoff (or pauses finalization) instead of reporting a material change. Observation never reconciles: `status --remote` reports the
+  example the branch, read through the approved origin, observed beyond
+  the handoff's archive, or lost bound scenario evidence) still retires it;
+  a branch read that cannot be attributed is itself inconclusive. A shallow repository is likewise
+  inconclusive for the reviewed-source-to-archive comparison when its
+  boundary hides the ancestry itself: it holds the handoff (or pauses
+  finalization); a readable interval that proves a source edit still
+  invalidates the ready result. Observation never reconciles: `status --remote` reports the
   handoff as unknown, and a sprint successor's predecessor check refuses,
   without writing enrollment state or the ledger.
   The built-in archive push pushes exactly the verified archive commit, only
@@ -575,8 +581,9 @@ How the controller checks a scenario:
   ambiguous keeps its retirement obligation until reconciliation records it as
   delivered (then it is retracted once) or confirms it absent. When the
   controller ended during the receipt's POST, `settle-publications` uses the
-  recorded handoff intent: if the branch, read from exactly the approved
-  origin URL (never by re-resolving the remote name), is observed beyond the
+  recorded handoff intent: if the branch, read through the approved origin
+  (attributed only when origin's URL is unchanged across the read), is
+  observed beyond the
   handoff's archive, or the ready review's scenario
   evidence no longer verifies, the
   receipt is retracted once (or keeps a retirement obligation while its

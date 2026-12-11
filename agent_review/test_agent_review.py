@@ -894,7 +894,7 @@ class ArchiveRecoveryTests(Base):
         reviews = len(env.reviewer.calls)
         ctl.cfg.pop("push_command")  # the controller's built-in guarded push
         ctl.save()
-        real_push, real_head = ar.guarded_push, ar.Git.remote_head_at
+        real_push, real_head = ar.guarded_push, ar.Git.remote_head
         unavailable = {"on": False}
 
         def moving_push(state, cfg, *args, **kwargs):  # the branch moves just before the built-in push reads it
@@ -904,13 +904,12 @@ class ArchiveRecoveryTests(Base):
             finally:
                 unavailable["on"] = True  # every later lookup of the branch fails
 
-        def head_or_fail(git_, url, branch):
+        def head_or_fail(git_, branch):
             if unavailable["on"]:
                 raise ar.CommandError(["git", "ls-remote"], argparse.Namespace(stderr="unreachable", stdout="",
                                                                                returncode=128))
-            return real_head(git_, url, branch)
-        with mock.patch.object(ar, "guarded_push", moving_push), \
-                mock.patch.object(ar.Git, "remote_head_at", head_or_fail):
+            return real_head(git_, branch)
+        with mock.patch.object(ar, "guarded_push", moving_push), mock.patch.object(ar.Git, "remote_head", head_or_fail):
             code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
         self.assertNotEqual(ar.EXIT_OK, code, out)
         self.assert_superseded_for_a_fresh_report(reviews)
@@ -1189,11 +1188,13 @@ class ArchiveRecoveryTests(Base):
         git(env.work, "remote", "set-url", "origin", approved)
         self.assertEqual(1, switched["n"])
         self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not "unlanded"
-        switched, patch = self.switch_origin_after_the_guard(stranger, approver="approved_origin")
-        with patch:  # changed after the observation's own approval: the approved URL itself is read
+        switched, patch = self.switch_origin_after_the_guard(stranger, approver="through_origin")
+        with patch:  # changed after the observation's own approval: the read is not attributed, nothing decided
             code, out = self.resume_cli(enrollment)
         git(env.work, "remote", "set-url", "origin", approved)
         self.assertEqual(1, switched["n"])
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.resume_cli(enrollment)  # the enrolled repository decides
         self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
         env.reviewer.script += [{"decision": "ready_for_owner_review"}]
         code, out = self.public_review(enrollment)
@@ -1495,9 +1496,9 @@ class ArchiveRecoveryTests(Base):
         git(env.work, "remote", "set-url", "origin", "enrolled-alias:")  # expands to the approved URL
         git(env.work, "config", f"url.{stranger}.insteadOf", approved)  # SIMULATED: which Git would rewrite again
         self.assertEqual(approved, git(env.work, "remote", "get-url", "origin"))
-        self.resume_cli(enrollment)  # the locked reconciliation: the URL it would read is not the approved one
-        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not unlanded
-        git(env.work, "config", "--unset", f"url.{stranger}.insteadOf")  # the stray rewrite is removed
+        self.resume_cli(enrollment)  # read through the named route, which Git resolves to the approved repository
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        git(env.work, "config", "--unset", f"url.{stranger}.insteadOf")
         self.reach_a_fresh_handoff(enrollment)
         self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
         self.assert_one_authenticated_copy(pending)
@@ -1551,6 +1552,66 @@ class ArchiveRecoveryTests(Base):
         self.assertEqual(("AWAITING_OWNER_REVIEW", handoff["H"], handoff["A"]),
                          (state["status"], state["handoff"]["H"], state["handoff"]["A"]))
         self.assertEqual(reviews, len(env.reviewer.calls))
+
+
+    def test_a_rewrite_added_during_the_landing_read_decides_nothing(self):  # R26-F1 (round 27)
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)
+        real = ar.Git.remote_url
+        added = {"n": 0}
+
+        def precheck_then_rewrite(git_):  # SIMULATED: a rewrite to another repository appears after the precheck
+            url = real(git_)
+            if not added["n"] and any(f.function == "through_origin" for f in __import__("inspect").stack()):
+                git(env.work, "config", f"url.{stranger}.insteadOf", approved)
+                added["n"] += 1
+            return url
+        with mock.patch.object(ar.Git, "remote_url", precheck_then_rewrite):
+            self.resume_cli(enrollment)
+        git(env.work, "config", "--unset", f"url.{stranger}.insteadOf")
+        self.assertEqual(1, added["n"])
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not unlanded
+        self.reach_a_fresh_handoff(enrollment)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_two_approved_aliases_with_a_two_stage_rewrite_finalize(self):  # R27-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        approved = git(env.work, "remote", "get-url", "origin")
+        alias = env.origin.resolve().as_uri()  # another approved spelling of the same repository
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {alias})
+        ctl.save()
+        git(env.work, "config", f"url.{approved}.insteadOf", "enrolled-alias:")
+        git(env.work, "config", f"url.{alias}.insteadOf", approved)  # supplying it directly reaches the other alias
+        git(env.work, "remote", "set-url", "origin", "enrolled-alias:")
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), env.controller().state["handoff"]["A"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_proven_source_edit_in_a_shallow_checkout_reopens_development(self):  # R27-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        env.commit("feature.txt", "edited after the ready verdict\n", "a source edit on top of H")
+        env.push()
+        shallow = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (shallow if shallow.is_absolute() else env.work / shallow) / "shallow"
+        shallow.write_text(env.base_root + "\n", encoding="utf-8")  # SIMULATED: a boundary older than the merge base
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual("develop", state["phase"])
+        self.assertIsNone(state.get("ready_review"))
+        self.assertIn("material change", state["status_reason"])
 
 
 class StaleCandidateTests(Base):
