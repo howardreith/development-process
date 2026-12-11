@@ -527,25 +527,32 @@ How the controller checks a scenario:
   `finalize`), from the approved origin URL itself: records that reached the
   branch are registered (state and host ledger in one save), and records that
   did not are archived again for the next candidate. Only Git's own answers
-  decide, from complete history: "not landed" needs a repository without a
-  shallow boundary (where a commit missing after the fetch, such as a pruned
-  obsolete archive, is not in the branch's history); a failed fetch, an
-  unreadable object, a failed ancestry test, a shallow boundary or an
-  unwritable ledger leaves the landing unknown, never undoes the recorded
+  decide, from complete history: membership is read from a complete walk of
+  the fetched branch's commits (so a pruned obsolete archive is settled from
+  the branch alone), and a shallow repository decides nothing; a failed fetch
+  or walk, an unreadable object, a failed ancestry test or an unwritable
+  ledger leaves the landing unknown, never undoes the recorded
   movement, and is retried by the next locked command. While any landing is
   unknown, every transcript check refuses (review admission, archiving and
   handoff pause), whatever files the candidate holds, and an unknown landing
-  is never taken for a superseded handoff: `resume` of a completed handoff
-  refuses with the handoff and its accepted review unchanged until a retry
-  verifies it. Observation never reconciles: `status --remote` reports the
+  alone is never taken for a superseded handoff: `resume` of a completed
+  handoff refuses with the handoff and its accepted review unchanged until a
+  retry verifies it, while any independently established failure (for
+  example the branch observed beyond the handoff's archive) still retires
+  it. Observation never reconciles: `status --remote` reports the
   handoff as unknown, and a sprint successor's predecessor check refuses,
   without writing enrollment state or the ledger.
   The built-in archive push pushes exactly the verified archive commit, only
   while the local branch is at it and the remote branch was last observed at
-  the recorded parent; that observation, the push and its verification all
-  address the one approved push URL captured by the helper (an archive push
-  needs exactly one), so a later change of `origin` cannot redirect them. That observation precedes the push
-  and is not atomic with it: the push carries no expected old ref (never
+  the recorded parent, through the helper's existing route (the approved
+  `origin` remote by name, so Git's push routing, hooks and the credential
+  scan's base stay those of the configured remote). The helper resolves that
+  name for each step, a property it had before this change; it rechecks
+  that `origin`'s fetch and push URLs are unchanged after its parent
+  observation, before the upload and after its verification, and refuses
+  (retryably, attributing nothing to the enrolled repository) if they
+  changed. Binding every step to one receiver is tracked in issue #41. The
+  parent observation precedes the push and is not atomic with it: the push carries no expected old ref (never
   force or force-with-lease), so a branch deleted after the observation and
   before Git's push negotiation can be created again at the archive commit.
   Atomic archive publication is tracked in issue #40. After a completed

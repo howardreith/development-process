@@ -1434,14 +1434,6 @@ class Git:
     def is_ancestor(self, a, b) -> bool:
         return self.ok("merge-base", "--is-ancestor", a, b)
 
-    def has_object(self, sha) -> bool:
-        """Whether the object exists here as Git establishes it (exit 0 or 1); any other outcome raises CommandError."""
-        argv = ["git", "-C", self.root, "cat-file", "-e", sha]
-        proc = run(argv, check=False)
-        if proc.returncode not in (0, 1):
-            raise CommandError(argv, proc)
-        return proc.returncode == 0
-
     def shallow(self) -> bool:
         """Whether this repository's history is truncated at a shallow boundary (ancestry answers 'no' there)."""
         return self("rev-parse", "--is-shallow-repository") == "true"
@@ -6243,7 +6235,7 @@ class Controller:
                                                  for a in gates[spec["gate"]]["argv"]] + spec["args"]))
                          for spec in specs if spec["gate"] in gates)
 
-    def scenario_receipt_problems(self, spec, data, marked):
+    def scenario_receipt_problems(self, spec, data, marked, path):
         """Scenario-only conditions on a receipt: it ran exactly the scenario's command under the gate's current
         settings (an older receipt that does not record them cannot establish them), as its own start marker,
         written before the run, also records them (marked: that marker's settings, from marker_settings)."""
@@ -6253,6 +6245,8 @@ class Controller:
         problems = []
         if data.get("argv") != [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + spec["args"]:
             problems.append("it ran another command")
+        if data.get("log") != Path(path).name[:-len(".json")] + ".log":  # run_gate names both from one run's stem
+            problems.append("its log is not its own run's log")
         if run_id_of(data) is None:
             problems.append("its run identity is missing or malformed")
         recorded = data.get("gate_settings_sha256")
@@ -6325,7 +6319,7 @@ class Controller:
                 ref, problem = scenario_evidence.resolve(
                 spec, runs,
                 lambda path, data, spec=spec: self.receipt_problems(path, data, commit)
-                + self.scenario_receipt_problems(spec, data, marks.get(path)),
+                + self.scenario_receipt_problems(spec, data, marks.get(path), path),
                 lambda path, data: path.with_name(data["log"]).read_bytes(),
                 lambda path, data: {"receipt_sha256": sha256_file(path), "run_id": run_id_of(data),
                                     "candidate": data.get("candidate"),
@@ -6362,7 +6356,7 @@ class Controller:
             marked = marker_settings(self.gate_receipts(commit)).get(path)
         except OSError:
             marked = None  # unreadable: nothing attests its settings (fail closed)
-        problems = self.receipt_problems(path, data, commit) + self.scenario_receipt_problems(spec, data, marked)
+        problems = self.receipt_problems(path, data, commit) + self.scenario_receipt_problems(spec, data, marked, path)
         if problems:
             return f"its bound receipt {name} is not valid evidence: " + "; ".join(problems)
         if data.get("log") != ref.get("log") or data.get("log_sha256") != ref.get("log_sha256"):
@@ -8287,20 +8281,21 @@ class Controller:
     def archive_landing(self, intent):
         """Whether a superseded archive reached the branch, as Git establishes it from the approved endpoint:
         'landed' (the fetched branch contains its commit and the commit passes its exact-inventory check), 'unlanded'
-        (no archive commit was made, or the complete fetched history does not contain it), 'mismatch' (it landed but
+        (no archive commit was made, or the branch's complete history does not contain it), 'mismatch' (it landed but
         fails the inventory check on readable content), or None (unknown: an unapproved origin, an absent branch, a
-        failed fetch, an unreadable object, or a 'no' from history truncated at a shallow boundary; retryable, never a
-        disposition). Without a shallow boundary a fetch makes the branch's whole history present, so a commit missing
-        afterwards (for example an obsolete, pruned archive) is not in it."""
+        failed fetch or walk, an unreadable object, or a shallow repository, whose truncated history can decide
+        nothing; retryable, never a disposition). Membership is read from a complete walk of the fetched branch's
+        commits, so an obsolete archive whose local commit was pruned is settled from the branch alone."""
         if not intent.get("commit"):
             return "unlanded"
         strict = StrictGit(self.state["repo_root"])
         try:
             fetched = strict.fetch_at(self.approved_origin(), self.state["branch"])
-            if fetched != intent["commit"]:
-                complete = not strict.shallow()  # only complete history can answer "not contained"
-                if not strict.has_object(intent["commit"]) or not strict.ancestry(intent["commit"], fetched):
-                    return "unlanded" if complete else None
+            if strict.shallow():
+                return None  # truncated history: neither membership nor the recorded parent can be established
+            history = set(strict("rev-list", fetched).split())  # every commit of the branch, or CommandError
+            if intent["commit"] not in history:
+                return "unlanded"
             expected = {f["rel"]: f["sha256"] for f in intent["files"]}
             problems = self.archive_commit_problems(intent["parent"], intent["commit"], expected, git=strict)
         except (CommandError, UsageError, OSError, subprocess.TimeoutExpired):
@@ -8389,10 +8384,11 @@ class Controller:
             reasons.append("a runtime transaction lock is present (" + ", ".join(self.cfg.get("runtime_lock_paths", []))
                            + f"); the developer reported restoration '{report.get('runtime_restoration')}'")
         missing = self.missing_publications(include_receipt=receipt)
+        unknown = None
         try:
             self.verify_transcripts(archive_head)  # every recorded record present and intact at the handoff head
-        except LandingUnknown:
-            raise  # inconclusive: readiness is held, never reported as a reason it is not current
+        except LandingUnknown as exc:  # inconclusive on its own: decided below, after every independent check
+            unknown = exc
         except Stop as stop:
             reasons.append(stop.reason)
         accepted = next((r for r in self.state["rounds"] if r["round"] == ready["round"]), {})
@@ -8474,6 +8470,10 @@ class Controller:
             failed = [c["name"] for c in results if c["conclusion"] in ("failure", "error", "timed_out", "cancelled")]
             if failed:
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
+        if unknown is not None:
+            if not reasons:
+                raise unknown  # held: neither ready nor superseded until the landing is established
+            notes.append(unknown.reason)  # independent failures already decide; the unknown landing is noted
         return reasons, notes
 
     def queue_receipt_retractions(self, why, keep=None, confirmed_only=False):
@@ -8885,6 +8885,10 @@ class Controller:
             reasons, _ = self.readiness(handoff["A"], receipt=f"final-status-{short(handoff['A'])}",
                                         status_section=handoff.get("status_section"))
         except LandingUnknown:
+            ready = self.state.get("ready_review")
+            lost = self.ready_scenario_problems(ready) if ready else []
+            if lost:  # independent evidence that the handoff is stale still decides
+                return "; ".join(lost)
             raise  # neither current nor superseded: the caller holds the handoff unchanged
         except Stop as stop:
             return stop.reason
@@ -9388,17 +9392,17 @@ def guarded_push(state, cfg, commit=None, parent=None):
     push_urls = [u for u in git("remote", "get-url", "--push", "--all", "origin").splitlines() if u.strip()]
     if not push_urls or any(u not in cfg["allowed_remote_urls"] for u in push_urls):
         raise UsageError(f"origin's effective push destination(s) {push_urls} are not all approved")
-    # the approved receiver itself: the parent observation, the push and its verification all address this one URL,
-    # so a later change of `origin` cannot redirect them (several push URLs keep the by-name route, never for archives)
-    receiver = push_urls[0] if len(push_urls) == 1 else None
-    if commit is not None and receiver is None:
-        raise UsageError(f"an archive push needs exactly one approved push destination, not {len(push_urls)}")
-    observe = receiver or url
+
+    def same_origin(when):  # an observation through `origin` counts only if `origin` is still what was approved
+        if git.remote_url() != url or \
+                [u for u in git("remote", "get-url", "--push", "--all", "origin").splitlines() if u.strip()] != push_urls:
+            raise UsageError(f"origin changed {when}; nothing it reported is attributed to the enrolled repository")
     head = git.head()
     if commit is not None and head != commit:
         raise HeadMoved(f"the local branch moved away from the verified archive commit {short(commit)}; nothing was "
                         "pushed")
-    remote = git.remote_head_at(observe, branch)  # the approved URL itself, never the name resolved again
+    remote = git.remote_head(branch)
+    same_origin("during the push checks (nothing was pushed)")
     if parent is not None and remote != parent:  # an absent branch included (a pre-push observation only)
         raise RemoteMoved("the remote branch is not at the archive's recorded parent", remote)
     if remote and not git.is_ancestor(remote, head):
@@ -9424,12 +9428,13 @@ def guarded_push(state, cfg, commit=None, parent=None):
             raise HeadMoved(f"the local branch moved away from the verified archive commit {short(commit)} during the "
                             "push checks; nothing was pushed")
         raise UsageError("the worktree changed during the push checks; nothing was pushed")
+    same_origin("during the push checks (nothing was pushed)")
     try:  # the verified object, never symbolic HEAD; tags never follow
-        git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", receiver or "origin",
-            f"{head}:refs/heads/{branch}")
+        git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", "origin", f"{head}:refs/heads/{branch}")
     except CommandError as exc:
         raise UsageError(f"git push failed: {exc}")
-    after = git.remote_head_at(observe, branch)
+    after = git.remote_head(branch)
+    same_origin("during the push")
     if after != head:
         raise RemoteMoved("remote verification failed after push", after)
     return head

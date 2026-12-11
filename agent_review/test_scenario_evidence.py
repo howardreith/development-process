@@ -3458,6 +3458,36 @@ class ReceiptIdentityTests(unittest.TestCase):
                 self.assertEqual((0, 1), (code, len(env.reviewer.calls)), out)
                 self.assertEqual(fresh["run_id"], env.reviewer.calls[0]["request"]["required_scenarios"][0]["run_id"])
 
+    def test_a_skipped_run_cannot_borrow_another_runs_log(self):  # R25-F1
+        env = self.make(SAVE_LOAD)
+        env.commit("feature.txt", "fixed\n", "repair save/load")
+        env.push()
+        ctl = env.controller()
+        earlier = ctl.run_gate("smoke", ["--scenario", "save_load"])  # a genuine pass on an earlier commit
+        self.assertTrue(earlier["passed"])
+        env.commit("skip-save-load", "x\n", "a fixture that makes the runner skip the scenario")
+        env.push()
+        skipped = env.controller().run_gate("smoke", ["--scenario", "save_load"])  # exit 0, but skipped
+        self.assertTrue(skipped["passed"])
+        evidence = ctl.dir / "evidence"
+        path = evidence / (skipped["log"][:-len(".log")] + ".json")
+        data = ar.read_json(path)
+        # SIMULATED recovery: the skip's receipt keeps its candidate, arguments and start marker, but names the
+        # earlier pass's log, with that log's digest
+        data["log"], data["log_sha256"] = earlier["log"], ar.sha256_file(evidence / earlier["log"])
+        ar.atomic_write_json(path, data)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual((ar.EXIT_USAGE, 0), (code, len(env.reviewer.calls)), out)
+        self.assertIn("its log is not its own run's log", str(out))
+        t.git(env.work, "rm", "--quiet", "skip-save-load")
+        t.git(env.work, "commit", "--quiet", "-m", "drop the skip fixture")
+        env.push()
+        fresh = env.controller().run_gate("smoke", ["--scenario", "save_load"])  # a qualifying rerun
+        code, out = self.review(env)
+        self.assertEqual((0, 1), (code, len(env.reviewer.calls)), out)
+        self.assertEqual(fresh["run_id"], env.reviewer.calls[0]["request"]["required_scenarios"][0]["run_id"])
+
     def test_a_scenario_receipt_needs_a_valid_run_identity(self):  # R3-F2 (round 4)
         env = self.make(SAVE_LOAD)
         env.commit("feature.txt", "fixed\n", "repair save/load")
