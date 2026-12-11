@@ -1425,7 +1425,10 @@ class Git:
         return self("status", "--porcelain", "--untracked-files=all") == ""
 
     def remote_url(self):
-        return self("remote", "get-url", "origin")
+        """origin's effective URL exactly as Git prints it (only the line terminator removed: a URL may end in any
+        character, such as U+00A0, that str.strip() would drop)."""
+        out = run(["git", "-C", self.root, "remote", "get-url", "origin"]).stdout
+        return out[:-1] if out.endswith("\n") else out
 
     def remote_head(self, branch):
         return exact_head(run(["git", "-C", self.root, "ls-remote", "--heads", "origin", f"refs/heads/{branch}"]).stdout,
@@ -4486,7 +4489,10 @@ class Controller:
         archived = self.state.get("archived", {})
         strict = StrictGit(self.state["repo_root"])
         try:  # a record proven absent or changed in a readable tree is a finding; an unreadable object is not
-            present = set(strict.tree_files(commit, folder)) if archived else set()
+            # every recorded path, including records carried from an earlier enrollment's transcript directory
+            dirs = sorted({rel.rpartition("/")[0] or "." for rel in archived})
+            present = {p for p in strict("ls-tree", "-r", "--name-only", commit, "--", *dirs).splitlines() if p} \
+                if archived else set()
             actual = {rel: strict.blob_sha256(commit, rel) for rel in archived if rel in present}
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             raise LandingUnknown("PAUSED", f"the archived records cannot be read in {short(commit)} ("
@@ -8424,7 +8430,8 @@ class Controller:
         try:  # an unreadable commit or tree raises instead of reading as "not an ancestor"
             ok, why = check_archive_only(canonical, ready["H"], archive_head, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], self.state.get("archived", {}))
-            hidden = not ok and canonical.shallow() and not canonical.is_ancestor(ready["H"], archive_head)
+            hidden = not ok and (canonical.shallow() or bool(canonical.history_overrides())) \
+                and not canonical.is_ancestor(ready["H"], archive_head)  # a boundary or graft hides the ancestry
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # unreadable history: inconclusive
             self.state.setdefault("notes", []).append(f"{now_iso()} archive comparison failed: {exc}")  # local
             inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} could not be completed ("
@@ -8432,8 +8439,10 @@ class Controller:
             ok, why, hidden = True, [], False
         if hidden:
             # a shallow boundary hides the ancestry itself; a readable H..A interval still proves a source change
-            inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} cannot be established in a "
-                                "shallow repository")
+            inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} cannot be established: "
+                                "this worktree's history is truncated or altered ("
+                                + ", ".join((["a shallow boundary"] if canonical.shallow() else [])
+                                            + canonical.history_overrides()) + "; the controller never changes it)")
         elif not ok:
             reasons.append("material change after the reviewed candidate: " + "; ".join(why))
         pr = self.pr_view()
@@ -8809,13 +8818,14 @@ class Controller:
         try:  # an unreadable commit or tree is a retryable pause, never an invalidation
             ok, why = check_archive_only(canonical, ready["H"], head, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], self.state.get("archived", {}))
-            hidden = not ok and canonical.shallow() and not canonical.is_ancestor(ready["H"], head)
+            hidden = not ok and (canonical.shallow() or bool(canonical.history_overrides())) \
+                and not canonical.is_ancestor(ready["H"], head)  # a boundary or graft hides the ancestry
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} could not be completed ("
                                  + observation_failure(exc) + "); retry once the repository's objects are readable") from exc
         if hidden:  # hidden ancestry: retry
-            raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} cannot be established in a shallow "
-                                 "repository; retry with complete history")
+            raise Stop("PAUSED", f"the comparison {short(ready['H'])}..{short(head)} cannot be established in a "
+                                 "truncated or grafted history; retry once the recorded ancestry is visible")
         if not ok:
             self.invalidate_ready_durably("; ".join(why))
         try:

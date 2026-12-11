@@ -534,10 +534,13 @@ How the controller checks a scenario:
   of the advertisement counts. Fetched history goes to a flat,
   digest-named controller ref (never the tracking refs the push scan
   trusts) and counts only when its tip is the head that read reports.
-  Membership, the reviewed-source-to-archive comparison and its shallow
-  fallback all read the recorded objects (replacement refs are ignored in
-  every namespace), and an unreadable archived record is inconclusive,
-  never an altered transcript; a worktree with legacy grafts or a shallow
+  Membership, the reviewed-source-to-archive comparison and its fallback
+  all read the recorded objects (replacement refs are ignored in every
+  namespace; a shallow boundary or legacy graft that hides the ancestry
+  holds the handoff), and an unreadable archived record, wherever its
+  recorded path lies (including an earlier enrollment's transcript
+  directory), is inconclusive, never an altered transcript; origin's URL
+  is compared exactly as Git prints it; a worktree with legacy grafts or a shallow
   boundary decides nothing, and the pause names the override, which the
   controller never changes. A movement the built-in push helper reads from
   origin (whose URLs it rechecks after the read) is re-read through such an

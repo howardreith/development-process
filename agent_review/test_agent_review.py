@@ -2076,6 +2076,32 @@ class ArchiveRecoveryTests(Base):
         self.hold_then_verify(enrollment, handoff, reviews, restore)
 
 
+    def test_a_url_differing_only_by_a_trailing_character_is_not_approved(self):  # R33-F1
+        env = self.env
+        approved = git(env.work, "remote", "get-url", "origin")
+        lookalike = approved + "\u00a0"  # another repository whose path differs only by a terminal U+00A0
+        subprocess.run(["git", "init", "--quiet", "--bare", lookalike], check=True)
+        self.assertTrue(Path(lookalike).is_dir() and Path(lookalike) != Path(approved))
+        git(env.work, "remote", "set-url", "origin", lookalike)
+        ctl = env.controller()
+        self.assertEqual(lookalike, ctl.git.remote_url())  # read exactly
+        with self.assertRaises(ar.UsageError):
+            ctl.branch_head()  # not approved: nothing is observed
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertTrue(env.controller().branch_head())
+
+    def test_a_legacy_graft_on_the_handoff_holds_it_unchanged(self):  # R33-F3
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(handoff["A"] + "\n", encoding="utf-8")  # SIMULATED: a static graft makes A parentless
+        self.assertEqual("false", git(env.work, "rev-parse", "--is-shallow-repository"))
+        self.hold_then_verify(enrollment, handoff, reviews, grafts.unlink)
+
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""
@@ -5401,6 +5427,30 @@ class DevProcRoundOneTests(CrashFixture, Base):
                               sleep=lambda s: None, workflow_root=env.wf)
         again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))  # genuine records are not foreign
 
+
+    def test_re_enrollment_with_a_new_transcript_directory_keeps_earlier_records(self):  # R33-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+        ctl.cancel("start over")
+        project = env.wf / "projects" / "test.json"
+        cfg = ar.read_json(project)
+        cfg["transcript_dir"] = "docs/agent-transcripts"  # the new enrollment archives elsewhere
+        ar.atomic_write_json(project, cfg)
+        folder, state = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+        self.assertTrue(state["archived"])
+        self.assertTrue(all(rel.startswith("docs/agent-reviews/") for rel in state["archived"]))
+        again = ar.Controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                              sleep=lambda s: None, workflow_root=env.wf)
+        head = git(env.work, "rev-parse", "HEAD")
+        again.verify_transcripts(head)  # carried records are checked at their recorded paths and pass
+        carried = sorted(state["archived"])[0]
+        (env.work / carried).write_text("altered\n", encoding="utf-8")
+        git(env.work, "commit", "--quiet", "-am", "alter a carried record")
+        with self.assertRaises(ar.Stop) as stop:
+            again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))
+        self.assertIn("was modified or removed", stop.exception.reason)
 
 class DevProcRoundTwoTests(CrashFixture, Base):
     """Regressions for the development-process round-2 review findings (reuses the crash fixture)."""

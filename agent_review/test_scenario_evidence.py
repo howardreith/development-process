@@ -3260,6 +3260,23 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual("settled", out["result"], out)  # the approved repository answers: still at the archive
         self.assertEqual(0, self.corrections(env))
 
+    def test_settlement_never_reads_a_lookalike_endpoint(self):  # R33-F1
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
+        approved = t.git(env.work, "remote", "get-url", "origin")
+        lookalike = approved + "\u00a0"  # a repository without the branch, differing only by a terminal U+00A0
+        subprocess.run(["git", "init", "--quiet", "--bare", lookalike], check=True)
+        t.git(env.work, "remote", "set-url", "origin", lookalike)
+        for _ in (1, 2):
+            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+            self.assertEqual("incomplete", out["result"], out)  # unapproved: nothing decided, retryable
+        self.assertEqual(0, self.corrections(env))
+        self.assertEqual("posted", env.controller().state["publications"][receipts[-1]]["state"])
+        t.git(env.work, "remote", "set-url", "origin", approved)
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("settled", out["result"], out)
+        self.assertEqual(0, self.corrections(env))
+
     def test_settlement_with_a_stable_user_level_rewrite_reads_the_enrolled_repository(self):  # R26-F1 (r29)
         env = self.ready_fixture()
         enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
