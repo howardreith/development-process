@@ -286,6 +286,22 @@ def public_failure(exc):
     return type(exc).__name__
 
 
+def isolated_remote_head(url, branch):
+    """The branch's head as the repository at this URL reports it, read by `git ls-remote` run outside every
+    repository (a fresh empty directory, discovery stopped there), so no repository's remote settings or URL
+    rewrites can redirect the read. None when the branch is absent; CommandError when the read fails."""
+    with tempfile.TemporaryDirectory(prefix="agent-review-observe-") as neutral:
+        env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
+        env["GIT_CEILING_DIRECTORIES"] = str(Path(neutral).parent)
+        out = run(["git", "ls-remote", "--heads", "--", url, f"refs/heads/{branch}"], cwd=neutral, env=env).stdout.strip()
+    return out.split()[0] if out else None
+
+
+def observation_failure(exc):
+    """Publication-safe text for a failed observation: the controller's own refusal, or the failed operation."""
+    return str(exc) if isinstance(exc, UsageError) else public_failure(exc)
+
+
 # what `settle-publications` reports as incomplete instead of raising: workflow stops and GitHub or local I/O failures
 RECOVERY_FAILURES = (Stop, CommandError, NotDelivered, OSError, subprocess.TimeoutExpired, ValueError)
 
@@ -3355,23 +3371,34 @@ class Controller:
         return self.state["rounds"][-1]["round"] if self.state.get("rounds") else 0
 
     # -- identity checks -----------------------------------------------------
-    def through_origin(self, read):
-        """One observation through the named remote `origin`, the route the command guard approved (Git resolves the
-        name, its URL and any rewrite exactly as `remote get-url` reports). It is attributed to the enrolled
-        repository only when origin's effective URL is approved before the read and unchanged after it; otherwise
-        UsageError, and nothing the read returned decides anything (the caller keeps its state for a retry)."""
+    def approved_url(self):
+        """origin's URL when it is an approved remote for this project (UsageError otherwise)."""
         url = self.git.remote_url()
         if url not in self.cfg["allowed_remote_urls"]:
             raise UsageError("origin is not an approved remote for this project")
-        result = read()
-        if self.git.remote_url() != url:
-            raise UsageError("origin changed during the observation; nothing it returned is attributed to the enrolled "
-                             "repository")
-        return result
+        return url
 
-    def branch_head(self):
-        """The enrolled branch's head through the approved origin (None when the branch is absent there)."""
-        return self.through_origin(lambda: self.git.remote_head(self.state["branch"]))
+    def branch_head(self, branch=None):
+        """A branch's head as the approved repository reports it (isolated_remote_head): the observation that decides
+        archive membership, handoff movement and receipt retirement. Local remote settings cannot redirect it."""
+        return isolated_remote_head(self.approved_url(), branch or self.state["branch"])
+
+    def fetch_attributed(self, branch, git=None):
+        """The branch's history, fetched through origin into a controller-only ref (never the ordinary tracking refs
+        the push scan trusts), accepted only when its tip is the head the approved repository reports: commits are
+        content-addressed, so that tip's history is the enrolled repository's whoever served it. UsageError when the
+        fetched tip differs (the observation is not attributable)."""
+        git = git or self.git
+        tip = self.branch_head(branch)
+        if tip is None:
+            raise UsageError(f"{branch} is absent from the approved repository")
+        local = f"refs/agent-review/observed/{branch}"
+        # --refmap= stops Git's opportunistic update of refs/remotes/origin/*, which the push scan trusts
+        git("fetch", "--quiet", "--no-tags", "--refmap=", "origin", f"+refs/heads/{branch}:{local}")
+        fetched = git("rev-parse", "--verify", f"{local}^{{commit}}")
+        if fetched != tip:
+            raise UsageError("the fetched history is not the approved repository's branch; nothing is attributed")
+        return tip
 
     def viewer(self):
         self._viewer = self.gh.viewer()  # refreshed at every check; the gh login may change during a long run
@@ -8283,7 +8310,7 @@ class Controller:
             return "unlanded"
         strict = StrictGit(self.state["repo_root"])
         try:
-            fetched = self.through_origin(lambda: strict.fetch(self.state["branch"]))
+            fetched = self.fetch_attributed(self.state["branch"], git=strict)
             if strict.shallow():
                 return None  # truncated history: neither membership nor the recorded parent can be established
             history = set(strict("rev-list", fetched).split())  # every commit of the branch, or CommandError
@@ -8341,11 +8368,15 @@ class Controller:
         elif not ok:
             reasons.append("material change after the reviewed candidate: " + "; ".join(why))
         pr = self.pr_view()
-        try:  # through the approved origin; an unattributable or failed read is inconclusive, never a verdict
-            live = self.branch_head()
-        except (UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
-            live = unread
-            inconclusive.append(f"the enrolled branch could not be read through the approved origin ({exc})")
+        def observe_branch():  # the approved repository's branch; a failed read is inconclusive, never a verdict
+            try:
+                return self.branch_head()
+            except (UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
+                self.state.setdefault("notes", []).append(f"{now_iso()} branch observation failed: {exc}")  # local
+                inconclusive.append("the enrolled branch could not be read from the approved repository ("
+                                    + observation_failure(exc) + ")")
+                return unread
+        live = observe_branch()
         if pr["headRefOid"] != archive_head and live == archive_head:
             # the branch is already at A: GitHub's PR view lags a push by seconds; wait a bounded time for it
             for _ in range(int(self.limits.get("pr_view_wait_attempts", 12))):
@@ -8353,6 +8384,7 @@ class Controller:
                 pr = self.pr_view()
                 if pr["headRefOid"] == archive_head:
                     break
+            live = observe_branch()  # the branch may have moved again while the PR view caught up
         if pr["headRefOid"] != archive_head:
             reasons.append(f"PR head {short(pr['headRefOid'])} is not {short(archive_head)}")
         unresolved = sorted(k for k, p in self.state.get("publications", {}).items()
@@ -8439,14 +8471,20 @@ class Controller:
         problem = self.mission_problem()
         if problem:
             reasons.append(problem)
-        base_now = self.git.fetch(self.state["target"])
-        merge_base = self.git("merge-base", ready["H"], base_now)
-        problem = self.sprint_dependency_problem(base_now)
+        try:  # the target as the approved repository reports it; otherwise inconclusive, never a verdict
+            base_now = self.fetch_attributed(self.state["target"])
+        except (UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            self.state.setdefault("notes", []).append(f"{now_iso()} target observation failed: {exc}")  # local
+            inconclusive.append(f"the target {self.state['target']} could not be read from the approved repository ("
+                                + observation_failure(exc) + ")")
+            base_now = None
+        merge_base = self.git("merge-base", ready["H"], base_now) if base_now else ready["M"]
+        problem = self.sprint_dependency_problem(base_now) if base_now else None
         if problem:
             reasons.append("merge base moved or dependency stale: " + problem)
         if merge_base != ready["M"]:
             reasons.append(f"merge base moved {short(ready['M'])} -> {short(merge_base)}; the reviewed comparison is stale")
-        elif base_now != ready["B"]:
+        elif base_now and base_now != ready["B"]:
             notes.append(f"target {self.state['target']} advanced {short(ready['B'])} -> {short(base_now)} after review; "
                          f"the reviewed diff M={short(ready['M'])}..H is unchanged (recorded reconciliation). Rebase "
                          "before merging would need a new review.")

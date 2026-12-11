@@ -2635,10 +2635,10 @@ class RecoveryPathTests(unittest.TestCase):
         state = env.controller().state
         handoff, reviews = state["handoff"], len(env.reviewer.calls)
 
-        def unreadable(git_, branch):  # SIMULATED: the branch cannot be read through the approved origin
+        def unreadable(url, branch):  # SIMULATED: the approved transport fails for the feature and target refs alike
             raise ar.CommandError(["git", "ls-remote"], argparse.Namespace(stderr="unreachable", stdout="",
                                                                            returncode=128))
-        with mock.patch.object(ar.Git, "remote_head", unreadable):
+        with mock.patch.object(ar, "isolated_remote_head", unreadable):
             code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check"])
         self.assertEqual(ar.EXIT_USAGE, code, out)  # the route alone: held, the handoff unchanged
         self.assertEqual(handoff, env.controller().state["handoff"])
@@ -2646,7 +2646,7 @@ class RecoveryPathTests(unittest.TestCase):
         logs = [p for p in (env.controller().dir / "evidence").glob("gate-smoke-*.log")]
         for log in logs:
             log.unlink()  # the completed handoff's bound save/load log is gone
-        with mock.patch.object(ar.Git, "remote_head", unreadable):
+        with mock.patch.object(ar, "isolated_remote_head", unreadable):
             code, out = t.run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
             self.assertIs(False, out["handoff_current"], out)  # identified as stale despite the unreadable branch
             code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check again"])
@@ -3147,14 +3147,37 @@ class RecoveryPathTests(unittest.TestCase):
         with mock.patch.object(ar.Git, "remote_url", approve_then_switch):
             code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
         t.git(env.work, "remote", "set-url", "origin", approved)
-        self.assertEqual("incomplete", out["result"], out)  # the read is not attributed: nothing decided
+        self.assertEqual("settled", out["result"], out)  # the approved repository answered: still at the archive
         state = env.controller().state
         self.assertEqual(0, self.corrections(env))  # the valid receipt is left intact
         self.assertEqual("posted", state["publications"][receipts[-1]]["state"])
         self.assertTrue(state.get("handoff_receipt_at"))
-        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
-        self.assertEqual("settled", out["result"], out)  # through the approved origin: still at the archive
-        self.assertEqual(0, self.corrections(env))
+
+    def test_a_temporary_origin_switch_during_the_read_cannot_retract(self):  # R26-F1 (round 28)
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
+        stranger = env.root / "stranger.git"  # a repository without the branch
+        subprocess.run(["git", "init", "--quiet", "--bare", str(stranger)], check=True)
+        approved = t.git(env.work, "remote", "get-url", "origin")
+        real = ar.isolated_remote_head
+        switched = {"n": 0}
+
+        def switch_during_the_read(url, branch):  # SIMULATED: origin points elsewhere only while the read runs
+            t.git(env.work, "remote", "set-url", "origin", str(stranger))
+            try:
+                switched["n"] += 1
+                return real(url, branch)
+            finally:
+                t.git(env.work, "remote", "set-url", "origin", approved)
+        with mock.patch.object(ar, "isolated_remote_head", switch_during_the_read):
+            for _ in (1, 2):
+                code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+                self.assertEqual("settled", out["result"], out)
+        self.assertTrue(switched["n"])
+        state = env.controller().state
+        self.assertEqual(0, self.corrections(env))  # the current receipt survives
+        self.assertEqual("posted", state["publications"][receipts[-1]]["state"])
+        self.assertTrue(state.get("handoff_receipt_at"))
 
     def test_settlement_through_a_rewritten_route_reads_the_enrolled_repository(self):  # R26-F1 (round 27)
         env = self.ready_fixture()

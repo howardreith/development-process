@@ -1188,7 +1188,7 @@ class ArchiveRecoveryTests(Base):
         git(env.work, "remote", "set-url", "origin", approved)
         self.assertEqual(1, switched["n"])
         self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not "unlanded"
-        switched, patch = self.switch_origin_after_the_guard(stranger, approver="through_origin")
+        switched, patch = self.switch_origin_after_the_guard(stranger, approver="fetch_attributed")
         with patch:  # changed after the observation's own approval: the read is not attributed, nothing decided
             code, out = self.resume_cli(enrollment)
         git(env.work, "remote", "set-url", "origin", approved)
@@ -1564,7 +1564,7 @@ class ArchiveRecoveryTests(Base):
 
         def precheck_then_rewrite(git_):  # SIMULATED: a rewrite to another repository appears after the precheck
             url = real(git_)
-            if not added["n"] and any(f.function == "through_origin" for f in __import__("inspect").stack()):
+            if not added["n"] and any(f.function == "fetch_attributed" for f in __import__("inspect").stack()):
                 git(env.work, "config", f"url.{stranger}.insteadOf", approved)
                 added["n"] += 1
             return url
@@ -1612,6 +1612,89 @@ class ArchiveRecoveryTests(Base):
         self.assertEqual("develop", state["phase"])
         self.assertIsNone(state.get("ready_review"))
         self.assertIn("material change", state["status_reason"])
+
+
+    def test_a_temporary_origin_switch_during_the_fetch_decides_nothing(self):  # R26-F1, R28-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)  # a same-named branch with unrelated history
+        tracking = f"refs/remotes/origin/{env.branch}"
+        before = git(env.work, "rev-parse", tracking)
+        real = ar.Git.__call__
+        switched = {"n": 0}
+
+        def switch_during_fetch(git_, *args, **kwargs):  # SIMULATED: origin points elsewhere only during the fetch
+            if args[:1] == ("fetch",) and not switched["n"]:
+                switched["n"] += 1
+                git(env.work, "remote", "set-url", "origin", str(stranger))
+                try:
+                    return real(git_, *args, **kwargs)
+                finally:
+                    git(env.work, "remote", "set-url", "origin", approved)
+            return real(git_, *args, **kwargs)
+        with mock.patch.object(ar.Git, "__call__", switch_during_fetch):
+            self.resume_cli(enrollment)
+        self.assertEqual(1, switched["n"])
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not unlanded
+        self.assertEqual(before, git(env.work, "rev-parse", tracking))  # the push scan's tracking ref is untouched
+        self.reach_a_fresh_handoff(enrollment)  # the approved observation registers it once
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_readiness_rereads_the_branch_after_waiting_for_the_pr_view(self):  # R28-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        enrollment = ctl.state["enrollment_id"]
+        real_pr = env.gh.pr
+        phase = {"n": 0, "archive": None}
+
+        def lagging_pr(number):  # SIMULATED: the PR view lags the archive push, then catches up while another
+            data = dict(real_pr(number))  # clone advances the branch
+            inside = any(f.function == "readiness" for f in __import__("inspect").stack())
+            if inside and phase["n"] == 0:
+                phase["n"], phase["archive"] = 1, data["headRefOid"]
+                data["headRefOid"] = git(env.origin, "rev-parse", f"{data['headRefOid']}^")
+            elif inside and phase["n"] == 1:
+                phase["n"] = 2
+                self.advance_remote("during-the-wait")
+                data["headRefOid"] = phase["archive"]
+            return data
+        env.gh.pr = lagging_pr
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        env.gh.pr = real_pr
+        self.assertEqual(2, phase["n"])
+        self.assertNotEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        state = env.controller().state
+        self.assertNotEqual("posted", (state["publications"].get(f"final-status-{ar.short(phase['archive'])}")
+                                       or {}).get("state"))
+        self.assertFalse(any("awaiting owner review" in c["body"] for c in env.gh.comments_list))
+
+    def test_a_failed_branch_read_keeps_git_output_private(self):  # R28-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        enrollment = ctl.state["enrollment_id"]
+        marker = "PRIVATE-GIT-DIAGNOSTIC-" + uuid.uuid4().hex
+        real = ar.isolated_remote_head
+        failed = {"n": 0}
+
+        def fails_once_in_readiness(url, branch):  # SIMULATED: one transient branch read failure with private output
+            if branch == env.branch and not failed["n"] and \
+                    any(f.function == "readiness" for f in __import__("inspect").stack()):
+                failed["n"] += 1
+                raise ar.CommandError(["git", "ls-remote", url], argparse.Namespace(
+                    stderr=f"{marker} C:/Users/someone/private", stdout="", returncode=128))
+            return real(url, branch)
+        with mock.patch.object(ar, "isolated_remote_head", fails_once_in_readiness):
+            code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(1, failed["n"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertIn("could not be read", env.controller().state["status_reason"])  # actionable
+        public = [c["body"] for c in env.gh.comments_list] + [env.gh.body]
+        public += [p.read_text(encoding="utf-8") for p in (env.dir / "outbox").rglob("*") if p.is_file()]
+        self.assertFalse([text[:200] for text in public if marker in text])
 
 
 class StaleCandidateTests(Base):
