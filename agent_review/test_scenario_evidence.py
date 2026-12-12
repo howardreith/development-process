@@ -3578,6 +3578,9 @@ class RecoveryPathTests(unittest.TestCase):
         fake = t.git(env.work, "rev-parse", "HEAD")
         t.git(env.work, "checkout", "--quiet", env.branch)
         t.git(env.work, "replace", head, fake)  # SIMULATED: a stable tree-changing replacement for H
+        t.git(env.work, "reset", "--quiet", "--hard", "HEAD")  # the checkout is populated through the replacement
+        self.assertEqual("", t.git(env.work, "status", "--porcelain"))  # clean, and HEAD still names H
+        self.assertEqual(head, t.git(env.work, "rev-parse", "HEAD"))
         try:
             with self.assertRaises(ar.UsageError) as refused:
                 env.controller().run_gate("smoke", ["--scenario", "save_load"])
@@ -3588,6 +3591,7 @@ class RecoveryPathTests(unittest.TestCase):
             self.assertEqual(0, len(env.reviewer.calls))  # no reviewer for a replacement-only pass
         finally:
             t.git(env.work, "replace", "-d", head)
+            t.git(env.work, "reset", "--quiet", "--hard", "HEAD")
 
     def test_a_possibly_committed_archive_survives_reopening(self):  # R38-F2
         env = self.ready_fixture()
