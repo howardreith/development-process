@@ -2367,6 +2367,74 @@ class RecordedCitationTests(Base):
         self.assertEqual({"R1-F1": [repair]}, ctl.state["rounds"][-1]["fix_commits"])
 
 
+class CorrectionComparisonTests(Base):
+    def test_the_prescribed_correction_comparison_shows_a_gitlink_repair(self):  # R41-F2
+        env = self.env
+        library = env.root / "library-src"
+        subprocess.run(["git", "init", "--quiet", str(library)], check=True)
+        pins = []
+        for text in ("one\n", "two\n"):
+            (library / "data.txt").write_text(text, encoding="utf-8")
+            git(library, "add", "data.txt")
+            git(library, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", text)
+            pins.append(git(library, "rev-parse", "HEAD"))
+        git(env.work, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(library), "library")
+        git(env.work / "library", "checkout", "--quiet", pins[0])
+        git(env.work, "add", "library")
+        git(env.work, "commit", "--quiet", "-m", "add the library")
+        env.push()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1"))
+        git(env.work / "library", "checkout", "--quiet", pins[1])
+        git(env.work, "add", "library")
+        repair = git(env.work, "commit", "--quiet", "-m", "the repair: a new pin") or git(env.work, "rev-parse", "HEAD")
+        env.push()
+        git(env.work, "config", "diff.ignoreSubmodules", "all")  # SIMULATED: a stable display setting
+        seen = {}
+
+        def run_the_prescribed_comparison():  # the reviewer runs the command it was told to, in its worktree
+            call = env.reviewer.calls[-1]
+            command = re.search(r"`(git diff[^`]*)`", call["prompt"]).group(1).split()
+            seen["out"] = subprocess.run(["git", "-C", call["workdir"], *command[1:]], capture_output=True,
+                                         text=True).stdout
+        env.reviewer.during_run = run_the_prescribed_comparison
+        env.reviewer.script += [{"decision": "checkpoint_passed", "assessments": [("R1-F1", "fix_verified")]}]
+        self.submit(ctl, "phase-1", [fixed("R1-F1", git(env.work, "rev-parse", "HEAD"))])
+        self.assertIn(pins[0], seen["out"])  # both revisions, despite the ignore setting
+        self.assertIn(pins[1], seen["out"])
+
+
+class RecordedCitationGraftTests(Base):
+    def test_a_citation_is_persisted_as_validated(self):  # R40-F2
+        env = self.env
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                               {"decision": "changes_required", "findings": [finding("R2-F1")],
+                                "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1"))
+        repair = env.commit("feature.txt", "v2\n", "the repair")
+        env.push()
+        real = ar.Controller.recorded_commit
+        answers = iter([repair])
+
+        def moving(controller, revision):  # SIMULATED: a cited ref moves after its first resolution
+            return next(answers, git(env.work, "rev-parse", "HEAD~1"))
+        grafts = Path(git(env.work, "rev-parse", "--git-path", "info/grafts"))
+        grafts = grafts if grafts.is_absolute() else env.work / grafts
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{repair}\n", encoding="utf-8")  # SIMULATED: a static legacy graft
+        try:
+            error = ctl.accept_report(report(env, "phase-1", [fixed("R1-F1", "HEAD")]))
+        finally:
+            grafts.unlink()
+        self.assertIn("grafts", error)  # nothing history-dependent is saved while they exist
+        self.assertFalse(ctl.state.get("last_report_fix_commits"))  # round 1's (empty) record is unchanged
+        with mock.patch.object(ar.Controller, "recorded_commit", moving):
+            self.assertIsNone(ctl.accept_report(report(env, "phase-1", [fixed("R1-F1", "fix-ref")])))
+        self.assertEqual({"R1-F1": [repair]}, ctl.state["last_report_fix_commits"])  # the validated SHA
+
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""
@@ -5562,6 +5630,30 @@ class DevProcRoundOneTests(CrashFixture, Base):
             shallow.unlink()
         state = env.controller().state
         self.assertEqual((None, None), (state["ready_review"], state.get("handoff")))
+
+    def test_a_grafted_saved_archive_with_a_source_change_retires_readiness(self):  # R39-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        source = ctl.state["ready_review"]["H"]
+        hook = env.work / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\necho formatted >> feature.txt\ngit add feature.txt\n", encoding="utf-8")
+        hook.chmod(0o755)  # SIMULATED: a formatting hook adds a source change to the archive commit
+        try:
+            self.crash_finalize_at(env, "post-commit")  # the source-changing archive exists; finalization stopped
+        finally:
+            hook.unlink()
+        self.assertTrue(env.controller().state["archive_pending"])
+        grafts = Path(git(env.work, "rev-parse", "--git-path", "info/grafts"))
+        grafts = grafts if grafts.is_absolute() else env.work / grafts
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{source}\n", encoding="utf-8")  # SIMULATED: a static legacy graft throughout
+        try:
+            run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            grafts.unlink()
+        state = env.controller().state
+        self.assertEqual((None, None), (state["ready_review"], state.get("handoff")))  # retired durably
 
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
         """F9: a commit missing an intended record fails the inventory check; readiness re-verifies records."""
@@ -10560,7 +10652,7 @@ class ReviewerContinuationTests(OwnerFlowFixture, Base):
         first, correction, final = env.reviewer.calls
         for call in env.developer.calls:  # initial, correction and next checkpoint all receive the same instruction
             self.assertIn(ar.DEVELOPER_SELF_REVIEW, call["prompt"])
-        comparison = f"git diff {r1['H']} {fix['sha']}"
+        comparison = f"git diff --ignore-submodules=none {r1['H']} {fix['sha']}"
         self.assertIn(comparison, correction["prompt"])
         self.assertNotIn(comparison, first["prompt"])
         self.assertNotIn(comparison, final["prompt"])
@@ -11003,7 +11095,7 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
         self.assertEqual(1, reviews_at_rejection["n"])  # only round 1 had been reviewed when the report was rejected
         r2 = self.state(env)["rounds"][1]  # round 2 reviewed the amended candidate with its passing receipt
         prior = self.state(env)["rounds"][0]
-        comparison = f"git diff {prior['H']} {r2['H']}"
+        comparison = f"git diff --ignore-submodules=none {prior['H']} {r2['H']}"
         self.assertNotIn(comparison, env.reviewer.calls[1]["prompt"])  # owner's amendment changed the contract
         self.assertEqual([], env.controller().missing_gates(r2["H"]))
         receipt = ar.read_json(sorted((env.dir / "evidence").glob(f"gate-check-{r2['H'][:12]}-*.json"))[-1])

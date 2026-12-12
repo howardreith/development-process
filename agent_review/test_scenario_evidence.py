@@ -45,6 +45,11 @@ if args[:2] == ["--scenario", "git_save_load"]:  # reads the tested input from H
     shown = subprocess.run(["git", "-C", str(root), "show", "HEAD:feature.txt"], capture_output=True, text=True).stdout
     print("save/load round trip: " + ("ok" if "fixed" in shown else "FAIL (loaded state differs)"))
     sys.exit(0 if "fixed" in shown else 1)
+if args[:2] == ["--scenario", "parent_save_load"]:  # a migration check: reads the previous version through Git
+    import subprocess
+    shown = subprocess.run(["git", "-C", str(root), "show", "HEAD~1:feature.txt"], capture_output=True, text=True).stdout
+    print("save/load round trip: " + ("ok" if "fixed" in shown else "FAIL (previous version differs)"))
+    sys.exit(0 if "fixed" in shown else 1)
 if args[:2] == ["--scenario", "save_load"]:
     if (root.parent / "fail-save-load").exists():  # outside the repository: a later failing run, same commit
         print("save/load round trip: FAIL (simulated regression)")
@@ -65,6 +70,8 @@ SAVE_LOAD = {"id": "save-load", "gate": "smoke", "args": ["--scenario", "save_lo
              "observations": ["^save/load round trip: ok$"], "acceptance_ids": ["E1"]}
 GIT_SAVE_LOAD = {"id": "git-save-load", "gate": "smoke", "args": ["--scenario", "git_save_load"],
                  "observations": ["^save/load round trip: ok$"], "acceptance_ids": ["E1"]}
+PARENT_SAVE_LOAD = {"id": "parent-save-load", "gate": "smoke", "args": ["--scenario", "parent_save_load"],
+                    "observations": ["^save/load round trip: ok$"], "acceptance_ids": ["E1"]}
 BOOT = {"id": "boot", "gate": "smoke", "args": ["--scenario", "save_load"], "observations": ["^smoke: boot ok$"]}
 
 
@@ -4007,6 +4014,118 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertIn("scenario evidence cannot be verified", kept)
         for key in altered:
             self.assertIn(key, kept)
+
+    def test_a_populated_uninitialized_gitlink_earns_no_receipt(self):  # R39-F1
+        env = self.fixed()
+        self.add_library(env)
+        sub = env.work / "library"
+        link = sub / ".git"
+        saved = link.read_bytes()
+        link.unlink()  # SIMULATED: the files stay, but Git can no longer compare the submodule
+        try:
+            with self.assertRaises(ar.UsageError) as refused:
+                env.controller().run_gate("smoke", ["--scenario", "save_load"])
+            self.assertIn("library", str(refused.exception))
+            env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+            code, out = self.review(env)
+            self.assertEqual(0, len(env.reviewer.calls))
+        finally:
+            link.write_bytes(saved)
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    @unittest.skipIf(os.name == "nt", "an executable bit is a POSIX file mode")
+    def test_a_lost_owner_execute_bit_earns_no_receipt(self):  # R39-F1
+        env = self.make(SAVE_LOAD)
+        t.git(env.work, "update-index", "--chmod=+x", "runner.py")
+        os.chmod(env.work / "runner.py", 0o755)
+        t.git(env.work, "commit", "--quiet", "-m", "the helper is executable")
+        t.git(env.work, "config", "core.fileMode", "false")
+        os.chmod(env.work / "runner.py", 0o655)  # SIMULATED: group and others may execute; its owner may not
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("runner.py", str(refused.exception))
+        os.chmod(env.work / "runner.py", 0o755)
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])  # a receipt once the mode matches
+
+    def test_a_grafted_parent_never_earns_a_receipt(self):  # R42-F1
+        env = self.make(PARENT_SAVE_LOAD)  # H's recorded parent fails the migration check
+        head = t.git(env.work, "rev-parse", "HEAD")
+        t.git(env.work, "checkout", "--quiet", "--detach", "HEAD~1")
+        (env.work / "feature.txt").write_text("fixed\n", encoding="utf-8")
+        t.git(env.work, "add", "feature.txt")
+        t.git(env.work, "commit", "--quiet", "-m", "a substitute parent that would pass")
+        substitute = t.git(env.work, "rev-parse", "HEAD")
+        t.git(env.work, "checkout", "--quiet", env.branch)
+        grafts = Path(t.git(env.work, "rev-parse", "--git-path", "info/grafts"))
+        grafts = grafts if grafts.is_absolute() else env.work / grafts
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{head} {substitute}\n", encoding="utf-8")  # SIMULATED: a static legacy graft
+        try:
+            with self.assertRaises(ar.UsageError) as refused:
+                env.controller().run_gate("smoke", ["--scenario", "parent_save_load"])
+            self.assertIn("grafts", str(refused.exception))
+        finally:
+            grafts.unlink()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)  # the graft is gone: no graft-derived pass exists to admit
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_a_cleared_probe_failure_never_clears_the_registration_hold(self):  # R38-F3
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        self.push_wrapper(env, "import sys; sys.stderr.write('push refused'); sys.exit(1)")
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        pending = env.controller().state["archive_pending"]
+        self.bound_logs_removed(env)
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])
+        self.push_wrapper(env, "import subprocess, sys; sys.exit(subprocess.run(['git', 'push', '--quiet', 'origin', "
+                               "'HEAD:refs/heads/" + env.branch + "']).returncode)")
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "continue"])
+        intent = env.controller().state["superseded_archive_intents"][-1]
+        self.assertEqual("unlanded", intent["resolution"])
+        t.git(env.work, "rm", "--quiet", "--", *[f["rel"] for f in pending["files"]])
+        t.git(env.work, "commit", "--quiet", "-m", "a successor removes the archive's records")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        real_ok = ar.Git.ok
+
+        def probe_fails(git, *args):  # SIMULATED: the object probe fails; the object is readable for the walk
+            if args[:2] == ("cat-file", "-e") and args[-1].startswith(intent["commit"]):
+                return False
+            return real_ok(git, *args)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        reviews = len(env.reviewer.calls)
+        with mock.patch.object(ar.Git, "ok", probe_fails), \
+                mock.patch.object(ar.Controller, "archive_landing", lambda ctl, i: None):  # the refresh fails too
+            code, out = self.review(env)
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))  # a member of the walk keeps the hold
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "observation available"])
+        state = env.controller().state
+        self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(intent["commit"]))
+
+    def test_a_publication_without_parts_still_retires_a_lost_verdict(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)
+        self.bound_logs_removed(env)
+        state = env.controller().state
+        key = next(k for k, p in state["publications"].items() if p["state"] == "posted"
+                   and k in set(state.get("archived_keys", [])) and not k.startswith("final-status-"))
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"][key].pop("parts")  # SIMULATED: an archived posted publication without its inventory
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))
+        kept = state["status_reason"] + " ".join(state.get("notes", []))
+        self.assertIn(key, kept)
+        self.assertIn("scenario evidence cannot be verified", kept)
+        self.assertNotIn("parts", state["publications"][key])  # the record is kept as found
 
     def test_a_gate_reading_through_git_sees_the_recorded_objects(self):  # R40-F1
         env = self.make(GIT_SAVE_LOAD)  # recorded H's feature.txt fails save/load

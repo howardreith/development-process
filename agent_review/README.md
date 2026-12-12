@@ -541,9 +541,13 @@ How the controller checks a scenario:
   `submodule.<name>.ignore`, is not), and no index entry is marked
   assume-unchanged or skip-worktree (Git never compares such entries'
   content, mode or type, so their presence alone refuses; this includes
-  sparse checkouts). On POSIX with `core.fileMode=false`, executable bits
-  are compared with the index directly, and every initialized submodule
-  is checked the same way (its status and its own index marks). The
+  sparse checkouts); legacy grafts also refuse it, since a gate reading
+  earlier commits (`HEAD^`, merge bases) would not see the recorded
+  history. On POSIX with `core.fileMode=false`, the owner execute bit Git
+  records is compared with the index directly, and every initialized
+  submodule is checked the same way (its status and its own index marks);
+  a populated gitlink that is not an initialized submodule, or nesting
+  deeper than eight levels, refuses as unverifiable. The
   refusal names the paths and how to clear the marks; the controller
   never changes the index. Controller comparisons (review inputs, verdict
   attribution, archive-only checks) always include gitlink changes,
@@ -554,7 +558,9 @@ How the controller checks a scenario:
   `GIT_NO_REPLACE_OBJECTS=1`) and the controller's verdict validation
   (changed paths, standing rules, correction ancestry, cited fix commits)
   read the recorded objects, and each cited fix commit is resolved once
-  there. The repository's own unit suite clears that variable for its
+  there and stored exactly as validated (a report citing fixes is refused,
+  with nothing saved, while legacy grafts exist). A correction reviewer is
+  told to inspect `git diff --ignore-submodules=none <previous H> <H>`. The repository's own unit suite clears that variable for its
   disposable fixture repositories, which exercise replacement refs
   explicitly. Legacy grafts,
   which `--no-replace-objects` does not disable, hold review admission and
@@ -639,7 +645,10 @@ How the controller checks a scenario:
   reviewed-source-to-archive comparison (an unreadable commit or tree is
   never read as "not an ancestor") or a target merge-base comparison that
   fails or cannot be attributed is itself inconclusive, and its public
-  description names only the failed operation. Standalone settlement that
+  description names only the failed operation. A malformed preserved
+  publication record (no part inventory, or part metadata missing) is a
+  named readiness cause, kept unchanged, and finalization still makes its
+  scenario-loss decision. Standalone settlement that
   establishes an interrupted handoff's scenario loss also retires its ready
   verdict durably, so restored evidence cannot reuse it. A shallow repository is likewise
   inconclusive for the reviewed-source-to-archive comparison when its

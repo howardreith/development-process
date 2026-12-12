@@ -4896,6 +4896,12 @@ class Controller:
         unknown = set(disposed) - set(ledger)
         if unknown:
             return "dispositions reference unknown findings: " + ", ".join(sorted(unknown))
+        resolved_fixes = {}
+        if any(item["disposition"] == "fixed" for item in report["dispositions"]):
+            grafts = Git(self.state["repo_root"]).history_overrides()
+            if grafts:  # citations and their ancestry would follow the grafted parents: nothing is saved
+                return ("cited fix commits cannot be resolved in the recorded history while legacy grafts exist ("
+                        + ", ".join(grafts) + "); remove them and submit the report again")
         for item in report["dispositions"]:
             entry = ledger[item["finding_id"]]
             if item["disposition"] == "deferred_optional" and obligation_of(entry):
@@ -4908,10 +4914,10 @@ class Controller:
                     resolved = self.recorded_commit(commit)
                     if not resolved or not self.recorded_ancestor(resolved, head):
                         return f"{item['finding_id']} cites {commit}, which is not in the candidate history"
+                    resolved_fixes.setdefault(item["finding_id"], set()).add(resolved)  # persisted as validated
         # each cited fix as the full commit ID it names now, while HEAD and abbreviations still identify this candidate:
         # repair attempts are compared by commit, never by how the developer spelled the revision
-        fix_commits = {item["finding_id"]: sorted({self.recorded_commit(c) for c in item["commits"]})
-                       for item in report["dispositions"] if item["disposition"] == "fixed"}
+        fix_commits = {fid: sorted(shas) for fid, shas in resolved_fixes.items()}
         for item in report["dispositions"]:
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
@@ -6118,7 +6124,7 @@ class Controller:
         previous = self.correction_base(rnd)
         if previous:
             return (f"Correction of round {previous['round']}. Inspect the repair with "
-                    f"`git diff {previous['H']} {rnd['H']}`. Assess the pending findings, the new evidence and "
+                    f"`git diff --ignore-submodules=none {previous['H']} {rnd['H']}`. Assess the pending findings, the new evidence and "
                     "the behavior affected by the repair. An empty diff can accompany new evidence. "
                     "Use the full feature diff when a specific risk requires wider inspection. "
                     f"Code unchanged since round {previous['round']} was already reviewed: raise a new blocking "
@@ -8371,6 +8377,9 @@ class Controller:
             # A crash between `git commit` and recording it: adopt the commit only if it is exactly ours.
             head = self.git.head()
             strict = StrictGit(self.state["repo_root"])
+            if strict.history_overrides() and self.visible_source_changes(strict, pending["parent"], head):
+                raise Stop("BLOCKED", "branch moved during an interrupted archive: source files differ from the "
+                                      "reviewed candidate", source_moved=True)  # readable trees decide, grafts or not
             if strict.history_overrides():  # a graft can fake the parent list: neither adopt nor declare movement
                 raise Stop("PAUSED", "an interrupted archive commit cannot be verified while this worktree's history is "
                                      "altered (" + ", ".join(strict.history_overrides()) + "; the controller never "
@@ -8411,6 +8420,9 @@ class Controller:
         if self.git.head() != commit:
             raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}", source_moved=True)
         strict = StrictGit(self.state["repo_root"])
+        if strict.history_overrides() and self.visible_source_changes(strict, pending["parent"], commit):
+            raise Stop("BLOCKED", "the archive commit changes source files of the reviewed candidate",
+                       source_moved=True)  # readable trees decide before the graft hold
         if strict.history_overrides():  # before pushing or registering: a graft could make an ineligible list pass
             raise Stop("PAUSED", "the archive commit cannot be verified while this worktree's history is altered ("
                                  + ", ".join(strict.history_overrides()) + "); retry once the recorded ancestry is visible")
@@ -8721,9 +8733,8 @@ class Controller:
                         # unreadable member makes the walk fail, which stays unknown below)
                         if strict.shallow():
                             contained = None
-                        else:
-                            strict("rev-list", "--count", candidate)  # CommandError when any ancestor is unreadable
-                            contained = False
+                        else:  # CommandError when any ancestor is unreadable; otherwise membership is read directly
+                            contained = intent["commit"] in strict("rev-list", candidate).split()
                     elif strict.ancestry(intent["commit"], candidate):
                         contained = True
                     else:
@@ -8757,6 +8768,10 @@ class Controller:
         root = root or self.state["repo_root"]
         where = "" if not depth else f" in submodule {Path(root).name}"
         try:
+            grafts = Git(root).history_overrides()
+            if grafts:  # parent traversal (HEAD^, merge bases) would not be the recorded history for the gate's Git
+                return ("this checkout's history is altered" + where + " (" + ", ".join(grafts) + "), so a gate "
+                        "reading earlier commits would not see the recorded history; remove the grafts and retry")
             if StrictGit(root)("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
                 return ("the checkout does not match HEAD's recorded tree" + where + " (for example files checked out "
                         "through a replacement ref, or a submodule at another commit); restore the recorded checkout "
@@ -8784,20 +8799,27 @@ class Controller:
             for mode, rel in entries:
                 path = Path(root) / rel
                 if mode in ("100644", "100755") and path.is_file() and not path.is_symlink() \
-                        and bool(path.stat().st_mode & 0o111) != (mode == "100755"):
+                        and bool(path.stat().st_mode & 0o100) != (mode == "100755"):  # Git records the owner bit
                     differ.append(rel)
                     if len(differ) == 5:
                         break
             if differ:
                 return ("executable modes differ from the index" + where + " while core.fileMode=false hides them ("
                         + ", ".join(differ) + "); commit or restore the modes and retry")
-        if depth < 8:
-            for mode, rel in entries:
-                sub = Path(root) / rel
-                if mode == "160000" and (sub / ".git").exists():  # an initialized submodule: its own index too
-                    problem = self.tested_source_problem(str(sub), depth + 1)
-                    if problem:
-                        return problem
+        for mode, rel in entries:
+            sub = Path(root) / rel
+            if mode != "160000":
+                continue
+            if (sub / ".git").exists():  # an initialized submodule: its own status and index too
+                if depth >= 8:
+                    return ("submodules are nested deeper than the controller verifies" + where + " (" + rel + "); "
+                            "flatten or deinitialize them and retry")
+                problem = self.tested_source_problem(str(sub), depth + 1)
+                if problem:
+                    return problem
+            elif sub.is_dir() and any(sub.iterdir()):  # populated, but not a submodule Git can compare
+                return ("the gitlink " + rel + where + " has files but is not an initialized submodule, so its "
+                        "contents cannot be verified; initialize or empty it and retry")
         return None
 
     def classify_comparison(self, git, source, head, ok, why):
@@ -8866,11 +8888,17 @@ class Controller:
             live = observe_branch()  # the branch may have moved again while the PR view caught up
         if pr["headRefOid"] != archive_head:
             reasons.append(f"PR head {short(pr['headRefOid'])} is not {short(archive_head)}")
-        unresolved = sorted(k for k, p in self.state.get("publications", {}).items()
+        malformed = sorted(k for k, p in self.state.get("publications", {}).items()
+                           if not isinstance(p, dict) or not isinstance(p.get("parts"), list)
+                           or not all(isinstance(part, dict) for part in p["parts"]))
+        if malformed:  # named, kept unchanged (delivery obligations included), and left out of the scans below
+            reasons.append("preserved publication records are malformed (no part inventory): " + ", ".join(malformed))
+        intact = {k: p for k, p in self.state.get("publications", {}).items() if k not in malformed}
+        unresolved = sorted(k for k, p in intact.items()
                             if any(part.get("posting_since") and not part.get("comment_id") for part in p["parts"]))
         try:  # delivered parts must be in the recorded archive itself, read canonically
-            uncovered = sorted(k for k, p in self.state.get("publications", {}).items()
-                               if k in set(self.state.get("archived_keys", [])) and p["state"] in ("superseded", "withdrawn")
+            uncovered = sorted(k for k, p in intact.items()
+                               if k in set(self.state.get("archived_keys", [])) and p.get("state") in ("superseded", "withdrawn")
                                and self.unarchived_parts(p, commit=archive_head, git=canonical))
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             inconclusive.append(f"the records at {short(archive_head)} could not be read ("
@@ -9250,7 +9278,8 @@ class Controller:
         self._observed_reasons = []  # readiness causes found during this finalization (kept across a later failure)
         try:  # any stop or failed observation below: one decision on the bound scenario evidence, made once
             return self._finalize(ready)
-        except (Stop, UsageError, CommandError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        except (Stop, UsageError, CommandError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError,
+                AttributeError) as exc:  # malformed controller records included: the loss decision is still made
             current = self.state.get("ready_review")
             if isinstance(exc, RefusedUnchanged) or getattr(exc, "persisted", False) or not current:
                 raise  # a completed transition: it stands
@@ -9419,6 +9448,8 @@ class Controller:
         for key, pub in self.state.get("publications", {}).items():
             if key.startswith("final-status-") and VERDICT_KEY_RE.match(key) and key != include_receipt:
                 continue  # other receipts (current or retired); their corrections below are checked
+            if not isinstance(pub, dict) or not isinstance(pub.get("parts"), list):
+                continue  # a malformed record: readiness names it as its own cause
             if pub["state"] == "superseded" and key != include_receipt:
                 continue
             if pub["state"] not in ("posted", "withdrawn"):
