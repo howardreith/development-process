@@ -5,6 +5,7 @@ state, locks and publication ledger. Only the Codex reviewer and GitHub are simu
 FakeReviewer/FakeGitHub). The audit case: the smoke gate passes while the mission requires save/load.
 """
 import argparse
+import uuid
 import contextlib
 import hashlib
 import json
@@ -3461,6 +3462,105 @@ class RecoveryPathTests(unittest.TestCase):
         for cause in ("runtime transaction lock", "scenario evidence cannot be verified"):
             self.assertIn(cause, state["status_reason"])
         self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_an_interrupted_receipt_during_an_outage_reopens_and_keeps_its_obligation(self):  # R34-F1 (r37)
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)  # the controller exited during the POST
+        self.bound_logs_removed(env)
+        with self.origin_unavailable(env):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state  # reloaded
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.corrections(env))  # delivery confirmed: exactly one correction
+
+    def test_a_failed_envelope_read_keeps_an_observed_runtime_hold(self):  # R36-F2 (round 37)
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)  # the archive is recorded; readiness reads the envelope
+        lock = Path(env.controller().cfg["runtime_lock_paths"][0])
+        lock.write_text("held\n", encoding="utf-8")  # a real configured runtime lock
+        self.bound_logs_removed(env)
+        state = env.controller().state
+        envelope = Path(next(r for r in state["rounds"] if r["round"] == state["ready_review"]["round"])["envelope_path"])
+        saved = envelope.read_bytes()
+        envelope.write_text("{ unreadable", encoding="utf-8")  # SIMULATED: the accepted envelope cannot be read
+        reviews = len(env.reviewer.calls)
+        try:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        finally:
+            envelope.write_bytes(saved)
+            lock.unlink()
+        state = env.controller().state
+        self.assertEqual(("BLOCKED", "develop", None), (state["status"], state["phase"], state["ready_review"]))
+        for cause in ("runtime transaction lock", "scenario evidence cannot be verified"):
+            self.assertIn(cause, state["status_reason"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_failed_archive_push_keeps_local_archive_work_recoverable(self):  # R37-F1
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        self.push_wrapper(env, "import sys; sys.stderr.write('push refused'); sys.exit(1)")  # never lands
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        pending = env.controller().state["archive_pending"]
+        self.assertTrue(pending["commit"])  # A exists locally only
+        self.bound_logs_removed(env)
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])  # reopened; remote still at H
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))
+        self.push_wrapper(env, "import subprocess, sys; sys.exit(subprocess.run(['git', 'push', '--quiet', 'origin', "
+                               "'HEAD:refs/heads/" + env.branch + "']).returncode)")
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "continue"])
+        self.assertEqual("unlanded", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")  # the exact A, fast-forward
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        reviews = len(env.reviewer.calls)
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)  # admitted: A's records now registered
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))
+
+    def test_controller_staged_records_are_cleaned_when_the_archive_commit_failed(self):  # R37-F1
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        hook = env.work / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")  # SIMULATED: the archive commit fails
+        hook.chmod(0o755)
+        try:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+            self.assertIsNone(env.controller().state["archive_pending"]["commit"])
+            self.assertNotEqual("", t.git(env.work, "status", "--porcelain"))  # controller records staged
+            self.bound_logs_removed(env)
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])
+        finally:
+            hook.unlink()
+        state = env.controller().state
+        self.assertEqual(("develop", None, None), (state["phase"], state.get("ready_review"), state.get("archive_pending")))
+        self.assertEqual("", t.git(env.work, "status", "--porcelain"))  # a clean candidate again
+
+    def test_a_flapping_evidence_read_never_publishes_private_push_output(self):  # R37-F3
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        marker = "PRIVATE-PUSH-OUTPUT-" + uuid.uuid4().hex
+        self.push_wrapper(env, f"import sys; sys.stderr.write('{marker}'); sys.exit(1)")
+        real, reads = ar.Controller.ready_scenario_problems, {"n": 0}
+
+        def flapping(ctl, ready):  # SIMULATED: unreadable on the recovery decision's read, readable afterwards
+            if any(f.function == "finalize" for f in __import__("inspect").stack()[1:3]) and not reads["n"]:
+                reads["n"] += 1
+                return ["the bound log cannot be read (simulated)"]
+            return real(ctl, ready)
+        with mock.patch.object(ar.Controller, "ready_scenario_problems", flapping):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(1, reads["n"])  # one decision, from one read
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))  # reopened on that read
+        public = [c["body"] for c in env.gh.comments_list] + [env.gh.body]
+        public += [p.read_text(encoding="utf-8") for p in (env.controller().dir / "outbox").rglob("*") if p.is_file()]
+        self.assertFalse([text[:200] for text in public if marker in text])
 
     def test_settlement_with_a_stable_user_level_rewrite_reads_the_enrolled_repository(self):  # R26-F1 (r29)
         env = self.ready_fixture()

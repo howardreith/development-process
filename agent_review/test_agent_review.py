@@ -2251,6 +2251,28 @@ class ArchiveRecoveryTests(Base):
         self.assertEqual([git(env.origin, "rev-parse", "refs/heads/master")], seen)
 
 
+    def test_the_reviewer_receives_the_recorded_comparison_despite_a_replacement(self):  # R37-F4
+        env = self.env
+        ctl = env.controller()
+        merge_base = git(env.work, "merge-base", "HEAD", "master")
+        git(env.work, "checkout", "--quiet", "--detach", merge_base)
+        (env.work / "feature.txt").write_text("v1\n", encoding="utf-8")  # H's change, placed into a fake M
+        git(env.work, "add", "feature.txt")
+        git(env.work, "commit", "--quiet", "-m", "replacement tree for M")
+        fake = git(env.work, "rev-parse", "HEAD")
+        git(env.work, "checkout", "--quiet", env.branch)
+        git(env.work, "replace", merge_base, fake)  # SIMULATED: a stable replacement hides H's change from M..H
+        try:
+            self.assertEqual("", git(env.work, "diff", "--name-only", merge_base, "HEAD"))  # the ordinary view
+            env.reviewer.script += [{"decision": "checkpoint_passed"}]
+            self.submit(ctl, "phase-1")
+        finally:
+            git(env.work, "replace", "-d", merge_base)
+        rnd_dir = env.dir / "rounds" / "r01"
+        self.assertIn("feature.txt", (rnd_dir / "feature.diff").read_text(encoding="utf-8"))
+        self.assertIn("feature.txt", (rnd_dir / "changed-files.txt").read_text(encoding="utf-8"))
+
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""
@@ -5253,13 +5275,38 @@ class DevProcRoundOneTests(CrashFixture, Base):
             state = env.controller().state
             self.assertEqual(ready["H"], (state.get("ready_review") or {}).get("H"))  # the review is retained
             self.assertIsNotNone(state.get("archive_pending"))  # and the intent
-            self.assertIn("history is altered", state["status_reason"])
+            self.assertIn("truncated or altered", state["status_reason"])
         finally:
             grafts.unlink()
         code, out = run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "graft removed"])
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
         state = env.controller().state
         self.assertEqual(ready["H"], state["handoff"]["H"])  # recovered with the original review
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_interrupted_archive_adoption_with_a_shallow_boundary_keeps_the_review(self):  # R37-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ready = dict(ctl.state["ready_review"])
+        self.crash_finalize_at(env, "post-commit")  # A exists; its SHA was never saved
+        archive = git(env.work, "rev-parse", "HEAD")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(archive + "\n", encoding="utf-8")  # SIMULATED: a shallow boundary hides A's parent
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+            self.assertNotEqual(ar.EXIT_OK, code, out)
+            state = env.controller().state
+            self.assertEqual(ready["H"], (state.get("ready_review") or {}).get("H"))  # retained, not invalidated
+            self.assertIsNotNone(state.get("archive_pending"))
+            self.assertIsNone(state["archive_pending"]["commit"])  # nothing adopted
+        finally:
+            shallow.unlink()
+        code, out = run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "history restored"])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(ready["H"], env.controller().state["handoff"]["H"])
         self.assertEqual(reviews, len(env.reviewer.calls))
 
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
@@ -16734,6 +16781,69 @@ class ForegroundSprintTests(unittest.TestCase):
         first_gh.body = saved_body
         first_gh.pr_overrides["state"] = "CLOSED"
         self.assertTrue(second.freshness(candidate))
+
+    def test_a_moved_predecessor_retires_a_stacked_child_handoff_despite_an_uncertain_merge_base(self):  # R37-F5
+        env = self.env
+        contracts = ar.read_json(self.contracts)
+        contracts["children"][1]["after"] = "a"
+        ar.atomic_write_json(self.contracts, contracts)
+        self.create()
+        self.enroll()
+        first = env.controller()
+        first.run_gate("unit")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(first, self.child_report()))
+        first.finalize()
+        head, archive = (first.state["handoff"][key] for key in ("H", "A"))
+        first_work, first_branch, first_gh = env.work, env.branch, env.gh
+        first_gh.env = argparse.Namespace(origin=env.origin, branch=first_branch)
+
+        class StackedGitHub(FakeGitHub):
+            def pr(self, number):
+                if number == 7:
+                    return first_gh.pr(number)
+                return {**super().pr(number), "baseRefName": first_branch}
+
+            def comments(self, number):
+                return first_gh.comments(number) if number == 7 else super().comments(number)
+
+            def comment(self, comment_id):
+                return super().comment(comment_id) or first_gh.comment(comment_id)
+
+        env.work, env.branch = self.second_work, self.second_branch
+        env.gh = StackedGitHub(env)
+        git(env.work, "merge", "--no-edit", head)
+        env.push()
+        self.enroll("b", pr=8)
+        second = env.controller()
+        second.run_gate("unit")
+        data = {**report(env, "final"), "self_review": "Checked the complete child diff and receipts.",
+                "criterion_evidence": {"B1": "second.txt at the candidate"}}
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(second, data))
+        self.assertEqual("AWAITING_OWNER_REVIEW", second.finalize())
+        child = env.controller().state["handoff"]
+        (first_work / "later.txt").write_text("x\n", encoding="utf-8")  # the predecessor moves beyond its pin
+        git(first_work, "add", "later.txt")
+        git(first_work, "commit", "--quiet", "-m", "predecessor moves")
+        git(first_work, "push", "--quiet", "origin", first_branch)
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(child["H"] + "\n", encoding="utf-8")  # SIMULATED: the child's merge base is uncertain
+        enrollment = env.controller().state["enrollment_id"]
+        try:
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertIs(False, out["handoff_current"], out)
+            self.assertIn("predecessor's draft branch moved", out["handoff_superseded_by"])
+            run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check the dependency"])
+            for _ in (1, 2):
+                run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        finally:
+            grafts.unlink()
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
 
     CLAUDE_ROLE = {"provider": "claude", "model": "opus", "effort": "high"}
     CODEX_ROLE = {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}

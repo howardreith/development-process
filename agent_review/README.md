@@ -547,12 +547,17 @@ How the controller checks a scenario:
   archive's own status check included), and during finalization an
   inconclusive check, failed observation or retryable push failure
   anywhere holds the ready verdict unless its bound scenario evidence is
-  lost, which reopens development with any independently failing required
-  gate, definite stop or readiness cause (such as a runtime lock) held,
-  and with a pending archive kept as an unresolved intent so its landed
-  records register once for the successor; interrupted-archive adoption
-  and the merge base bound at candidate capture use the same recorded
-  history as the final checks, and the pinned predecessor check still
+  lost (decided once, from one read; the original stop otherwise stands
+  unchanged), which reopens development with any independently failing
+  required gate, definite stop or readiness cause already observed (such
+  as a runtime lock) held, an ambiguous receipt keeping its retirement
+  obligation, a committed pending archive kept as an unresolved intent
+  (registered once if that exact commit lands, even by a later push) and
+  an uncommitted one's staged records removed; interrupted-archive adoption
+  (held whenever a shallow boundary or graft makes the parent list
+  unreliable), the merge base bound at candidate capture and the review
+  inputs (diff, changed files, snapshot) use the same recorded history as
+  the final checks, and the pinned predecessor check still
   uses the attributed target tip when the merge base is uncertain; an unreadable archived
   record, wherever its
   recorded path lies (including an earlier enrollment's transcript

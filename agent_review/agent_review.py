@@ -5119,7 +5119,8 @@ class Controller:
             try:  # input preparation: a known failure here closes the attempt as never launched
                 if snapshot.exists():
                     self.remove_snapshot(snapshot)
-                self.git("-c", "core.longpaths=true", "worktree", "add", "--detach", str(snapshot), rnd["H"])
+                StrictGit(self.state["repo_root"])("-c", "core.longpaths=true", "worktree", "add", "--detach",
+                                                   str(snapshot), rnd["H"])  # H's recorded tree
                 inputs = self.write_review_inputs(rnd, rnd_dir, snapshot, guidance_rec)
                 schema = rnd_dir / "review-schema.json"
                 atomic_write_json(schema, strict_schema_copy(json.loads(self.files[REVIEW_SCHEMA_FILE])))
@@ -5301,8 +5302,9 @@ class Controller:
 
     def write_review_inputs(self, rnd, rnd_dir, snapshot, guidance_rec=None):
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
-        diff = self.git("diff", "--no-ext-diff", rnd["M"], rnd["H"], "--", ".", exclude)
-        names = self.git("diff", "--name-status", "--no-renames", rnd["M"], rnd["H"], "--", ".", exclude)
+        recorded = StrictGit(self.state["repo_root"])  # the objects the round is bound to (replacements ignored)
+        diff = recorded("diff", "--no-ext-diff", rnd["M"], rnd["H"], "--", ".", exclude)
+        names = recorded("diff", "--name-status", "--no-renames", rnd["M"], rnd["H"], "--", ".", exclude)
         write_text(rnd_dir / "feature.diff", diff + "\n")
         write_text(rnd_dir / "changed-files.txt", names + "\n")
         full = self.full_findings()
@@ -6737,14 +6739,14 @@ class Controller:
                            + ", ".join(gates))
         return out
 
-    def scenario_reopen(self, lost, blockers=()):
+    def scenario_reopen(self, lost, blockers=(), confirmed_only=False):
         """The ready review's scenario evidence is lost: its handoff receipts are retired (corrected where visible),
         the PR status updated and development reopened (reopen). Headless continues in its run loop; foreground is
         told how to recover. An exhausted round allowance still stops (reopen raises BLOCKED). An independent
         readiness failure found with the loss takes the established not-ready stop instead, naming both: nothing is
         reopened until the owner resolves it, and the next finalization checks again."""
         self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost),
-                    held=list(blockers))  # independent causes stay held (BLOCKED) until the owner resumes
+                    held=list(blockers), confirmed_only=confirmed_only)  # independent causes stay held (BLOCKED)
         if self.state["mode"] != "foreground":
             return "REOPENED"
         raise UsageError("not ready for owner review: the ready review's scenario evidence cannot be verified ("
@@ -8294,13 +8296,14 @@ class Controller:
             # A crash between `git commit` and recording it: adopt the commit only if it is exactly ours.
             head = self.git.head()
             strict = StrictGit(self.state["repo_root"])
+            unreliable = (["a shallow boundary"] if strict.shallow() else []) + strict.history_overrides()
+            if unreliable:  # the recorded parent cannot be established: neither adopt nor declare movement
+                raise Stop("PAUSED", "an interrupted archive commit cannot be verified while this worktree's history is "
+                                     "truncated or altered (" + ", ".join(unreliable) + "; the controller never "
+                                     "changes it); retry once the recorded ancestry is visible")
             if not self.archive_commit_problems(pending["parent"], head, expected, git=strict):
                 pending["commit"] = head
                 self.save()
-            elif strict.history_overrides():  # an altered parent list proves nothing: retain review and intent
-                raise Stop("PAUSED", "an interrupted archive commit cannot be verified while this worktree's history is "
-                                     "altered (" + ", ".join(strict.history_overrides()) + "; the controller never "
-                                     "changes it); retry once the recorded ancestry is visible")
             else:
                 raise Stop("BLOCKED", "branch moved during an interrupted archive; inspect before resuming",
                            source_moved=True)
@@ -8326,7 +8329,7 @@ class Controller:
             raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}", source_moved=True)
         strict = StrictGit(self.state["repo_root"])
         reasons = self.archive_commit_problems(pending["parent"], commit, expected, git=strict)
-        if reasons and strict.history_overrides():
+        if reasons and (strict.shallow() or strict.history_overrides()):
             raise Stop("PAUSED", "the archive commit cannot be verified while this worktree's history is altered ("
                                  + ", ".join(strict.history_overrides()) + "); retry once the recorded ancestry is visible")
         if reasons:
@@ -8390,6 +8393,24 @@ class Controller:
         self.state.setdefault("archive_commits", []).append({"commit": commit, "source": pending["parent"],
                                                              "reason": pending["reason"]})
 
+    def release_archive_intent(self):
+        """Inside reopen's transaction: a pending archive with a commit becomes an unresolved superseded intent (its
+        landing, now or after a later push of that exact commit, registers its records once); one interrupted before
+        its commit has its controller-written records unstaged and removed (verified by content), so the candidate
+        is clean and the records are archived again later from the publications."""
+        pending = self.state.get("archive_pending")
+        if not pending:
+            return
+        if pending.get("commit"):
+            return self.retire_archive_intent()
+        rels = [f["rel"] for f in pending["files"]]
+        run(["git", "-C", self.state["repo_root"], "reset", "--quiet", "--", *rels], check=False)
+        for f in pending["files"]:
+            path = Path(self.state["repo_root"]) / f["rel"]
+            if path.is_file() and sha256_file(path) == f["sha256"]:
+                path.unlink()
+        self.state["archive_pending"] = None
+
     def retire_archive_intent(self):
         """Inside a transaction: a pending archive superseded by observed source movement stops being pending. Its
         exact inventory is kept, unresolved, in superseded_archive_intents (no I/O here, so recording the movement
@@ -8433,15 +8454,16 @@ class Controller:
         unwritable ledger, which rolls the save back), leaves it unresolved for the next locked command; meanwhile
         verify_transcripts refuses every candidate. Never raises for those failures."""
         pending = [i for i, intent in enumerate(self.state.get("superseded_archive_intents") or [])
-                   if not intent.get("resolution") and "files" in intent]
+                   if "files" in intent and (not intent.get("resolution")
+                                             or (intent["resolution"] == "unlanded" and intent.get("commit")))]
         if not pending:
             return
         if not self.writer_held():
             raise RuntimeError("archive reconciliation runs only under the enrollment's writer lock")
         for index in pending:
             landing = self.archive_landing(self.state["superseded_archive_intents"][index])
-            if landing is None:
-                continue
+            if landing is None or landing == self.state["superseded_archive_intents"][index].get("resolution"):
+                continue  # unknown, or unchanged (an unlanded commit may still land through a later approved push)
             with contextlib.suppress(*RECOVERY_FAILURES):
                 with self.txn():
                     entry = self.state["superseded_archive_intents"][index]
@@ -8481,6 +8503,7 @@ class Controller:
         if self.state["plan"]["checkpoints"][self.state["checkpoint_index"]]["type"] != "final":
             reasons.append("the active checkpoint is not the final checkpoint")
         inconclusive, unread = [], object()  # unread: the branch read was inconclusive (an absent branch is None)
+        self._observed_reasons = reasons  # what this check has found so far, kept if a later step fails
         canonical = StrictGit(self.state["repo_root"])  # one view: recorded objects, failures raise
         try:  # an unreadable commit or tree raises instead of reading as "not an ancestor"
             ok, why = check_archive_only(canonical, ready["H"], archive_head, self.cfg["transcript_dir"],
@@ -8739,12 +8762,12 @@ class Controller:
             self.settle_publications()
         raise Stop(status, reason, persisted=True)
 
-    def retire_receipts(self, why, keep=None):
+    def retire_receipts(self, why, keep=None, confirmed_only=False):
         """Any unsuperseded handoff receipt stops being current. Its correction (for a receipt that was or may have
         been delivered) is persisted in the same save that marks it superseded; queued corrections are sent by
-        settle_publications."""
+        settle_publications. confirmed_only: a receipt whose POST is still ambiguous keeps a retirement obligation."""
         with self.txn():
-            self.queue_receipt_retractions(why, keep=keep)
+            self.queue_receipt_retractions(why, keep=keep, confirmed_only=confirmed_only)
         self.settle_publications()
 
     def retire_verdict(self, rnd, why, envelope=None, stale=None, historical_if_unsent=False, persist_with=None):
@@ -8884,20 +8907,24 @@ class Controller:
         ready = self.state.get("ready_review")
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
-        try:  # an inconclusive observation anywhere below holds the verdict unless its bound evidence is lost
+        self._observed_reasons = []  # readiness causes found during this finalization (kept across a later failure)
+        try:  # any stop or failed observation below: one decision on the bound scenario evidence, made once
             return self._finalize(ready)
-        except (Stop, UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
+        except (Stop, UsageError, CommandError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
             current = self.state.get("ready_review")
+            if isinstance(exc, RefusedUnchanged) or getattr(exc, "persisted", False) or not current:
+                raise  # a completed transition: it stands
+            lost = self.ready_scenario_problems(current)
+            if not lost:
+                raise  # evidence intact: the original stop stands, with its own public and private descriptions
             receipt_in_flight = any(part.get("posting_since") and not part.get("comment_id")
                                     for key, pub in self.state.get("publications", {}).items()
                                     if key.startswith("final-status-") for part in pub["parts"])
-            if isinstance(exc, RefusedUnchanged) or getattr(exc, "persisted", False) or not current \
-                    or receipt_in_flight or not self.ready_scenario_problems(current):
-                raise  # a completed transition, an ambiguous receipt POST (the guard keeps its retirement
-                # obligation), or evidence still intact: the stop stands (retryable)
-            # the bound evidence is gone: reopen; a definite (BLOCKED) cause seen on the way stays held with it
-            held = [exc.reason] if isinstance(exc, Stop) and exc.status == "BLOCKED" else []
-            return self.hold_or_reopen(current, str(exc), held=held)
+            held = list(self._observed_reasons)  # causes already observed stay held with the loss
+            if isinstance(exc, Stop) and exc.status == "BLOCKED":
+                held.append(exc.public)  # a definite stop, by its public description
+            return self.scenario_reopen(lost, self.independent_blockers(held, current),
+                                        confirmed_only=receipt_in_flight)  # an ambiguous receipt keeps its obligation
 
     def _finalize(self, ready):
         if self.state.get("archive_pending"):
@@ -9115,11 +9142,12 @@ class Controller:
         try:
             reasons, _ = self.readiness(handoff["A"], receipt=f"final-status-{short(handoff['A'])}",
                                         status_section=handoff.get("status_section"))
-        except (LandingUnknown, CommandError, OSError, subprocess.TimeoutExpired):
+        except (LandingUnknown, CommandError, OSError, subprocess.TimeoutExpired, ValueError):
             ready = self.state.get("ready_review")
             lost = self.ready_scenario_problems(ready) if ready else []
             if lost:  # independent evidence that the handoff is stale still decides, whatever Git could not
-                return "; ".join(lost)
+                observed = [r for r in getattr(self, "_observed_reasons", []) if r not in lost]
+                return "; ".join(lost + observed)
             raise  # neither current nor superseded: the caller holds the handoff unchanged
         except Stop as stop:
             return stop.reason
@@ -9128,7 +9156,7 @@ class Controller:
             reasons += [r for r in self.ready_scenario_problems(ready) if r not in reasons]
         return "; ".join(reasons) or None
 
-    def reopen(self, moved, limit=None, extend_to=None, held=None):
+    def reopen(self, moved, limit=None, extend_to=None, held=None, confirmed_only=False):
         """Retire the handoff. Receipt corrections, the cleared handoff, the develop phase, the resulting status
         (BLOCKED when the round budget is exhausted) and the queued public updates persist in one save."""
         exhausted = self.budget_exhausted(limit)
@@ -9142,12 +9170,12 @@ class Controller:
         with self.txn():
             if extend_to is not None:  # the owner-authorized limit persists in the same save as the status it justifies
                 self.state["limits"]["max_review_rounds_per_checkpoint"] = int(extend_to)
-            self.retire_receipts(f"Handoff superseded: {moved}")
+            self.retire_receipts(f"Handoff superseded: {moved}", confirmed_only=confirmed_only)
             if self.state.get("handoff") or self.state.get("ready_review"):
                 self.state.setdefault("superseded_handoffs", []).append({**(self.state.get("handoff") or {}),
                                                                          "why": moved, "at": now_iso()})
                 self.state.setdefault("superseded_ready", []).append(self.state.get("ready_review"))
-            self.retire_archive_intent()  # a pending archive of the superseded source: kept, unresolved, for recovery
+            self.release_archive_intent()  # a pending archive of the superseded source stays recoverable
             self.state.update(ready_review=None, last_report_for=None, handoff=None, develop_context="reopened",
                               status=status, status_reason=reason)
             self.queue_status("REOPENED", f"The owner-review handoff was superseded ({moved}); review reopened. The "
