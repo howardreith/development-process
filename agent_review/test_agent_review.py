@@ -2289,6 +2289,58 @@ class ArchiveRecoveryTests(Base):
         self.assertIn("feature.txt", (rnd_dir / "changed-files.txt").read_text(encoding="utf-8"))
 
 
+class RecordedVerdictScopeTests(Base):
+    def correction_with_a_replaced_previous_candidate(self):
+        """Round 1 changes other.txt and gets a finding; the repair restores it to the merge base's content, so only
+        the recorded repair diff shows it. A stable replacement makes the previous candidate look like the repair
+        plus an unrelated ghost.txt."""
+        env = Env("foreground", extra_files={"other.txt": "base\n"})
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        self.addCleanup(setattr, self, "env", original)
+        first = env.commit("other.txt", "changed\n", "round 1 changes other.txt")
+        env.push()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1"))
+        repair = env.commit("other.txt", "base\n", "the repair restores other.txt")
+        env.push()
+        git(env.work, "checkout", "--quiet", "--detach", repair)
+        (env.work / "ghost.txt").write_text("ghost\n", encoding="utf-8")
+        git(env.work, "add", "ghost.txt")
+        git(env.work, "commit", "--quiet", "-m", "tree for the replacement")
+        tree = git(env.work, "rev-parse", "HEAD^{tree}")
+        git(env.work, "checkout", "--quiet", env.branch)
+        fake = git(env.work, "commit-tree", tree, "-p", f"{first}^", "-m", "replacement for round 1's candidate")
+        git(env.work, "replace", first, fake)  # SIMULATED: a stable replacement covering the previous candidate
+        self.addCleanup(git, env.work, "replace", "-d", first)
+        self.assertEqual(["ghost.txt"], git(env.work, "diff", "--name-only", first, repair).split())  # ordinary view
+        return env, ctl, repair
+
+    def regression(self, path):
+        return finding("R2-F1", basis={"kind": "regression", "reference": f"{path} behavior",
+                                       "evidence": f"{path} as changed by the repair"})
+
+    def test_a_regression_seen_only_in_the_recorded_repair_diff_is_accepted(self):  # R40-F2
+        env, ctl, repair = self.correction_with_a_replaced_previous_candidate()
+        env.reviewer.script += [{"decision": "changes_required", "findings": [self.regression("other.txt")],
+                                 "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", repair)]))
+        self.assertEqual(2, len(env.reviewer.calls))  # accepted on the first attempt
+        self.assertEqual("open", ctl.state["findings"]["R2-F1"]["status"])
+
+    def test_a_regression_supported_only_by_the_replacement_is_rejected(self):  # R40-F2
+        env, ctl, repair = self.correction_with_a_replaced_previous_candidate()
+        env.reviewer.script += [{"decision": "changes_required", "findings": [self.regression("ghost.txt")],
+                                 "assessments": [("R1-F1", "fix_verified")]},
+                                {"decision": "changes_required", "findings": [self.regression("other.txt")],
+                                 "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", repair)]))
+        self.assertEqual(3, len(env.reviewer.calls))  # the replacement-only attribution was not accepted
+        self.assertIn("other.txt", json.dumps(ctl.state["findings"]["R2-F1"]))
+        self.assertFalse(any("ghost.txt" in json.dumps(e) for e in ctl.state["findings"].values()))
+
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""
@@ -5408,6 +5460,51 @@ class DevProcRoundOneTests(CrashFixture, Base):
         intent = state["superseded_archive_intents"][-1]
         self.assertEqual((archive, "landed"), (intent["commit"], intent["resolution"]))
         self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(archive))  # registered once
+
+    def test_a_hidden_parent_never_suppresses_a_visible_source_change(self):  # R39-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.crash_finalize_at(env, "pre-commit")
+        successor = env.commit("feature.txt", "changed after the review\n", "the interrupted archive's successor")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(successor + "\n", encoding="utf-8")  # SIMULATED: the boundary hides the successor's parent
+        try:
+            run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state["ready_review"]))  # retired durably
+        self.assertIn("moved", state["status_reason"])
+
+    def test_a_truncated_side_of_a_merge_never_proves_an_archive_absent(self):  # R40-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        source = ctl.state["ready_review"]["H"]
+        self.crash_finalize_at(env, "post-commit")  # A exists; its SHA was never saved
+        archive = git(env.work, "rev-parse", "HEAD")
+        git(env.work, "checkout", "--quiet", "--detach", source)
+        sibling = env.commit("notes.txt", "sibling\n", "a sibling of the archive")
+        git(env.work, "checkout", "--quiet", env.branch)
+        git(env.work, "merge", "--quiet", "--no-edit", sibling)
+        env.push()
+        run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])  # observes the movement
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(archive + "\n", encoding="utf-8")  # SIMULATED: A's parent hidden; H visible via the sibling
+        try:
+            run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "retry"])
+        finally:
+            shallow.unlink()
+        intent = env.controller().state["superseded_archive_intents"][-1]
+        self.assertEqual((None, True, None), (intent["resolution"], intent.get("commit_unknown"), intent.get("commit")))
+        run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "history restored"])
+        state = env.controller().state
+        intent = state["superseded_archive_intents"][-1]
+        self.assertEqual((archive, "landed"), (intent["commit"], intent["resolution"]))
+        self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(archive))
 
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
         """F9: a commit missing an intended record fails the inventory check; readiness re-verifies records."""

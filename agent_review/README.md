@@ -535,13 +535,20 @@ How the controller checks a scenario:
   digest-named controller ref (never the tracking refs the push scan
   trusts) and counts only when its tip is the head that read reports.
   A `verify` gate refuses, with no receipt, unless the checkout presents
-  HEAD's recorded tracked source: its status read on the recorded objects
-  is clean (a checkout populated through a replacement ref is not), and
-  every index entry marked assume-unchanged or skip-worktree matches HEAD's
-  recorded blob. The refusal names the paths and how to clear the marks;
-  the controller never changes the index. Replacement refs elsewhere are
-  no obstacle: gates, review inputs and the reviewer (whose Git runs with
-  `GIT_NO_REPLACE_OBJECTS=1`) read the recorded objects. Legacy grafts,
+  HEAD's recorded tracked source: its status, read on the recorded objects
+  with every submodule compared, is clean (a checkout populated through a
+  replacement ref, or a submodule at another commit hidden by
+  `submodule.<name>.ignore`, is not), and no index entry is marked
+  assume-unchanged or skip-worktree (Git never compares such entries'
+  content, mode or type, so their presence alone refuses; this includes
+  sparse checkouts). The refusal names the paths and how to clear the
+  marks; the controller never changes the index. The gate process itself
+  runs with `GIT_NO_REPLACE_OBJECTS=1`, so a runner that reads its input
+  through Git sees the recorded objects. Replacement refs elsewhere are no
+  obstacle: gates, review inputs, the reviewer (whose Git also runs with
+  `GIT_NO_REPLACE_OBJECTS=1`) and the controller's verdict validation
+  (changed paths, standing rules, correction ancestry, cited fix commits)
+  read the recorded objects. Legacy grafts,
   which `--no-replace-objects` does not disable, hold review admission and
   archive adoption, publication and registration with an actionable
   reason. A shallow boundary holds an archive decision only when it hides
@@ -569,14 +576,20 @@ How the controller checks a scenario:
   committed pending archive kept as an unresolved intent (registered once
   if that exact commit lands, even by a later push; an observed landing is
   recorded durably and holds every review admission, whatever the
-  candidate contains, until its registration completes; an archive whose
+  candidate contains, until its registration completes, and a candidate
+  that contains an archive recorded unlanded, or whose containment its
+  local history cannot establish, is held the same way, so neither an
+  earlier unlanded result nor missing file names establish its inventory; an archive whose
   SHA was never saved stays unknown until the visible history after its
   recorded parent locates that exact commit or proves none was made), and
   an uncommitted one's records removed as an obligation recorded with the
-  reopening (only index entries and files whose content is exactly the
-  recorded record; a differently staged or edited version is the user's
-  and stays; a locked index leaves the obligation for the next
-  writer-locked command); interrupted-archive adoption (held whenever a
+  reopening (every index stage of a path is read first: only a single
+  stage-zero entry holding exactly the recorded record is unstaged, and
+  only a matching regular file removed; a differently staged or edited
+  version is the user's and stays; conflict stages leave the path
+  untouched and the obligation open; a locked index leaves the obligation
+  for the next writer-locked command; an interrupted archive is never
+  restaged over another staged version); interrupted-archive adoption (held whenever a
   graft, or a shallow boundary hiding the recorded parent, makes the parent
   list unreliable), the merge base bound at candidate capture and the review
   inputs (diff, changed files, snapshot) use the same recorded history as
@@ -615,7 +628,9 @@ How the controller checks a scenario:
   reviewed-source-to-archive comparison (an unreadable commit or tree is
   never read as "not an ancestor") or a target merge-base comparison that
   fails or cannot be attributed is itself inconclusive, and its public
-  description names only the failed operation. A shallow repository is likewise
+  description names only the failed operation. Standalone settlement that
+  establishes an interrupted handoff's scenario loss also retires its ready
+  verdict durably, so restored evidence cannot reuse it. A shallow repository is likewise
   inconclusive for the reviewed-source-to-archive comparison when its
   boundary hides the ancestry itself: it holds the handoff (or pauses
   finalization); a readable interval that proves a source edit still
