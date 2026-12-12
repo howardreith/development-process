@@ -296,6 +296,13 @@ def exact_head(advertisement, branch):
     return None
 
 
+def parts_of(pub):
+    """A publication's part list, or None for a malformed record (named by readiness; never indexed, never changed:
+    its delivery decision waits for a repaired record)."""
+    parts = pub.get("parts") if isinstance(pub, dict) else None
+    return parts if isinstance(parts, list) and all(isinstance(part, dict) for part in parts) else None
+
+
 MALFORMED_BINDING = ("malformed", "malformed")  # hashable: a damaged binding field is never a usable set member
 
 
@@ -4499,6 +4506,9 @@ class Controller:
         problem = self.sprint_dependency_problem(base)
         if problem:
             raise Stop("BLOCKED", problem)
+        if self.git.shallow():  # a truncated path can make merge-base answer an older ancestor successfully
+            raise Stop("PAUSED", "review not dispatched: this repository is shallow, so the merge base given to the "
+                                 "reviewer cannot be certified; deepen it (`git fetch --unshallow`) and retry")
         return {"H": head, "B": base, "M": StrictGit(self.state["repo_root"])("merge-base", head, base)}
 
     def freshness(self, rnd):
@@ -5187,6 +5197,11 @@ class Controller:
                                + "\n```\n\nReturn a complete result that satisfies the output contract. The assessment "
                                  "of the candidate remains yours.\n")
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
+                problem = self.tested_source_problem(snapshot, rnd["H"], allow_untracked=(".agent-review-inputs",))
+                if problem:  # what the reviewer would read, after hooks and input preparation: never another source
+                    raise Stop("PAUSED", "review not dispatched: the reviewer's checkout of " + short(rnd["H"])
+                                         + " does not hold its recorded source after checkout and input preparation ("
+                                         + problem + "); no reviewer was launched")
                 gates, scenarios = self.launch_problems(rnd)  # after staging, before launch: classified by invocation
                 if gates or scenarios:
                     raise ScenarioEvidenceLost(gates + scenarios, "gate" if gates else "scenario")
@@ -5353,11 +5368,16 @@ class Controller:
     def write_review_inputs(self, rnd, rnd_dir, snapshot, guidance_rec=None):
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
         recorded = StrictGit(self.state["repo_root"])  # the objects the round is bound to (replacements ignored)
-        diff = recorded("diff", "--no-ext-diff", "--ignore-submodules=none", rnd["M"], rnd["H"], "--", ".", exclude)
+        diff = recorded("diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", rnd["M"], rnd["H"], "--",
+                        ".", exclude)
         names = recorded("diff", "--name-status", "--no-renames", "--ignore-submodules=none", rnd["M"], rnd["H"], "--",
                          ".", exclude)
         write_text(rnd_dir / "feature.diff", diff + "\n")
         write_text(rnd_dir / "changed-files.txt", names + "\n")
+        previous = self.correction_base(rnd)
+        if previous:  # the repair itself, generated here: no desktop diff helper or text conversion can consume it
+            write_text(rnd_dir / "correction.diff", recorded("diff", "--no-ext-diff", "--no-textconv",
+                                                           "--ignore-submodules=none", previous["H"], rnd["H"]) + "\n")
         full = self.full_findings()
         incomplete = [fid for fid in rnd["pending_findings"] if "finding" not in full.get(fid, {})]
         if incomplete:
@@ -5376,7 +5396,7 @@ class Controller:
             # required scenarios resolved by the controller: receipt, log and the matched line of every observation
             "required_scenarios": rnd.get("scenarios") or []})
         names = ["feature.diff", "changed-files.txt", "prior-findings.json", "developer-report.json", "request.json",
-                 "developer-tool-transcript.md"]
+                 "developer-tool-transcript.md"] + (["correction.diff"] if previous else [])
         if guidance_rec:  # the round's guidance: a byte-exact copy of the verified snapshot
             data = self.read_guidance_snapshot(rnd["guidance_sha256"])  # one bounded, verified read
             if data is None:
@@ -6124,7 +6144,9 @@ class Controller:
         previous = self.correction_base(rnd)
         if previous:
             return (f"Correction of round {previous['round']}. Inspect the repair with "
-                    f"`git diff --ignore-submodules=none {previous['H']} {rnd['H']}`. Assess the pending findings, the new evidence and "
+                    "`.agent-review-inputs/correction.diff`, the controller's exact comparison of "
+                    f"`{previous['H']}` and `{rnd['H']}` (`git diff --no-ext-diff --no-textconv "
+                    f"--ignore-submodules=none {previous['H']} {rnd['H']}`). Assess the pending findings, the new evidence and "
                     "the behavior affected by the repair. An empty diff can accompany new evidence. "
                     "Use the full feature diff when a specific risk requires wider inspection. "
                     f"Code unchanged since round {previous['round']} was already reviewed: raise a new blocking "
@@ -6815,7 +6837,7 @@ class Controller:
         if confirmed_only is None:  # an ambiguous receipt POST keeps its retirement obligation, whatever the route
             confirmed_only = any(part.get("posting_since") and not part.get("comment_id")
                                  for key, pub in self.state.get("publications", {}).items()
-                                 if key.startswith("final-status-") for part in pub["parts"])
+                                 if key.startswith("final-status-") for part in (parts_of(pub) or []))
         self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost),
                     held=list(blockers), confirmed_only=confirmed_only)  # independent causes stay held (BLOCKED)
         if self.state["mode"] != "foreground":
@@ -6825,9 +6847,36 @@ class Controller:
                          f"`verify --enrollment {self.state['enrollment_id']} --gate <gate> -- <args>` for each "
                          "scenario, then submit a report for a new review (`review --report`)")
 
+    def retire_on_established_loss(self, ready):
+        """Persist, in its own save before archive registration, receipt parsing, cleanup or any later read, that the
+        ready verdict is retired once its bound scenario evidence is confirmed lost or a readable tree change outside
+        the transcript records separates the candidate from ready_review.H. The verdict then counts as lost
+        everywhere (ready_scenario_problems), so restored evidence or a later failure cannot make it current; the
+        public side (receipt duties, PR status, reopening) is completed by the normal recovery, now or on retry."""
+        if not ready or ready.get("retired"):
+            return
+        causes = []
+        try:
+            causes += self.ready_scenario_problems(ready)
+        except (RECOVERY_FAILURES + (KeyError, TypeError, AttributeError)):
+            pass  # unreadable now: decided by the normal path, never assumed either way
+        try:
+            changed = self.visible_source_changes(StrictGit(self.state["repo_root"]), ready["H"], self.git.head())
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            changed = []
+        if changed:
+            causes.append("material change after the reviewed candidate: source files differ from "
+                          + short(ready["H"]) + " (" + ", ".join(changed[:5]) + ")")
+        if causes:
+            with self.txn():
+                self.state["ready_review"]["retired"] = {"causes": causes, "at": now_iso()}
+
     def ready_scenario_problems(self, ready):
         """The ready review's scenario conditions, checked directly: the scenarios are satisfied now on its candidate,
-        and the receipts it was bound to still verify."""
+        and the receipts it was bound to still verify. A verdict already retired stays lost, whatever is readable
+        now (retire_on_established_loss)."""
+        if ready.get("retired"):
+            return list(ready["retired"]["causes"])
         final_cp = self.state["plan"]["checkpoints"][-1]
         rounds = self.state["rounds"]
         reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
@@ -6858,7 +6907,28 @@ class Controller:
         if problem:  # the runner would not read the recorded source of the claimed commit: no receipt is issued
             raise UsageError("gate refused; nothing was recorded: " + problem)
         head = self.git.head()
+        # the invocation's identity is always the enrolled form (receipt bindings and scenario matching are
+        # unchanged); a self-contained gate that declares `"checkout": "isolated"` runs it in a controller-owned
+        # checkout of exactly H, verified after checkout hooks and again after the run
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + extra
+        exec_root, checkout = self.state["repo_root"], None
+        if gate.get("checkout") == "isolated":
+            checkout = self.dir / "checkouts" / f"{gate_id}-{uuid.uuid4().hex[:12]}"
+            checkout.parent.mkdir(parents=True, exist_ok=True)
+            try:  # the project's own hooks run, as for any checkout; the verifier then reads what is present
+                run(["git", "--no-replace-objects", "-C", self.state["repo_root"], "-c", "core.longpaths=true",
+                     "worktree", "add", "--detach", str(checkout), head])
+            except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+                self.remove_gate_checkout(checkout)
+                raise UsageError("gate refused; nothing was recorded: the controller's checkout of "
+                                 f"{short(head)} could not be created ({observation_failure(exc)})") from exc
+            problem = self.tested_source_problem(checkout, head)
+            if problem:
+                self.remove_gate_checkout(checkout)
+                raise UsageError("gate refused; nothing was recorded: the controller's checkout of " + short(head)
+                                 + " does not hold its recorded source after checkout: " + problem)
+            exec_root = str(checkout)
+        exec_argv = [a.replace("{repo_root}", exec_root) for a in gate["argv"]] + extra
         started, t0 = now_iso(), time.monotonic()
         start_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         pending = self.dir / "evidence" / (f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}"
@@ -6881,12 +6951,19 @@ class Controller:
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
-        code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
-                                                 lambda row: live.line(f"gate {gate_id} | {row}"),
-                                                 may_terminate=lambda: not self.runtime_active(),
-                                                 on_start=record_gate_process,
-                                                 # its Git reads see the recorded objects, as the preflight did
-                                                 env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"})
+        try:
+            code, out, err, problem = stream_process(exec_argv, exec_root, timeout_s,
+                                                     lambda row: live.line(f"gate {gate_id} | {row}"),
+                                                     may_terminate=lambda: not self.runtime_active(),
+                                                     on_start=record_gate_process,
+                                                     # its Git reads see the recorded objects, as the preflight did
+                                                     env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"})
+            # the inputs the run used, verified again after it (the enrolled worktree must also be unchanged)
+            clean_after = self.git.head() == head and self.git.clean() and not self.tested_source_problem() and (
+                checkout is None or not self.tested_source_problem(checkout, head))
+        finally:
+            if checkout is not None:
+                self.remove_gate_checkout(checkout)
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
         elif problem and problem.startswith("not started"):
@@ -6894,7 +6971,6 @@ class Controller:
         else:  # stderr starts on its own line even when stdout ended without a terminator
             output = out + ("\n" if out and err and not out.endswith("\n") else "") + err + \
                 (f"\n[agent-review: output {problem}; this receipt cannot pass]\n" if problem else "")
-        clean_after = self.git.head() == head and self.git.clean() and not self.tested_source_problem()
         live.line(f"gate {gate_id} finished on {short(head)}: exit {code}, worktree unchanged {clean_after}, "
                   f"{round(time.monotonic() - t0, 1)} s")
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -6905,11 +6981,19 @@ class Controller:
         receipt = {"schema": "agent-review.gate-receipt.v1", "gate": gate_id, "argv": argv, "candidate": head,
                    "started": started, "run_id": run_id, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
+                   "checkout": "isolated" if checkout is not None else "in-place",
                    "log": log_path.name, "log_sha256": sha256_file(log_path),
                    "gate_settings_sha256": gate_settings_id(gate),  # every declared setting, the deadline included
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
         atomic_write_json(receipt_path, receipt)  # the run marker stays: this newer receipt answers it
         return receipt
+
+    def remove_gate_checkout(self, checkout):
+        """Remove a controller-owned gate checkout (never the enrolled worktree); a failure is noted, not fatal."""
+        proc = run(["git", "-C", self.state["repo_root"], "worktree", "remove", "--force", str(checkout)], check=False)
+        if proc.returncode != 0 or Path(checkout).exists():
+            shutil.rmtree(checkout, ignore_errors=True)
+            run(["git", "-C", self.state["repo_root"], "worktree", "prune"], check=False)
 
     def runtime_active(self, cfg=None):
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
@@ -7821,7 +7905,7 @@ class Controller:
         part is visible. A receipt with neither was never sent."""
         confirmed, uncertain = [], []
         for key, pub in self.state.get("publications", {}).items():
-            if not (key.startswith("final-status-") and VERDICT_KEY_RE.match(key)) or \
+            if not (key.startswith("final-status-") and VERDICT_KEY_RE.match(key)) or parts_of(pub) is None or \
                     pub["state"] in ("superseded", "withdrawn"):
                 continue
             pending = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
@@ -7886,7 +7970,8 @@ class Controller:
             self.save()
             sent = []
             for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
-                if (pub["state"] != "pending" or VERDICT_KEY_RE.match(key) or re.fullmatch(r"r\d+-request", key)
+                if (parts_of(pub) is None or pub["state"] != "pending" or VERDICT_KEY_RE.match(key)
+                        or re.fullmatch(r"r\d+-request", key)
                         or any(q.get("posting_since") and not q.get("comment_id") for q in pub["parts"])):
                     continue  # owned by another step, or still uncertain (listed as unresolved above)
                 try:
@@ -8265,7 +8350,9 @@ class Controller:
         seq = max(existing, default=0) + 1
         archived_keys = set(self.state.get("archived_keys", []))
         files = []
-        for pub in sorted(self.state.get("publications", {}).values(), key=lambda p: p["seq"]):
+        for pub in sorted(self.state.get("publications", {}).values(), key=lambda p: p.get("seq", 0)):
+            if parts_of(pub) is None:
+                continue  # malformed: never archived from a guess (readiness names it)
             if pub["key"] in archived_keys or (pub["key"].startswith("final-status-") and VERDICT_KEY_RE.match(pub["key"])):
                 continue  # receipts describe the archive head; their corrections are substantive records
             if pub["state"] in ("superseded", "withdrawn") and \
@@ -8377,7 +8464,8 @@ class Controller:
             # A crash between `git commit` and recording it: adopt the commit only if it is exactly ours.
             head = self.git.head()
             strict = StrictGit(self.state["repo_root"])
-            if strict.history_overrides() and self.visible_source_changes(strict, pending["parent"], head):
+            reviewed = (self.state.get("ready_review") or {}).get("H") or pending["parent"]
+            if strict.history_overrides() and self.visible_source_changes(strict, reviewed, head):
                 raise Stop("BLOCKED", "branch moved during an interrupted archive: source files differ from the "
                                       "reviewed candidate", source_moved=True)  # readable trees decide, grafts or not
             if strict.history_overrides():  # a graft can fake the parent list: neither adopt nor declare movement
@@ -8420,7 +8508,8 @@ class Controller:
         if self.git.head() != commit:
             raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}", source_moved=True)
         strict = StrictGit(self.state["repo_root"])
-        if strict.history_overrides() and self.visible_source_changes(strict, pending["parent"], commit):
+        reviewed = (self.state.get("ready_review") or {}).get("H") or pending["parent"]
+        if strict.history_overrides() and self.visible_source_changes(strict, reviewed, commit):
             raise Stop("BLOCKED", "the archive commit changes source files of the reviewed candidate",
                        source_moved=True)  # readable trees decide before the graft hold
         if strict.history_overrides():  # before pushing or registering: a graft could make an ineligible list pass
@@ -8728,17 +8817,10 @@ class Controller:
                 try:
                     if strict.history_overrides():
                         contained = None
-                    elif not strict.ok("cat-file", "-e", f"{intent['commit']}^{{commit}}"):
-                        # unreadable: a nonmember only if a complete walk of the candidate's history succeeds (an
-                        # unreadable member makes the walk fail, which stays unknown below)
-                        if strict.shallow():
-                            contained = None
-                        else:  # CommandError when any ancestor is unreadable; otherwise membership is read directly
-                            contained = intent["commit"] in strict("rev-list", candidate).split()
-                    elif strict.ancestry(intent["commit"], candidate):
-                        contained = True
-                    else:
-                        contained = None if strict.shallow() else False
+                    elif strict.shallow():  # a truncated walk proves nothing either way
+                        contained = None
+                    else:  # membership read from a complete walk of the candidate (an unreadable ancestor fails it)
+                        contained = intent["commit"] in strict("rev-list", candidate).split()
                 except (CommandError, OSError, subprocess.TimeoutExpired):
                     contained = None
                 if contained is not False:
@@ -8757,69 +8839,109 @@ class Controller:
         return ("this worktree's Git history is altered (" + ", ".join(found) + "), so parent lists and merge bases "
                 "may not be the recorded ones; remove the grafts (the controller never changes them) and retry")
 
-    def tested_source_problem(self, root=None, depth=0):
-        """Why the checkout may not present HEAD's recorded tracked source to a gate, else None. Status is read on
-        the recorded objects with every submodule compared (a checkout populated through a replacement ref, or a
-        submodule at another commit hidden by `submodule.<name>.ignore`, is not clean). Index entries marked
-        assume-unchanged or skip-worktree are never compared by Git (content, mode or type), so their presence is
-        refused outright; on POSIX with `core.fileMode=false`, executable bits are compared directly; and every
-        initialized submodule is checked the same way. The controller never changes the index; the refusal names
-        the paths and the safe next step."""
-        root = root or self.state["repo_root"]
+    def tested_source_problem(self, root=None, commit="HEAD", allow_untracked=()):
+        """Why the checkout at `root` (the enrolled worktree by default) may not present `commit`'s recorded tracked
+        source, else None. Shared by gate preflight and postflight (in place or in a controller-owned checkout) and
+        by reviewer-snapshot preparation. History first: legacy grafts or a shallow boundary make history-dependent
+        inputs (earlier versions, merge bases) uncertifiable. Then status on the recorded objects for what is not
+        tracked at all (untracked files except the named top-level folders, staged differences, submodule commits),
+        and source_identity_problem, which compares every tracked entry with the recorded objects themselves,
+        independently of cached status. The controller never changes the index, the files or the hooks; the refusal
+        names the paths and the safe next step."""
+        root = str(root or self.state["repo_root"])
+        try:
+            git = Git(root)
+            grafts = git.history_overrides()
+            if grafts:
+                return ("this checkout's history is altered (" + ", ".join(grafts) + "), so inputs read from earlier "
+                        "commits would not be the recorded history; remove the grafts and retry")
+            if git.shallow():
+                return ("this repository is shallow, so history-dependent inputs (earlier versions, merge bases) "
+                        "cannot be certified; deepen it (`git fetch --unshallow`) and retry")
+            listed = run(["git", "--no-replace-objects", "-C", root, "status", "--porcelain", "-z",
+                          "--untracked-files=all", "--ignore-submodules=none"]).stdout
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            return "the checkout could not be compared with the recorded source (" + observation_failure(exc) + ")"
+        unexpected = [e for e in listed.split("\0") if e and not (e.startswith("?? ") and any(
+            e[3:] == name or e[3:].startswith(name + "/") for name in allow_untracked))]
+        if unexpected:
+            return ("the checkout does not match its recorded commit (" + ", ".join(e[3:] for e in unexpected[:5])
+                    + "); commit, restore or remove those files and retry")
+        return self.source_identity_problem(root, commit)
+
+    def source_identity_problem(self, root, commit, depth=0):
+        """Every entry of `commit`'s recorded tree against what is present at `root`, read from the files themselves
+        (never Git's stat cache): regular files by content, through Git's own checkout conversions (`hash-object
+        --stdin-paths` applies the path's filters and line-ending rules), their POSIX owner execute bit against the
+        recorded mode, symbolic links by target (or the link text where symlinks are checked out as files), and
+        gitlinks by the initialized submodule's commit and, recursively, its own tracked source. Path names are read
+        losslessly; one Git cannot pass through this comparison (not UTF-8, or containing CR or LF) is refused."""
         where = "" if not depth else f" in submodule {Path(root).name}"
         try:
-            grafts = Git(root).history_overrides()
-            if grafts:  # parent traversal (HEAD^, merge bases) would not be the recorded history for the gate's Git
-                return ("this checkout's history is altered" + where + " (" + ", ".join(grafts) + "), so a gate "
-                        "reading earlier commits would not see the recorded history; remove the grafts and retry")
-            if StrictGit(root)("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
-                return ("the checkout does not match HEAD's recorded tree" + where + " (for example files checked out "
-                        "through a replacement ref, or a submodule at another commit); restore the recorded checkout "
-                        "and retry")
-            listed = run(["git", "-C", root, "ls-files", "-v", "-z"]).stdout
-            staged = run(["git", "-C", root, "ls-files", "-s", "-z"]).stdout
-            filemode = run(["git", "-C", root, "config", "--bool", "core.fileMode"], check=False).stdout.strip()
-        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
-            return ("the checkout could not be compared with HEAD's recorded source" + where + " ("
-                    + observation_failure(exc) + ")")
-        marked = [entry[2:] for entry in listed.split("\0") if len(entry) > 2
-                  and (entry[0].islower() or entry[0] == "S")]  # h/s: assume-unchanged, S: skip-worktree
-        if marked:
-            return (f"{len(marked)} index entr{'y is' if len(marked) == 1 else 'ies are'} marked assume-unchanged or "
-                    "skip-worktree" + where + " (" + ", ".join(marked[:5]) + "), so Git does not compare them with "
-                    "HEAD; clear the marks (`git update-index --no-assume-unchanged --no-skip-worktree -- <path>`, or "
-                    "disable sparse checkout) and retry")
-        entries = []
-        for entry in staged.split("\0"):
-            meta, _, rel = entry.partition("\t")
-            if rel:
-                entries.append((meta.split()[0], rel))
-        if os.name != "nt" and filemode == "false":  # Git ignores executable bits here: compared directly
-            differ = []
-            for mode, rel in entries:
+            listing = subprocess.run(["git", "--no-replace-objects", "-C", root, "ls-tree", "-r", "-z", "--full-tree",
+                                      commit], capture_output=True, timeout=600)
+            if listing.returncode != 0:
+                raise CommandError(["git", "ls-tree", commit], listing)
+            entries = []
+            for raw in listing.stdout.split(b"\0"):
+                if not raw:
+                    continue
+                meta, _, name = raw.partition(b"\t")
+                mode, _, oid = meta.decode("ascii").split()
+                try:
+                    rel = name.decode("utf-8")
+                except UnicodeDecodeError:
+                    rel = None
+                if rel is None or "\n" in rel or "\r" in rel:
+                    return (f"the tracked path {name!r}{where} cannot be verified exactly (not UTF-8, or it contains a "
+                            "line break); rename it and retry")
+                entries.append((mode, oid, rel))
+            problems, regular = [], []
+            for mode, oid, rel in entries:
                 path = Path(root) / rel
-                if mode in ("100644", "100755") and path.is_file() and not path.is_symlink() \
-                        and bool(path.stat().st_mode & 0o100) != (mode == "100755"):  # Git records the owner bit
-                    differ.append(rel)
-                    if len(differ) == 5:
-                        break
-            if differ:
-                return ("executable modes differ from the index" + where + " while core.fileMode=false hides them ("
-                        + ", ".join(differ) + "); commit or restore the modes and retry")
-        for mode, rel in entries:
-            sub = Path(root) / rel
-            if mode != "160000":
-                continue
-            if (sub / ".git").exists():  # an initialized submodule: its own status and index too
-                if depth >= 8:
-                    return ("submodules are nested deeper than the controller verifies" + where + " (" + rel + "); "
-                            "flatten or deinitialize them and retry")
-                problem = self.tested_source_problem(str(sub), depth + 1)
-                if problem:
-                    return problem
-            elif sub.is_dir() and any(sub.iterdir()):  # populated, but not a submodule Git can compare
-                return ("the gitlink " + rel + where + " has files but is not an initialized submodule, so its "
-                        "contents cannot be verified; initialize or empty it and retry")
+                if mode in ("100644", "100755"):
+                    if path.is_symlink() or not path.is_file():
+                        problems.append(f"{rel} (missing or not a regular file)")
+                    elif os.name != "nt" and bool(path.stat().st_mode & 0o100) != (mode == "100755"):
+                        problems.append(f"{rel} (executable mode differs from {mode})")
+                    else:
+                        regular.append((oid, rel))
+                elif mode == "120000":
+                    target = subprocess.run(["git", "--no-replace-objects", "-C", root, "cat-file", "blob", oid],
+                                            capture_output=True, timeout=300).stdout
+                    present = os.fsencode(os.readlink(path)) if path.is_symlink() else \
+                        path.read_bytes() if path.is_file() else None
+                    if present != target:
+                        problems.append(f"{rel} (symbolic link differs)")
+                elif mode == "160000":
+                    if (path / ".git").exists():
+                        if depth >= 8:
+                            return (f"submodules are nested deeper than the controller verifies{where} ({rel}); "
+                                    "flatten or deinitialize them and retry")
+                        checked_out = run(["git", "-C", str(path), "rev-parse", "HEAD"]).stdout.strip()
+                        if checked_out != oid:
+                            problems.append(f"{rel} (submodule at another commit)")
+                        else:
+                            nested = self.source_identity_problem(str(path), oid, depth + 1)
+                            if nested:
+                                return nested
+                    elif path.is_dir() and any(path.iterdir()):
+                        problems.append(f"{rel} (populated but not an initialized submodule)")
+            if regular:
+                hashed = subprocess.run(["git", "--no-replace-objects", "-C", root, "hash-object", "--stdin-paths"],
+                                        input=("\n".join(rel for _, rel in regular) + "\n").encode("utf-8"),
+                                        capture_output=True, timeout=1800)
+                found = hashed.stdout.decode("ascii", "replace").split()
+                if hashed.returncode != 0 or len(found) != len(regular):
+                    raise CommandError(["git", "hash-object", "--stdin-paths"], hashed)
+                problems += [f"{rel} (contents differ)" for (oid, rel), got in zip(regular, found) if got != oid]
+        except (CommandError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            return ("the tracked source" + where + " could not be compared with the recorded objects ("
+                    + observation_failure(exc) + ")")
+        if problems:
+            return (f"the tracked source{where} differs from its recorded commit: " + ", ".join(problems[:5])
+                    + (f" and {len(problems) - 5} more" if len(problems) > 5 else "")
+                    + "; commit or restore them (and clear any assume-unchanged or skip-worktree marks) and retry")
         return None
 
     def classify_comparison(self, git, source, head, ok, why):
@@ -9067,8 +9189,13 @@ class Controller:
         for authenticated reconciliation instead: zero corrections until delivery is established, then exactly one
         (honor_receipt_obligations). With confirmed_only, one known never delivered is withdrawn."""
         for key, pub in list(self.state.get("publications", {}).items()):
-            if not key.startswith("final-status-") or not VERDICT_KEY_RE.match(key) or pub["state"] == "superseded" \
-                    or key == keep:
+            if not key.startswith("final-status-") or not VERDICT_KEY_RE.match(key) or key == keep:
+                continue
+            if parts_of(pub) is None:  # malformed: its delivery is unknown; the retirement waits as an obligation
+                if isinstance(pub, dict) and pub.get("state") != "superseded":
+                    pub["retire_when_delivered"] = why
+                continue
+            if pub["state"] == "superseded":
                 continue
             delivered = pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"])
             if not delivered and any(part.get("posting_since") for part in pub["parts"]):
@@ -9090,8 +9217,8 @@ class Controller:
         stopped being current) is retracted once reconciliation records it as delivered; one later superseded or
         withdrawn (for example confirmed absent) needs nothing more."""
         for key, pub in list(self.state.get("publications", {}).items()):
-            why = pub.get("retire_when_delivered")
-            if not why:
+            why = pub.get("retire_when_delivered") if isinstance(pub, dict) else None
+            if not why or parts_of(pub) is None:  # a malformed record keeps its obligation until repaired
                 continue
             if pub["state"] in ("superseded", "withdrawn"):
                 pub.pop("retire_when_delivered", None)
@@ -9276,6 +9403,7 @@ class Controller:
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
         self._observed_reasons = []  # readiness causes found during this finalization (kept across a later failure)
+        self.retire_on_established_loss(ready)  # first, durably: nothing later can make this verdict current again
         try:  # any stop or failed observation below: one decision on the bound scenario evidence, made once
             return self._finalize(ready)
         except (Stop, UsageError, CommandError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError,

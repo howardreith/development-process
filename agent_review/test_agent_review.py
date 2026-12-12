@@ -2406,7 +2406,7 @@ class CorrectionComparisonTests(Base):
 
 
 class RecordedCitationGraftTests(Base):
-    def test_a_citation_is_persisted_as_validated(self):  # R40-F2
+    def test_a_citation_is_persisted_as_validated(self):  # R40-F2, R43-F5
         env = self.env
         ctl = env.controller()
         env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
@@ -2415,11 +2415,7 @@ class RecordedCitationGraftTests(Base):
         self.assertEqual("changes_required", self.submit(ctl, "phase-1"))
         repair = env.commit("feature.txt", "v2\n", "the repair")
         env.push()
-        real = ar.Controller.recorded_commit
-        answers = iter([repair])
-
-        def moving(controller, revision):  # SIMULATED: a cited ref moves after its first resolution
-            return next(answers, git(env.work, "rev-parse", "HEAD~1"))
+        first = git(env.work, "rev-parse", "HEAD~1")
         grafts = Path(git(env.work, "rev-parse", "--git-path", "info/grafts"))
         grafts = grafts if grafts.is_absolute() else env.work / grafts
         grafts.parent.mkdir(parents=True, exist_ok=True)
@@ -2430,9 +2426,48 @@ class RecordedCitationGraftTests(Base):
             grafts.unlink()
         self.assertIn("grafts", error)  # nothing history-dependent is saved while they exist
         self.assertFalse(ctl.state.get("last_report_fix_commits"))  # round 1's (empty) record is unchanged
-        with mock.patch.object(ar.Controller, "recorded_commit", moving):
+        git(env.work, "update-ref", "refs/heads/fix-ref", repair)  # a real ref the developer cites
+        real = ar.Controller.recorded_ancestor
+
+        def move_after_validation(controller, a, b):  # the real check runs; then a real update moves the ref
+            answer = real(controller, a, b)
+            git(env.work, "update-ref", "refs/heads/fix-ref", first)
+            return answer
+        with mock.patch.object(ar.Controller, "recorded_ancestor", move_after_validation):
             self.assertIsNone(ctl.accept_report(report(env, "phase-1", [fixed("R1-F1", "fix-ref")])))
+        self.assertEqual(first, git(env.work, "rev-parse", "refs/heads/fix-ref"))  # the ref really moved
         self.assertEqual({"R1-F1": [repair]}, ctl.state["last_report_fix_commits"])  # the validated SHA
+
+
+class ControllerCorrectionDiffTests(Base):
+    def test_the_correction_comparison_survives_a_desktop_diff_helper(self):  # R43-F4
+        env = Env("foreground", extra_files={"other.txt": "base\n"})
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        self.addCleanup(setattr, self, "env", original)
+        env.commit("other.txt", "changed\n", "round 1 changes other.txt")
+        env.push()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1"))
+        repair = env.commit("other.txt", "base\n", "the repair restores the merge-base version")
+        env.push()
+        helper = env.root / "desktop-diff.py"
+        helper.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")  # shows nothing on stdout
+        git(env.work, "config", "diff.external", f'"{Path(sys.executable).as_posix()}" "{helper.as_posix()}"')
+        seen = {}
+
+        def read_correction():
+            inbox = Path(env.reviewer.calls[-1]["workdir"]) / ".agent-review-inputs"
+            seen["correction"] = (inbox / "correction.diff").read_text(encoding="utf-8")
+            seen["feature"] = (inbox / "feature.diff").read_text(encoding="utf-8")
+        env.reviewer.during_run = read_correction
+        env.reviewer.script += [{"decision": "checkpoint_passed", "assessments": [("R1-F1", "fix_verified")]}]
+        self.submit(ctl, "phase-1", [fixed("R1-F1", repair)])
+        self.assertNotIn("other.txt", seen["feature"])  # M..H no longer shows the repair
+        self.assertIn("other.txt", seen["correction"])  # the controller's previous-H..H comparison does
+        self.assertIn("-changed", seen["correction"])
+        self.assertIn("+base", seen["correction"])
 
 
 class StaleCandidateTests(Base):
@@ -5654,6 +5689,46 @@ class DevProcRoundOneTests(CrashFixture, Base):
             grafts.unlink()
         state = env.controller().state
         self.assertEqual((None, None), (state["ready_review"], state.get("handoff")))  # retired durably
+
+    def test_a_pending_archive_on_a_material_successor_retires_readiness(self):  # R39-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviewed = ctl.state["ready_review"]["H"]
+        env.commit("feature.txt", "changed after the review\n", "a material successor P of the reviewed H")
+        env.push()
+        driver = env.root / "archive-driver.py"
+        driver.write_text(CRASH_DRIVER.replace(".finalize()", ".archive_command()"), encoding="utf-8")
+        hook_py = env.root / "kill_controller.py"
+        hook_py.write_text(HOOK, encoding="utf-8")
+        pidfile = env.root / "controller.pid"
+        hook = env.work / ".git" / "hooks" / "post-commit"
+        hook.write_text(f'#!/bin/sh\n"{Path(sys.executable).as_posix()}" "{hook_py.as_posix()}" "{pidfile.as_posix()}"\n',
+                        encoding="utf-8")
+        hook.chmod(0o755)
+        try:  # a manual archive on P is killed after its transcript-only commit A
+            proc = subprocess.run([sys.executable, str(driver), str(env.wf), str(env.dir), str(pidfile)],
+                                  capture_output=True, text=True, timeout=300)
+        finally:
+            hook.unlink()
+        self.assertNotEqual(0, proc.returncode)
+        self.assertTrue(env.controller().state["archive_pending"])
+        grafts = Path(git(env.work, "rev-parse", "--git-path", "info/grafts"))
+        grafts = grafts if grafts.is_absolute() else env.work / grafts
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{reviewed}\n", encoding="utf-8")  # SIMULATED: a static legacy graft
+        try:
+            run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+            state = env.controller().state  # reloaded under the obstruction
+            ready = state.get("ready_review")
+            self.assertTrue(ready is None or ready.get("retired"))
+        finally:
+            grafts.unlink()
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        state = env.controller().state  # after restoration
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", out.get("result"), out)
+        self.assertIsNone(state.get("handoff"))
+        self.assertTrue(state.get("ready_review") is None or state["ready_review"].get("retired"))
 
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
         """F9: a commit missing an intended record fails the inventory check; readiness re-verifies records."""
@@ -10652,7 +10727,7 @@ class ReviewerContinuationTests(OwnerFlowFixture, Base):
         first, correction, final = env.reviewer.calls
         for call in env.developer.calls:  # initial, correction and next checkpoint all receive the same instruction
             self.assertIn(ar.DEVELOPER_SELF_REVIEW, call["prompt"])
-        comparison = f"git diff --ignore-submodules=none {r1['H']} {fix['sha']}"
+        comparison = f"git diff --no-ext-diff --no-textconv --ignore-submodules=none {r1['H']} {fix['sha']}"
         self.assertIn(comparison, correction["prompt"])
         self.assertNotIn(comparison, first["prompt"])
         self.assertNotIn(comparison, final["prompt"])
@@ -11095,7 +11170,7 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
         self.assertEqual(1, reviews_at_rejection["n"])  # only round 1 had been reviewed when the report was rejected
         r2 = self.state(env)["rounds"][1]  # round 2 reviewed the amended candidate with its passing receipt
         prior = self.state(env)["rounds"][0]
-        comparison = f"git diff --ignore-submodules=none {prior['H']} {r2['H']}"
+        comparison = f"git diff --no-ext-diff --no-textconv --ignore-submodules=none {prior['H']} {r2['H']}"
         self.assertNotIn(comparison, env.reviewer.calls[1]["prompt"])  # owner's amendment changed the contract
         self.assertEqual([], env.controller().missing_gates(r2["H"]))
         receipt = ar.read_json(sorted((env.dir / "evidence").glob(f"gate-check-{r2['H'][:12]}-*.json"))[-1])

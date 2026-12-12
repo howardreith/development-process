@@ -9,6 +9,7 @@ import uuid
 import contextlib
 import hashlib
 import json
+import time
 import os
 import re
 import shutil
@@ -4074,7 +4075,7 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertNotEqual(0, code, out)
         self.assertEqual(0, len(env.reviewer.calls))
 
-    def test_a_cleared_probe_failure_never_clears_the_registration_hold(self):  # R38-F3
+    def test_an_unreadable_member_holds_public_admission_until_registered(self):  # R38-F3, R43-F5
         env = self.ready_fixture()
         enrollment = env.controller().state["enrollment_id"]
         self.push_wrapper(env, "import sys; sys.stderr.write('push refused'); sys.exit(1)")
@@ -4091,22 +4092,33 @@ class RecoveryPathTests(unittest.TestCase):
         t.git(env.work, "commit", "--quiet", "-m", "a successor removes the archive's records")
         t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
         env.controller().run_gate("smoke", ["--scenario", "save_load"])
-        real_ok = ar.Git.ok
-
-        def probe_fails(git, *args):  # SIMULATED: the object probe fails; the object is readable for the walk
-            if args[:2] == ("cat-file", "-e") and args[-1].startswith(intent["commit"]):
-                return False
-            return real_ok(git, *args)
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        loose = (common if common.is_absolute() else env.work / common) / "objects" / intent["commit"][:2] / \
+            intent["commit"][2:]
+        moved = loose.with_name(loose.name + ".away")
+        loose.rename(moved)  # SIMULATED: a real obstruction; the archive commit cannot be read in either clone
+        origin_loose = env.origin / "objects" / intent["commit"][:2] / intent["commit"][2:]
+        origin_moved = origin_loose.with_name(origin_loose.name + ".away") if origin_loose.exists() else None
+        if origin_moved:
+            origin_loose.rename(origin_moved)
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         reviews = len(env.reviewer.calls)
-        with mock.patch.object(ar.Git, "ok", probe_fails), \
-                mock.patch.object(ar.Controller, "archive_landing", lambda ctl, i: None):  # the refresh fails too
+        try:
             code, out = self.review(env)
+        finally:
+            moved.rename(loose)  # the obstruction is removed
+            if origin_moved:
+                origin_moved.rename(origin_loose)
         self.assertNotEqual(0, code, out)
-        self.assertEqual(reviews, len(env.reviewer.calls))  # a member of the walk keeps the hold
-        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "observation available"])
+        self.assertEqual(reviews, len(env.reviewer.calls))  # held: membership was not established
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "object readable again"])
         state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
         self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(intent["commit"]))
+        code, out = self.review(env)
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertIn("was modified or removed", json.dumps(out) + env.controller().state["status_reason"])
 
     def test_a_publication_without_parts_still_retires_a_lost_verdict(self):  # R36-F2
         env = self.ready_fixture()
@@ -4126,6 +4138,145 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertIn(key, kept)
         self.assertIn("scenario evidence cannot be verified", kept)
         self.assertNotIn("parts", state["publications"][key])  # the record is kept as found
+
+    def test_a_same_size_edit_hidden_from_the_stat_cache_earns_no_receipt(self):  # R43-F2
+        env = self.make(SAVE_LOAD)
+        feature = env.work / "feature.txt"
+        feature.write_text("zzzzz\n", encoding="utf-8")  # H fails save/load; the local fix below has the same size
+        t.git(env.work, "commit", "--quiet", "-am", "a failing candidate")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        t.git(env.work, "config", "core.checkStat", "minimal")  # SIMULATED: stable minimal stat comparison
+        t.git(env.work, "config", "core.trustctime", "false")
+        before = feature.stat()
+        time.sleep(1.2)
+        t.git(env.work, "update-index", "--refresh")  # the index is now newer than the file
+        feature.write_text("fixed\n", encoding="utf-8")
+        os.utime(feature, ns=(before.st_atime_ns, before.st_mtime_ns))  # a timestamp-preserving restore
+        if t.git(env.work, "status", "--porcelain"):
+            self.skipTest("this platform's stat data still shows the edit")
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("feature.txt (contents differ)", str(refused.exception))
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(0, len(env.reviewer.calls))
+        os.utime(feature, None)  # a fresh timestamp, so Git itself notices the edit
+        t.git(env.work, "add", "feature.txt")
+        t.git(env.work, "commit", "--quiet", "-m", "the fix, committed")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    @unittest.skipIf(os.name == "nt", "file names with a carriage return exist on POSIX file systems")
+    def test_a_name_git_output_cannot_carry_is_refused(self):  # R39-F1
+        env = self.make(SAVE_LOAD)
+        (env.work / "helper\r.py").write_text("print('helper')\n", encoding="utf-8")
+        t.git(env.work, "add", "helper\r.py")
+        t.git(env.work, "commit", "--quiet", "-m", "a helper whose name holds a carriage return")
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("cannot be verified exactly", str(refused.exception))
+
+    def install_hook(self, env, name, body):
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        hook = (common if common.is_absolute() else env.work / common) / "hooks" / name
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        hook.chmod(0o755)
+        self.addCleanup(lambda: hook.unlink() if hook.exists() else None)
+        return hook
+
+    def test_a_checkout_hook_rewriting_the_reviewer_snapshot_launches_nothing(self):  # R43-F3
+        env = self.fixed()
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        hook = self.install_hook(env, "post-checkout", 'case "$PWD" in *snapshot-*) echo generated >> feature.txt;; esac\n')
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)  # SIMULATED: a version-generation hook edits a tracked file in new checkouts
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(0, len(env.reviewer.calls))  # an altered snapshot is never reviewed
+        self.assertIn("reviewer's checkout", json.dumps(out) + env.controller().state["status_reason"])
+        hook.unlink()
+        code, out = t.run_cli(env, ["resume", "--enrollment", env.controller().state["enrollment_id"], "--reason",
+                                    "hook removed"])  # resume retries the held review
+        self.assertEqual(1, len(env.reviewer.calls), out)  # the genuine candidate reaches review
+
+    def isolated_env(self):
+        gate = {**SMOKE, "checkout": "isolated"}
+        env = t.Env(plan=plan(SAVE_LOAD), cfg_overrides={"gates": {"smoke": gate}}, extra_files={"runner.py": RUNNER})
+        self.addCleanup(env.cleanup)
+        return env
+
+    def test_an_isolated_gate_runs_in_a_verified_controller_checkout(self):  # R39-F1, R43-F2, R43-F3
+        env = self.isolated_env()
+        receipt = env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertEqual(("isolated", False), (receipt["checkout"], receipt["passed"]))  # H genuinely fails
+        (env.work / "feature.txt").write_text("fixed\n", encoding="utf-8")
+        t.git(env.work, "commit", "--quiet", "-am", "the fix")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        receipt = env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertEqual(("isolated", True), (receipt["checkout"], receipt["passed"]))
+        self.assertEqual([], list((env.controller().dir / "checkouts").iterdir()))  # the checkout is removed
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)  # the receipt's invocation identity is the enrolled form: admitted
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_an_isolated_checkout_rewritten_by_a_hook_earns_no_receipt(self):  # R43-F3
+        env = self.isolated_env()
+        self.install_hook(env, "post-checkout", 'case "$PWD" in *checkouts*) echo fixed > feature.txt;; esac\n')
+        with self.assertRaises(ar.UsageError) as refused:  # SIMULATED: the hook would make failing H pass
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("feature.txt", str(refused.exception))
+        self.assertEqual([], list((env.controller().dir / "evidence").glob("gate-smoke-*.json")))
+
+    def test_shallow_history_certifies_no_input_or_merge_base(self):  # R43-F1
+        env = self.fixed()
+        head = t.git(env.work, "rev-parse", "HEAD")
+        shallow = self.shallow_at(env, head)  # SIMULATED: earlier commits are cut off
+        try:
+            with self.assertRaises(ar.UsageError) as refused:
+                env.controller().run_gate("smoke", ["--scenario", "save_load"])
+            self.assertIn("shallow", str(refused.exception))
+        finally:
+            shallow.unlink()
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])  # a receipt from complete history
+        shallow = self.shallow_at(env, head)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        try:
+            code, out = self.review(env)
+        finally:
+            shallow.unlink()
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(0, len(env.reviewer.calls))  # no merge base is certified from truncated history
+        self.assertIn("shallow", json.dumps(out) + env.controller().state["status_reason"])
+        code, out = t.run_cli(env, ["resume", "--enrollment", env.controller().state["enrollment_id"], "--reason",
+                                    "deepened"])  # resume retries the held review on complete history
+        self.assertEqual(1, len(env.reviewer.calls), out)
+
+    def test_a_malformed_receipt_never_keeps_a_lost_verdict(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)
+        logs = {log: log.read_bytes() for log in (env.controller().dir / "evidence").glob("gate-smoke-*.log")}
+        for log in logs:
+            log.unlink()
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = next(k for k in raw["publications"] if k.startswith("final-status-"))
+        raw["publications"][receipt].pop("parts")  # SIMULATED: the handoff receipt lost its part inventory
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state  # reloaded under the obstruction
+        self.assertTrue(state.get("ready_review") is None or state["ready_review"].get("retired"))
+        self.assertNotIn("parts", state["publications"][receipt])  # kept as found
+        self.assertTrue(state["publications"][receipt].get("retire_when_delivered"))  # its delivery duty is kept
+        for log, data in logs.items():
+            log.write_bytes(data)  # the evidence returns
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", out.get("result"), out)
+        self.assertIsNone(env.controller().state.get("handoff"))  # the old verdict stays retired
 
     def test_a_gate_reading_through_git_sees_the_recorded_objects(self):  # R40-F1
         env = self.make(GIT_SAVE_LOAD)  # recorded H's feature.txt fails save/load
