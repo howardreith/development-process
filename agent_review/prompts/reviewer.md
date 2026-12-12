@@ -29,6 +29,11 @@ the change.
   executed validation you cannot rerun; check that a cited run happened at the
   candidate. It proves what ran and printed, not native behavior beyond that
   output.
+- Required scenarios: `required_scenarios` in `.agent-review-inputs/request.json`
+  lists each scenario the contract requires, with the controller-run receipt
+  and the log line of every required observation (copies are in `evidence/`).
+  The controller admitted this request only because each one resolved on the
+  candidate. Judge whether the observed output establishes the behavior.
 - Prior findings ledger and the IDs you must assess: `$prior_findings_path`
   (pending: $pending_findings)
 $amendments

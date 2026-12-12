@@ -23,6 +23,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -65,6 +66,7 @@ def _package_module(name):
 
 
 verdict_scope = _package_module("verdict_scope")
+scenario_evidence = _package_module("scenario_evidence")
 polish_released = verdict_scope.polish_released
 
 
@@ -168,16 +170,40 @@ PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 class Stop(Exception):
     """A visible workflow stop: BLOCKED (impediment) or PAUSED (resumable)."""
 
-    def __init__(self, status: str, reason: str, persisted: bool = False):
+    def __init__(self, status: str, reason: str, persisted: bool = False, source_moved: bool = False,
+                 public: str = None):
         assert status in ("BLOCKED", "PAUSED")
         super().__init__(f"{status}: {reason}")
         # persisted: the stop and its public notice were already saved in the same transaction as the change that
         # caused it; the command path only reports it (no second transition or notice)
-        self.status, self.reason, self.persisted = status, reason, persisted
+        # source_moved: the controller itself observed the branch at a commit other than the one it expected (a ref
+        # comparison, never text from a command's output): the reviewed source may have changed
+        # public: the text PR messages may carry when the reason (local state) holds a command's private output
+        self.status, self.reason, self.persisted, self.source_moved = status, reason, persisted, source_moved
+        self.public = reason if public is None else public
 
 
 class UsageError(Exception):
     """Refused: bad input, wrong target or lock held. Nothing is published."""
+
+
+class LandingUnknown(Stop):
+    """A readiness check is inconclusive (a superseded archive's landing not established, the branch not readable
+    through the approved origin, or ancestry hidden by a shallow boundary): retryable, never evidence by itself that
+    a handoff or review was superseded."""
+
+
+class HeadMoved(UsageError):
+    """The built-in archive push found the local branch away from the verified archive commit: nothing was pushed."""
+
+
+class RemoteMoved(UsageError):
+    """The built-in push observed the remote branch at a commit it cannot fast-forward (or, after pushing, at a commit
+    other than the one pushed): observed is that ref (None when the branch is absent)."""
+
+    def __init__(self, message, observed):
+        super().__init__(message)
+        self.observed = observed
 
 
 class LockUnavailable(UsageError):
@@ -205,6 +231,15 @@ class ActivationCommitted(Exception):
         self.result = result
 
 
+class ScenarioEvidenceLost(Exception):
+    """Required scenario evidence failed at the last check before a reviewer launch (the attempt is closed as never
+    launched); the review path withdraws the round (scenario_stop)."""
+
+    def __init__(self, problems, kind="scenario"):
+        super().__init__("; ".join(problems))
+        self.problems, self.kind = problems, kind  # "gate": an independent required gate; else a scenario's own
+
+
 class NotDelivered(Exception):
     """GitHub definitely did not store the request (rejected with 4xx, or no connection was made)."""
 
@@ -213,15 +248,72 @@ NOT_DELIVERED_RE = re.compile(r"HTTP 4\d\d|could not resolve|no such host|connec
                               r"network is unreachable|error connecting to", re.I)
 
 
+def json_canonical(value):
+    """A JSON value's canonical text: unlike Python equality, it tells `true` from `1` and `1.0` from `1`."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def command_label(argv):
+    """`git diff`, `gh pr edit`: the program name and up to two leading subcommand words. Options, their values
+    (`-C <worktree>`) and anything that is not a plain word (paths, refs, digests, file names) are left out."""
+    words, rest = [], [str(a) for a in argv[1:]]
+    while rest and len(words) < 2:
+        arg = rest.pop(0)
+        if arg in ("-C", "-c", "--git-dir", "--work-tree", "-R", "--repo"):
+            rest = rest[1:]
+            continue
+        if not re.fullmatch(r"[a-z][a-z-]{0,30}", arg):
+            break
+        words.append(arg)
+    return " ".join([Path(str(argv[0])).name] + words)
+
+
 class CommandError(Exception):
     def __init__(self, argv, proc):
         tail = (proc.stderr or proc.stdout or "").strip()[-800:]
-        super().__init__(f"{Path(str(argv[0])).name} {' '.join(map(str, argv[1:3]))} exited {proc.returncode}: {tail}")
+        self.command = command_label(argv)  # safe: the program and its subcommand words; no output, no operands
+        super().__init__(f"{self.command} exited {proc.returncode}: {tail}")
         self.returncode, self.stderr = proc.returncode, proc.stderr or ""
 
 
+def public_failure(exc):
+    """A publication-safe description of a failure: a command's name and exit status, a workflow stop's own reason,
+    or the exception type. Command output, operands and other diagnostics stay in local state."""
+    if isinstance(exc, CommandError):
+        return f"{exc.command} exited {exc.returncode}"
+    if isinstance(exc, Stop):
+        return exc.reason
+    return type(exc).__name__
+
+
+def exact_head(advertisement, branch):
+    """The commit of exactly refs/heads/<branch> in `ls-remote` output, which matches its pattern at any slash
+    boundary (refs/heads/backup/refs/heads/<branch> too); None when that exact ref is not advertised."""
+    for line in advertisement.split("\n"):  # only the record delimiter: a ref name keeps every other character
+        sha, tab, ref = line.partition("\t")
+        if tab and ref.removesuffix("\r") == f"refs/heads/{branch}":
+            return sha.strip()
+    return None
+
+
+MALFORMED_BINDING = ("malformed", "malformed")  # hashable: a damaged binding field is never a usable set member
+
+
+def envelope_object(path):
+    """An accepted review envelope as a JSON object; anything else (a damaged file, an array, null) is ValueError."""
+    doc = read_json(path)
+    if not isinstance(doc, dict):
+        raise ValueError(f"the review envelope {path} is not a JSON object")
+    return doc
+
+
+def observation_failure(exc):
+    """Publication-safe text for a failed observation: the controller's own refusal, or the failed operation."""
+    return str(exc) if isinstance(exc, UsageError) else public_failure(exc)
+
+
 # what `settle-publications` reports as incomplete instead of raising: workflow stops and GitHub or local I/O failures
-RECOVERY_FAILURES = (Stop, CommandError, NotDelivered, OSError, subprocess.TimeoutExpired)
+RECOVERY_FAILURES = (Stop, CommandError, NotDelivered, OSError, subprocess.TimeoutExpired, ValueError)
 
 
 def failure_text(exc):
@@ -529,15 +621,292 @@ def session_processes(session_id):
     return processes_with(session_id)
 
 
-def kill_tree(proc, own_group=False):
-    """Terminate a process and the processes it started: the whole tree on Windows; on POSIX, the process group when
-    the process leads its own (launched with start_new_session), otherwise the process itself. own_group: the caller
-    launched it with start_new_session, so its group ID is its PID, established at launch. That group is signalled even
-    after the process itself exited and was reaped (its children keep the group alive), when its group can no longer be
-    looked up."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+CREATE_SUSPENDED = 0x00000004
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+TREE_END_WAIT_S = 30  # the longest any cleanup waits for a process tree to be confirmed gone
+
+
+class WindowsJob:
+    """A Windows job object holding one launched process tree (see popen_contained). Every process the launched
+    process starts joins the job, so terminating the job reaches a descendant that `taskkill /T` can miss: one created
+    while the tree was being enumerated, or one whose parent already exited. kill_on_close: closing the last handle
+    (including when this controller dies) ends the tree; used for the read-only reviewer only."""
+
+    def __init__(self, kill_on_close=False):
+        import ctypes
+        from ctypes import wintypes
+        self._ctypes, self._wintypes = ctypes, wintypes
+        k32 = self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+        k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+        k32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+                                                  wintypes.LPVOID)
+        self.handle = k32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if kill_on_close:
+            class Basic(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class Extended(ctypes.Structure):
+                _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            info = Extended()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                error = ctypes.get_last_error()
+                self.close()
+                raise ctypes.WinError(error)
+
+    def adopt(self, proc):
+        """Put a process created suspended into this job, confirm it is a member, then let it run."""
+        ctypes, wintypes = self._ctypes, self._wintypes
+        handle = int(proc._handle)
+        if not self._k32.AssignProcessToJobObject(self.handle, handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        member = wintypes.BOOL()
+        if not self._k32.IsProcessInJob(handle, self.handle, ctypes.byref(member)) or not member.value:
+            raise OSError("the launched process is not in its job")
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        proc._agent_review_resume_attempted = True  # from here on it may have run
+        status = ntdll.NtResumeProcess(handle)
+        if status != 0:
+            raise OSError(f"the launched process could not be resumed (NTSTATUS {status & 0xFFFFFFFF:#010x})")
+
+    def active_processes(self):
+        """The number of processes active in the job, or None when it cannot be read."""
+        ctypes = self._ctypes
+        info = (ctypes.c_uint32 * 12)()  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (48 bytes): ActiveProcesses at 40
+        if not self.handle or not self._k32.QueryInformationJobObject(self.handle, 1, ctypes.byref(info),
+                                                                      ctypes.sizeof(info), None):
+            return None
+        return int(info[10])
+
+    def terminate(self):
+        if self.handle and not self._k32.TerminateJobObject(self.handle, 1):
+            raise self._ctypes.WinError(self._ctypes.get_last_error())
+
+    def close(self):
+        handle, self.handle = self.handle, None
+        if handle:
+            self._k32.CloseHandle(handle)
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self.close()
+
+
+class ContainmentError(OSError):
+    """A Windows process tree could not be contained. pid: the process created suspended for it (None if none was
+    created); confirmed_ended: whether its end was confirmed; resume_attempted: whether it may have run."""
+    pid = None
+    confirmed_ended = False
+    resume_attempted = False
+
+
+def add_note(exc, text):
+    """Attach a note to an exception that is propagating (shown with its traceback); never raises."""
+    with contextlib.suppress(Exception):
+        exc.add_note(text)
+
+
+def exception_detail(exc):
+    """An exception's text with its notes (for example a cleanup outcome), for the local status reason."""
+    return "; ".join([str(exc)] + [str(n) for n in getattr(exc, "__notes__", [])])
+
+
+@contextlib.contextmanager
+def deferred_interrupt():
+    """Hold back Ctrl-C (SIGINT) for a short critical section in the main thread, then deliver it through the
+    disposition installed before (its handler; nothing if SIGINT was ignored): a process handed from creation to its
+    owner is never lost between the two. Elsewhere (another thread) it does nothing."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
         return
+    pending = []
+    previous = signal.signal(signal.SIGINT, lambda signum, frame: pending.append(signum))
+    try:
+        yield
+    except BaseException as exc:  # the section's own failure stays the cause; a held-back interrupt is noted on it
+        signal.signal(signal.SIGINT, previous)
+        if pending:
+            add_note(exc, "an interrupt (Ctrl-C) arrived during this step and was held back")
+        raise
+    signal.signal(signal.SIGINT, previous)
+    if pending:  # delivered through the disposition that was installed before: its handler, or nothing if ignored
+        if callable(previous):
+            previous(signal.SIGINT, None)
+        elif previous != signal.SIG_IGN:
+            raise KeyboardInterrupt
+
+
+def wait_by(proc, deadline):
+    """Wait, at most until the monotonic deadline, for proc to exit (reaping it); whether it exited. A wait error is
+    an unconfirmed result, never an escape."""
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return True
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def rollback_suspended(proc, deadline):
+    """End a process that was created suspended but could not be contained. Returns (ended, problem): ended only
+    when its handle is observed signaled by the deadline; a kill or wait error is a problem, never an escape."""
+    problem = None
+    try:
+        proc.kill()
+    except OSError as exc:
+        problem = exc
+    if wait_by(proc, deadline):
+        return True, None
+    return False, problem or "its handle was not signaled within the cleanup bound"
+
+
+def popen_contained(command, kill_on_close=False, **kwargs):
+    """subprocess.Popen, with the process tree held in a Windows job object (WindowsJob) from before its first
+    instruction: the process is created suspended, put in the job, confirmed a member, then resumed, so none of its
+    descendants can escape. Creation through adoption runs with Ctrl-C held back, so the new process is never lost
+    between being created and being owned. If Windows refuses a step, the process is ended and that is confirmed through
+    its handle within the cleanup bound. ContainmentError (or a held-back interrupt, delivered afterwards) carries the
+    PID and whether its end was confirmed as `pid` / `confirmed_ended`; "ended before it ran" is said only when no
+    resume was attempted. Nothing runs uncontained. Elsewhere it is an ordinary Popen."""
+    if os.name != "nt":
+        return subprocess.Popen(command, **kwargs)
+    try:
+        job = WindowsJob(kill_on_close)
+    except OSError as exc:
+        raise ContainmentError(f"the job object could not be created ({exc})") from exc
+    owned = None
+    try:
+        with deferred_interrupt():
+            owned = _create_and_adopt(job, command, kwargs)
+    except KeyboardInterrupt as exc:
+        if owned is not None:  # held back until the reviewer was owned: end it now, then let the interrupt through
+            with contextlib.suppress(Exception):  # known before any cleanup step can be interrupted
+                exc.pid, exc.confirmed_ended = owned.pid, False
+            ended = False
+            try:
+                deadline = time.monotonic() + TREE_END_WAIT_S
+                ended = kill_tree(owned, deadline=deadline) and wait_by(owned, deadline)
+            except BaseException as again:  # a cleanup failure or a second interrupt: the first interrupt stays the
+                ended = False                 # cause, with the secondary failure and the unresolved outcome on it
+                add_note(exc, f"reviewer {owned.pid} was started; its cleanup failed or was interrupted "
+                              f"({again!r}): NOT confirmed ended")
+            finally:
+                job.close()  # kill-on-close: whatever is still in the job ends with it
+            add_note(exc, f"reviewer {owned.pid} was started and then " +
+                     ("confirmed ended" if ended else "NOT confirmed ended"))
+            with contextlib.suppress(Exception):
+                exc.confirmed_ended = ended
+        raise
+    return owned
+
+
+def _create_and_adopt(job, command, kwargs):
+    """popen_contained's critical section (Ctrl-C held back): create suspended, adopt, or roll back."""
+    try:
+        proc = subprocess.Popen(command, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) |
+                                            CREATE_SUSPENDED})
+    except BaseException:
+        job.close()
+        raise
+    try:
+        job.adopt(proc)
+    except BaseException as exc:
+        ran = getattr(proc, "_agent_review_resume_attempted", False)
+        deadline = time.monotonic() + TREE_END_WAIT_S
+        if ran:  # it may have run and started processes: the whole job must be confirmed empty, not just the launcher
+            proc._agent_review_job = job
+            try:
+                ended = kill_tree(proc, deadline=deadline)
+            except Exception:  # noqa: BLE001 - unconfirmed
+                ended = False
+            launcher_ended, problem = rollback_suspended(proc, deadline)
+            ended = ended and launcher_ended
+            problem = problem or (None if ended else "its job could not be confirmed empty within the cleanup bound")
+        else:
+            ended, problem = rollback_suspended(proc, deadline)
+        job.close()
+        outcome = (("it was ended (it may have run briefly)" if ran else "it was ended before it ran") if ended
+                   else f"the {'' if ran else 'suspended '}process {proc.pid} could not be confirmed ended "
+                        f"({problem})")
+        if not isinstance(exc, Exception):
+            add_note(exc, f"reviewer containment was interrupted: {outcome}")
+            with contextlib.suppress(Exception):
+                exc.pid, exc.confirmed_ended, exc.resume_attempted = proc.pid, ended, ran
+            raise
+        error = ContainmentError(f"the process could not be contained ({exc}); {outcome}")
+        error.pid, error.confirmed_ended, error.resume_attempted = proc.pid, ended, ran
+        raise error from exc
+    proc._agent_review_job = job
+    return proc
+
+
+def release_job(proc):
+    """Close a contained process's job handle (a kill-on-close job then ends whatever is left in it)."""
+    job = getattr(proc, "_agent_review_job", None)
+    if job is not None:
+        job.close()
+
+
+TASKKILL_ARGV = ["taskkill"]
+
+
+def taskkill_tree(pid, deadline):
+    """The uncontained Windows fallback: `taskkill /T /F`, bounded through its own shutdown by the caller's deadline
+    (no captured pipe can keep a wait open). Only its success (exit status 0) counts: a missing target (128) says
+    nothing about the descendants it would have ended, and a helper still running at the deadline is unconfirmed."""
+    try:
+        helper = subprocess.Popen(TASKKILL_ARGV + ["/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    if wait_by(helper, deadline):
+        return helper.returncode == 0
+    with contextlib.suppress(OSError):
+        helper.kill()  # no further wait: the deadline is spent
+    return False
+
+
+def kill_tree(proc, own_group=False, wait_s=TREE_END_WAIT_S, deadline=None):
+    """Terminate a process and the processes it started.
+
+    Windows: a process launched with popen_contained is ended by terminating its job, confirmed when the job has no
+    active process by the deadline (default: wait_s from now); no `taskkill` follows. Any other process falls back to
+    taskkill_tree, bounded by the same deadline and success-only. Returns whether the tree is confirmed ended.
+
+    POSIX (unchanged): the process group when the process leads its own (launched with start_new_session), otherwise
+    the process itself. own_group: the caller launched it with start_new_session, so its group ID is its PID,
+    established at launch. That group is signalled even after the process itself exited and was reaped (its children
+    keep the group alive), when its group can no longer be looked up."""
+    if os.name == "nt":
+        deadline = time.monotonic() + wait_s if deadline is None else deadline
+        job = getattr(proc, "_agent_review_job", None)
+        if job is None:
+            return taskkill_tree(proc.pid, deadline)
+        try:
+            job.terminate()
+        except OSError:
+            return False
+        while True:
+            if job.active_processes() == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
     if own_group:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -799,7 +1168,7 @@ def unanswered_gate_markers(evidence):
     return sorted(unanswered, key=lambda r: r[0].name)
 
 
-def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None):
+def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None, env=None):
     """Run argv with stdout and stderr read concurrently; on_line(text) receives each line as it arrives, redacted per
     stream (StreamRedactor). Returns (exit code, stdout text, stderr text, problem): the same separate, unredacted
     streams `run` captures, so a receipt built from them is unchanged, and problem None, "timeout" or "capture failed:
@@ -819,7 +1188,7 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
         command = [sys.executable, "-I", "-c", GATE_LAUNCHER, *command]
     proc = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             stdin=subprocess.PIPE if on_start else subprocess.DEVNULL, text=True, encoding="utf-8",
-                            errors="replace")
+                            errors="replace", env=env)
     if on_start:
         try:
             on_start(proc.pid)  # for example the PID next to the run marker: a gate that outlives us stays visible
@@ -1067,11 +1436,21 @@ class Git:
         return self("status", "--porcelain", "--untracked-files=all") == ""
 
     def remote_url(self):
-        return self("remote", "get-url", "origin")
+        """origin's effective URL exactly as Git prints it (only the line terminator removed: a URL may end in any
+        character, such as U+00A0, that str.strip() would drop)."""
+        argv = ["git", "-C", self.root, "remote", "get-url", "origin"]
+        proc = subprocess.run(argv, capture_output=True, timeout=300)  # bytes: no newline translation
+        if proc.returncode != 0:
+            raise CommandError(argv, proc)
+        out = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else proc.stdout
+        try:
+            return out.decode("utf-8")
+        except UnicodeDecodeError as exc:  # not comparable exactly with the allowlist: nothing is approved
+            raise UsageError("origin's URL cannot be compared exactly with the approved remotes") from exc
 
     def remote_head(self, branch):
-        out = self("ls-remote", "--heads", "origin", f"refs/heads/{branch}")
-        return out.split()[0] if out else None
+        return exact_head(run(["git", "-C", self.root, "ls-remote", "--heads", "origin", f"refs/heads/{branch}"]).stdout,
+                          branch)  # unstripped: a ref name may end in any character Git allows
 
     def fetch(self, branch):
         self("fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
@@ -1079,6 +1458,34 @@ class Git:
 
     def is_ancestor(self, a, b) -> bool:
         return self.ok("merge-base", "--is-ancestor", a, b)
+
+    def replacement_refs(self):
+        """Whether replacement refs exist in Git's effective replacement namespace (GIT_REPLACE_REF_BASE)."""
+        base = os.environ.get("GIT_REPLACE_REF_BASE") or "refs/replace/"
+        return bool(run(["git", "-C", self.root, "for-each-ref", "--count=1", base]).stdout.strip())
+
+    def history_overrides(self):
+        """Static overrides that change the ancestry Git presents even with replacement refs disabled (legacy
+        info/grafts): their descriptions, empty when the recorded history is what Git walks."""
+        found = []
+        grafts = Path(self("rev-parse", "--git-path", "info/grafts"))
+        grafts = grafts if grafts.is_absolute() else Path(self.root) / grafts
+        if grafts.is_file() and grafts.read_text(encoding="utf-8", errors="replace").strip():
+            found.append(f"legacy grafts ({grafts.name})")
+        return found
+
+    def shallow(self) -> bool:
+        """Whether this repository's history is truncated at a shallow boundary (ancestry answers 'no' there)."""
+        return self("rev-parse", "--is-shallow-repository") == "true"
+
+    def ancestry(self, a, b) -> bool:
+        """Whether a is an ancestor of b as Git establishes it (exit 0 or 1); any other outcome (an unreadable or
+        missing object) raises CommandError, so a failed operation is never taken for a negative answer."""
+        argv = ["git", "-C", self.root, "merge-base", "--is-ancestor", a, b]
+        proc = run(argv, check=False)
+        if proc.returncode not in (0, 1):
+            raise CommandError(argv, proc)
+        return proc.returncode == 0
 
     def blob_sha256(self, commit, path):
         proc = subprocess.run(["git", "-C", self.root, "show", f"{commit}:{path}"], capture_output=True)
@@ -1089,8 +1496,56 @@ class Git:
         proc = subprocess.run(["git", "-C", self.root, "show", f"{commit}:{path}"], capture_output=True)
         return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else None
 
-    def tree_files(self, commit, folder):
-        return [p for p in self("ls-tree", "-r", "--name-only", commit, "--", folder).splitlines() if p]
+    def tree_files(self, commit, *folders):
+        """Literal tree entry names (NUL-delimited, so Git's display quoting never alters a path)."""
+        out = run(["git", *getattr(self, "prefix", ()), "-C", self.root, "ls-tree", "-r", "-z", "--name-only", commit,
+                   "--", *folders]).stdout
+        return [p for p in out.split("\0") if p]
+
+    def tree_modes(self, commit, folder):
+        """{literal path: mode} for the tree entries under folder."""
+        out = run(["git", *getattr(self, "prefix", ()), "-C", self.root, "ls-tree", "-r", "-z", commit, "--",
+                   folder]).stdout
+        modes = {}
+        for entry in filter(None, out.split("\0")):  # "<mode> <type> <object>\t<path>"
+            meta, _, path = entry.partition("\t")
+            modes[path] = meta.split(" ")[0]
+        return modes
+
+
+class StrictGit(Git):
+    """Git reads for deciding an archive's landing, on the recorded objects: replacement refs are ignored in every
+    namespace (--no-replace-objects), and an ancestry test or a read of an object the history names that fails raises
+    CommandError instead of answering no, so only Git's own answers decide (failures stay retryable). Legacy grafts,
+    which --no-replace-objects does not disable, are detected separately (history_overrides)."""
+
+    prefix = ("--no-replace-objects",)
+
+    def __call__(self, *args, check=True, input_text=None):
+        return run(["git", *self.prefix, "-C", self.root, *args], check=check, input_text=input_text).stdout.strip()
+
+    def ancestry(self, a, b) -> bool:
+        argv = ["git", "--no-replace-objects", "-C", self.root, "merge-base", "--is-ancestor", a, b]
+        proc = run(argv, check=False)
+        if proc.returncode not in (0, 1):
+            raise CommandError(argv, proc)
+        return proc.returncode == 0
+
+    def is_ancestor(self, a, b) -> bool:
+        return self.ancestry(a, b)
+
+    def text_at(self, commit, path):
+        """The recorded file's text at a commit, or None when it is absent there."""
+        proc = subprocess.run(["git", "--no-replace-objects", "-C", self.root, "show", f"{commit}:{path}"],
+                              capture_output=True)
+        return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else None
+
+    def blob_sha256(self, commit, path):
+        argv = ["git", "--no-replace-objects", "-C", self.root, "show", f"{commit}:{path}"]
+        proc = subprocess.run(argv, capture_output=True)
+        if proc.returncode != 0:
+            raise CommandError(argv, proc)
+        return sha256_bytes(proc.stdout)
 
 
 def same_path(a, b) -> bool:
@@ -1119,7 +1574,7 @@ def check_archive_only(git: Git, source: str, archive: str, transcript_dir: str,
             continue
         reasons += [f"{short(ids[0])}: {r}" for r in _additions_only(git, ids[1], ids[0], pattern)]
     if expected is not None and not reasons:
-        added = [ln.partition("\t")[2] for ln in git("diff", "--raw", "--no-renames", source, archive).splitlines() if ln]
+        added = [path for _, path in raw_changes(git, source, archive)]
         for path in added:
             if path not in expected:
                 reasons.append(f"{path}: not a record the controller wrote")
@@ -1128,11 +1583,15 @@ def check_archive_only(git: Git, source: str, archive: str, transcript_dir: str,
     return not reasons, reasons
 
 
+def raw_changes(git: Git, a: str, b: str):
+    """[(raw metadata, literal path)] of `git diff --raw -z --no-renames` (no display quoting of paths)."""
+    fields = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", a, b).split("\0")
+    return [(meta, path) for meta, path in zip(fields[0::2], fields[1::2]) if meta]
+
+
 def _additions_only(git: Git, a: str, b: str, pattern):
     reasons = []
-    raw = git("diff", "--raw", "--no-renames", "--no-ext-diff", a, b)
-    for line in filter(None, raw.splitlines()):
-        meta, _, path = line.partition("\t")
+    for meta, path in raw_changes(git, a, b):
         fields = meta.split()
         old_mode, new_mode, status = fields[0].lstrip(":"), fields[1], fields[4]
         if status != "A":
@@ -1553,8 +2012,9 @@ class CodexReviewer:
 
     def env(self):
         """Every Codex process runs in the configured home, so the rollout it writes is the one provenance reads; an
-        inherited CODEX_HOME (for example a home dedicated to another project) never selects it."""
-        return {**os.environ, "CODEX_HOME": str(self.home)}
+        inherited CODEX_HOME (for example a home dedicated to another project) never selects it. Its Git commands read
+        the recorded objects (replacement refs ignored), the same view as the staged comparison."""
+        return {**os.environ, "CODEX_HOME": str(self.home), "GIT_NO_REPLACE_OBJECTS": "1"}
 
     def version(self):
         return run([self.exe, "--version"], env=self.env(), timeout=60).stdout.strip()
@@ -1580,7 +2040,7 @@ class CodexReviewer:
         return args + ["-C", str(workdir), "--output-schema", str(schema), "-o", str(result), "--json", "-"]
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
-            on_start=None):
+            on_start=None, on_cleanup=None):
         started = time.monotonic()
         # The prompt is written in full before launch and handed over as the child's stdin file, so how fast the
         # reviewer reads it never depends on this loop's polling.
@@ -1590,10 +2050,45 @@ class CodexReviewer:
             stdin.flush()
             stdin.seek(0)
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen(self.argv(workdir, schema, result_path, skip_git), stdin=stdin,
-                                    stdout=out, stderr=err, env=self.env(), creationflags=flags,
-                                    start_new_session=os.name != "nt")  # POSIX: its own group, killed as a whole
+            proc, cleanup, windows = None, {}, os.name == "nt"
+
+            def end_reviewer():
+                """Windows: end the reviewer's job under one deadline, set before the first termination attempt and
+                kept through any retry (re-entry continues, never restarts); the outcome is cached for every caller."""
+                if "ended" in cleanup:
+                    return cleanup["ended"]
+                deadline = cleanup.setdefault("deadline", time.monotonic() + TREE_END_WAIT_S)  # set once
+                ended = kill_tree(proc, own_group=True, deadline=deadline) and wait_by(proc, deadline)
+                cleanup["ended"] = ended
+                return ended
+
+            def record_cleanup(pid, exc, detail, confirmed):
+                """Save, in private state, a reviewer process that existed and how its cleanup ended (the PID, the
+                diagnosis and whether its end was confirmed: one record), before the cause propagates. The caller holds
+                Ctrl-C around this and re-raises the original exception inside that hold, so a held interrupt is
+                noted on it and never replaces it."""
+                if on_cleanup:
+                    try:
+                        on_cleanup(pid, detail, confirmed)
+                    except Exception as record_exc:  # noqa: BLE001 - the original cause stays the cause
+                        add_note(exc, f"the reviewer {pid}'s cleanup could not be recorded ({record_exc!r})")
             try:  # from launch on, including recording the PID: whatever stops this controller also ends the reviewer
+                # Windows: a kill-on-close job holds the whole tree from before the first instruction (read-only, so
+                # always safe to end), and Ctrl-C is held back until `proc` is bound inside this guard, or, if the
+                # launch fails, until the process it created is recorded. POSIX (unchanged): its own process group,
+                # killed as a whole.
+                with deferred_interrupt() if windows else contextlib.nullcontext():
+                    try:
+                        proc = popen_contained(self.argv(workdir, schema, result_path, skip_git), kill_on_close=True,
+                                               stdin=stdin, stdout=out, stderr=err, env=self.env(),
+                                               creationflags=flags, start_new_session=not windows)
+                    except BaseException as launch_exc:  # still held: a created process is recorded before anything
+                        pid = getattr(launch_exc, "pid", None)  # can unwind this call
+                        confirmed = getattr(launch_exc, "confirmed_ended", False)
+                        if windows and pid and (not confirmed or getattr(launch_exc, "resume_attempted", False)):
+                            record_cleanup(pid, launch_exc, f"launch failed after process {pid} was created: "
+                                                            f"{launch_exc}", confirmed)
+                        raise
                 timed_out, stopped_early, seen = False, None, {}
                 requested = {"model": self.cfg["model"], "effort": self.cfg["effort"]}
                 if on_start:
@@ -1607,18 +2102,49 @@ class CodexReviewer:
                         stopped_early = reviewer_launch_problem(self.home, events_path, requested, seen)
                         if stopped_early or time.monotonic() - started >= timeout_s:
                             timed_out = not stopped_early
-                            kill_tree(proc, own_group=True)  # read-only: safe to end, with every process it started
-                            proc.wait()
+                            if not windows:
+                                kill_tree(proc, own_group=True)  # read-only: safe to end, with every process it started
+                                proc.wait()
                             break
-            except BaseException:
-                # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it would
-                # not receive the terminal's signal; end it and every process it started before propagating
-                with contextlib.suppress(Exception):
-                    kill_tree(proc, own_group=True)  # also when the launcher already exited (and was reaped), leaving
-                    # children in the group it led
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=30)
-                raise
+                # Windows: stopped, timed out, or exited on its own, its job (anything it left running included) is
+                # ended and that is confirmed
+                if windows and not end_reviewer():
+                    raise OSError(f"the reviewer's process tree (pid {proc.pid}) could not be confirmed ended")
+            except BaseException as exc:
+                if not windows:
+                    if proc is None:
+                        raise
+                    # an interrupt (Ctrl-C) or any failure here: the reviewer runs in its own process group, so it
+                    # would not receive the terminal's signal; end it and every process it started before propagating
+                    with contextlib.suppress(Exception):
+                        kill_tree(proc, own_group=True)  # also when the launcher already exited (and was reaped),
+                        # leaving children in the group it led
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=30)
+                    raise
+                if proc is None:  # the launch failed: anything it created was already recorded under the hold
+                    raise
+                # an interrupt (Ctrl-C) or any failure here: end the reviewer's job (Ctrl-C held, under its deadline),
+                # keep the outcome with the PID on the original exception, save an unresolved one, and re-raise the
+                # original inside the hold so a further interrupt is noted on it, never substituted for it
+                with deferred_interrupt():
+                    try:
+                        ended = end_reviewer()
+                    except BaseException as cleanup_exc:  # the original cause still propagates
+                        ended = False
+                        add_note(exc, f"reviewer cleanup (pid {proc.pid}) failed: {cleanup_exc!r}")
+                    else:
+                        add_note(exc, f"reviewer process tree (pid {proc.pid}) "
+                                      + ("confirmed ended" if ended else "NOT confirmed ended"))
+                    with contextlib.suppress(Exception):  # the propagating exception carries the identity and outcome
+                        exc.pid, exc.confirmed_ended = proc.pid, ended
+                    if not ended:
+                        record_cleanup(proc.pid, exc, f"reviewer process tree (pid {proc.pid}) NOT confirmed ended "
+                                                      f"({type(exc).__name__})", False)
+                    raise
+            finally:
+                if proc is not None:
+                    release_job(proc)  # kill-on-close: nothing of the reviewer outlives its job
         return {"exit_code": proc.returncode, "timed_out": timed_out, **parse_codex_events(events_path),
                 **({"stopped_early": stopped_early} if stopped_early else {}),
                 "duration_s": round(time.monotonic() - started, 1)}
@@ -2477,6 +3003,27 @@ class MultiLock:
         self.acquired.close()
 
 
+class WriterHold:
+    """An enrollment's writer lock, recording on its controller while held (Controller.writer_held): durable
+    reconciliation that must never run from an observational command checks it."""
+
+    def __init__(self, controller, lock):
+        self.controller, self.lock = controller, lock
+
+    @property
+    def holder(self):
+        return self.lock.holder
+
+    def __enter__(self):
+        self.lock.__enter__()
+        self.controller._writer_depth = getattr(self.controller, "_writer_depth", 0) + 1
+        return self
+
+    def __exit__(self, *exc):
+        self.controller._writer_depth -= 1
+        return self.lock.__exit__(*exc)
+
+
 def writer_lock(repository, branch, worktree, command):
     """Writer exclusion anchored both to the machine home and to the physical worktree, so controllers using
     different AGENT_REVIEW_HOME values still cannot own the same worktree at once."""
@@ -2602,7 +3149,7 @@ class Controller:
             copy = s["active_round"]
             s["active_round"] = None if copy.get("status") in ("accepted", "historical", "superseded") else copy.get("round")
         s.setdefault("developer", {}).setdefault("helper_token", uuid.uuid4().hex)
-        for key, default in (("archived", {}), ("archived_keys", []), ("archive_pending", None),
+        for key, default in (("archived", {}), ("archived_keys", []), ("archive_pending", None), ("archive_cleanup", None),
                              ("last_report_for", None), ("foreground_session", None)):
             s.setdefault(key, default)
 
@@ -2870,7 +3417,12 @@ class Controller:
                                  f"{' and '.join(sorted(WORKTREELESS_COMMANDS))} work for this enrollment")
             return MultiLock([Lock(host_dir() / "locks" / f"{branch_key(self.cfg['repository'], self.state['branch'])}"
                                    ".lock", command)])
-        return writer_lock(self.cfg["repository"], self.state["branch"], self.state["repo_root"], command)
+        return WriterHold(self, writer_lock(self.cfg["repository"], self.state["branch"], self.state["repo_root"],
+                                            command))
+
+    def writer_held(self) -> bool:
+        """Whether this controller currently holds its enrollment's writer lock (entered through lock())."""
+        return getattr(self, "_writer_depth", 0) > 0
 
     def refuse_without_worktree(self, command):
         """Refuse (exit 4, nothing changed) a command that needs the enrolled worktree when its folder is gone."""
@@ -2892,6 +3444,57 @@ class Controller:
         return self.state["rounds"][-1]["round"] if self.state.get("rounds") else 0
 
     # -- identity checks -----------------------------------------------------
+    def approved_url(self):
+        """origin's URL when it is an approved remote for this project (UsageError otherwise)."""
+        url = self.git.remote_url()
+        if url not in self.cfg["allowed_remote_urls"]:
+            raise UsageError("origin is not an approved remote for this project")
+        return url
+
+    def observe(self, *args, git=None, raw=False):
+        """Run one Git read in the enrolled worktree through the named remote `origin`, so every setting the enrolled
+        remote uses (authentication, upload service, proxy, URL rewriting) applies natively, exactly as for ordinary
+        Git access. It counts only when origin's effective URL (`remote get-url`, which applies the same single
+        rewrite the transport does) is approved before the read and unchanged after it; nothing is written to
+        configuration. "{remote}" in args stands for origin. Deliberately transient substitution during the read is
+        outside the controller's guarantees (owner amendment 2)."""
+        url = self.approved_url()
+        argv = ["origin" if a == "{remote}" else a for a in args]
+        out = run(["git", "-C", (git or self.git).root, *argv]).stdout
+        if self.git.remote_url() != url:
+            raise UsageError("origin changed during the observation; nothing it returned is attributed to the enrolled "
+                             "repository")
+        return out if raw else out.strip()
+
+    def branch_head(self, branch=None):
+        """A branch's head as the approved repository reports it: the observation that decides archive membership,
+        handoff movement and receipt retirement (None when the branch is absent there)."""
+        branch = branch or self.state["branch"]
+        return exact_head(self.observe("ls-remote", "--heads", "--", "{remote}", f"refs/heads/{branch}", raw=True),
+                          branch)
+
+    def observation_ref(self, branch):
+        """A flat, controller-only ref for an observed branch, named by a digest of the enrollment and branch, so
+        branch names that are prefixes of one another (release, release/next) never collide."""
+        digest = sha256_text(f"{self.state['enrollment_id']}\0{branch}")[:40]
+        return f"refs/agent-review-observed/{digest}"
+
+    def fetch_attributed(self, branch, git=None):
+        """The branch's history, fetched from the approved URL (observe) into a controller-only ref, never the
+        ordinary tracking refs the push scan trusts, and accepted only when its tip is the head the approved
+        repository reports. UsageError when it is not (the observation is not attributable)."""
+        git = git or self.git
+        tip = self.branch_head(branch)
+        if tip is None:
+            raise UsageError(f"{branch} is absent from the approved repository")
+        local = self.observation_ref(branch)
+        self.observe("fetch", "--quiet", "--no-tags", "--refmap=", "{remote}", f"+refs/heads/{branch}:{local}",
+                     git=git)
+        fetched = git("rev-parse", "--verify", f"{local}^{{commit}}")
+        if fetched != tip:
+            raise UsageError("the fetched history is not the approved repository's branch; nothing is attributed")
+        return tip
+
     def viewer(self):
         self._viewer = self.gh.viewer()  # refreshed at every check; the gh login may change during a long run
         return self._viewer
@@ -3000,7 +3603,10 @@ class Controller:
         sha = obj.get(f"{prefix}_sha256")
         if sha in (None, "none"):
             return None, None
-        return obj.get(f"{prefix}_revision"), sha
+        rev = obj.get(f"{prefix}_revision")
+        if not isinstance(sha, str) or not (rev is None or (isinstance(rev, int) and not isinstance(rev, bool))):
+            return MALFORMED_BINDING  # a damaged record matches no real binding, so it is never current
+        return rev, sha
 
     def guidance_binding(self, kind="guidance"):
         rev, sha = self.current_binding(kind)
@@ -3487,6 +4093,7 @@ class Controller:
             part.pop("posting_since", None)
             if pub["state"] == "pending" and all(q.get("comment_id") for q in pub["parts"]):
                 pub.update(state="posted", posted_at=now_iso())
+        self.honor_receipt_obligations()
 
     def release_guidance_admission(self):
         admission, self._guidance_admission = getattr(self, "_guidance_admission", None), None
@@ -3871,6 +4478,9 @@ class Controller:
     def capture_candidate(self):
         self.assert_no_active_developer()
         if not self.git.clean():
+            if self.state.get("archive_cleanup"):
+                raise Stop("PAUSED", "the controller's records of an interrupted archive are still in the worktree "
+                                     "(their removal waits for the Git index to be available); resume retries it")
             raise Stop("PAUSED", "developer worktree has uncommitted changes; commit and push a coherent checkpoint")
         head = self.git.head()
         remote = self.git.remote_head(self.state["branch"])
@@ -3889,7 +4499,7 @@ class Controller:
         problem = self.sprint_dependency_problem(base)
         if problem:
             raise Stop("BLOCKED", problem)
-        return {"H": head, "B": base, "M": self.git("merge-base", head, base)}
+        return {"H": head, "B": base, "M": StrictGit(self.state["repo_root"])("merge-base", head, base)}
 
     def freshness(self, rnd):
         """Reasons the round's comparison inputs are no longer current (empty = fresh)."""
@@ -3901,7 +4511,7 @@ class Controller:
         if remote != rnd["H"]:
             reasons.append(f"branch head is {short(remote)}, not {short(rnd['H'])}")
         base = self.git.fetch(self.state["target"])
-        merge_base = self.git("merge-base", rnd["H"], base)
+        merge_base = StrictGit(self.state["repo_root"])("merge-base", rnd["H"], base)  # the view M was bound in
         problem = self.sprint_dependency_problem(base)
         if problem:
             reasons.append(problem)
@@ -3912,32 +4522,69 @@ class Controller:
         return reasons
 
     def verify_transcripts(self, commit):
-        """Records the controller archived must be intact; no other records may appear."""
+        """Records the controller archived must be intact; no other records may appear. Observation only: it never
+        writes state or the records ledger (reconcile_archives does that, under the writer lock). While any superseded
+        archive's landing is unestablished the records inventory is incomplete, so nothing is verified against it:
+        whatever files the candidate holds, review admission and handoff wait (retryable)."""
         folder = f"{self.cfg['transcript_dir'].strip('/')}/pr-{self.state['pr']['number']}"
+        unresolved = self.unresolved_superseded_archives()
+        if unresolved:
+            try:
+                overrides = self.git.history_overrides() + (["a shallow boundary"] if self.git.shallow() else [])
+            except (CommandError, OSError):
+                overrides = []
+            raise LandingUnknown("PAUSED", f"whether the archive commit(s) "
+                                 f"{', '.join(short(i.get('commit')) for i in unresolved)} of a superseded source "
+                                 "landed on the branch is not yet established, so the records inventory is incomplete; "
+                                 "a writer-locked resume, review, archive or finalize establishes it once the enrolled "
+                                 "branch and its objects can be read from the approved repository"
+                                 + (" and its recorded ancestry is visible (this worktree's history is altered by "
+                                    + ", ".join(overrides) + "; the controller never changes them)" if overrides else ""))
+        registering = self.pending_registration()
+        if registering:  # an observed landing not yet registered: the inventory is incomplete, whatever is present
+            raise LandingUnknown("PAUSED", "the controller's archive " + ", ".join(short(i["commit"]) for i in registering)
+                                 + " landed, but its registration has not completed yet; a writer-locked resume, "
+                                 "review, archive or finalize registers it once the records ledger is writable")
         archived = self.state.get("archived", {})
+        strict = StrictGit(self.state["repo_root"])
+        try:  # a record proven absent or changed in a readable tree is a finding; an unreadable object is not
+            # every recorded path, including records carried from an earlier enrollment's transcript directory
+            dirs = sorted({rel.rpartition("/")[0] or "." for rel in archived})
+            present = set(strict.tree_files(commit, *dirs)) if archived else set()
+            actual = {rel: strict.blob_sha256(commit, rel) for rel in archived if rel in present}
+            names, modes = strict.tree_files(commit, folder), strict.tree_modes(commit, folder)  # the recorded tree
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            raise LandingUnknown("PAUSED", f"the archived records cannot be read in {short(commit)} ("
+                                           + observation_failure(exc) + "); retry once the repository's objects are "
+                                           "readable") from exc
         for rel, digest in archived.items():
-            if self.git.blob_sha256(commit, rel) != digest:
+            if actual.get(rel) != digest:
                 raise Stop("BLOCKED", f"archived record {rel} was modified or removed in {short(commit)}")
-        foreign = [p for p in self.git.tree_files(commit, folder) if p not in archived]
+        foreign = [p for p in names if p not in archived]
+        later = self.pending_registration(commit)
+        if later:  # the candidate contains (or may contain) the controller's archive: registration first, retry
+            raise LandingUnknown("PAUSED", "the candidate contains, or may contain, the controller's archive "
+                                 + ", ".join(short(i["commit"]) for i in later) + " whose registration has not completed "
+                                 "yet; a writer-locked resume, review, archive or finalize registers it once the "
+                                 "approved repository and the records ledger are available")
         if foreign:
             raise Stop("BLOCKED", "unapproved transcript records in the candidate: " + ", ".join(foreign[:5]))
-        for line in filter(None, self.git("ls-tree", "-r", commit, "--", folder).splitlines()):
-            mode, _, rest = line.partition(" ")
+        for path, mode in modes.items():
             if mode != "100644":
-                raise Stop("BLOCKED", f"transcript record {rest.partition(chr(9))[2]} has mode {mode}")
+                raise Stop("BLOCKED", f"transcript record {path} has mode {mode}")
 
     def verify_transcript_delta(self, base, head):
         """Everything the review diff excludes (the whole transcript tree, any PR) must be the controller's own
         records for this PR: added as plain files, positively listed in its inventory, with readable matching content."""
         archived = self.state.get("archived", {})
-        raw = self.git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", base, head, "--",
-                       self.cfg["transcript_dir"].strip("/"))
+        raw = StrictGit(self.state["repo_root"])("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", base, head,
+                                                 "--", self.cfg["transcript_dir"].strip("/"))
         fields = raw.split("\0")
         for meta, path in zip(fields[0::2], fields[1::2]):
             if not meta:
                 continue
             parts = meta.split()
-            blob = self.git.blob_sha256(head, path)
+            blob = StrictGit(self.state["repo_root"]).blob_sha256(head, path)
             if parts[4] != "A" or parts[1] != "100644" or path not in archived or blob is None or blob != archived[path]:
                 raise Stop("BLOCKED", f"transcript tree change outside the controller's records: {parts[4]} {path}")
 
@@ -4002,6 +4649,8 @@ class Controller:
                             raise Stop("BLOCKED", f"the gh login is {self._viewer}, not {self.cfg['expected_actor']}; "
                                                   "nothing was posted")
                         self.pr_view()  # the enrolled open draft PR, re-read immediately before writing to it
+                        if self.request_held(key):  # last, local check before every new POST (retries, later parts)
+                            return record  # never posted; the review path withdraws it (scenario_stop)
                         part["posting_since"] = now_iso()
                         self.save()  # an interrupted or lost POST leaves this record of uncertain delivery
                         try:
@@ -4021,8 +4670,9 @@ class Controller:
                     raise
                 except Exception as exc:  # lost response, listing failure, lag or transient error
                     if attempts >= self.limits["publication_attempts"]:
-                        raise Stop("PAUSED", f"publication of {key} failed ({exc}); the preserved message will be "
-                                             "reconciled (never re-posted blindly) on resume")
+                        self.state.setdefault("notes", []).append(f"{now_iso()} publication of {key} failed: {exc}")
+                        raise Stop("PAUSED", f"publication of {key} failed ({public_failure(exc)}); the preserved "
+                                             "message will be reconciled (never re-posted blindly) on resume")
                     self.sleep(self.limits["retry_backoff_seconds"][min(attempts - 1, 1)])
             part["comment_id"], part["url"] = found["id"], found["url"]
             part.pop("posting_since", None)
@@ -4233,7 +4883,8 @@ class Controller:
         missing_gates = self.missing_gates(head)  # controller-run receipts, not report text
         if missing_gates:
             return ("the checkpoint requires passing controller-run gates on this candidate: " + ", ".join(missing_gates)
-                    + f" (run `verify --enrollment {self.state['enrollment_id']} --gate <id>`)")
+                    + f" (run `verify --enrollment {self.state['enrollment_id']} --gate <id>`, followed by `-- <args>` "
+                      "for a required scenario's arguments)")
         pending = set(self.state.get("pending_findings", []))
         ledger = self.state.get("findings", {})
         disposed = [d["finding_id"] for d in report["dispositions"]]
@@ -4253,7 +4904,7 @@ class Controller:
                 if not item["commits"]:
                     return f"{item['finding_id']} is marked fixed without a commit"
                 for commit in item["commits"]:
-                    if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.git.is_ancestor(commit, head):
+                    if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.recorded_ancestor(commit, head):
                         return f"{item['finding_id']} cites {commit}, which is not in the candidate history"
         # each cited fix as the full commit ID it names now, while HEAD and abbreviations still identify this candidate:
         # repair attempts are compared by commit, never by how the developer spelled the revision
@@ -4308,7 +4959,7 @@ class Controller:
     def review_round(self):
         """Run (or resume) one review round. Returns the decision, or 'needs_report'."""
         self.check_stop_request()
-        self.settle_publications()
+        self.settle_publications()  # a request whose scenario evidence fails is held, never replayed (request_held)
         cp = self.checkpoint
         rnd = self.active()
         if rnd and rnd["status"] == "validated":
@@ -4330,6 +4981,10 @@ class Controller:
         candidate = self.capture_candidate()
         if "sprint" in self.state and candidate["M"] != self.state["sprint"]["base"]:
             raise Stop("BLOCKED", "foreground sprint child no longer has its recorded merge base")
+        problem = self.history_override_problem()
+        if problem:  # the reviewer's inputs and worktree must be the recorded objects
+            raise Stop("PAUSED", "review not dispatched: " + problem)
+        self.reconcile_archives()  # under the writer lock: a superseded archive's landing, before the records check
         self.verify_transcripts(candidate["H"])
         self.verify_transcript_delta(candidate["M"], candidate["H"])
         contract = {"workflow": self.state["workflow"]["fingerprint"], "project": project_digest(self.cfg)}
@@ -4342,6 +4997,8 @@ class Controller:
                  and self.binding_of(rnd, "amendments") == amendments)  # nor under another amended task
         if not reuse:
             if rnd:
+                if self.request_held(f"r{rnd['round']:02d}-request"):  # withdrawn (reconciled first), not left pending
+                    self.withdraw_request(rnd, "its round was superseded and its scenario evidence no longer verifies")
                 rnd["status"] = "superseded"
                 self.state["active_round"] = None
             if self.state.get("last_report_for") != candidate["H"]:
@@ -4364,6 +5021,12 @@ class Controller:
                 raise Stop("BLOCKED", "the stored active review is a legacy record without a round number; it cannot "
                                       "be identified or reconciled automatically, and a new review would replace it. "
                                       "Repair it under supervision")
+            scenarios, unmet = self.scenario_evidence(candidate["H"], cp)  # the complete set, before anything is recorded
+            if unmet:
+                gates = self.independent_gate_failures(candidate["H"], cp, self.bound_invocations(None, cp))
+                return self.scenario_stop(None, [f"required gate {g} has no valid receipt" for g in gates]
+                                          + [f"scenario {sid} ({problem})" for sid, problem in unmet],
+                                          kind="gate" if gates else "scenario")
             number = len(self.state["rounds"]) + 1
             rnd = {"round": number, "request_id": f"{self.state['enrollment_id']}-r{number:02d}-{uuid.uuid4().hex[:6]}",
                    "checkpoint_id": cp["id"], "checkpoint_type": cp["type"], **candidate,
@@ -4373,16 +5036,31 @@ class Controller:
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
                    "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments")}
+            if scenarios:  # the stable references the request publishes and the reviewer receives
+                rnd["scenarios"] = scenarios
             self.state["rounds"].append(rnd)
             self.state["active_round"] = number
             self.save()
         elif rnd["B"] != candidate["B"]:
             rnd.setdefault("B_observed", []).append({"B": candidate["B"], "at": now_iso()})  # request tuple stays fixed
+        gates, unbound = self.launch_problems(rnd, cp)  # a resumed request: eligible now, binding intact
+        if gates or unbound:
+            return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates] + unbound,
+                                      kind="gate" if gates else "scenario")
         # the round's guidance and amendments are intact before its request is queued; once queued, the rendered body
         # (with its public renderings) is frozen in the outbox and retries send exactly that
         _, guidance_text = self.require_guidance(self.binding_of(rnd))
         _, amendments_text = self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")
-        self.publish(f"r{rnd['round']:02d}-request", self.request_body(rnd, guidance_text, amendments_text))
+        record = self.publish(f"r{rnd['round']:02d}-request", self.request_body(rnd, guidance_text, amendments_text))
+        if record["state"] != "posted":  # held before a POST: withdrawn now, or completed once eligible again
+            gates, unbound = self.launch_problems(rnd, cp)
+            if gates or unbound:
+                return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates] + unbound,
+                                          kind="gate" if gates else "scenario")
+            record = self.send(f"r{rnd['round']:02d}-request", record)
+            if record["state"] != "posted":
+                raise Stop("PAUSED", f"the round {rnd['round']} request could not be completely posted; nothing was "
+                                     "launched (retry the review)")
         rnd_dir = self.dir / "rounds" / f"r{rnd['round']:02d}"
         rnd_dir.mkdir(parents=True, exist_ok=True)
         rnd["status"] = "reviewing"
@@ -4398,7 +5076,18 @@ class Controller:
             self.require_sprint_time()
             if self.state["mode"] == "foreground":  # current provenance before EVERY fresh attempt, retries included
                 self.require_foreground_launcher()
-            envelope = self.review_attempt(rnd, rnd_dir)
+            gates, unbound = self.launch_problems(rnd, cp)  # the evidence the reviewer is about to receive
+            if gates or unbound:
+                return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates] + unbound,
+                                          kind="gate" if gates else "scenario")
+            try:
+                envelope = self.review_attempt(rnd, rnd_dir)
+            except ScenarioEvidenceLost as lost:  # failed while staging: nothing was launched
+                gates, _ = self.launch_problems(rnd)  # an independent required gate decides, whichever pair failed first
+                if gates:
+                    return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates]
+                                              + lost.problems, kind="gate")
+                return self.scenario_stop(rnd, lost.problems, kind=lost.kind)
             if envelope["ok"]:
                 break
             if envelope["fatal"]:
@@ -4473,7 +5162,8 @@ class Controller:
             try:  # input preparation: a known failure here closes the attempt as never launched
                 if snapshot.exists():
                     self.remove_snapshot(snapshot)
-                self.git("-c", "core.longpaths=true", "worktree", "add", "--detach", str(snapshot), rnd["H"])
+                StrictGit(self.state["repo_root"])("-c", "core.longpaths=true", "worktree", "add", "--detach",
+                                                   str(snapshot), rnd["H"])  # H's recorded tree
                 inputs = self.write_review_inputs(rnd, rnd_dir, snapshot, guidance_rec)
                 schema = rnd_dir / "review-schema.json"
                 atomic_write_json(schema, strict_schema_copy(json.loads(self.files[REVIEW_SCHEMA_FILE])))
@@ -4490,6 +5180,18 @@ class Controller:
                                + "\n```\n\nReturn a complete result that satisfies the output contract. The assessment "
                                  "of the candidate remains yours.\n")
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
+                gates, scenarios = self.launch_problems(rnd)  # after staging, before launch: classified by invocation
+                if gates or scenarios:
+                    raise ScenarioEvidenceLost(gates + scenarios, "gate" if gates else "scenario")
+                changed = self.staged_evidence_changes(rnd, inputs)  # the runs that check used are the staged ones
+                if changed:
+                    raise ScenarioEvidenceLost(changed[1], changed[0])
+            except ScenarioEvidenceLost:  # recoverable: the attempt closes as never launched; the round is withdrawn
+                attempt.update(ended=now_iso(), ok=False, fatal=False, launched=False,
+                               reasons=["not launched: required scenario evidence failed while the reviewer's inputs "
+                                        "were prepared"])
+                self.save()
+                raise
             except (Stop, CommandError, subprocess.TimeoutExpired, OSError) as exc:
                 not_launched(exc, "reviewer input preparation")
 
@@ -4501,13 +5203,25 @@ class Controller:
                 self.live.line(f"review round {rnd['round']} attempt {n}: Codex {req.get('model')}/"
                                f"{req.get('effort')} (read-only) is reviewing candidate {short(rnd['H'])}; its "
                                "activity follows")
+            def on_cleanup(pid, detail, confirmed):  # the attempt keeps it, even when Ctrl-C then propagates
+                attempt.setdefault("pid", pid)  # a process existed: counted as launched, in the same save
+                record = {"pid": pid, "detail": detail, "confirmed": confirmed, "at": now_iso()}
+                attempt["cleanup"] = record
+                if confirmed:  # its end is established: the attempt is finished (watch, recovery and status agree),
+                    # and recovery never consults the number it once had
+                    attempt.update(ended=record["at"], ok=False, fatal=False,
+                                   reasons=[f"the reviewer launch failed; its process tree was confirmed ended: "
+                                            f"{detail}"])
+                else:  # unresolved: the attempt stays open, so recovery keeps checking whether it still runs
+                    attempt["cleanup_unconfirmed"] = {k: record[k] for k in ("pid", "detail", "at")}
+                self.save()
             events = rnd_dir / f"events-{n}.jsonl"
             tail = EventTail(events, self.live, render_codex_event)
             tail.start()
             try:
                 info = reviewer.run(prompt, snapshot, schema, result_path, events,
                                     rnd_dir / f"stderr-{n}.txt", self.cfg["reviewer"]["timeout_minutes"] * 60,
-                                    on_start=on_start)
+                                    on_start=on_start, on_cleanup=on_cleanup)
             except OSError as exc:  # stream setup or process creation failed before any process started
                 if "pid" in attempt:
                     raise
@@ -4548,9 +5262,13 @@ class Controller:
                 live += [pid for pid in processes_with(spelling) if pid not in live]
         if live:
             raise Stop("PAUSED", f"reviewer attempt {last['n']} is still running (pids {live})")
-        last.update(ended=now_iso(), ok=False, fatal=False,
-                    reasons=["interrupted: the controller exited during this attempt; output without an exit status "
-                             "is not trusted"])
+        reasons = ["interrupted: the controller exited during this attempt; output without an exit status is not "
+                   "trusted"]
+        if last.get("cleanup_unconfirmed"):  # recorded when the controller stopped: never folded into the generic text
+            gap = last["cleanup_unconfirmed"]
+            reasons.append(f"its process tree was not confirmed ended when the controller stopped (pid {gap.get('pid')}, "
+                           f"{gap.get('at')}): {gap.get('detail')}")
+        last.update(ended=now_iso(), ok=False, fatal=False, reasons=reasons)
         snapshot = rnd_dir / f"snapshot-{last['n']}"
         if getattr(self, "_deferred_removals", None) is not None:
             self._deferred_removals.append(snapshot)  # removed only once the enclosing activation has committed
@@ -4627,8 +5345,9 @@ class Controller:
 
     def write_review_inputs(self, rnd, rnd_dir, snapshot, guidance_rec=None):
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
-        diff = self.git("diff", "--no-ext-diff", rnd["M"], rnd["H"], "--", ".", exclude)
-        names = self.git("diff", "--name-status", "--no-renames", rnd["M"], rnd["H"], "--", ".", exclude)
+        recorded = StrictGit(self.state["repo_root"])  # the objects the round is bound to (replacements ignored)
+        diff = recorded("diff", "--no-ext-diff", rnd["M"], rnd["H"], "--", ".", exclude)
+        names = recorded("diff", "--name-status", "--no-renames", rnd["M"], rnd["H"], "--", ".", exclude)
         write_text(rnd_dir / "feature.diff", diff + "\n")
         write_text(rnd_dir / "changed-files.txt", names + "\n")
         full = self.full_findings()
@@ -4645,7 +5364,9 @@ class Controller:
             "pr_url": self.state["pr"]["url"],
             "guidance_revision": rnd.get("guidance_revision"), "guidance_sha256": rnd.get("guidance_sha256") or "none",
             "amendment_revision": rnd.get("amendment_revision"),
-            "amendment_sha256": rnd.get("amendment_sha256") or "none"})
+            "amendment_sha256": rnd.get("amendment_sha256") or "none",
+            # required scenarios resolved by the controller: receipt, log and the matched line of every observation
+            "required_scenarios": rnd.get("scenarios") or []})
         names = ["feature.diff", "changed-files.txt", "prior-findings.json", "developer-report.json", "request.json",
                  "developer-tool-transcript.md"]
         if guidance_rec:  # the round's guidance: a byte-exact copy of the verified snapshot
@@ -4662,12 +5383,41 @@ class Controller:
                     {"revision": rnd.get("amendment_revision"), "sha256": amendments_sha}, "amendments"))
             (rnd_dir / "owner-amendments.md").write_bytes(data)
             names.append("owner-amendments.md")
-        receipts = []
-        for gate, (_, paths) in self.gate_status(rnd["H"]).items():  # latest receipts under the shared rule
+        receipts, needed = [], {}  # needed: receipt name -> (kind, log name, log digest), checked in the snapshot
+        cp = self.round_checkpoint(rnd)
+        required, bound_inv = set(self.required_gates(cp)), self.bound_invocations(rnd, cp)
+        idents = {path: ident for path, _, ident in self.gate_receipts(rnd["H"])}
+        status = self.gate_status(rnd["H"], bound_inv)  # admission's settings rule
+        bound_gates = {gate for gate, _ in bound_inv}
+        for gate in sorted(required):  # a required gate must pass now, with receipts to stage, or the launch stops
+            ok, listed = status.get(gate, (False, []))
+            if not ok or not listed:
+                raise ScenarioEvidenceLost([f"required gate {gate} has no passing receipt that can be staged"],
+                                           "scenario" if gate in bound_gates else "gate")
+        for gate, (_, paths) in status.items():
             for path in paths:
-                data = read_json(path)
-                log = path.with_name(str(data.get("log")))
-                if log.is_file() and sha256_file(log) == data.get("log_sha256"):  # pass or fail; never tampered
+                ident = idents.get(path) or {}
+                kind = None if gate not in required else \
+                    "scenario" if (gate, ident.get("argv")) in bound_inv else "gate"  # mandatory for this launch
+                try:
+                    raw = path.read_bytes()
+                    data = json.loads(raw)
+                    if not isinstance(data, dict) or not log_name_ok(data.get("log")):
+                        raise ValueError("not a receipt record")
+                except (OSError, ValueError):
+                    if kind:
+                        raise ScenarioEvidenceLost([f"required evidence {path.name} could not be read while the "
+                                                    "reviewer's inputs were staged"], kind)
+                    continue  # a supplemental receipt that cannot be read is not supplied
+                log = path.with_name(data["log"])
+                if kind:  # the exact receipt bytes read here are what the snapshot must hold
+                    needed[path.name] = (kind, data["log"], data.get("log_sha256"), sha256_bytes(raw),
+                                         (gate, ident.get("argv")))
+                try:
+                    intact = log.is_file() and sha256_file(log) == data.get("log_sha256")
+                except OSError:
+                    intact = False  # unreadable: not supplied (a mandatory pair is caught in the snapshot check)
+                if intact:  # pass or fail; never tampered
                     receipts += [path, log]
         if self.state["mode"] == "foreground":
             # An interactive session's log mixes unrelated work; only controller-run gate receipts are supplied.
@@ -4693,10 +5443,44 @@ class Controller:
             raise Stop("BLOCKED", "the reviewer's copy of the owner guidance does not match its digest")
         if amendments_sha and sha256_file(inbox / "owner-amendments.md") != amendments_sha:
             raise Stop("BLOCKED", "the reviewer's copy of the owner amendments does not match its digest")
-        if receipts:
+        bound = []
+        for ref in rnd.get("scenarios") or []:  # the exact receipts and logs the request names
+            for name in (ref["receipt"], ref["log"]):
+                path = self.dir / "evidence" / name
+                if path not in receipts and path not in bound:
+                    bound.append(path)
+        if receipts or bound:
             (inbox / "evidence").mkdir()
-            for path in receipts:
-                shutil.copy2(path, inbox / "evidence" / path.name)
+            mandatory = {path.name for path in bound} | set(needed) | {v[1] for v in needed.values()}
+            pairs = [receipts[i:i + 2] for i in range(0, len(receipts), 2)] + \
+                [[p for p in bound if p.name in (ref["receipt"], ref["log"])] for ref in rnd.get("scenarios") or []]
+            for pair in pairs:  # a receipt and its log are staged together, or not at all
+                pair = [path for path in pair if not (inbox / "evidence" / path.name).exists()]
+                try:  # every source of the pair is read before anything is written
+                    contents = [(path.name, path.read_bytes()) for path in pair]
+                except OSError:  # source unavailable: a supplemental pair is left out; required evidence stops
+                    if any(path.name in mandatory for path in pair):
+                        gate_kinds = [needed[p.name][0] for p in pair if p.name in needed]
+                        bound_pair = any(p in bound for p in pair)
+                        raise ScenarioEvidenceLost([f"required evidence ({', '.join(p.name for p in pair)}) could "
+                                                    "not be read while the reviewer's inputs were staged"],
+                                                   "scenario" if bound_pair or "scenario" in gate_kinds else "gate")
+                    continue
+                for name, data in contents:  # a write failure is a snapshot preparation failure (never launched)
+                    (inbox / "evidence" / name).write_bytes(data)
+        for name, (kind, log_name, log_sha, receipt_sha, _) in needed.items():  # every mandatory pair, intact
+            staged, staged_log = inbox / "evidence" / name, inbox / "evidence" / log_name
+            if not staged.is_file() or not staged_log.is_file() or sha256_file(staged) != receipt_sha or \
+                    sha256_file(staged_log) != log_sha:
+                raise ScenarioEvidenceLost([f"required evidence {name} is not intact in the reviewer's snapshot"], kind)
+        for ref in rnd.get("scenarios") or []:
+            staged = inbox / "evidence" / ref["receipt"]
+            log = inbox / "evidence" / ref["log"]
+            if not staged.is_file() or sha256_file(staged) != ref.get("receipt_sha256") or not log.is_file() or \
+                    sha256_file(log) != ref["log_sha256"] or \
+                    scenario_evidence.observation_problem(ref, log.read_bytes()):
+                raise ScenarioEvidenceLost([f"the reviewer's copy of scenario {ref['scenario']}'s receipt or log does "
+                                            "not match the request"])
         mission_copy = inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix)
         mission_bytes = Path(self.state["mission"]["snapshot"]).read_bytes()
         if sha256_bytes(mission_bytes) != self.state["mission"]["sha256"]:
@@ -4705,6 +5489,7 @@ class Controller:
         mission_copy.write_bytes(mission_bytes)
         if sha256_file(mission_copy) != self.state["mission"]["sha256"]:
             raise Stop("BLOCKED", "the reviewer's copy of the mission does not match its digest")
+        self._staged = {"inbox": inbox, "needed": needed}  # what the final dispatch check compares against
         return {"diff": inbox / "feature.diff", "names": inbox / "changed-files.txt",
                 "prior": inbox / "prior-findings.json", "report": inbox / "developer-report.json",
                 "mission": inbox / ("mission" + Path(self.state["mission"]["snapshot"]).suffix),
@@ -4911,12 +5696,13 @@ class Controller:
             owned, enumerated = self.plan_scope(rnd["checkpoint_id"])
         task = verdict_scope.passage_sources(cp, None if sprint else enumerated, mission_text,
                                              self.state["plan"].get("notes", ""), messages)
-        rules = [self.git.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
+        recorded = StrictGit(self.state["repo_root"])  # the objects the reviewer was given (replacements ignored)
+        rules = [recorded.text_at(rnd["M"], self.tracked_path(rnd["M"], path))
                  for path in self.cfg.get("instructions", [])]
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
 
         def changed_between(a, b):  # complete, unquoted repository paths
-            out = self.git("-c", "core.quotepath=false", "diff", "-z", "--name-only", "--no-renames", a, b, "--", ".",
+            out = recorded("-c", "core.quotepath=false", "diff", "-z", "--name-only", "--no-renames", a, b, "--", ".",
                            exclude)
             return [p for p in out.split("\0") if p]
         changed = set(changed_between(rnd["M"], rnd["H"]))
@@ -4931,9 +5717,10 @@ class Controller:
         spelling that differs only in letter case resolves to the tracked file (paths are case-insensitive there)."""
         posix = posixpath.normpath(PureWindowsPath(path).as_posix() if "\\" in path else path)
         posix = posix[2:] if posix.startswith("./") else posix
-        if os.name != "nt" or self.git.text_at(commit, posix) is not None:
+        recorded = StrictGit(self.state["repo_root"])
+        if os.name != "nt" or recorded.text_at(commit, posix) is not None:
             return posix
-        tracked = self.git("-c", "core.quotepath=false", "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
+        tracked = recorded("-c", "core.quotepath=false", "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
         return next((t for t in tracked if t.casefold() == posix.casefold()), posix)
 
     def finish_round(self, rnd):
@@ -4966,9 +5753,14 @@ class Controller:
         if stale:
             self.make_historical(rnd, envelope, stale)
         cp_now = self.checkpoint
+        unbound = self.launch_scenario_problems(rnd, cp_now)  # whatever the decision: eligible now, binding intact
+        if unbound:
+            gates = self.independent_gate_failures(rnd["H"], cp_now, self.bound_invocations(rnd, cp_now))
+            return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates] + unbound,
+                                      envelope=envelope, kind="gate" if gates else "scenario")
         if envelope["result"]["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
-                self.missing_gates(rnd["H"], cp_now):
-            missing = self.missing_gates(rnd["H"], cp_now)
+                self.missing_gates(rnd["H"], cp_now, rnd):
+            missing = self.missing_gates(rnd["H"], cp_now, rnd)
             with self.txn():  # retirement and invalidation persist together
                 self.retire_verdict(rnd, "required gate evidence for the candidate is no longer valid: " + ", ".join(missing))
                 rnd["status"] = "invalidated"  # not accepted and not charged
@@ -4996,8 +5788,14 @@ class Controller:
         stale = self.freshness(rnd)  # publication may have taken minutes of retries
         if stale:
             self.make_historical(rnd, envelope, stale, correction=True)
-        if result["decision"] in ("checkpoint_passed", "ready_for_owner_review") and self.missing_gates(rnd["H"], cp_now):
-            missing = self.missing_gates(rnd["H"], cp_now)  # re-checked immediately before acceptance
+        unbound = self.launch_scenario_problems(rnd, cp_now)  # re-checked immediately before acceptance
+        if unbound:
+            gates = self.independent_gate_failures(rnd["H"], cp_now, self.bound_invocations(rnd, cp_now))
+            return self.scenario_stop(rnd, [f"required gate {g} has no valid receipt" for g in gates] + unbound,
+                                      envelope=envelope, kind="gate" if gates else "scenario")
+        if result["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
+                self.missing_gates(rnd["H"], cp_now, rnd):
+            missing = self.missing_gates(rnd["H"], cp_now, rnd)  # re-checked immediately before acceptance
             with self.txn():
                 self.queue(f"r{rnd['round']:02d}-review-superseded",
                            f"### Workflow — correction — round {rnd['round']} review is not accepted\n\nRequired gate "
@@ -5172,6 +5970,14 @@ class Controller:
                               *[f"- {key.replace('_', ' ')} — {item[key]}" for key in DIAGNOSIS_FIELDS]]
             if report.get("evidence_refs"):
                 lines += ["", "**Evidence references:**", *[f"- {e}" for e in report["evidence_refs"]]]
+        if rnd.get("scenarios"):
+            lines += ["", "**Required scenarios (controller-run receipts on this candidate)**"]
+            for ref in rnd["scenarios"]:
+                seen = "; ".join(f"`{o['pattern']}` at line {o['line']} (line sha256 `{o['text_sha256']}`)"
+                                 for o in ref["observations"])
+                lines.append(f"- `{ref['scenario']}` — `{' '.join([ref['gate'], *ref['args']])}`, receipt "
+                             f"`{ref['receipt']}` (sha256 `{ref.get('receipt_sha256')}`, run `{ref.get('run_id')}`), "
+                             f"log `{ref['log']}` (sha256 `{ref['log_sha256']}`): {seen}")
         if rnd["pending_findings"]:
             lines += ["", "**Prior findings to assess:** " + ", ".join(f"`{f}`" for f in rnd["pending_findings"])]
         lines += self.amendments_public_section(rnd, amendments_text)
@@ -5287,9 +6093,16 @@ class Controller:
                 and all(previous.get(k) == rnd.get(k) for k in ("checkpoint_id", "M", "B", "contract"))
                 and self.binding_of(previous) == self.binding_of(rnd)
                 and self.binding_of(previous, "amendments") == self.binding_of(rnd, "amendments")
-                and self.git.is_ancestor(previous["H"], rnd["H"])):
+                and self.recorded_ancestor(previous["H"], rnd["H"])):
             return previous
         return None
+
+    def recorded_ancestor(self, a, b):
+        """Whether a is an ancestor of b in the recorded history (replacements ignored); a failed test is no."""
+        try:
+            return StrictGit(self.state["repo_root"]).ancestry(a, b)
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            return False
 
     def review_scope(self, rnd):
         """Describe the comparison to inspect. Every review still receives the whole feature diff."""
@@ -5487,7 +6300,7 @@ class Controller:
 
     def receipt_problems(self, path, data, commit):
         gate = (self.cfg.get("gates") or {}).get(data.get("gate"))
-        log = path.with_name(str(data.get("log")))
+        log = path.with_name(data["log"]) if log_name_ok(data.get("log")) else None  # damage stays this receipt's
         problems = ["receipt is damaged or unreadable"] if data.get("damaged") else []
         if not gate:
             problems.append("gate is not declared by the project")
@@ -5501,24 +6314,39 @@ class Controller:
             problems.append("bound to another commit")
         if data.get("exit_code") != 0 or data.get("worktree_unchanged") is not True or data.get("passed") is not True:
             problems.append("did not pass")
-        if not log.is_file() or sha256_file(log) != data.get("log_sha256"):
-            problems.append("log missing or altered")
+        if log is None:
+            problems.append("its log name is malformed")
+        else:
+            try:
+                intact = log.is_file() and sha256_file(log) == data.get("log_sha256")
+            except OSError as exc:  # unreadable: this receipt fails, nothing else
+                problems.append(f"its log cannot be read ({type(exc).__name__})")
+            else:
+                if not intact:
+                    problems.append("log missing or altered")
         return problems
 
-    def gate_status(self, commit):
+    def gate_status(self, commit, strict=frozenset(), exclude=frozenset()):
         """{gate: (passed, [latest receipt paths])}. Only runs of the gate's current definition count; runs of a
         replaced definition are history. Within it, the newest run of each argument list supersedes older ones. A
         damaged run fails its gate until a newer valid run of the same argument list exists; a damaged run whose
         identity is unknowable (an earlier naming scheme) fails the gate for this commit."""
         gates = self.cfg.get("gates") or {}
         latest, damage, status = {}, [], {}
-        for path, data, ident in sorted(self.gate_receipts(commit), key=lambda item: item[2]["stamp"]):
+        listed = self.gate_receipts(commit)
+        attested = attested_settings(listed)  # from the run markers, before settling drops them
+        receipts = settle_markers(listed)  # a marker answered by its own receipt is that receipt
+        for path, data, ident in sorted(receipts, key=lambda item: item[2]["stamp"]):
             gate = gates.get(ident["gate"])
             if ident["definition"] is None:  # unreadable under the earlier naming scheme: scope unknowable
                 damage.append((ident["gate"], None, ident["stamp"]))
                 continue
             if not gate or ident["definition"] != gate_definition_id(gate):
                 continue  # evidence for a replaced (or undeclared) definition: history only
+            if (ident["gate"], ident["argv"]) in strict and under_other_settings(path, data, gate, attested):
+                continue  # an invocation a required scenario binds: a run under retired settings is history
+            if (ident["gate"], ident["argv"]) in exclude:
+                continue  # left out by the caller (classification of failures by invocation)
             if data.get("damaged"):
                 damage.append((ident["gate"], ident["argv"], ident["stamp"]))
                 continue
@@ -5532,10 +6360,464 @@ class Controller:
                 status[gate] = (False, status.get(gate, (False, []))[1])
         return status
 
-    def missing_gates(self, commit, checkpoint=None):
+    def missing_gates(self, commit, checkpoint=None, rnd=None):
+        """Required gates and required scenarios not satisfied by controller-run receipts on commit; with a review
+        round, also the evidence that round was bound to (the receipt the reviewer received, still intact)."""
         cp = checkpoint or self.checkpoint
-        status = self.gate_status(commit)
-        return [g for g in self.required_gates(cp) if not status.get(g, (False, []))[0]]
+        status = self.gate_status(commit, self.scenario_invocations(cp))
+        gates = [g for g in self.required_gates(cp) if not status.get(g, (False, []))[0]]
+        gates += [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(commit, cp)[1]]
+        if rnd is not None:
+            gates += [f"reviewed {p}" for p in self.round_scenario_problems(rnd, cp)]
+        return gates
+
+    def required_scenarios(self, checkpoint=None):
+        """Scenarios due at a checkpoint: its own, the plan's mission-wide list at the final checkpoint, and a sprint
+        child's, read from the verified frozen sprint plan (never from the enrollment's copy). Raises UsageError
+        when the frozen plan cannot be verified."""
+        cp = checkpoint or self.checkpoint
+        specs = list(cp.get("required_scenarios") or [])
+        if cp["type"] == "final":
+            specs += self.state["plan"].get("required_scenarios") or []
+        if self.state.get("sprint"):
+            child = self.sprint_record()["children"][self.state["sprint"]["chunk"]]
+            specs += list(child.get("scenarios") or [])
+        ids = [spec["id"] for spec in specs]
+        if len(set(ids)) != len(ids):
+            raise UsageError("the scenarios due at this checkpoint repeat an ID (" + ", ".join(
+                sorted({i for i in ids if ids.count(i) > 1})) + "); each needs its own")
+        return specs
+
+    def scenario_invocations(self, checkpoint=None):
+        """{(gate, argument-list ID)} of the invocations the due scenarios bind (empty when they cannot be read)."""
+        try:
+            specs = self.required_scenarios(checkpoint)
+        except UsageError:
+            return frozenset()
+        gates = self.cfg.get("gates") or {}
+        return frozenset((spec["gate"], argv_id([a.replace("{repo_root}", self.state["repo_root"])
+                                                 for a in gates[spec["gate"]]["argv"]] + spec["args"]))
+                         for spec in specs if spec["gate"] in gates)
+
+    def scenario_receipt_problems(self, spec, data, marked, path):
+        """Scenario-only conditions on a receipt: it ran exactly the scenario's command under the gate's current
+        settings (an older receipt that does not record them cannot establish them), as its own start marker,
+        written before the run, also records them (marked: that marker's settings, from marker_settings)."""
+        gate = (self.cfg.get("gates") or {}).get(spec["gate"])
+        if not gate:
+            return [f"gate {spec['gate']} is no longer declared by the project"]
+        problems = []
+        if data.get("argv") != [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + spec["args"]:
+            problems.append("it ran another command")
+        if data.get("log") != Path(path).name[:-len(".json")] + ".log":  # run_gate names both from one run's stem
+            problems.append("its log is not its own run's log")
+        if run_id_of(data) is None:
+            problems.append("its run identity is missing or malformed")
+        recorded = data.get("gate_settings_sha256")
+        if recorded is None:
+            problems.append("it predates gate-settings binding, so the settings it ran under are unknown; run it again")
+        elif not isinstance(recorded, str) or not SHA256_RE.fullmatch(recorded):
+            problems.append("its gate-settings record is malformed")
+        elif recorded != gate_settings_id(gate):
+            problems.append("it ran under other gate settings than the current declaration (command, argument policy "
+                            "or deadline)")
+        elif not marked:
+            problems.append("its run has no start marker recording the gate settings it ran under; run it again")
+        elif OTHER_INVOCATION in marked:
+            problems.append("its start marker records another candidate, gate or argument list than its receipt; run "
+                            "it again")
+        elif any(settings != recorded for settings in marked):
+            problems.append("its start marker records other gate settings than its receipt (an earlier controller or "
+                            "damage); run it again")
+        return problems
+
+    def scenario_instructions(self):
+        """The due scenarios for a developer prompt: each distinct invocation once (its exact argument list and a
+        shell-quoted command), with the lines its log must show for every scenario it serves."""
+        try:
+            specs = self.required_scenarios()
+        except UsageError as exc:
+            return f"; required scenarios cannot be read ({exc})"
+        if not specs:
+            return ""
+        groups = {}
+        for spec in specs:
+            groups.setdefault((spec["gate"], tuple(spec["args"])), []).append(spec)
+        verify = f"verify --enrollment {self.state['enrollment_id']} --gate"
+        lines = []
+        for (gate, args), group in groups.items():
+            command = f"{verify} {gate}" + (f" -- {shlex.join(args)}" if args else "")
+            lines.append(f"run `{command}` (gate `{gate}`, extra arguments exactly {json.dumps(list(args))}); its log "
+                         "must show " + "; ".join(f"for `{spec['id']}`: " + ", ".join(f"`{o}`" for o in spec["observations"])
+                                                  for spec in group))
+        return ("; required scenarios (one passing run per invocation, on the final committed candidate): "
+                + " | ".join(lines))
+
+    def scenario_evidence(self, commit, checkpoint=None):
+        """([reference], [(scenario id, problem)]) for the required scenarios on commit."""
+        try:
+            specs = self.required_scenarios(checkpoint)
+        except UsageError as exc:
+            return [], [("*", f"the sprint child's required scenarios cannot be read: {exc}")]
+        if not specs:
+            return [], []
+        gates, receipts = self.cfg.get("gates") or {}, self.gate_receipts(commit)
+        attested = attested_settings(receipts)  # each run's settings as its own start marker records them
+        marks = marker_settings(receipts)
+        receipts = settle_markers(receipts)  # validated run IDs: damage elsewhere stays local to its own run
+        refs, problems = [], []
+        for spec in specs:
+            gate = gates.get(spec["gate"])
+            if not gate:
+                problems.append((spec["id"], f"gate {spec['gate']} is no longer declared by the project"))
+                continue
+            want = argv_id([a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + spec["args"])
+            runs = [(path, data, ident["stamp"]) for path, data, ident in receipts
+                    if ident["gate"] == spec["gate"] and ident["definition"] == gate_definition_id(gate)
+                    and ident["argv"] == want
+                    # a run recorded (well formed, attested by its start marker) under other settings, e.g. a retired
+                    # deadline, is history; an unfinished, damaged, older-format, malformed or unattested run may be
+                    # the current settings' (fail closed)
+                    and not under_other_settings(path, data, gate, attested)]
+            try:
+                ref, problem = scenario_evidence.resolve(
+                spec, runs,
+                lambda path, data, spec=spec: self.receipt_problems(path, data, commit)
+                + self.scenario_receipt_problems(spec, data, marks.get(path), path),
+                lambda path, data: path.with_name(data["log"]).read_bytes(),
+                lambda path, data: {"receipt_sha256": sha256_file(path), "run_id": run_id_of(data),
+                                    "candidate": data.get("candidate"),
+                                    "gate_settings_sha256": data.get("gate_settings_sha256")})
+            except OSError as exc:
+                ref, problem = None, f"its log cannot be read ({type(exc).__name__})"
+            if ref:
+                refs.append(ref)
+            else:
+                problems.append((spec["id"], problem))
+        return refs, problems
+
+    def scenario_reference_problem(self, ref, spec, commit):
+        """None when a round's bound reference still verifies: the same receipt bytes, valid on commit under the
+        current settings, its log, and every observation at its recorded line."""
+        if (ref.get("gate"), ref.get("args"), [o.get("pattern") for o in ref.get("observations") or []]) != \
+                (spec["gate"], spec["args"], spec["observations"]):
+            return "the round's evidence was bound under another declaration of it"
+        name = ref.get("receipt")
+        if not isinstance(name, str) or Path(name).name != name or not ref.get("receipt_sha256"):
+            return "the round's bound reference is incomplete"
+        path = self.dir / "evidence" / name
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return f"its bound receipt {name} is missing"
+        if sha256_bytes(raw) != ref["receipt_sha256"]:
+            return f"its bound receipt {name} was replaced or altered"
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return f"its bound receipt {name} is unreadable"
+        try:
+            marked = marker_settings(self.gate_receipts(commit)).get(path)
+        except OSError:
+            marked = None  # unreadable: nothing attests its settings (fail closed)
+        problems = self.receipt_problems(path, data, commit) + self.scenario_receipt_problems(spec, data, marked, path)
+        if problems:
+            return f"its bound receipt {name} is not valid evidence: " + "; ".join(problems)
+        if data.get("log") != ref.get("log") or data.get("log_sha256") != ref.get("log_sha256"):
+            return f"its bound log does not match receipt {name}"
+        if ref.get("run_id") != run_id_of(data):
+            return f"its bound run identity does not match receipt {name}"
+        try:
+            log_bytes = path.with_name(ref["log"]).read_bytes()
+        except OSError as exc:
+            return f"its bound log cannot be read ({type(exc).__name__})"
+        return scenario_evidence.observation_problem(ref, log_bytes)
+
+    def round_scenario_problems(self, rnd, checkpoint=None):
+        """Problems with the evidence a round is bound to: every scenario now due must have a bound reference that
+        still verifies (scenario_reference_problem)."""
+        try:
+            specs = self.required_scenarios(checkpoint)
+        except UsageError as exc:
+            return [f"the sprint child's required scenarios cannot be read ({exc})"]
+        bound = {ref.get("scenario"): ref for ref in rnd.get("scenarios") or []}
+        out = []
+        for spec in specs:
+            ref = bound.get(spec["id"])
+            problem = "the round has no evidence bound for it" if ref is None else \
+                self.scenario_reference_problem(ref, spec, rnd["H"])
+            if problem:
+                out.append(f"scenario {spec['id']} ({problem})")
+        return out
+
+    def bound_invocations(self, rnd, checkpoint=None):
+        """{(gate, argument-list ID)} the due scenarios bind, plus those the round's own references record."""
+        gates = self.cfg.get("gates") or {}
+        out = set(self.scenario_invocations(checkpoint))
+        for ref in (rnd or {}).get("scenarios") or []:
+            gate = gates.get(ref.get("gate"))
+            if gate and isinstance(ref.get("args"), list):
+                out.add((ref["gate"], argv_id([a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]]
+                                              + ref["args"])))
+        return frozenset(out)
+
+    def independent_gate_failures(self, commit, checkpoint, bound):
+        """Required gates failing for a reason other than a scenario's own invocation: a failing invocation outside the
+        scenario-bound ones, or a gate with no run at all and no scenario-bound invocation."""
+        rest = self.gate_status(commit, bound, exclude=bound)
+        bound_gates = {gate for gate, _ in bound}
+        return [g for g in self.required_gates(checkpoint)
+                if (g in rest and not rest[g][0]) or (g not in rest and g not in bound_gates)]
+
+    def launch_problems(self, rnd, checkpoint=None):
+        """(independent required-gate failures, scenario problems) for a round about to launch."""
+        cp = checkpoint or self.round_checkpoint(rnd)
+        gates = self.independent_gate_failures(rnd["H"], cp, self.bound_invocations(rnd, cp))
+        return gates, self.launch_scenario_problems(rnd, cp)
+
+    def gate_invocation_failures(self, commit, gate_id, strict=frozenset()):
+        """[(argument-list ID, problem)] for each invocation of a gate whose newest record (receipt or unanswered
+        start marker) under admission's rule is not a valid receipt; [(None, problem)] when it was never run or its
+        records cannot be attributed."""
+        gate = (self.cfg.get("gates") or {}).get(gate_id)
+        if not gate:
+            return [(None, "the gate is not declared")]
+        newest, failures = {}, []
+        listed = self.gate_receipts(commit)
+        attested = attested_settings(listed)
+        for path, data, ident in settle_markers(listed):
+            if ident["gate"] != gate_id:
+                continue
+            if ident["definition"] is None:
+                failures.append((None, f"{path.name} cannot be attributed"))
+                continue
+            if ident["definition"] != gate_definition_id(gate) or (
+                    (gate_id, ident["argv"]) in strict and under_other_settings(path, data, gate, attested)):
+                continue
+            if ident["argv"] not in newest or ident["stamp"] > newest[ident["argv"]][2]["stamp"]:
+                newest[ident["argv"]] = (path, data, ident)
+        if not newest and not failures:
+            return [(None, "it has no run on this candidate")]
+        for argv, (path, data, ident) in newest.items():
+            if data.get("pending"):
+                failures.append((argv, f"its newest run ({path.name}) has not completed"))
+            elif data.get("damaged"):
+                failures.append((argv, f"its newest receipt {path.name} is damaged"))
+            else:
+                problems = self.receipt_problems(path, data, commit)
+                if problems:
+                    failures.append((argv, f"{path.name}: " + "; ".join(problems)))
+        return failures
+
+    def staged_evidence_changes(self, rnd, inputs=None):
+        """None when, at the final check before dispatch, every required gate passes and every due scenario is
+        satisfied by exactly the receipts staged for the reviewer (same names and bytes); else (kind, [problem]).
+        Each failure is classified by its own invocation: a scenario's (bound or due) is "scenario", any other
+        required invocation is "gate"; an independent failure decides."""
+        staged = getattr(self, "_staged", None) or {}
+        needed = staged.get("needed") or {}
+        cp = self.round_checkpoint(rnd)
+        bound_inv = self.bound_invocations(rnd, cp)
+        status = self.gate_status(rnd["H"], bound_inv)
+        idents = {path: ident for path, _, ident in self.gate_receipts(rnd["H"])}
+        gate_problems, scenario_problems = [], []
+        inbox = staged.get("inbox")
+        for gate in self.required_gates(cp):
+            ok, listed = status.get(gate, (False, []))
+            staged_invocations = {v[4] for v in needed.values() if len(v) > 4 and v[4][0] == gate}
+            for argv, problem in self.gate_invocation_failures(rnd["H"], gate, bound_inv):  # each failing invocation
+                if argv is None:  # nothing attributable is left: what was staged for this gate decides
+                    scenario_side = bool(staged_invocations) and staged_invocations <= set(bound_inv)
+                else:
+                    scenario_side = (gate, argv) in bound_inv
+                (scenario_problems if scenario_side else gate_problems).append(f"required gate {gate}: {problem}")
+            for path in listed:
+                invocation = (gate, (idents.get(path) or {}).get("argv"))
+                problems = []
+                try:
+                    data = read_json(path)
+                    problems = self.receipt_problems(path, data, rnd["H"]) if isinstance(data, dict) else ["unreadable"]
+                    entry = needed.get(path.name)
+                    if entry is None or sha256_file(path) != entry[3]:
+                        problems.append("not the receipt staged for the reviewer")
+                    elif inbox is not None:  # the reviewer's actual copies, receipt and log
+                        staged_receipt, staged_log = inbox / "evidence" / path.name, inbox / "evidence" / entry[1]
+                        if not staged_receipt.is_file() or sha256_file(staged_receipt) != entry[3] or \
+                                not staged_log.is_file() or sha256_file(staged_log) != entry[2]:
+                            problems.append("its staged receipt or log is missing or altered in the snapshot")
+                except (OSError, ValueError) as exc:
+                    problems.append(f"unreadable ({type(exc).__name__})")
+                if problems:
+                    (scenario_problems if invocation in bound_inv else gate_problems).append(
+                        f"required gate {gate}'s receipt {path.name}: " + "; ".join(problems))
+        current = {path.name for gate in self.required_gates(cp) for path in status.get(gate, (False, []))[1]}
+        for name, entry in needed.items():  # a staged mandatory invocation that is no longer current
+            if len(entry) > 4 and entry[4][0] in self.required_gates(cp) and name not in current:
+                (scenario_problems if entry[4] in bound_inv else gate_problems).append(
+                    f"required gate {entry[4][0]}'s staged receipt {name} is no longer its current receipt")
+        for sid, problem in self.scenario_evidence(rnd["H"], cp)[1]:  # every due scenario, required gate or not
+            scenario_problems.append(f"scenario {sid} ({problem})")
+        specs = {}
+        with contextlib.suppress(UsageError):
+            specs = {spec["id"]: spec for spec in self.required_scenarios(cp)}
+        for ref in rnd.get("scenarios") or []:  # the round's own references: in storage and in the snapshot
+            spec = specs.get(ref.get("scenario"))
+            problem = self.scenario_reference_problem(ref, spec, rnd["H"]) if spec else None  # receipt, log, lines
+            inbox = staged.get("inbox")
+            if not problem:
+                try:
+                    staged_receipt = inbox / "evidence" / str(ref.get("receipt")) if inbox else None
+                    staged_log = inbox / "evidence" / str(ref.get("log")) if inbox else None
+                    if not (staged_receipt and staged_receipt.is_file() and staged_log.is_file()
+                            and sha256_file(staged_receipt) == ref.get("receipt_sha256")
+                            and sha256_file(staged_log) == ref.get("log_sha256")):
+                        problem = "its staged receipt or log is not the cited one"
+                    else:
+                        problem = scenario_evidence.observation_problem(ref, staged_log.read_bytes())
+                except OSError as exc:
+                    problem = f"its staged copy cannot be read ({type(exc).__name__})"
+            if problem:
+                scenario_problems.append(f"scenario {ref.get('scenario')} ({problem})")
+        inbox_request = staged.get("inbox") and staged["inbox"] / "request.json"
+        if inbox_request:  # one parse: the identity and the scenario references come from the same request
+            try:
+                staged_request = json.loads(inbox_request.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                staged_request = None
+            if not isinstance(staged_request, dict):
+                scenario_problems.append("the reviewer's request file is missing or unreadable")
+            else:
+                if json_canonical(rnd.get("scenarios") or []) != json_canonical(
+                        staged_request.get("required_scenarios") or []):
+                    scenario_problems.append("the reviewer's request file does not carry the round's scenario "
+                                             "references")
+                if any(json_canonical(staged_request.get(k)) != json_canonical(rnd.get(k))
+                       for k in ("round", "request_id", "checkpoint_id", "checkpoint_type", "H", "B", "M")):
+                    scenario_problems.append("the reviewer's request file does not name the round's candidate, "
+                                             "checkpoint and request")
+        if gate_problems:
+            return "gate", gate_problems + scenario_problems
+        if scenario_problems:
+            return "scenario", scenario_problems
+        return None
+
+    def round_checkpoint(self, rnd):
+        return next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd.get("checkpoint_id")),
+                    self.checkpoint)
+
+    def launch_scenario_problems(self, rnd, checkpoint=None):
+        """Before a request is published or a reviewer launched: the scenarios must be satisfied now (the newest run
+        of each, so a later failed, skipped or unfinished run blocks) and the round's own binding must verify."""
+        current = [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(rnd["H"], checkpoint)[1]]
+        return current + [p for p in self.round_scenario_problems(rnd, checkpoint) if p not in current]
+
+    def withdraw_request(self, rnd, reason):
+        """Withdraw a scenario round's request: its parts are first reconciled with the PR (a stored POST whose
+        response was lost is found); unsent parts are never sent; delivered parts get one correction, and a part whose
+        delivery is still unconfirmed is corrected in advance; a request found fully delivered is settled."""
+        key = f"r{rnd['round']:02d}-request"
+        request = self.state.get("publications", {}).get(key)
+        if not request or request["state"] in ("superseded", "withdrawn"):
+            return
+        self.visible_parts(key, request)
+        uncertain = any(q.get("posting_since") and not q.get("comment_id") for q in request["parts"])
+        self.retire_request(rnd, reason)
+        if request["state"] == "pending" and all(q.get("comment_id") for q in request["parts"]):
+            request["state"] = "posted"  # delivered in full (found on the PR): settled, corrected by retire_request
+        withdrawn = f"{key}-withdrawn"
+        if uncertain and withdrawn not in self.state.get("publications", {}):
+            self.queue(withdrawn, f"### Workflow — correction — round {rnd['round']} review request is withdrawn\n\n"
+                                  f"The review request for `{short(rnd['H'])}` may have been posted (its delivery was "
+                                  f"not confirmed) and will not receive a current verdict: {reason}. Any part not yet "
+                                  "posted will not be sent.\n\n_Automated workflow status; not a human review._\n")
+
+    def scenario_stop(self, rnd, problems, envelope=None, kind="scenario"):
+        """Required scenario evidence is missing or no longer verifies: no reviewer is launched and no verdict is
+        accepted or charged. A round with a result has its verdict retired (corrected where visible, kept as history);
+        a round without one has its request withdrawn (unsent parts are never sent; visible parts get a correction).
+        The enrollment stays ACTIVE in develop: the developer runs the scenario again and reports (headless: the
+        developer is dispatched again; foreground: the command is refused with the reason)."""
+        gate_only = kind == "gate"  # an independent required gate: the established gate stop
+        reason = ("required gate evidence for the candidate is no longer valid: " if gate_only else
+                  "required scenario evidence is missing or no longer verifies: ") + "; ".join(problems)
+        pubs = self.state.get("publications", {})
+        verdict = rnd is not None and (envelope is not None or f"r{rnd['round']:02d}-review" in pubs)
+        attempts = (rnd.get("earlier_attempts") or []) + (rnd.get("attempts") or []) if rnd is not None else []
+        ran = any("pid" in a or a.get("thread_id") is not None for a in attempts)  # a recorded start or a return
+        unconfirmed = any(a.get("launched", True) is not False and "pid" not in a and a.get("thread_id") is None
+                          for a in attempts)
+        dispatch = ("the verdict was not accepted or charged" if verdict else
+                    "no further reviewer attempt was launched (an earlier attempt ran without an admissible verdict)"
+                    if ran else
+                    "no reviewer was launched now (an earlier attempt was interrupted before any launch was "
+                    "confirmed)" if unconfirmed else "no reviewer was launched")
+        with self.txn():
+            if rnd is not None:
+                if verdict:
+                    self.retire_verdict(rnd, reason, envelope=envelope, historical_if_unsent=True)
+                    rnd["status"] = "invalidated"  # not accepted and not charged
+                else:
+                    self.withdraw_request(rnd, reason)
+                    rnd["status"] = "superseded"
+                rnd["superseded_reason"] = reason
+                self.state["active_round"] = None
+            self.state["develop_context"] = "needs_report"
+            if gate_only:  # as before for invalid gate evidence: paused, not charged, resumed after re-running gates
+                self.state.update(status="PAUSED", status_reason="required gate evidence invalid: " + "; ".join(problems))
+            self.transition("develop", ("verdict not accepted: " if verdict else "review not launched: ") + reason,
+                            save=False)
+        self.settle_publications()
+        if gate_only:
+            raise Stop("PAUSED", f"{reason}; {dispatch}. Re-run the gates and submit a report for review")
+        if self.state["mode"] != "foreground":
+            return "needs_report"
+        raise UsageError(f"{reason}; {dispatch}"
+                         + f". Run `verify --enrollment {self.state['enrollment_id']} --gate <gate> -- <args>` for "
+                           "each scenario on the committed candidate, then submit a report for review "
+                           "(`review --report`)")
+
+    def independent_blockers(self, reasons, ready=None):
+        """Readiness reasons other than the scenario evidence the reopened review will replace. A separately failing
+        required gate stays named (it is taken out of the combined gate diagnostic)."""
+        out = [r for r in reasons or [] if not r.startswith("required gates without a passing controller receipt")]
+        ready = ready or self.state.get("ready_review")
+        if ready:  # whatever the earlier readiness result said: the local gates are assessed now
+            final_cp = self.state["plan"]["checkpoints"][-1]
+            rounds = self.state["rounds"]
+            reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else None
+            gates = self.independent_gate_failures(ready["H"], final_cp, self.bound_invocations(reviewed, final_cp))
+            if gates:
+                out.append("required gates without a passing controller receipt on the reviewed source: "
+                           + ", ".join(gates))
+        return out
+
+    def scenario_reopen(self, lost, blockers=(), confirmed_only=None):
+        """The ready review's scenario evidence is lost: its handoff receipts are retired (corrected where visible),
+        the PR status updated and development reopened (reopen). Headless continues in its run loop; foreground is
+        told how to recover. An exhausted round allowance still stops (reopen raises BLOCKED). An independent
+        readiness failure found with the loss takes the established not-ready stop instead, naming both: nothing is
+        reopened until the owner resolves it, and the next finalization checks again."""
+        if confirmed_only is None:  # an ambiguous receipt POST keeps its retirement obligation, whatever the route
+            confirmed_only = any(part.get("posting_since") and not part.get("comment_id")
+                                 for key, pub in self.state.get("publications", {}).items()
+                                 if key.startswith("final-status-") for part in pub["parts"])
+        self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost),
+                    held=list(blockers), confirmed_only=confirmed_only)  # independent causes stay held (BLOCKED)
+        if self.state["mode"] != "foreground":
+            return "REOPENED"
+        raise UsageError("not ready for owner review: the ready review's scenario evidence cannot be verified ("
+                         + "; ".join(lost) + "). The handoff was retired and development reopened: run "
+                         f"`verify --enrollment {self.state['enrollment_id']} --gate <gate> -- <args>` for each "
+                         "scenario, then submit a report for a new review (`review --report`)")
+
+    def ready_scenario_problems(self, ready):
+        """The ready review's scenario conditions, checked directly: the scenarios are satisfied now on its candidate,
+        and the receipts it was bound to still verify."""
+        final_cp = self.state["plan"]["checkpoints"][-1]
+        rounds = self.state["rounds"]
+        reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
+        current = [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(ready["H"], final_cp)[1]]
+        return current + [f"reviewed {p}" for p in self.round_scenario_problems(reviewed, final_cp)]
 
     def required_gates(self, checkpoint=None):
         """The gates required at a checkpoint: the project's required gates (its own validation policy; by default
@@ -5557,6 +6839,9 @@ class Controller:
             raise UsageError(f"extra arguments {extra} are not permitted for gate {gate_id}")
         if not self.git.clean():
             raise UsageError("gates run on a committed candidate: commit (and push) first")
+        problem = self.tested_source_problem()
+        if problem:  # the runner would not read the recorded source of the claimed commit: no receipt is issued
+            raise UsageError("gate refused; nothing was recorded: " + problem)
         head = self.git.head()
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + extra
         started, t0 = now_iso(), time.monotonic()
@@ -5566,7 +6851,10 @@ class Controller:
         pending.parent.mkdir(parents=True, exist_ok=True)
         run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
         marker = {"gate": gate_id, "argv": argv, "candidate": head, "started": started, "run_id": run_id,
-                  "pid": os.getpid()}
+                  "pid": os.getpid(),
+                  # the settings this invocation runs under, written before it starts: a receipt's own settings field
+                  # alone can never make its run history for other settings (attested_settings)
+                  "gate_settings_sha256": gate_settings_id(gate)}
         # visible to every readiness check until done. Both marker writes are atomic: a write that fails partway
         # leaves the previous marker (and its run id, which the receipt answers) intact
         atomic_write_json(pending, marker)
@@ -5581,26 +6869,31 @@ class Controller:
         code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
                                                  may_terminate=lambda: not self.runtime_active(),
-                                                 on_start=record_gate_process)
+                                                 on_start=record_gate_process,
+                                                 # its Git reads see the recorded objects, as the preflight did
+                                                 env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"})
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
         elif problem and problem.startswith("not started"):
             output = f"[agent-review: the gate was {problem}; this receipt cannot pass]\n"
-        else:
-            output = out + err + (f"\n[agent-review: output {problem}; this receipt cannot pass]\n" if problem else "")
-        clean_after = self.git.head() == head and self.git.clean()
+        else:  # stderr starts on its own line even when stdout ended without a terminator
+            output = out + ("\n" if out and err and not out.endswith("\n") else "") + err + \
+                (f"\n[agent-review: output {problem}; this receipt cannot pass]\n" if problem else "")
+        clean_after = self.git.head() == head and self.git.clean() and not self.tested_source_problem()
         live.line(f"gate {gate_id} finished on {short(head)}: exit {code}, worktree unchanged {clean_after}, "
                   f"{round(time.monotonic() - t0, 1)} s")
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         base = self.dir / "evidence" / (f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}-{stamp}")
-        text, _ = sanitize(output, strict=False)
-        write_text(base.with_suffix(".log"), text)
+        log_path, receipt_path = base.with_name(base.name + ".log"), base.with_name(base.name + ".json")  # a dotted
+        text, _ = sanitize(output, strict=False)  # gate name is part of the name, never taken for its suffix
+        write_text(log_path, text)
         receipt = {"schema": "agent-review.gate-receipt.v1", "gate": gate_id, "argv": argv, "candidate": head,
                    "started": started, "run_id": run_id, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
-                   "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
+                   "log": log_path.name, "log_sha256": sha256_file(log_path),
+                   "gate_settings_sha256": gate_settings_id(gate),  # every declared setting, the deadline included
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
-        atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
+        atomic_write_json(receipt_path, receipt)  # the run marker stays: this newer receipt answers it
         return receipt
 
     def runtime_active(self, cfg=None):
@@ -5629,7 +6922,8 @@ class Controller:
                        .replace("{repo_root}", self.state["repo_root"]).replace("{branch}", self.state["branch"]),
                        "transcript_dir": self.cfg["transcript_dir"], "correction": "",
                        "enrollment_id": self.state["enrollment_id"], "allowed_commands": self.allowed_commands(),
-                       "required_gates": ", ".join(f"`{g}`" for g in self.required_gates()) or "none",
+                       "required_gates": (", ".join(f"`{g}`" for g in self.required_gates()) or "none")
+                       + self.scenario_instructions(),
                        "verify_command": f"python {Path(self.wf).resolve().as_posix()}/agent_review.py verify "
                                          f"--enrollment {self.state['enrollment_id']} --gate"})
         resume = self.developer.session_exists(dev["session_id"])
@@ -5953,7 +7247,8 @@ class Controller:
                 if isinstance(raw_round, dict) and raw_round.get("status") in ("accepted", "historical", "superseded"):
                     raw_round = None
                 if (raw_round is not None or state.get("ready_review") or state.get("handoff")
-                        or state.get("archive_pending") or state.get("public_ops") or self.pending_publications()):
+                        or state.get("archive_pending") or state.get("archive_cleanup") or state.get("public_ops")
+                        or self.pending_publications()):
                     raise UsageError("settle the existing review, archive or publication before transferring")
                 if state["phase"] == "review" and state.get("active_round") is not None:
                     raise UsageError("transfer requires a foreground enrollment at its development boundary")
@@ -6223,7 +7518,10 @@ class Controller:
             elif phase == "review":
                 self.review_round()
             elif phase == "finalize":
-                return self.finalize()
+                result = self.finalize()
+                if self.state["phase"] == "develop":  # reopened (e.g. lost scenario evidence): development continues
+                    continue
+                return result
             elif phase == "done":
                 return "AWAITING_OWNER_REVIEW"
             elif phase == "cancelled":
@@ -6566,6 +7864,10 @@ class Controller:
                         unresolved.append(f"{key} part {index + 1}")
                 if pub["state"] == "pending" and pub.get("parts") and all(q.get("comment_id") for q in pub["parts"]):
                     pub.update(state="posted", posted_at=now_iso())
+            unchecked = self.retire_interrupted_handoff_intent()  # an interrupted finalization's receipt, if obsolete
+            if unchecked:  # its branch could not be verified: reported as unresolved, never as settled
+                unresolved.append(unchecked)
+            self.honor_receipt_obligations()  # recorded as delivered: its retraction is queued and sent below
             self.save()
             sent = []
             for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
@@ -6590,6 +7892,52 @@ class Controller:
                     "status_reason": self.state.get("status_reason"), "recorded": recorded, "cleared_absent": cleared,
                     "sent": sent, "unresolved": unresolved, "failed": failed,
                     "public_ops_remaining": len(self.state.get("public_ops") or []), "pending_publications": pending}
+
+    def retire_interrupted_handoff_intent(self):
+        """Inside settle-publications (under the writer and helper locks, so no finalization is running). A handoff
+        intent left by a finalization that ended abruptly (handoff_receipt_at, saved before the receipt's POST, and
+        handoff_edit_at once the PR edit may have landed) is resolved the way a guarded stop would have resolved it
+        when the ready review's scenario evidence no longer verifies: a receipt recorded as delivered is retracted
+        once and superseded, one whose delivery is still uncertain keeps a retirement obligation, a PR edit that may
+        have landed is corrected, and the intent is cleared, all in one save. The branch is read only from the
+        approved origin; a branch observed beyond the intent's archive, or lost evidence, makes the receipt obsolete.
+        When neither does, the intent is left to finalization, and an unavailable branch check is returned for the
+        caller to report as unresolved (never as settled). Status and stop are unchanged."""
+        archive = self.state.get("handoff_receipt_at")
+        if not archive:
+            return None
+        why, unavailable = None, None
+        try:  # the source the intent names, observed only through the approved origin (branch_head)
+            remote = self.branch_head()
+            if remote != archive:  # observed elsewhere (a ref comparison): the handoff is not current
+                why = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
+                       f"{short(archive)}")
+        except UsageError as exc:  # an unapproved or changed origin: nothing is attributed
+            unavailable = str(exc)
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            unavailable = f"the enrolled branch could not be read ({type(exc).__name__})"
+        ready = self.state.get("ready_review")
+        lost = self.ready_scenario_problems(ready) if ready else ["no ready review is recorded"]
+        if lost:  # independent of the branch check: lost bound evidence alone makes the receipt obsolete
+            why = "; ".join(filter(None, [why, "the ready review's scenario evidence cannot be verified: "
+                                         + "; ".join(lost)]))
+        if not why:  # nothing establishes that the receipt is obsolete; an unchecked branch is reported, not passed
+            return (f"handoff receipt for archive {short(archive)} left for finalize: {unavailable}"
+                    if unavailable else None)
+        self.save()  # the deliveries recorded so far persist on their own
+        with self.txn():  # the retractions, the PR correction and the cleared intent: one save
+            if self.state.get("handoff_edit_at"):  # no PR read needed: the obligation is recorded
+                self.queue_public_op("pr_body", text=f"not ready for owner review ({why}).")
+            self.queue_receipt_retractions("Not ready for owner review: " + why, confirmed_only=True)
+            self.state.pop("handoff_edit_at", None)
+            self.state.pop("handoff_receipt_at", None)
+            if lost and ready:  # established loss: the verdict can never create another handoff (status unchanged)
+                self.state.setdefault("superseded_ready", []).append({**ready, "why": why, "at": now_iso()})
+                self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report")
+                self.transition("develop", "ready result invalidated by settlement: " + why, save=False)
+            self.state.setdefault("notes", []).append(f"{now_iso()} settle-publications retired the handoff intent of "
+                                                      f"an interrupted finalization: {why}")
+        return None
 
     def settle_after_activation(self):
         if self.state.get("public_ops") or any(p["state"] == "pending" for p in self.state.get("publications", {}).values()):
@@ -6625,8 +7973,15 @@ class Controller:
                         part.pop("posting_since")
                         self.state.setdefault("notes", []).append(f"{now_iso()} owner cleared uncertain delivery of {key}")
             self.save()
+        self.reconcile_archives()  # under the writer lock, before the handoff or a successor is judged
         if self.state["status"] == "AWAITING_OWNER_REVIEW" or self.state["phase"] == "done":
-            moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
+            try:
+                moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
+            except LandingUnknown as unknown:  # retryable: the handoff and its accepted review are kept unchanged
+                raise RefusedUnchanged(f"resume refused; the handoff is unchanged: {unknown.reason}") from unknown
+            except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # likewise an operational failure
+                raise RefusedUnchanged("resume refused; the handoff is unchanged: its verification could not be "
+                                       "completed (" + observation_failure(exc) + ")") from exc
             if not moved:
                 self.state.update(status="AWAITING_OWNER_REVIEW", status_reason="handoff verified current on resume")
                 self.save()
@@ -6709,13 +8064,14 @@ class Controller:
                     raise RefusedUnchanged("--amend-mission refused: a runtime transaction lock appeared ("
                                            + ", ".join(self.cfg.get("runtime_lock_paths", [])) + "); let it restore "
                                            "first. Nothing was selected or changed")
+                independent = "; ".join(self.state.get("held_causes") or []) or None  # structured, never hidden
                 self._resume_updates(reason, None, f"; owner amendment {rec['revision']} applied (amendments sha256 "
                                      f"{short(rec['sha256'])}" + (f"; invalidated {', '.join(invalidated)}"
                                                                     if invalidated else "") + ")")
                 if self.state["mode"] == "foreground" and self.budget_exhausted():
                     # decided in the same save that reopens development: no window in which the enrollment is
                     # ACTIVE in develop with its round budget spent (helpers and report admission stay closed)
-                    blocked = self.budget_block_reason()
+                    blocked = self.budget_block_reason() + (f"; outstanding: {independent}" if independent else "")
                     self.state.update(status="BLOCKED", status_reason=blocked)
                     self.transition(self.state["phase"], f"BLOCKED: {blocked}", save=False)
                     notice = self.queue_status("BLOCKED", blocked)  # durable; sent with the amendment's corrections
@@ -6853,6 +8209,8 @@ class Controller:
         if max_rounds is not None:
             self.state["limits"]["max_review_rounds_per_checkpoint"] = int(max_rounds)
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
+        if self.state.get("held_causes") and not self.budget_exhausted():
+            self.state.pop("held_causes")  # the owner resumes with allowance left: development reverifies
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
                 entry["rounds_open"] = entry["stalled_rounds"] = 0  # the owner reviewed it; counting restarts
@@ -6860,13 +8218,14 @@ class Controller:
         self.transition(self.state["phase"], f"owner resume: {reason}{note}")
 
     # -- archive and readiness ---------------------------------------------------------
-    def unarchived_parts(self, pub, folder=None):
+    def unarchived_parts(self, pub, folder=None, commit="HEAD", git=None):
         """Delivered parts of a publication whose marker is in none of its committed records (read from the
-        committed tree at HEAD, not the working copy)."""
+        committed tree at commit, HEAD by default, not the working copy)."""
+        git = git or self.git
         rel_dir = self.transcript_folder()
-        names = [n for n in self.git("ls-tree", "-r", "--name-only", "HEAD", "--", rel_dir).splitlines()
+        names = [n for n in git.tree_files(commit, rel_dir)
                  if n.endswith((f"-{pub['key']}.md", f"-{pub['key']}-supplement.md", f"-{pub['key']}-envelope.json"))]
-        texts = "".join(self.git("show", f"HEAD:{n}") for n in names)
+        texts = "".join(git("show", f"{commit}:{n}") for n in names)
         return [q for q in pub["parts"] if q.get("comment_id") and q["marker"] not in texts]
 
     def transcript_folder(self):
@@ -6880,8 +8239,9 @@ class Controller:
         if not self.git.clean():
             raise Stop("PAUSED", "cannot archive records: developer worktree has uncommitted changes")
         head = self.git.head()
-        if self.git.remote_head(self.state["branch"]) != head:
-            raise Stop("PAUSED", "cannot archive records: local branch is not the pushed head")
+        if self.branch_head() != head:
+            raise Stop("PAUSED", "cannot archive records: local branch is not the pushed head", source_moved=True)
+        self.reconcile_archives()
         self.verify_transcripts(head)
         rel_dir = self.transcript_folder()
         folder = Path(self.state["repo_root"]) / rel_dir
@@ -6893,7 +8253,8 @@ class Controller:
         for pub in sorted(self.state.get("publications", {}).values(), key=lambda p: p["seq"]):
             if pub["key"] in archived_keys or (pub["key"].startswith("final-status-") and VERDICT_KEY_RE.match(pub["key"])):
                 continue  # receipts describe the archive head; their corrections are substantive records
-            if pub["state"] == "superseded" and any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
+            if pub["state"] in ("superseded", "withdrawn") and \
+                    any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
                 self.visible_parts(pub["key"], pub)  # resolve uncertain deliveries before recording what was public
                 if any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
                     continue  # still unresolved: archived once resolved; the handoff is blocked meanwhile
@@ -6935,7 +8296,7 @@ class Controller:
                                   f"{pub['key']}-envelope"))
                     seq += 1
         for pub in sorted(self.state.get("publications", {}).values(), key=lambda p: p["seq"]):
-            if pub["key"] not in archived_keys or pub["state"] != "superseded":
+            if pub["key"] not in archived_keys or pub["state"] not in ("superseded", "withdrawn"):
                 continue  # posted publications are archived only once complete
             if any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
                 self.visible_parts(pub["key"], pub)
@@ -6979,13 +8340,14 @@ class Controller:
             raise Stop("BLOCKED", f"archive destination {rel} resolves outside the worktree")
         return path
 
-    def archive_commit_problems(self, parent, commit, expected):
-        parents = self.git("rev-list", "--parents", "-n", "1", commit).split()[1:]
-        added = {ln.partition("\t")[2] for ln in self.git("diff", "--raw", "--no-renames", parent, commit).splitlines() if ln}
+    def archive_commit_problems(self, parent, commit, expected, git=None):
+        git = git or self.git
+        parents = git("rev-list", "--parents", "-n", "1", commit).split()[1:]
+        added = {path for _, path in raw_changes(git, parent, commit)}
         problems = [] if parents == [parent] else ["the archive commit's parent is not the recorded parent"]
         if added != set(expected):
             problems.append("the archive commit does not contain exactly the intended records")
-        ok, reasons = check_archive_only(self.git, parent, commit, self.cfg["transcript_dir"],
+        ok, reasons = check_archive_only(git, parent, commit, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], expected)
         return problems + reasons
 
@@ -6999,13 +8361,26 @@ class Controller:
         if pending["commit"] is None and self.git.head() != pending["parent"]:
             # A crash between `git commit` and recording it: adopt the commit only if it is exactly ours.
             head = self.git.head()
-            if not self.archive_commit_problems(pending["parent"], head, expected):
+            strict = StrictGit(self.state["repo_root"])
+            if strict.history_overrides():  # a graft can fake the parent list: neither adopt nor declare movement
+                raise Stop("PAUSED", "an interrupted archive commit cannot be verified while this worktree's history is "
+                                     "altered (" + ", ".join(strict.history_overrides()) + "; the controller never "
+                                     "changes it); retry once the recorded ancestry is visible")
+            problems = self.archive_commit_problems(pending["parent"], head, expected, git=strict)
+            if problems and self.parent_hidden(strict, pending["parent"], head) \
+                    and not self.visible_source_changes(strict, pending["parent"], head):  # hidden: hold
+                raise Stop("PAUSED", "an interrupted archive commit cannot be verified while a shallow boundary hides "
+                                     "its recorded parent; retry once the recorded ancestry is visible")
+            if not problems:
                 pending["commit"] = head
                 self.save()
             else:
-                raise Stop("BLOCKED", "branch moved during an interrupted archive; inspect before resuming")
+                raise Stop("BLOCKED", "branch moved during an interrupted archive; inspect before resuming",
+                           source_moved=True)
         if pending["commit"] is None:
-            dirty = {line[3:] for line in self.git("status", "--porcelain", "--untracked-files=all").splitlines() if line}
+            listed = run(["git", "-C", self.state["repo_root"], "status", "--porcelain", "-z",
+                          "--untracked-files=all"]).stdout  # literal paths (no display quoting)
+            dirty = {entry[3:] for entry in listed.split("\0") if len(entry) > 3}
             if dirty - set(rels):
                 raise Stop("BLOCKED", "unexpected changes alongside an interrupted archive: " + ", ".join(sorted(dirty - set(rels))))
             for f in pending["files"]:
@@ -7014,6 +8389,10 @@ class Controller:
                     write_text(path, f["text"])  # finish a partially written record set from the persisted intent
                 if not path.exists() or sha256_file(path) != f["sha256"]:
                     raise Stop("BLOCKED", f"interrupted archive record {f['rel']} changed on disk")
+                if self.staged_ownership(f) in ("user", "uncertain"):  # never restaged over another version
+                    raise Stop("PAUSED", f"the index holds a version of {f['rel']} that is not the controller's "
+                                         "record (or conflict stages); it is not restaged over. Resolve the index, "
+                                         "then resume")
             self.git("add", "--", *rels)
             self.git("commit", "--quiet", "-m",
                      f"Archive agent review records for PR #{self.state['pr']['number']} ({pending['reason']})")
@@ -7021,28 +8400,67 @@ class Controller:
             self.save()
         commit = pending["commit"]
         if self.git.head() != commit:
-            raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}")
-        reasons = self.archive_commit_problems(pending["parent"], commit, expected)
+            raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}", source_moved=True)
+        strict = StrictGit(self.state["repo_root"])
+        if strict.history_overrides():  # before pushing or registering: a graft could make an ineligible list pass
+            raise Stop("PAUSED", "the archive commit cannot be verified while this worktree's history is altered ("
+                                 + ", ".join(strict.history_overrides()) + "); retry once the recorded ancestry is visible")
+        reasons = self.archive_commit_problems(pending["parent"], commit, expected, git=strict)
+        if reasons and self.parent_hidden(strict, pending["parent"], commit) \
+                and not self.visible_source_changes(strict, pending["parent"], commit):
+            raise Stop("PAUSED", "the archive commit cannot be verified while a shallow boundary hides its recorded "
+                                 "parent; retry once the recorded ancestry is visible")
         if reasons:
             raise Stop("BLOCKED", "archive commit failed its exact-inventory check: " + "; ".join(reasons))
-        remote = self.git.remote_head(self.state["branch"])
+        remote = self.branch_head()
         if remote != commit:
             if remote != pending["parent"]:
-                raise Stop("BLOCKED", f"remote branch moved to {short(remote)} during archive")
+                raise Stop("BLOCKED", "remote branch moved to "
+                           + (short(remote) if remote else "no commit (the branch is gone)") + " during archive",
+                           source_moved=True)
             if self.cfg.get("push_command"):
                 argv = [a.replace("{repo_root}", self.state["repo_root"]).replace("{branch}", self.state["branch"])
                         for a in self.cfg["push_command"]]
                 proc = run(argv, cwd=self.state["repo_root"], check=False, timeout=600)
                 detail = (proc.stderr or proc.stdout).strip()[-400:] if proc.returncode else ""
-            else:
-                try:
-                    guarded_push(self.state, self.cfg)
+            unobserved = object()  # a failed lookup observes nothing; an observed ref is never replaced by one
+            observed = helper_saw = unobserved
+            if not self.cfg.get("push_command"):
+                try:  # bound to the verified archive commit and its recorded parent
+                    guarded_push(self.state, self.cfg, commit=commit, parent=pending["parent"])
                     detail = ""
+                except HeadMoved as exc:  # observed locally: the material commit stays unpushed
+                    raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}",
+                               source_moved=True) from exc
+                except RemoteMoved as exc:  # a reading of the approved origin (the helper rechecks origin's URLs
+                    detail, helper_saw = str(exc), exc.observed  # after it); a later read confirms or supersedes it
                 except (UsageError, CommandError) as exc:
                     detail = str(exc)
-            if detail or self.git.remote_head(self.state["branch"]) != commit:
-                raise Stop("PAUSED", f"guarded push of archive commit {short(commit)} failed (resume retries it): "
-                                     f"{detail}")
+            if not detail:
+                observed = self.branch_head()
+            if detail or observed != commit:
+                if observed is unobserved:
+                    try:
+                        observed = self.branch_head()
+                    except (CommandError, UsageError, OSError, subprocess.TimeoutExpired):  # unavailable now: the
+                        observed = helper_saw  # helper's established reading stands (unobserved when there is none)
+                if observed is not unobserved and observed not in (commit, pending["parent"]):
+                    where = short(observed) if observed else "no commit (the branch is gone)"
+                    raise Stop("BLOCKED", f"remote branch moved to {where} during archive",
+                               source_moved=True)  # observed: the branch moved while the push ran
+                # the push's own output stays in local state (the reason) for diagnosis: it never decides that the
+                # source moved and never reaches the PR (public), whatever paths or diagnostics it contains
+                public = f"guarded push of archive commit {short(commit)} failed (resume retries it)"
+                raise Stop("PAUSED", f"{public}: {detail}" if detail else public,
+                           public=public + ("; the local `status` reason has the push output" if detail else ""))
+        self.register_archive(pending, commit)
+        self.state["archive_pending"] = None
+        self.save()
+        return commit
+
+    def register_archive(self, pending, commit):
+        """Record an archive commit's exact record inventory as archived (state and host ledger)."""
+        expected = {f["rel"]: f["sha256"] for f in pending["files"]}
         archived = self.state.setdefault("archived", {})
         archived.update(expected)
         ledger = records_ledger_path(self.cfg["repository"], self.state["pr"]["number"])
@@ -7052,9 +8470,306 @@ class Controller:
         self.state["archived_keys"] = sorted(set(self.state.get("archived_keys", [])) | {f["key"] for f in pending["files"]})
         self.state.setdefault("archive_commits", []).append({"commit": commit, "source": pending["parent"],
                                                              "reason": pending["reason"]})
+
+    def release_archive_intent(self):
+        """Inside reopen's transaction: a pending archive with a commit becomes an unresolved superseded intent (its
+        landing, now or after a later push of that exact commit, registers its records once); one interrupted before
+        its commit has its controller-written records unstaged and removed (verified by content), so the candidate
+        is clean and the records are archived again later from the publications."""
+        pending = self.state.get("archive_pending")
+        if not pending:
+            return
+        try:
+            at_parent = not pending.get("commit") and self.git.head() == pending["parent"]
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            at_parent = False  # unknown: a commit may exist, so the inventory is kept for reconciliation
+        if not at_parent:  # with its commit, or one that may exist (its SHA unsaved): reconciled later
+            return self.retire_archive_intent()
+        # never committed: removing its records is an obligation recorded here, carried out after this save
+        # (retry_archive_cleanup), so the retirement never depends on the index being available
+        self.state["archive_cleanup"] = pending
         self.state["archive_pending"] = None
-        self.save()
-        return commit
+
+    def index_entries(self, rel):
+        """[(mode, sha256 of the blob, stage)] of every index entry at rel (conflict stages included)."""
+        root = self.state["repo_root"]
+        out = []
+        for entry in run(["git", "-C", root, "ls-files", "-s", "-z", "--", rel]).stdout.split("\0"):
+            if not entry:
+                continue
+            meta, _, path = entry.partition("\t")
+            if path != rel:
+                continue
+            mode, oid, stage = meta.split()[:3]
+            blob = subprocess.run(["git", "-C", root, "cat-file", "-p", oid], capture_output=True, timeout=300)
+            if blob.returncode != 0:
+                raise CommandError(["git", "cat-file", "-p", oid], blob)
+            out.append((mode, sha256_bytes(blob.stdout), int(stage)))
+        return out
+
+    def staged_ownership(self, f):
+        """'none' (no entry), 'controller' (exactly one stage-zero entry holding the recorded record), 'user' (a
+        stage-zero entry with other content or mode) or 'uncertain' (conflict stages)."""
+        entries = self.index_entries(f["rel"])
+        if not entries:
+            return "none"
+        if any(stage for _, _, stage in entries):
+            return "uncertain"
+        mode, digest, _ = entries[0]
+        return "controller" if (mode, digest) == ("100644", f["sha256"]) else "user"
+
+    def retry_archive_cleanup(self):
+        """Remove the controller-written records of an archive interrupted before its commit: an index entry is
+        unstaged, and a working file removed, only when its content is exactly the recorded record (destinations
+        through record_path's link, junction and containment checks). A differently staged or edited version is
+        the user's: left untouched. A failure (a locked index, an unsafe destination) raises and keeps the
+        obligation for the next writer-locked command; a branch that moved since makes it a commit-unknown intent."""
+        pending = self.state.get("archive_cleanup")
+        if not pending:
+            return
+        root = self.state["repo_root"]
+        if self.git.head() != pending["parent"]:  # a commit may now contain them: reconciled, never removed
+            with self.txn():
+                self.state.setdefault("superseded_archive_intents", []).append(
+                    {**pending, "resolution": None, "commit_unknown": True, "superseded_at": now_iso()})
+                self.state["archive_cleanup"] = None
+            return
+        uncertain = []
+        for f in pending["files"]:
+            path = self.record_path(f["rel"])
+            owner = self.staged_ownership(f)  # every stage of the path, before any change
+            if owner == "uncertain":  # conflict stages: nothing at this path is touched; the obligation stays
+                uncertain.append(f)
+                continue
+            if owner == "user":
+                continue  # the user's staged version: neither the entry nor the file is touched
+            if owner == "controller":
+                run(["git", "-C", root, "reset", "--quiet", "--", f["rel"]])  # raises while the index is locked
+            if path.is_file() and not path.is_symlink() and sha256_file(path) == f["sha256"]:
+                path.unlink()
+        with self.txn():
+            self.state["archive_cleanup"] = {**pending, "files": uncertain} if uncertain else None
+        if uncertain:
+            raise Stop("PAUSED", "index entries of " + ", ".join(f["rel"] for f in uncertain) + " have conflict "
+                                 "stages, so their ownership is uncertain; they were left untouched. Resolve them "
+                                 "(the controller's record is in the inventory), then resume")
+
+    def attempt_archive_cleanup(self):
+        """retry_archive_cleanup, never raising: a failure is noted locally and the obligation kept."""
+        try:
+            self.retry_archive_cleanup()
+        except RECOVERY_FAILURES as exc:
+            self.state.setdefault("notes", []).append(f"{now_iso()} archive record cleanup deferred: "
+                                                      f"{failure_text(exc)}")
+            with contextlib.suppress(*RECOVERY_FAILURES):
+                self.save()
+
+    def retire_archive_intent(self):
+        """Inside a transaction: a pending archive superseded by observed source movement stops being pending. Its
+        exact inventory is kept, unresolved, in superseded_archive_intents (no I/O here, so recording the movement
+        never depends on it); reconcile_archives, under the writer lock, later establishes whether it landed."""
+        pending = self.state.get("archive_pending")
+        if not pending:
+            return
+        self.state.setdefault("superseded_archive_intents", []).append(  # without a saved SHA, a commit may exist:
+            {**pending, "resolution": None, "commit_unknown": not pending.get("commit"),  # located, never assumed
+             "superseded_at": now_iso()})
+        self.state["archive_pending"] = None
+
+    def archive_landing(self, intent):
+        """Whether a superseded archive reached the branch, as Git establishes it from the approved endpoint:
+        'landed' (the fetched branch contains its commit and the commit passes its exact-inventory check), 'unlanded'
+        (no archive commit was made, or the branch's complete history does not contain it), 'mismatch' (it landed but
+        fails the inventory check on readable content), or None (unknown: an unapproved origin, an absent branch, a
+        failed fetch or walk, an unreadable object, or a shallow repository, whose truncated history can decide
+        nothing; retryable, never a disposition). Membership is read from a complete walk of the fetched branch's
+        commits, so an obsolete archive whose local commit was pruned is settled from the branch alone."""
+        if not intent.get("commit"):
+            return "unlanded"
+        strict = StrictGit(self.state["repo_root"])
+        try:
+            fetched = self.fetch_attributed(self.state["branch"], git=strict)
+            if strict.history_overrides():
+                return None  # grafted parent lists: membership and the recorded parent cannot be established
+            history = set(strict("rev-list", fetched).split())  # every visible commit of the branch, or CommandError
+            if intent["commit"] not in history:
+                return None if strict.shallow() else "unlanded"  # a boundary can hide membership, never fake it
+            expected = {f["rel"]: f["sha256"] for f in intent["files"]}
+            problems = self.archive_commit_problems(intent["parent"], intent["commit"], expected, git=strict)
+            if problems and self.parent_hidden(strict, intent["parent"], intent["commit"]):
+                return None
+        except (CommandError, UsageError, OSError, subprocess.TimeoutExpired):
+            return None
+        return "mismatch" if problems else "landed"
+
+    def visible_source_changes(self, strict, source, commit):
+        """Paths outside the transcript records whose recorded trees differ between source and commit: a material
+        change established from readable trees alone, whatever a boundary hides of the parent list."""
+        prefix = self.cfg["transcript_dir"].strip("/") + "/"
+        return [path for _, path in raw_changes(strict, source, commit) if not path.startswith(prefix)]
+
+    def parent_hidden(self, strict, parent, commit):
+        """Whether a shallow boundary hides commit's recorded parent: its parent list is truncated or the parent's
+        object is absent. A readable parent list and tree decide; a boundary elsewhere in history does not."""
+        if not strict.shallow():
+            return False
+        parents = strict("rev-list", "--parents", "-n", "1", commit).split()[1:]
+        return not parents or not strict.ok("cat-file", "-e", f"{parent}^{{commit}}")
+
+    def reconcile_archives(self):
+        """Durable archive reconciliation, only under this controller's writer lock (resume, review, archive,
+        finalize): every superseded archive whose landing Git now establishes is settled, a landed one's inventory
+        registered (state and host ledger) together with its resolution in one save; an unlanded one's records are
+        archived again from the publications. An unknown landing, or a failed registration (for example an
+        unwritable ledger, which rolls the save back), leaves it unresolved for the next locked command; meanwhile
+        verify_transcripts refuses every candidate. Never raises for those failures."""
+        if self.state.get("archive_cleanup") and self.writer_held():
+            self.attempt_archive_cleanup()
+        pending = [i for i, intent in enumerate(self.state.get("superseded_archive_intents") or [])
+                   if "files" in intent and (not intent.get("resolution")
+                                             or (intent["resolution"] == "unlanded" and intent.get("commit")))]
+        if not pending:
+            return
+        if not self.writer_held():
+            raise RuntimeError("archive reconciliation runs only under the enrollment's writer lock")
+        for index in pending:
+            intent = self.state["superseded_archive_intents"][index]
+            if intent.get("commit_unknown") and not intent.get("commit"):
+                found = self.locate_unknown_archive(intent)
+                if found is None:
+                    continue  # still unknown: the inventory stays unresolved
+                try:
+                    with self.txn():
+                        entry = self.state["superseded_archive_intents"][index]
+                        entry.update(commit=found or None, commit_unknown=False)
+                        if not found:  # proven never committed: its records are archived again later
+                            entry.update(resolution="unlanded", resolved_at=now_iso())
+                except RECOVERY_FAILURES:
+                    continue
+                if not found:
+                    continue
+            entry = self.state["superseded_archive_intents"][index]
+            # an observed landing is an established fact: kept (durably, below) until its registration completes
+            landing = "landed" if entry.get("landing_observed_at") else self.archive_landing(entry)
+            if landing is None or landing == entry.get("resolution"):
+                continue  # unknown, or unchanged (an unlanded commit may still land through a later approved push)
+            with contextlib.suppress(*RECOVERY_FAILURES):
+                if landing == "landed" and not entry.get("landing_observed_at"):
+                    with self.txn():  # admission holds on this until registration succeeds (pending_registration)
+                        self.state["superseded_archive_intents"][index]["landing_observed_at"] = now_iso()
+                with self.txn():
+                    entry = self.state["superseded_archive_intents"][index]
+                    if landing == "landed":
+                        self.register_archive(entry, entry["commit"])
+                        entry.pop("landing_observed_at", None)
+                    entry.update(resolution=landing, resolved_at=now_iso())
+
+    def locate_unknown_archive(self, intent):
+        """The archive commit an interrupted archive may have created (its SHA unsaved): the first commit after its
+        recorded parent on the local branch that is exactly that archive, "" when the branch proves none was made,
+        or None while recorded ancestry cannot be established (a graft, or a shallow boundary hiding the recorded
+        parent) or Git fails."""
+        strict = StrictGit(self.state["repo_root"])
+        try:
+            if strict.history_overrides():
+                return None
+            if not strict.ancestry(intent["parent"], "HEAD"):  # under a boundary, a negative answer proves nothing
+                return None if strict.shallow() else ""
+            expected = {f["rel"]: f["sha256"] for f in intent["files"]}  # the visible parent..HEAD interval decides
+            for commit in strict("rev-list", "--reverse", "--ancestry-path", f"{intent['parent']}..HEAD").split():
+                if not self.archive_commit_problems(intent["parent"], commit, expected, git=strict):
+                    return commit
+            return None if strict.shallow() else ""  # another path may be truncated: absence needs full history
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            return None
+
+    def unresolved_superseded_archives(self):
+        """Superseded archive intents whose landing is not yet established."""
+        return [intent for intent in self.state.get("superseded_archive_intents") or []
+                if not intent.get("resolution") and "files" in intent]
+
+    def pending_registration(self, candidate=None):
+        """Superseded archives whose registration is incomplete (retryable, never unapproved records): every one
+        whose landing was observed but not yet registered, whatever the candidate holds; and, for a candidate, every
+        one recorded unlanded whose archive commit that candidate contains, or whose containment its local history
+        cannot establish (a graft, a shallow boundary, a failed test). A previous unlanded result and the absence of
+        the archive's file names never establish the candidate's inventory."""
+        out = []
+        strict = StrictGit(self.state["repo_root"]) if candidate else None
+        for intent in self.state.get("superseded_archive_intents") or []:
+            if "files" not in intent or intent.get("resolution") == "landed":
+                continue
+            if intent.get("landing_observed_at"):
+                out.append(intent)
+            elif candidate and intent.get("resolution") == "unlanded" and intent.get("commit"):
+                try:
+                    if strict.history_overrides():
+                        contained = None
+                    elif not strict.ok("cat-file", "-e", f"{intent['commit']}^{{commit}}"):
+                        contained = None if strict.shallow() else False  # complete local history lacks it
+                    elif strict.ancestry(intent["commit"], candidate):
+                        contained = True
+                    else:
+                        contained = None if strict.shallow() else False
+                except (CommandError, OSError, subprocess.TimeoutExpired):
+                    contained = None
+                if contained is not False:
+                    out.append(intent)
+        return out
+
+    def history_override_problem(self):
+        """A description when legacy grafts make the parent lists Git presents differ from the recorded history
+        (they survive --no-replace-objects, so merge bases and comparisons cannot be established), else None. Review
+        admission holds while it applies; the controller never changes them. Replacement refs are not a hold: the
+        controller and the reviewer read the recorded objects past them, and a gate refuses a checkout that does
+        not hold the recorded source (tested_source_problem)."""
+        found = Git(self.state["repo_root"]).history_overrides()
+        if not found:
+            return None
+        return ("this worktree's Git history is altered (" + ", ".join(found) + "), so parent lists and merge bases "
+                "may not be the recorded ones; remove the grafts (the controller never changes them) and retry")
+
+    def tested_source_problem(self):
+        """Why the checkout may not present HEAD's recorded tracked source to a gate, else None. Status is read on
+        the recorded objects with every submodule compared (a checkout populated through a replacement ref, or a
+        submodule at another commit hidden by `submodule.<name>.ignore`, is not clean). Index entries marked
+        assume-unchanged or skip-worktree are never compared by Git (content, mode or type), so their presence is
+        refused outright with the paths and the safe next step; the controller never changes the index."""
+        root = self.state["repo_root"]
+        try:
+            if StrictGit(root)("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+                return ("the checkout does not match HEAD's recorded tree (for example files checked out through a "
+                        "replacement ref, or a submodule at another commit); restore the recorded checkout and retry")
+            listed = run(["git", "-C", root, "ls-files", "-v", "-z"]).stdout
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            return "the checkout could not be compared with HEAD's recorded source (" + observation_failure(exc) + ")"
+        marked = [entry[2:] for entry in listed.split("\0") if len(entry) > 2
+                  and (entry[0].islower() or entry[0] == "S")]  # h/s: assume-unchanged, S: skip-worktree
+        if marked:
+            return (f"{len(marked)} index entr{'y is' if len(marked) == 1 else 'ies are'} marked assume-unchanged or "
+                    "skip-worktree (" + ", ".join(marked[:5]) + "), so Git does not compare them with HEAD; clear "
+                    "the marks (`git update-index --no-assume-unchanged --no-skip-worktree -- <path>`, or disable "
+                    "sparse checkout) and retry")
+        return None
+
+    def classify_comparison(self, git, source, head, ok, why):
+        """("ok" | "hidden" | "changed", why) for the reviewed-source-to-archive comparison read through git (canonical). A legacy graft
+        makes the parent walk unreliable whatever it answered: only a tree-level difference outside the transcript
+        records (independent of parents, both sides of a move) establishes a material change; anything else is
+        hidden, never certified. A shallow boundary hides a failed comparison when Git cannot establish the
+        ancestry."""
+        if git.history_overrides():  # the walk is unreliable whatever it answered, positive results included
+            prefix = self.cfg["transcript_dir"].strip("/") + "/"
+            changed = [path for _, path in raw_changes(git, source, head)  # both sides of a move are listed
+                       if not path.startswith(prefix)]
+            if changed:
+                return "changed", ["source files differ from the reviewed candidate: " + ", ".join(changed[:5])]
+            return "hidden", why
+        if ok:
+            return "ok", why
+        if git.shallow() and not git.is_ancestor(source, head):
+            return "hidden", why
+        return "changed", why
 
     def readiness(self, archive_head, receipt=None, status_section=None):
         ready = self.state.get("ready_review")
@@ -7063,25 +8778,56 @@ class Controller:
             return ["no accepted final review with decision ready_for_owner_review"], notes
         if self.state["plan"]["checkpoints"][self.state["checkpoint_index"]]["type"] != "final":
             reasons.append("the active checkpoint is not the final checkpoint")
-        ok, why = check_archive_only(self.git, ready["H"], archive_head, self.cfg["transcript_dir"],
-                                     self.state["pr"]["number"], self.state.get("archived", {}))
-        if not ok:
+        inconclusive, unread = [], object()  # unread: the branch read was inconclusive (an absent branch is None)
+        self._observed_reasons = reasons  # what this check has found so far, kept if a later step fails
+        canonical = StrictGit(self.state["repo_root"])  # one view: recorded objects, failures raise
+        try:  # an unreadable commit or tree raises instead of reading as "not an ancestor"
+            ok, why = check_archive_only(canonical, ready["H"], archive_head, self.cfg["transcript_dir"],
+                                         self.state["pr"]["number"], self.state.get("archived", {}))
+            verdict, why = self.classify_comparison(canonical, ready["H"], archive_head, ok, why)
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # unreadable history: inconclusive
+            self.state.setdefault("notes", []).append(f"{now_iso()} archive comparison failed: {exc}")  # local
+            inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} could not be completed ("
+                                + observation_failure(exc) + ")")
+            verdict, why = "ok", []
+        if verdict == "hidden":
+            # a shallow boundary hides the ancestry itself; a readable H..A interval still proves a source change
+            inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} cannot be established: "
+                                "this worktree's history is truncated or altered ("
+                                + ", ".join((["a shallow boundary"] if canonical.shallow() else [])
+                                            + canonical.history_overrides()) + "; the controller never changes it)")
+        elif verdict == "changed":
             reasons.append("material change after the reviewed candidate: " + "; ".join(why))
         pr = self.pr_view()
-        if pr["headRefOid"] != archive_head and self.git.remote_head(self.state["branch"]) == archive_head:
+        def observe_branch():  # the approved repository's branch; a failed read is inconclusive, never a verdict
+            try:
+                return self.branch_head()
+            except (UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
+                self.state.setdefault("notes", []).append(f"{now_iso()} branch observation failed: {exc}")  # local
+                inconclusive.append("the enrolled branch could not be read from the approved repository ("
+                                    + observation_failure(exc) + ")")
+                return unread
+        live = observe_branch()
+        if pr["headRefOid"] != archive_head and live == archive_head:
             # the branch is already at A: GitHub's PR view lags a push by seconds; wait a bounded time for it
             for _ in range(int(self.limits.get("pr_view_wait_attempts", 12))):
                 self.sleep(self.limits.get("pr_view_wait_seconds", 5))
                 pr = self.pr_view()
                 if pr["headRefOid"] == archive_head:
                     break
+            live = observe_branch()  # the branch may have moved again while the PR view caught up
         if pr["headRefOid"] != archive_head:
             reasons.append(f"PR head {short(pr['headRefOid'])} is not {short(archive_head)}")
         unresolved = sorted(k for k, p in self.state.get("publications", {}).items()
                             if any(part.get("posting_since") and not part.get("comment_id") for part in p["parts"]))
-        uncovered = sorted(k for k, p in self.state.get("publications", {}).items()
-                           if k in set(self.state.get("archived_keys", [])) and p["state"] == "superseded"
-                           and self.unarchived_parts(p))
+        try:  # delivered parts must be in the recorded archive itself, read canonically
+            uncovered = sorted(k for k, p in self.state.get("publications", {}).items()
+                               if k in set(self.state.get("archived_keys", [])) and p["state"] in ("superseded", "withdrawn")
+                               and self.unarchived_parts(p, commit=archive_head, git=canonical))
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            inconclusive.append(f"the records at {short(archive_head)} could not be read ("
+                                + observation_failure(exc) + ")")
+            uncovered = []
         if uncovered:
             reasons.append("committed records lack delivered parts of " + ", ".join(uncovered))
         open_defects = sorted(fid for fid, e in self.state.get("findings", {}).items()  # follow-ups excluded
@@ -7091,8 +8837,7 @@ class Controller:
         if unresolved:
             reasons.append("delivery not yet resolved for " + ", ".join(unresolved)
                            + " (resume with --resend-undelivered after checking the PR)")
-        live = self.git.remote_head(self.state["branch"])
-        if live != archive_head:  # the PR view can lag a push; the branch itself is authoritative
+        if live is not unread and live != archive_head:  # the PR view can lag a push; the branch is authoritative
             reasons.append(f"branch head {short(live)} is not {short(archive_head)}")
         if pr.get("reviewRequests"):
             reasons.append("human reviewers are requested on the PR; the workflow ends without review requests")
@@ -7108,13 +8853,29 @@ class Controller:
         if self.runtime_active():
             reasons.append("a runtime transaction lock is present (" + ", ".join(self.cfg.get("runtime_lock_paths", []))
                            + f"); the developer reported restoration '{report.get('runtime_restoration')}'")
-        missing = self.missing_publications(include_receipt=receipt)
+        missing = []
+        try:
+            self.missing_publications(include_receipt=receipt, into=missing)
+        except Stop as stop:  # a definite integrity failure (for example an altered preserved body): a cause too
+            reasons.append(stop.reason)
+        except (CommandError, OSError, subprocess.TimeoutExpired, NotDelivered, ValueError) as exc:
+            self.state.setdefault("notes", []).append(f"{now_iso()} published-record check failed: {exc}")  # local
+            inconclusive.append("the published records could not be checked (" + observation_failure(exc) + ")")
+        finally:
+            if missing:  # established before any later failure, whatever ended the check: kept
+                reasons.append("published records are missing or altered on the PR: " + ", ".join(missing[:5]))
+        missing = []
         try:
             self.verify_transcripts(archive_head)  # every recorded record present and intact at the handoff head
+        except LandingUnknown as exc:  # inconclusive on its own: decided below, after every independent check
+            inconclusive.append(exc.reason)
         except Stop as stop:
             reasons.append(stop.reason)
+        if missing:  # recorded as soon as established, so a later failure keeps it
+            reasons.append("published records are missing or altered on the PR: " + ", ".join(missing[:5]))
+            missing = []
         accepted = next((r for r in self.state["rounds"] if r["round"] == ready["round"]), {})
-        if accepted.get("envelope_path") and read_json(accepted["envelope_path"]).get("workflow_fingerprint") != \
+        if accepted.get("envelope_path") and envelope_object(accepted["envelope_path"]).get("workflow_fingerprint") != \
                 self.state["workflow"]["fingerprint"]:
             reasons.append("the ready review was produced under a different workflow version")
         try:
@@ -7122,7 +8883,7 @@ class Controller:
             bound = {self.binding_of(ready), self.binding_of(accepted),
                      self.binding_of(self.state.get("last_report_guidance"))}
             if accepted.get("envelope_path"):
-                bound.add(self.binding_of(read_json(accepted["envelope_path"])))
+                bound.add(self.binding_of(envelope_object(accepted["envelope_path"])))
             if bound != {guidance}:  # a result bound to another revision, or to none, is not ready for this one
                 reasons.append("owner guidance changed: the ready review and report are bound to "
                                + ", ".join(sorted(self.binding_text(b) for b in bound))
@@ -7134,7 +8895,7 @@ class Controller:
             bound = {self.binding_of(ready, "amendments"), self.binding_of(accepted, "amendments"),
                      self.binding_of(self.state.get("last_report_amendments"), "amendments")}
             if accepted.get("envelope_path"):
-                bound.add(self.binding_of(read_json(accepted["envelope_path"]), "amendments"))
+                bound.add(self.binding_of(envelope_object(accepted["envelope_path"]), "amendments"))
             if bound != {amendments}:  # a result for an earlier task revision is not ready for the amended task
                 reasons.append("owner amendments changed: the ready review and report are bound to "
                                + ", ".join(sorted(self.binding_text(b) for b in bound))
@@ -7152,20 +8913,40 @@ class Controller:
         if failing:
             reasons.append("required validation not passing: " + "; ".join(failing))
         final_cp = self.state["plan"]["checkpoints"][-1]
-        gates = self.missing_gates(ready["H"], final_cp)
+        rounds = self.state["rounds"]
+        reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
+        gates = self.missing_gates(ready["H"], final_cp, reviewed)
         if gates:
             reasons.append("required gates without a passing controller receipt on the reviewed source: " + ", ".join(gates))
         problem = self.mission_problem()
         if problem:
             reasons.append(problem)
-        base_now = self.git.fetch(self.state["target"])
-        merge_base = self.git("merge-base", ready["H"], base_now)
-        problem = self.sprint_dependency_problem(base_now)
+        try:  # the target as the approved repository reports it; otherwise inconclusive, never a verdict
+            base_now = target_tip = self.fetch_attributed(self.state["target"])
+        except (UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            self.state.setdefault("notes", []).append(f"{now_iso()} target observation failed: {exc}")  # local
+            inconclusive.append(f"the target {self.state['target']} could not be read from the approved repository ("
+                                + observation_failure(exc) + ")")
+            base_now = target_tip = None
+        merge_base = ready["M"]
+        if base_now:
+            try:  # recorded history (replacements ignored); under a graft a different answer proves nothing
+                merge_base = canonical("merge-base", ready["H"], base_now)
+                if merge_base != ready["M"] and canonical.history_overrides():
+                    inconclusive.append(f"the merge base of {short(ready['H'])} and target {short(base_now)} cannot be "
+                                        "established through legacy grafts (the controller never changes them)")
+                    merge_base, base_now = ready["M"], None
+            except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # hidden ancestry, timeout: inconclusive
+                self.state.setdefault("notes", []).append(f"{now_iso()} target comparison failed: {exc}")  # local
+                inconclusive.append(f"the merge base of {short(ready['H'])} and target {short(base_now)} cannot be "
+                                    "established (" + observation_failure(exc) + "); retry with complete history")
+                base_now = None
+        problem = self.sprint_dependency_problem(target_tip) if target_tip else None  # the attributed tip itself
         if problem:
             reasons.append("merge base moved or dependency stale: " + problem)
         if merge_base != ready["M"]:
             reasons.append(f"merge base moved {short(ready['M'])} -> {short(merge_base)}; the reviewed comparison is stale")
-        elif base_now != ready["B"]:
+        elif base_now and base_now != ready["B"]:
             notes.append(f"target {self.state['target']} advanced {short(ready['B'])} -> {short(base_now)} after review; "
                          f"the reviewed diff M={short(ready['M'])}..H is unchanged (recorded reconciliation). Rebase "
                          "before merging would need a new review.")
@@ -7173,7 +8954,8 @@ class Controller:
             required = self.gh.required_checks(self.state["target"])
             results = self.gh.commit_checks(ready["H"])
         except Exception as exc:
-            reasons.append(f"hosted-check inventory unavailable: {exc}")
+            self.state.setdefault("notes", []).append(f"{now_iso()} hosted-check inventory unavailable: {exc}")
+            reasons.append(f"hosted-check inventory unavailable ({public_failure(exc)})")
         else:
             if not required:
                 notes.append(f"no required status checks on {self.state['target']} (no branch protection or ruleset "
@@ -7189,22 +8971,88 @@ class Controller:
             failed = [c["name"] for c in results if c["conclusion"] in ("failure", "error", "timed_out", "cancelled")]
             if failed:
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
+        if inconclusive:
+            if not reasons:  # held: neither ready nor superseded until history can establish it
+                raise LandingUnknown("PAUSED", "; ".join(inconclusive))
+            notes.extend(inconclusive)  # independent failures already decide; the inconclusive checks are noted
         return reasons, notes
 
-    def retire_receipts(self, why, keep=None):
-        """Any unsuperseded handoff receipt stops being current. The correction for a visible receipt is persisted
-        before the receipt is marked superseded, so an interruption can never lose it; queued corrections are sent
-        by settle_publications."""
+    def queue_receipt_retractions(self, why, keep=None, confirmed_only=False):
+        """Inside a transaction: one retraction per receipt recorded as delivered (from the recorded delivery state
+        alone: no GitHub read can fail or roll the save back), each receipt then superseded. On every route (archive
+        stops, source movement, reopening), a receipt whose POST has an unknown outcome keeps a retirement obligation
+        for authenticated reconciliation instead: zero corrections until delivery is established, then exactly one
+        (honor_receipt_obligations). With confirmed_only, one known never delivered is withdrawn."""
         for key, pub in list(self.state.get("publications", {}).items()):
             if not key.startswith("final-status-") or not VERDICT_KEY_RE.match(key) or pub["state"] == "superseded" \
                     or key == keep:
                 continue
-            uncertain = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
-            if pub["state"] == "posted" or self.visible_parts(key, pub) or uncertain:  # may still appear
+            delivered = pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"])
+            if not delivered and any(part.get("posting_since") for part in pub["parts"]):
+                pub["retire_when_delivered"] = why  # an ambiguous POST, on every route: settled before any correction
+                continue
+            if confirmed_only and not delivered:  # known never delivered (for example a definitively rejected
+                pub["state"] = "withdrawn"  # POST): nothing to retract; finalize revives it if readiness returns
+                pub.pop("retire_when_delivered", None)
+                continue
+            pub.pop("retire_when_delivered", None)
+            attempted = any(part.get("comment_id") or part.get("posting_since") for part in pub["parts"])
+            if pub["state"] == "posted" or attempted:
                 self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
                                              f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
             pub["state"] = "superseded"
-            self.save()
+
+    def honor_receipt_obligations(self):
+        """Inside a transaction: a receipt left with a retirement obligation (its POST was ambiguous when the handoff
+        stopped being current) is retracted once reconciliation records it as delivered; one later superseded or
+        withdrawn (for example confirmed absent) needs nothing more."""
+        for key, pub in list(self.state.get("publications", {}).items()):
+            why = pub.get("retire_when_delivered")
+            if not why:
+                continue
+            if pub["state"] in ("superseded", "withdrawn"):
+                pub.pop("retire_when_delivered", None)
+            elif pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"]):
+                self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
+                                             f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
+                pub["state"] = "superseded"
+                pub.pop("retire_when_delivered", None)
+            elif not any(part.get("posting_since") for part in pub["parts"]):  # every part known never delivered
+                pub["state"] = "withdrawn"  # (for example confirmed absent): nothing to retract, nothing to send
+                pub.pop("retire_when_delivered", None)
+
+    def retract_handoff(self, why, status, reason, invalidate=False, pr_text=None, close_archive=False):
+        """A late or restarted handoff failure, persisted in one save before any delivery: the held cause, one
+        retraction per receipt, a PR status correction whenever a handoff edit may have landed (no PR read needed),
+        the invalidated ready result when asked, and the stop itself with its notice. Delivery is then attempted;
+        whatever fails stays queued for settle-publications."""
+        with self.txn():
+            self.state["held_causes"] = ["not ready for owner review: " + why]
+            if pr_text or self.state.get("handoff_edit_at"):
+                self.queue_public_op("pr_body", text=pr_text or f"not ready for owner review ({why}).")
+            self.state.pop("handoff_edit_at", None)
+            self.state.pop("handoff_receipt_at", None)
+            self.queue_receipt_retractions(("Ready result invalidated: " if invalidate else
+                                            "Not ready for owner review: ") + why)
+            if invalidate:
+                ready = self.state.get("ready_review")
+                self.state.setdefault("superseded_ready", []).append({**(ready or {}), "why": why, "at": now_iso()})
+                self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report")
+            if close_archive:  # the superseded source's pending archive: no longer pending, inventory kept
+                self.retire_archive_intent()
+            self.state.update(status=status, status_reason=reason)
+            self.transition("develop" if invalidate else self.state["phase"], f"{status}: {reason}", save=False)
+            self.queue_status(status, reason)
+        with contextlib.suppress(*RECOVERY_FAILURES):
+            self.settle_publications()
+        raise Stop(status, reason, persisted=True)
+
+    def retire_receipts(self, why, keep=None, confirmed_only=False):
+        """Any unsuperseded handoff receipt stops being current. Its correction (for a receipt that was or may have
+        been delivered) is persisted in the same save that marks it superseded; queued corrections are sent by
+        settle_publications. confirmed_only: a receipt whose POST is still ambiguous keeps a retirement obligation."""
+        with self.txn():
+            self.queue_receipt_retractions(why, keep=keep, confirmed_only=confirmed_only)
         self.settle_publications()
 
     def retire_verdict(self, rnd, why, envelope=None, stale=None, historical_if_unsent=False, persist_with=None):
@@ -7262,6 +9110,11 @@ class Controller:
         finally:
             self._settling_ops = False
 
+    def invalidate_ready_durably(self, why, pr_text=None):
+        """The late handoff failure: everything, including the PAUSED stop, persists before any delivery."""
+        self.retract_handoff(why, "PAUSED", f"material change after the ready review ({why}); the new candidate needs "
+                                            "a developer report and a fresh review", invalidate=True, pr_text=pr_text)
+
     def invalidate_ready(self, why):
         self.retire_receipts(f"Ready result invalidated: {why}")
         ready = self.state.get("ready_review")
@@ -7271,19 +9124,113 @@ class Controller:
         raise Stop("PAUSED", f"material change after the ready review ({why}); the new candidate needs a developer "
                              "report and a fresh review")
 
+    def archive_stop(self, stop):
+        """A stop from archiving during finalization (the first attempt or the completion of a pending one); always
+        raises. Observed source movement (a ref mismatch, never text) invalidates the ready review durably: the stop,
+        its cause, the retractions, the PR correction and the invalidation in one save. Any other stop retires the
+        receipts and stays retryable. PR text uses the stop's public description, never a command's output."""
+        if stop.persisted:
+            raise stop
+        if stop.source_moved:  # the superseded source's pending archive is closed in the same save
+            self.retract_handoff(f"handoff not current: {stop.public}", stop.status, stop.public, invalidate=True,
+                                 close_archive=True)
+        self.retire_receipts(f"Handoff not current: {stop.public}")  # e.g. a failed archive push: resume retries
+        raise stop
+
+    def archive_command(self):
+        """The public `archive` command, by recorded state. A completed handoff is never archived past: one read of
+        the branch from the approved endpoint decides. A branch observed elsewhere supersedes the handoff through
+        reopen (receipt retraction, PR correction, cleared handoff); otherwise, or when the branch cannot be read,
+        the command refuses and changes nothing (any later records are archived by the next finalization). With a
+        ready review awaiting finalization, observed movement invalidates it durably exactly as finalization does;
+        otherwise observed movement closes a pending archive (its inventory kept, unresolved, for reconciliation)."""
+        handoff = self.state.get("handoff") or {}
+        if self.state.get("phase") == "done" and handoff.get("A"):
+            try:
+                remote = self.branch_head()
+            except (CommandError, UsageError, OSError, subprocess.TimeoutExpired) as exc:
+                raise RefusedUnchanged(f"archive refused; nothing was changed: the enrolled branch could not be read "
+                                       f"from the approved repository ({type(exc).__name__})") from exc
+            if remote != handoff["A"]:  # confirmed movement decides before any local read
+                moved = (f"the branch is at {short(remote) if remote else 'no commit'}, not the handoff's archive "
+                         f"{short(handoff['A'])}")
+                self.reopen(moved)
+                return f"REOPENED: handoff superseded ({moved}); nothing was archived"
+            try:  # only explains the refusal
+                local = self.git.head()
+            except (CommandError, OSError, subprocess.TimeoutExpired):
+                local = handoff["A"]
+            raise RefusedUnchanged(f"archive refused; nothing was changed: the handoff for archive {short(handoff['A'])} "
+                                   "is current and is never archived past"
+                                   + ("" if local == handoff["A"] else
+                                      " (the local branch has commits that are not pushed: push them, then resume, "
+                                      "for a new review)"))
+        try:
+            return self.archive("manual")
+        except Stop as stop:
+            if stop.persisted or not stop.source_moved:
+                raise
+            if self.state.get("ready_review") and self.state.get("phase") == "finalize":
+                self.archive_stop(stop)  # raises: the ready review is invalidated and the intent closed, in one save
+            if self.state.get("archive_pending"):
+                with self.txn():  # the superseded source's pending archive: inventory kept, no longer pending
+                    self.retire_archive_intent()
+            raise
+
+    def hold_or_reopen(self, ready, reason, held=()):
+        """An inconclusive check during finalization: the ready verdict is held for retry (PAUSED) unless its bound
+        scenario evidence is independently lost, which reopens development for a new review."""
+        lost = self.ready_scenario_problems(ready)
+        if lost:  # independently failing required gates and observed definite causes stay held in the same transition
+            return self.scenario_reopen(lost, self.independent_blockers(list(held), ready))
+        raise Stop("PAUSED", reason)
+
     def finalize(self):
         self.check_stop_request()
         self.settle_publications()
+        self.reconcile_archives()
         ready = self.state.get("ready_review")
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
+        self._observed_reasons = []  # readiness causes found during this finalization (kept across a later failure)
+        try:  # any stop or failed observation below: one decision on the bound scenario evidence, made once
+            return self._finalize(ready)
+        except (Stop, UsageError, CommandError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            current = self.state.get("ready_review")
+            if isinstance(exc, RefusedUnchanged) or getattr(exc, "persisted", False) or not current:
+                raise  # a completed transition: it stands
+            lost = self.ready_scenario_problems(current)
+            if not lost:
+                raise  # evidence intact: the original stop stands, with its own public and private descriptions
+            held = list(self._observed_reasons)  # causes already observed stay held with the loss
+            if isinstance(exc, Stop) and exc.status == "BLOCKED":
+                held.append(exc.public)  # a definite stop, by its public description
+            self.state.setdefault("notes", []).append(  # the original diagnostic stays in local state
+                f"{now_iso()} finalization stopped before reopening on scenario loss: {exception_detail(exc)}")
+            return self.scenario_reopen(lost, self.independent_blockers(held, current))
+
+    def _finalize(self, ready):
         if self.state.get("archive_pending"):
-            self.complete_archive(self.state["archive_pending"])  # finish an interrupted archive transaction first
+            try:
+                self.complete_archive(self.state["archive_pending"])  # finish an interrupted archive transaction first
+            except Stop as stop:  # a retry that observes the branch elsewhere invalidates like the first attempt
+                self.archive_stop(stop)
         head = self.git.head()
-        ok, why = check_archive_only(self.git, ready["H"], head, self.cfg["transcript_dir"], self.state["pr"]["number"],
-                                     self.state.get("archived", {}))
-        if not ok:
-            self.invalidate_ready("; ".join(why))
+        canonical = StrictGit(self.state["repo_root"])  # one view: recorded objects, failures raise
+        try:  # an unreadable commit or tree is a retryable pause, never an invalidation
+            ok, why = check_archive_only(canonical, ready["H"], head, self.cfg["transcript_dir"],
+                                         self.state["pr"]["number"], self.state.get("archived", {}))
+            verdict, why = self.classify_comparison(canonical, ready["H"], head, ok, why)
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            return self.hold_or_reopen(ready, f"the comparison {short(ready['H'])}..{short(head)} could not be "
+                                              f"completed ({observation_failure(exc)}); retry once the repository's "
+                                              "objects are readable")
+        if verdict == "hidden":  # hidden ancestry: retry, unless the bound scenario evidence is independently lost
+            return self.hold_or_reopen(ready, f"the comparison {short(ready['H'])}..{short(head)} cannot be "
+                                              "established in a truncated or grafted history; retry once the recorded "
+                                              "ancestry is visible")
+        if verdict == "changed":
+            self.invalidate_ready_durably("; ".join(why))
         try:
             for _ in range(3):  # corrections of older receipts are archived before the new receipt is posted
                 archive_head = self.archive("final")
@@ -7298,15 +9245,20 @@ class Controller:
             else:
                 raise Stop("PAUSED", "older handoff receipts could not be retired and archived; retry finalize")
         except Stop as stop:
-            self.retire_receipts(f"Handoff not current: {stop.reason}")
-            raise
-        reasons, notes = self.readiness(archive_head)
+            self.archive_stop(stop)
+        lost = self.ready_scenario_problems(ready)
+        try:
+            reasons, notes = self.readiness(archive_head)  # also with a loss: independent blockers are carried
+        except LandingUnknown as unknown:  # inconclusive alone holds; independently lost evidence still reopens
+            return self.hold_or_reopen(ready, unknown.reason)
+        lost = lost or (self.ready_scenario_problems(ready) if reasons else None)  # or lost while readiness ran
+        if lost:  # scenario evidence is gone or no longer satisfied: no retry makes this verdict current; a new review
+            return self.scenario_reopen(lost, self.independent_blockers(reasons))
         if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
                for r in reasons):
-            self.invalidate_ready("; ".join(reasons))
-        if reasons:
-            self.retire_receipts("Not ready for owner review: " + "; ".join(reasons))
-            raise Stop("BLOCKED", "not ready for owner review: " + "; ".join(reasons))
+            self.invalidate_ready_durably("; ".join(reasons))
+        if reasons:  # the cause, retractions, a pending handoff edit's correction and the stop: one save
+            self.retract_handoff("; ".join(reasons), "BLOCKED", "not ready for owner review: " + "; ".join(reasons))
         summary = ready["summary"]
         open_nonblocking = sorted(fid for fid, e in self.state.get("findings", {}).items()
                                   if not e["blocks_readiness"] and e["status"] != "resolved")
@@ -7331,23 +9283,34 @@ class Controller:
                  "_Automated workflow status posted through the owner's GitHub account; not a human approval._"]
         self.retire_receipts(f"Superseded by the handoff for archive `{short(archive_head)}`.",
                              keep=f"final-status-{short(archive_head)}")  # never two current receipts
+        self.state["handoff_receipt_at"] = archive_head  # from here on, any stop retracts the receipt
+        current = self.state.get("publications", {}).get(f"final-status-{short(archive_head)}")
+        if current:  # readiness was just re-established for this receipt: an earlier obligation no longer applies
+            current.pop("retire_when_delivered", None)
+            if current["state"] in ("superseded", "withdrawn") and not any(
+                    part.get("comment_id") or part.get("posting_since") for part in current["parts"]):
+                current["state"] = "pending"  # closed while known never delivered: nothing public to contradict
+        self.save()
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
-        if after:
-            self.publish(f"final-status-{short(archive_head)}-superseded",
-                         f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
-                         f"changed while the handoff above was being posted: {'; '.join(after)}.\n\n"
-                         "_Automated workflow status; not a human review._\n")
-            self.invalidate_ready("; ".join(after))
+        lost = self.ready_scenario_problems(ready)
+        if lost:  # lost during the receipt POST: the receipt is retired (corrected) and development reopens
+            return self.scenario_reopen(lost, self.independent_blockers(after))
+        if after:  # changed while the receipt was being posted: one durable retraction, then a fresh report
+            self.invalidate_ready_durably("; ".join(after))
+        self.state["handoff_edit_at"] = archive_head  # from here on, the edit may land: any failure corrects it
+        self.save()
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section)
-        if final:  # changed during the body edit: correct the index and receipt before recording anything
-            self.update_pr_body(f"handoff for `{short(archive_head)}` superseded during publication ({'; '.join(final)}).")
-            self.publish(f"final-status-{short(archive_head)}-superseded-late",
-                         f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\n"
-                         f"{'; '.join(final)}\n\n_Automated workflow status; not a human review._\n")
-            self.invalidate_ready("; ".join(final))
+        lost = self.ready_scenario_problems(ready)  # the handoff decision itself: whatever the checks above returned
+        if lost:  # lost during the body edit or the hosted-check lookup: receipt retired, index updated, reopened
+            return self.scenario_reopen(lost, self.independent_blockers(final))
+        if final:  # changed during the body edit: correct the index and receipt, durably, before any delivery
+            self.invalidate_ready_durably("; ".join(final), pr_text=f"handoff for `{short(archive_head)}` superseded "
+                                                                   f"during publication ({'; '.join(final)}).")
+        self.state.pop("handoff_edit_at", None)  # the handoff is now the PR's true status
+        self.state.pop("handoff_receipt_at", None)
         self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
                           handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
         self.transition("done", "owner review handoff posted")
@@ -7387,12 +9350,13 @@ class Controller:
                 return f"part {part['marker'][-30:]} is {problem}"
         return None
 
-    def missing_publications(self, include_receipt=None):
+    def missing_publications(self, include_receipt=None, into=None):
         """Keys of substantive records not settled on the PR: unsent, gone, altered or by another author.
-        Final receipts are checked only when named (the active handoff receipt)."""
+        Final receipts are checked only when named (the active handoff receipt). Each is appended to `into` as soon
+        as it is established, so a later failed read keeps the ones already found."""
         listing = self.gh.comments(self.state["pr"]["number"])
         comments = {c["id"]: c for c in listing}
-        missing = []
+        missing = into if into is not None else []
         if include_receipt:
             named = self.state.get("publications", {}).get(include_receipt)
             if not named or named["state"] != "posted":
@@ -7429,13 +9393,27 @@ class Controller:
         and handoff receipts are excluded: finish_round/finalize re-check their prerequisites before sending them."""
         if getattr(self, "_txn_depth", 0):
             return  # deferred to the caller, after the transaction is persisted
+        if any(pub.get("retire_when_delivered") for pub in self.state.get("publications", {}).values()):
+            with self.txn():
+                self.honor_receipt_obligations()
         # in the persisted numeric order the messages were queued (never the state file's key order, which is
         # lexical after a reload: status-10 would precede status-7)
         for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
-            if pub["state"] == "pending" and not VERDICT_KEY_RE.match(key):
+            if pub["state"] == "pending" and not VERDICT_KEY_RE.match(key) and not self.request_held(key):
                 self.send(key, pub)
         if self.state.get("public_ops"):
             self.settle_public_ops()
+
+    def request_held(self, key):
+        """A review request whose round's scenario evidence fails is never sent by any replay path (resume, review,
+        run): the review path withdraws it instead (scenario_stop)."""
+        m = re.fullmatch(r"r(\d{2,})-request", key)
+        rounds = self.state.get("rounds") or []
+        if not m or not 0 < int(m.group(1)) <= len(rounds):
+            return False
+        rnd = rounds[int(m.group(1)) - 1]
+        cp = next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd.get("checkpoint_id")), None)
+        return cp is not None and bool(self.launch_scenario_problems(rnd, cp))
 
     def handoff_superseded(self):
         """None if the handoff is still current; otherwise what changed. Observation failures propagate."""
@@ -7448,42 +9426,82 @@ class Controller:
         try:
             reasons, _ = self.readiness(handoff["A"], receipt=f"final-status-{short(handoff['A'])}",
                                         status_section=handoff.get("status_section"))
+        except (LandingUnknown, CommandError, OSError, subprocess.TimeoutExpired, ValueError):
+            ready = self.state.get("ready_review")
+            lost = self.ready_scenario_problems(ready) if ready else []
+            if lost:  # independent evidence that the handoff is stale still decides, whatever Git could not
+                observed = [r for r in getattr(self, "_observed_reasons", []) if r not in lost]
+                return "; ".join(lost + observed)
+            raise  # neither current nor superseded: the caller holds the handoff unchanged
         except Stop as stop:
             return stop.reason
+        ready = self.state.get("ready_review")
+        if ready:  # last: the evidence may vanish during the hosted-check lookup readiness just made
+            reasons += [r for r in self.ready_scenario_problems(ready) if r not in reasons]
         return "; ".join(reasons) or None
 
-    def reopen(self, moved, limit=None, extend_to=None):
+    def reopen(self, moved, limit=None, extend_to=None, held=None, confirmed_only=False):
         """Retire the handoff. Receipt corrections, the cleared handoff, the develop phase, the resulting status
         (BLOCKED when the round budget is exhausted) and the queued public updates persist in one save."""
         exhausted = self.budget_exhausted(limit)
         status, reason = ("BLOCKED", f"handoff superseded ({moved}) and the review-round budget for "
                                      f"{self.checkpoint['id']} is exhausted; resume with a larger --max-rounds") \
             if exhausted else ("ACTIVE", f"handoff superseded: {moved}")
+        causes = ([moved] + list(held) if held else []) + ([reason] if exhausted else [])  # every cause, structured
+        if held:
+            status, reason = "BLOCKED", (reason if exhausted else f"handoff superseded: {moved}") + \
+                "; not ready for owner review: " + "; ".join(held)
         with self.txn():
             if extend_to is not None:  # the owner-authorized limit persists in the same save as the status it justifies
                 self.state["limits"]["max_review_rounds_per_checkpoint"] = int(extend_to)
-            self.retire_receipts(f"Handoff superseded: {moved}")
+            self.retire_receipts(f"Handoff superseded: {moved}", confirmed_only=confirmed_only)
             if self.state.get("handoff") or self.state.get("ready_review"):
                 self.state.setdefault("superseded_handoffs", []).append({**(self.state.get("handoff") or {}),
                                                                          "why": moved, "at": now_iso()})
                 self.state.setdefault("superseded_ready", []).append(self.state.get("ready_review"))
+            self.release_archive_intent()  # a pending archive of the superseded source stays recoverable
             self.state.update(ready_review=None, last_report_for=None, handoff=None, develop_context="reopened",
                               status=status, status_reason=reason)
             self.queue_status("REOPENED", f"The owner-review handoff was superseded ({moved}); review reopened. The "
                                           "earlier receipt is preserved above and is no longer current."
                               + (" The review-round budget is exhausted; the enrollment is BLOCKED until the owner "
                                  "extends it." if exhausted else ""))
+            self.state.pop("handoff_edit_at", None)  # corrected by the update below
+            self.state.pop("handoff_receipt_at", None)
             self.queue_public_op("pr_body", text=f"handoff superseded ({moved}); review reopened"
                                                  + ("; blocked: round budget exhausted." if exhausted else "."))
             self.transition("develop", f"handoff superseded: {moved}", save=False)
-        self.settle_publications()
-        if exhausted:
-            raise Stop("BLOCKED", reason)
+            if causes:  # structured, durable with the reopening: carried through later stops until the owner resumes
+                self.state.update(status="BLOCKED", status_reason=reason, held_causes=causes)
+                if held:
+                    self.queue_status("BLOCKED", reason)
+        self.attempt_archive_cleanup()  # after the save: a locked index leaves the obligation, never the verdict
+        try:
+            self.settle_publications()
+        except RECOVERY_FAILURES as exc:
+            if not causes:
+                raise
+            # recorded by the command guard as a new stop (its own notice), with every held cause attached
+            if isinstance(exc, CommandError):  # public: the command and its exit status only, never its output
+                what = f"{exc.command} exited {exc.returncode}"
+            elif isinstance(exc, Stop):
+                what = exc.reason  # publication stops are built from public_failure: no command output
+            else:
+                what = type(exc).__name__
+            self.state.setdefault("notes", []).append(f"{now_iso()} publication failed: {exc}")  # private detail
+            stopped = f"its notices or PR status could not be published ({what}); outstanding: " + "; ".join(causes)
+            with self.txn():  # the stop, its transition and its notice in one save, before any delivery
+                self.state.update(status="BLOCKED", status_reason=stopped)
+                self.transition(self.state["phase"], f"BLOCKED: {stopped}", save=False)
+                self.queue_status("BLOCKED", stopped)
+            raise Stop("BLOCKED", stopped, persisted=True) from exc
+        if causes:
+            raise Stop("BLOCKED", reason, persisted=True)
 
     def update_pr_body(self, text, expected_head=None):
         pr = self.pr_view()
         if expected_head and pr["headRefOid"] != expected_head:
-            self.invalidate_ready(f"PR head moved to {short(pr['headRefOid'])} before the status update")
+            self.invalidate_ready_durably(f"PR head moved to {short(pr['headRefOid'])} before the status update")
         start, end = STATUS_START, STATUS_END
         section = sanitize(f"{start}\n**Agent review status:** {text} Records: `{self.transcript_folder()}/`.\n{end}")[0]
         body = pr.get("body") or ""
@@ -7612,6 +9630,7 @@ class Controller:
             # (never sent again), but any part whose POST outcome is still unknown keeps its record listed
             "pending_publications": self.pending_publications(),
             "archive_pending": bool(s.get("archive_pending")),
+            "archive_cleanup_pending": bool(s.get("archive_cleanup")),
             "workflow_fingerprint_matches": fp_ok, "updated_at": s.get("updated_at"),
         }
         out["machine_profile"] = self.machine_profile_status()
@@ -7662,7 +9681,9 @@ class Controller:
             source = review.get("H")
             out["readiness"] = {
                 "substantive_review": ({"candidate": source, "round": review["round"]} if source else None),
-                "verification": ({"candidate": source, "missing_gates": self.missing_gates(source)} if source else None),
+                "verification": ({"candidate": source, "missing_gates": self.missing_gates(
+                    source, None, s["rounds"][review["round"] - 1] if 0 < review.get("round", 0) <= len(s["rounds"])
+                    else None)} if source else None),
                 "administrative_handoff": s.get("handoff"),
                 "handoff_current": out.get("handoff_current"),
             }
@@ -7701,6 +9722,122 @@ def project_digest(cfg):
 def gate_definition_id(gate):
     """Identity of a gate's declared command and argument policy (independent of the receipt body)."""
     return sha256_text(json.dumps([gate["argv"], gate.get("extra_args_pattern")]))[:10]
+
+
+RUN_ID_RE = re.compile(r"[0-9a-f]{32}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def log_name_ok(name):
+    """A receipt's log name is a plain file name in the evidence folder (no separators, not empty, not . or ..)."""
+    return isinstance(name, str) and name not in ("", ".", "..") and Path(name).name == name and \
+        PureWindowsPath(name).name == name
+
+
+def run_id_of(data):
+    """A receipt's or run marker's run ID when well formed (32 lowercase hex digits), else None."""
+    rid = data.get("run_id") if isinstance(data, dict) else None
+    return rid if isinstance(rid, str) and RUN_ID_RE.fullmatch(rid) else None
+
+
+def under_other_settings(path, data, gate, attested):
+    """Whether a receipt's run is history for the gate's current settings: it records, well formed, settings other
+    than the current ones AND its own start marker, written before the run, attests the same settings
+    (attested_settings). An absent, malformed or unattested record is not "other": the run cannot be attributed to
+    other settings, so it counts for the current ones (fail closed); a newer failure is never hidden by its own
+    settings field."""
+    recorded = data.get("gate_settings_sha256")
+    return isinstance(recorded, str) and bool(SHA256_RE.fullmatch(recorded)) and recorded != gate_settings_id(gate) \
+        and attested.get(path) == recorded
+
+
+OTHER_INVOCATION = "other-invocation"  # marker_settings: the start marker records another invocation than its receipt
+
+
+def same_invocation(body, data):
+    """Whether a start marker's own body records its receipt's invocation: the same candidate, gate and exact argument
+    list (compared as JSON values). A marker without them attests nothing."""
+    return isinstance(body, dict) and isinstance(data, dict) and isinstance(body.get("argv"), list) and \
+        all(json.dumps(body.get(k), sort_keys=True) == json.dumps(data.get(k), sort_keys=True)
+            for k in ("candidate", "gate", "argv"))
+
+
+def marker_settings(receipts):
+    """{receipt path: [the settings each of its run's own start markers records]} for receipts with a well-formed
+    run ID whose run has a start marker: the same invocation from both file names, the same well-formed run ID and
+    the same start time, read from the marker file. A marker that records no settings (an earlier controller)
+    contributes None; one whose body records another candidate, gate or argument list than the receipt contributes
+    OTHER_INVOCATION; a receipt without its own marker is absent."""
+    starts = {}
+    for path, data, ident in receipts:
+        if not data.get("pending"):
+            continue
+        try:
+            body = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(body, dict) or not run_id_of(body) or not isinstance(body.get("started"), str):
+            continue
+        settings = body.get("gate_settings_sha256")
+        starts.setdefault((ident["gate"], ident["argv"], run_id_of(body)), []).append(
+            (body["started"], settings if isinstance(settings, str) else None, body))
+    out = {}
+    for path, data, ident in receipts:
+        if data.get("pending") or not run_id_of(data):
+            continue
+        own = [settings if same_invocation(body, data) else OTHER_INVOCATION
+               for started, settings, body in starts.get((ident["gate"], ident["argv"], run_id_of(data)), [])
+               if started == data.get("started")]
+        if own:
+            out[path] = own
+    return out
+
+
+def attested_settings(receipts):
+    """{receipt path: settings digest} for receipts whose own start markers (marker_settings) all record exactly the
+    receipt's well-formed gate-settings digest. Markers are written before the gate starts and never deleted; a
+    marker that records no settings, or one that disagrees with the receipt, attests nothing."""
+    out, marks = {}, marker_settings(receipts)
+    for path, data, _ in receipts:
+        recorded = data.get("gate_settings_sha256")
+        own = marks.get(path)
+        if isinstance(recorded, str) and SHA256_RE.fullmatch(recorded) and own and all(s == recorded for s in own):
+            out[path] = recorded
+    return out
+
+
+def settle_markers(receipts):
+    """Drop run markers whose run wrote a valid receipt: the same invocation (gate and argument list, from both file
+    names), the same well-formed run ID and the same start (the marker body's start time is the receipt's, and its
+    file name records that start, which precedes the receipt's completion). That receipt is the run, whichever
+    settings it ran under. Any other marker stays outstanding for the invocation its own file name identifies."""
+    answered = {(ident["gate"], ident["argv"], run_id_of(data)): (data.get("started"), ident["stamp"], data)
+                for _, data, ident in receipts if not data.get("pending") and run_id_of(data)}
+
+    def settled(path, data, ident):
+        if not data.get("pending"):
+            return False
+        try:
+            body = read_json(path)
+        except (OSError, ValueError):
+            return False
+        match = answered.get((ident["gate"], ident["argv"], run_id_of(body)))
+        if not match or not isinstance(body, dict) or not isinstance(body.get("started"), str) or \
+                body.get("started") != match[0] or not same_invocation(body, match[2]):
+            return False  # an absent or different start or invocation: unverified, outstanding for this invocation
+        try:  # the file name's start stamp (microseconds) is the body's start (seconds), and precedes completion
+            stamp = dt.datetime.strptime(ident["stamp"], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=dt.timezone.utc)
+            started = parse_iso(body["started"])
+        except (TypeError, ValueError):
+            return False
+        return started is not None and abs((stamp - started).total_seconds()) < 2 and ident["stamp"] < match[1]
+    return [item for item in receipts if not settled(*item)]
+
+
+def gate_settings_id(gate):
+    """Identity of every setting a gate is declared with (command, argument policy, deadline and any other field):
+    required-scenario evidence must have run under exactly the current settings."""
+    return sha256_text(json.dumps(gate, sort_keys=True))
 
 
 def argv_id(argv):
@@ -7771,9 +9908,14 @@ def push_argv(cfg, root: Path, enrollment_id: str):
     return ["python", f"{Path(root).resolve().as_posix()}/agent_review.py", "push", "--enrollment", enrollment_id]
 
 
-def guarded_push(state, cfg):
+def guarded_push(state, cfg, commit=None, parent=None):
     """Built-in guarded push for repositories without their own wrapper: enrolled branch only,
-    clean tree, approved origin, fast-forward, no credentials in the feature diff, never force."""
+    clean tree, approved origin, fast-forward, no credentials in the feature diff, never force.
+    With commit and parent (an archive push), exactly the verified commit is pushed, only while the local branch
+    is at it (HeadMoved otherwise) and the remote branch was last observed at the recorded parent (RemoteMoved
+    otherwise). That observation precedes the push and is not atomic with it: the push names no expected old ref
+    (never force or force-with-lease), so a branch deleted after the observation and before Git's push negotiation
+    can be created again at the archive commit. Atomic archive publication is tracked separately (issue #40)."""
     if cfg.get("push_command"):
         raise UsageError("this project requires its own push wrapper; the built-in helper is not a push route here")
     git = Git(state["repo_root"])
@@ -7790,15 +9932,27 @@ def guarded_push(state, cfg):
             raise UsageError(f"unfinished Git operation: {marker}")
     if not git.clean():
         raise UsageError("push requires a clean worktree")
-    if git.remote_url() not in cfg["allowed_remote_urls"]:
+    url = git.remote_url()
+    if url not in cfg["allowed_remote_urls"]:
         raise UsageError("origin is not an approved remote")
     push_urls = [u for u in git("remote", "get-url", "--push", "--all", "origin").splitlines() if u.strip()]
     if not push_urls or any(u not in cfg["allowed_remote_urls"] for u in push_urls):
         raise UsageError(f"origin's effective push destination(s) {push_urls} are not all approved")
+
+    def same_origin(when):  # an observation through `origin` counts only if `origin` is still what was approved
+        if git.remote_url() != url or \
+                [u for u in git("remote", "get-url", "--push", "--all", "origin").splitlines() if u.strip()] != push_urls:
+            raise UsageError(f"origin changed {when}; nothing it reported is attributed to the enrolled repository")
     head = git.head()
+    if commit is not None and head != commit:
+        raise HeadMoved(f"the local branch moved away from the verified archive commit {short(commit)}; nothing was "
+                        "pushed")
     remote = git.remote_head(branch)
+    same_origin("during the push checks (nothing was pushed)")
+    if parent is not None and remote != parent:  # an absent branch included (a pre-push observation only)
+        raise RemoteMoved("the remote branch is not at the archive's recorded parent", remote)
     if remote and not git.is_ancestor(remote, head):
-        raise UsageError("the remote branch is not an ancestor; reconcile without force")
+        raise RemoteMoved("the remote branch is not an ancestor; reconcile without force", remote)
     git.fetch(state["target"])
     outgoing = [line.split(" ", 1) for line in
                 git("rev-list", "--objects", head, "--not", "--remotes=origin").splitlines() if line.strip()]
@@ -7816,13 +9970,19 @@ def guarded_push(state, cfg):
         if TOKEN_RE.search(text) or PEM_BEGIN_RE.search(text):
             raise UsageError(f"possible credential in {path or sha} (an outgoing version); refusing to push")
     if git.head() != head or not git.clean() or git.branch() != branch:
+        if commit is not None and git.head() != head:
+            raise HeadMoved(f"the local branch moved away from the verified archive commit {short(commit)} during the "
+                            "push checks; nothing was pushed")
         raise UsageError("the worktree changed during the push checks; nothing was pushed")
+    same_origin("during the push checks (nothing was pushed)")
     try:  # the verified object, never symbolic HEAD; tags never follow
         git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", "origin", f"{head}:refs/heads/{branch}")
     except CommandError as exc:
         raise UsageError(f"git push failed: {exc}")
-    if git.remote_head(branch) != head:
-        raise UsageError("remote verification failed after push")
+    after = git.remote_head(branch)
+    same_origin("during the push")
+    if after != head:
+        raise RemoteMoved("remote verification failed after push", after)
     return head
 
 
@@ -8186,8 +10346,10 @@ def create_foreground_sprint(args, root=HERE):
         children, branches, assigned = {}, set(), set()
         for child in plan["children"]:
             fields = {"id", "branch", "contract", "acceptance_ids"}
-            if not isinstance(child, dict) or not fields <= child.keys() <= fields | {"after"}:
-                raise ValueError("each child needs id, branch, contract and acceptance_ids, and optionally after")
+            if not isinstance(child, dict) or not fields <= child.keys() <= fields | {"after", "scenarios"}:
+                raise ValueError("each child needs id, branch, contract and acceptance_ids, and optionally after "
+                                 "and scenarios")
+            scenario_evidence.validate_specs(child.get("scenarios"), cfg.get("gates"), f"child {child['id']}")
             chunk, branch, ids = child["id"], child["branch"], child["acceptance_ids"]
             if not re.fullmatch(SPRINT_ID, chunk) or chunk in children:
                 raise ValueError(f"invalid or duplicate child ID: {chunk}")
@@ -8276,7 +10438,11 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
                 or prior.get("status") != "AWAITING_OWNER_REVIEW"):
             raise UsageError("the predecessor must have a current owner-review handoff for this sprint")
         predecessor_controller = Controller(Path(read_json(claim)["dir"]), github=gh, workflow_root=root)
-        if predecessor_controller.handoff_superseded() is not None:
+        try:
+            superseded = predecessor_controller.handoff_superseded()
+        except LandingUnknown as unknown:
+            raise UsageError(f"the predecessor's owner-review handoff cannot be verified yet: {unknown.reason}")
+        if superseded is not None:
             raise UsageError("the predecessor's owner-review handoff is no longer current")
         handoff = predecessor_controller.state["handoff"]
         base, archive = handoff["H"], handoff["A"]
@@ -8293,6 +10459,8 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
     binding = {"id": sprint_id, "sha256": digest, "chunk": chunk, "base": base, "target": target,
                "acceptance_ids": child["acceptance_ids"], "contract_sha256": child["contract_sha256"],
                "parent_sha256": sprint["parent_sha256"]}
+    if child.get("scenarios"):
+        binding["scenarios"] = child["scenarios"]
     if dependency:
         binding["dependency"] = dependency
     return binding, sprint_child_mission({**sprint, "base": base}, child)
@@ -8353,6 +10521,13 @@ def enroll(args, github=None, root=HERE, developer=None):
     plan = load_plan(args.plan, root)
     try:
         verdict_scope.plan_ids(plan)  # declared acceptance IDs are well formed
+        scenario_evidence.validate_specs(plan.get("required_scenarios"), cfg.get("gates"), "plan")
+        for cp in plan["checkpoints"]:
+            scenario_evidence.validate_specs(cp.get("required_scenarios"), cfg.get("gates"), f"checkpoint {cp['id']}")
+            # the scenarios due together at a checkpoint (its own and, at the final one, the plan's) need distinct IDs
+            scenario_evidence.validate_specs(list(cp.get("required_scenarios") or []) + list(
+                (plan.get("required_scenarios") or []) if cp["type"] == "final" else []), cfg.get("gates"),
+                f"the scenarios due together at checkpoint {cp['id']}")
     except ValueError as exc:
         raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
     git = Git(args.worktree)
@@ -8381,6 +10556,15 @@ def enroll(args, github=None, root=HERE, developer=None):
             raise UsageError("foreground enrollment refused; nothing was created: " + "; ".join(problems))
     with writer_lock(cfg["repository"], branch, top, "enroll"):
         sprint, mission_text = bind_foreground_sprint(args, cfg, git, root, gh)
+        if sprint and sprint.get("scenarios"):  # a child's scenarios are due with the plan's final ones
+            final_cp = plan["checkpoints"][-1]
+            try:
+                scenario_evidence.validate_specs(list(final_cp.get("required_scenarios") or [])
+                                                 + list(plan.get("required_scenarios") or [])
+                                                 + list(sprint["scenarios"]), cfg.get("gates"),
+                                                 "the scenarios due together at the final checkpoint")
+            except ValueError as exc:
+                raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
         mission = Path(args.mission).resolve() if args.mission else None
         if sprint is None and (mission is None or not mission.is_file()):
             raise UsageError(f"mission not found: {mission}; pass --mission or enroll a declared sprint child")
@@ -9390,21 +11574,39 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
                 controller.save()
             raise
         except (Stop, CommandError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as exc:
-            stop = exc if isinstance(exc, Stop) else Stop("PAUSED", f"operational failure during {command}: {exc}")
-            public = stop.reason
+            stop = exc if isinstance(exc, Stop) else Stop(
+                "PAUSED", f"operational failure during {command}: {exception_detail(exc)}")
+            public = stop.public  # a stop's reason may hold a command's private output; its public text never does
+            if isinstance(exc, CommandError):  # its output stays in local state: the command and exit status only
+                public = (f"operational failure during {command}: {exc.command} exited {exc.returncode}; the local "
+                          "`status` reason has its output")
+            if not isinstance(exc, (Stop, CommandError, OSError)):  # e.g. a timeout: its text names the command line
+                public = (f"operational failure during {command}: {type(exc).__name__}; the local `status` reason has "
+                          "the details")
             if isinstance(exc, OSError):  # its text names local paths: the full diagnostic stays in local state
                 public = (f"operational failure during {command}: {type(exc).__name__}"
                           + (f" (errno {exc.errno})" if exc.errno is not None else "")
                           + "; the local `status` reason names the affected path")
+            held = [c for c in (controller.state.get("held_causes") or []) if c not in stop.reason]
+            if held and not getattr(stop, "persisted", False):  # outstanding causes are never displaced by a later stop
+                stop = Stop("BLOCKED", f"{stop.reason}; outstanding: " + "; ".join(held))
+                public = f"{public}; outstanding: " + "; ".join(held)
             if getattr(stop, "persisted", False):  # saved, with its notice queued, by the transaction that caused it
                 controller.reload()
             else:
-                controller.note_displaced_capped_blocker()  # in the same save as the stop that displaces it
-                controller.state["status"], controller.state["status_reason"] = stop.status, stop.reason
-                controller.state.setdefault("transitions", []).append(
-                    {"at": now_iso(), "from": controller.state.get("phase"), "to": controller.state.get("phase"),
-                     "why": f"{stop.status}: {stop.reason}"})
-                controller.save()
+                with controller.txn():  # the stop, and the correction of a handoff edit that may have landed
+                    controller.note_displaced_capped_blocker()  # in the same save as the stop that displaces it
+                    controller.state["status"], controller.state["status_reason"] = stop.status, stop.reason
+                    controller.state.setdefault("transitions", []).append(
+                        {"at": now_iso(), "from": controller.state.get("phase"), "to": controller.state.get("phase"),
+                         "why": f"{stop.status}: {stop.reason}"})
+                    if controller.state.get("handoff_edit_at") or controller.state.get("handoff_receipt_at"):
+                        if controller.state.get("handoff_edit_at"):  # no PR read needed: the obligation is recorded
+                            controller.queue_public_op("pr_body", text=f"not ready for owner review ({public}).")
+                        controller.queue_receipt_retractions("Not ready for owner review: " + public,
+                                                             confirmed_only=True)
+                        controller.state.pop("handoff_edit_at", None)
+                        controller.state.pop("handoff_receipt_at", None)
                 controller.publish_status(stop.status, public)
             more = {}
             if extra_on_stop:  # for example a review accepted (and charged) before the stop
@@ -9870,7 +12072,7 @@ def dispatch(args, root=HERE):
                 return controller.finalize()
             return guarded(controller, "finalize", _finalize, honor_stop=True)
         if args.command == "archive":
-            return guarded(controller, "archive", lambda: controller.archive("manual"))
+            return guarded(controller, "archive", controller.archive_command)
         if args.command == "cancel":
             return guarded(controller, "cancel", lambda: controller.cancel(args.reason), mutate=False,
                            extra=lambda _: ({"cleanup_incomplete": controller.cleanup_incomplete}

@@ -146,6 +146,15 @@ scope, corrections and validation limits in the report's existing `summary`.
 This is a developer instruction, not a new reviewer invocation, approval step,
 report schema or controller-enforced acceptance gate.
 
+Required scenarios are a contract obligation, not a report claim. A plan
+checkpoint, a plan's mission-wide list or a sprint child can name a necessary
+scenario, using a declared gate, its exact arguments and the observable
+output lines. A report is admitted only when the newest controller-run receipt
+of that invocation, on the candidate, under the current gate definition,
+passed and its log shows every observation. Otherwise no reviewer is launched.
+The request binds and publishes the resolved receipt, log and line
+references. Acceptance and readiness re-check them.
+
 A valid `checkpoint_passed` advances an intermediate checkpoint to the next
 implementation phase automatically. Only a final review can produce
 `ready_for_owner_review`; the controller rejects a result whose decision does

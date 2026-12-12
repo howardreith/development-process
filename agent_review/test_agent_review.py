@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import stat
 import tempfile
 import threading
 import time
+import types
 import uuid
 import unittest
 from unittest import mock
@@ -152,12 +154,12 @@ class FakeReviewer:
         return {"model": "gpt-6.2-astra", "effort": self.effort, "sandbox": "read-only"}
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
-            on_start=None):
+            on_start=None, on_cleanup=None):
         if on_start:
             on_start(None)  # simulated: no OS process
         item = self.script.pop(0)
-        request = json.loads((Path(result_path).parent / "request.json").read_text(encoding="utf-8"))
         inbox = Path(workdir) / ".agent-review-inputs"
+        request = json.loads((inbox / "request.json").read_text(encoding="utf-8"))  # the reviewer's own copy
         guidance = inbox / "owner-guidance.md"
         amendments = inbox / "owner-amendments.md"
         self.calls.append({"request": request, "prompt": prompt, "workdir": str(workdir),
@@ -601,6 +603,1743 @@ class ArchiveRecoveryTests(Base):
         self.assertEqual(1, len(restarted.state["archive_commits"]))
         names = [p.name for p in (env.work / "docs/agent-reviews/pr-7").iterdir()]
         self.assertEqual(len(names), len({n[4:] for n in names}))  # no record archived twice
+
+    def test_push_wrapper_wording_never_invalidates_an_unchanged_candidate(self):  # R19-F3
+        """A wrapper that fails and mentions branch movement, with the remote unchanged: a retryable push failure."""
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ready = dict(ctl.state["ready_review"])
+        good_push = list(ctl.cfg["push_command"])
+        parent = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        ctl.cfg["push_command"] = [sys.executable, "-c", "import sys; sys.stderr.write('could not determine whether "
+                                   "the branch moved'); sys.exit(1)"]  # SIMULATED transient wrapper failure
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.finalize()
+        self.assertIn("resume retries", stop.exception.reason)
+        self.assertIn("could not determine whether the branch moved", stop.exception.reason)  # kept for diagnosis
+        self.assertEqual(parent, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # the remote is unchanged
+        restarted = env.controller()  # what was saved
+        self.assertEqual(ready["H"], (restarted.state.get("ready_review") or {}).get("H"))  # the ready binding survives
+        self.assertIsNotNone(restarted.state["archive_pending"]["commit"])
+        self.assertFalse(stop.exception.source_moved)  # a push failure, not observed movement
+        restarted.cfg["push_command"] = good_push
+        self.assertEqual("AWAITING_OWNER_REVIEW", restarted.finalize())  # the pending archive completes
+        self.assertFalse(restarted.state.get("archive_pending"))
+        self.assertEqual(reviews, len(env.reviewer.calls))  # no further review
+
+    def fail_archive_push(self, wrapper_code):
+        """Through the public `finalize` command: the configured push wrapper fails, leaving the archive pending."""
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        good_push = list(ctl.cfg["push_command"])
+        ctl.cfg["push_command"] = [sys.executable, "-c", wrapper_code]  # SIMULATED transient wrapper failure
+        ctl.save()
+        enrollment = ctl.state["enrollment_id"]
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        state = env.controller().state
+        self.assertTrue(state["archive_pending"]["commit"] and state.get("ready_review"))
+        return enrollment, good_push
+
+    def restore_push(self, good_push):
+        ctl = self.env.controller()
+        ctl.cfg["push_command"] = good_push
+        ctl.save()
+
+    def advance_remote(self, name):
+        """SIMULATED: another clone pushes a material commit to the enrolled branch."""
+        env = self.env
+        other = env.root / name
+        subprocess.run(["git", "clone", "--quiet", "-b", env.branch, str(env.origin), str(other)], check=True)
+        (other / f"{name}.txt").write_text("x", encoding="utf-8")
+        git(other, "add", f"{name}.txt")
+        git(other, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "material change")
+        git(other, "push", "--quiet", "origin", env.branch)
+        return git(other, "rev-parse", "HEAD")
+
+    def assert_superseded_for_a_fresh_report(self, reviews):
+        state = self.env.controller().state  # what was saved
+        self.assertEqual("BLOCKED", state["status"])
+        self.assertIn("remote branch moved", state["status_reason"])
+        self.assertIsNone(state.get("ready_review"))  # the ready binding is superseded
+        self.assertEqual(("develop", "needs_report"), (state["phase"], state["develop_context"]))  # a fresh report
+        self.assertTrue(state.get("superseded_ready"))
+        self.assertIsNone(state.get("archive_pending"))  # the superseded source's archive intent is closed
+        self.assertEqual(reviews, len(self.env.reviewer.calls))
+        return state
+
+    def public_review(self, enrollment):
+        """The foreground developer's public `review --report` for the final checkpoint."""
+        path = self.env.root / f"report-{uuid.uuid4().hex[:8]}.json"
+        ar.atomic_write_json(path, report(self.env, "final"))
+        return run_cli(self.env, ["review", "--enrollment", enrollment, "--report", str(path)])
+
+    def reach_a_fresh_handoff(self, enrollment):
+        """The developer reconciles with the branch, the owner resumes, and the new candidate is reviewed and
+        handed off through the ordinary commands (no direct edits to enrollment state)."""
+        env = self.env
+        git(env.work, "fetch", "--quiet", "origin")
+        git(env.work, "reset", "--quiet", "--hard", f"origin/{env.branch}")
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "continue on the moved branch"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        reviews = len(env.reviewer.calls)
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.public_review(enrollment)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        state = env.controller().state
+        self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), state["handoff"]["A"])
+        names = [p.name for p in (env.work / env.controller().transcript_folder()).iterdir()]
+        self.assertEqual(len(names), len({n[4:] for n in names}))  # every record archived once
+        return state
+
+    def test_a_branch_moved_before_the_archive_retry_invalidates_through_resume(self):  # R20-F4, R21-F1
+        env = self.env
+        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")  # the archive never landed
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("moved")  # the remote moves to a third commit before resume
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive push"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])  # settled by a later locked command
+        self.reach_a_fresh_handoff(enrollment)  # its records are archived again for the new candidate
+        self.assertEqual("unlanded", self.env.controller().state["superseded_archive_intents"][-1]["resolution"])
+
+    def test_a_landed_obsolete_archive_is_registered_and_the_next_candidate_reaches_handoff(self):  # R21-F1
+        env = self.env
+        enrollment, good_push = self.fail_archive_push(  # the wrapper pushes, then fails
+            "import subprocess, sys; subprocess.run(['git', '-C', r'{repo_root}', 'push', '--quiet', 'origin', "
+            "'HEAD:refs/heads/{branch}'], check=True); sys.stderr.write('wrapper failed after pushing'); sys.exit(1)")
+        pending = env.controller().state["archive_pending"]
+        self.assertEqual(pending["commit"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # landed
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("on-top")  # a material commit on top of the landed archive
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assert_superseded_for_a_fresh_report(reviews)
+        self.reach_a_fresh_handoff(enrollment)  # registered under the writer lock; the new candidate passes its check
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))  # registered
+
+    LAND_THEN_FAIL = ("import subprocess, sys; subprocess.run(['git', '-C', r'{repo_root}', 'push', '--quiet', "
+                      "'origin', 'HEAD:refs/heads/{branch}'], check=True); sys.stderr.write('failed after pushing'); "
+                      "sys.exit(1)")
+
+    def land_then_advance(self):
+        """A final archive lands, its wrapper reports failure, and another clone commits on top of it."""
+        env = self.env
+        enrollment, good_push = self.fail_archive_push(self.LAND_THEN_FAIL)
+        pending = env.controller().state["archive_pending"]
+        self.assertEqual(pending["commit"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("on-top")
+        self.restore_push(good_push)
+        return enrollment, pending, reviews
+
+    def assert_one_authenticated_copy(self, pending):
+        state = self.env.controller().state
+        self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))
+        for f in pending["files"]:  # exactly one copy, with the intended bytes, at the handoff head
+            self.assertEqual(f["sha256"], ar.sha256_file(self.env.work / f["rel"]))
+
+    def test_a_landed_archive_survives_an_unavailable_fetch_during_invalidation(self):  # R21-F1 (round 22)
+        env = self.env
+        enrollment, pending, reviews = self.land_then_advance()
+
+        def unreachable(git_, branch):  # SIMULATED: the branch cannot be fetched while the movement is handled
+            raise ar.CommandError(["git", "fetch"], argparse.Namespace(stderr="unreachable", stdout="", returncode=128))
+        with mock.patch.object(ar.Git, "fetch", unreachable):
+            code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)  # the movement is recorded regardless
+        intent = state["superseded_archive_intents"][-1]
+        self.assertIsNone(intent["resolution"])  # unknown: the exact inventory is kept for recovery
+        self.assertEqual(pending["files"], intent["files"])
+        self.reach_a_fresh_handoff(enrollment)  # access returns: registered before the successor's transcript check
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_an_unavailable_records_ledger_never_undoes_the_invalidation(self):  # R21-F1 (round 22)
+        env = self.env
+        enrollment, pending, reviews = self.land_then_advance()
+        ledger = ar.records_ledger_path(env.controller().cfg["repository"], env.controller().state["pr"]["number"])
+        real_write = ar.atomic_write_json
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the host records ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):
+            code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)  # saved although registration failed
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])
+        self.reach_a_fresh_handoff(enrollment)  # the ledger is available again: registered, then handed off
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_landed_manual_archive_is_resolved_before_the_next_report(self):  # R22-F1
+        env = self.env
+        ctl = env.controller()
+        env.reviewer.script += [{"decision": "checkpoint_passed"}]
+        self.submit(ctl, "phase-1")  # an intermediate review; no final ready review exists
+        good_push = list(ctl.cfg["push_command"])
+        ctl.cfg["push_command"] = [sys.executable, "-c", self.LAND_THEN_FAIL]
+        ctl.save()
+        enrollment = ctl.state["enrollment_id"]
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        pending = env.controller().state["archive_pending"]
+        self.assertEqual(pending["commit"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # landed
+        self.advance_remote("on-top")
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertIsNone(state.get("archive_pending"))
+        self.assertIsNotNone(state["superseded_archive_intents"][-1])
+        self.reach_a_fresh_handoff(enrollment)  # the next report is admitted and handed off
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def handed_off(self):
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+        return ctl.state["enrollment_id"], env.controller().state["handoff"]
+
+    def test_archive_after_a_handoff_refuses_a_local_only_commit(self):  # R22-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        before = (env.dir / "state.json").read_bytes()
+        env.commit("local.txt", "x\n", "local only")  # not pushed: the advertised archive stays current
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("nothing was changed", out["refused"])
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff), (state["status"], state["handoff"]))
+        self.assertIn("awaiting owner review", env.gh.body)
+        self.assertEqual("posted", state["publications"][f"final-status-{ar.short(handoff['A'])}"]["state"])
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+
+    def test_archive_after_a_handoff_reopens_when_the_branch_moved(self):  # R22-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        self.advance_remote("after-handoff")
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        self.assertTrue(state.get("superseded_handoffs"))
+        self.assertEqual("develop", state["phase"])
+        section = env.gh.body.split("agent-review:status:start")[-1].split("agent-review:status:end")[0]
+        self.assertNotIn("awaiting owner review", section)  # the PR body is corrected
+        self.assertEqual("superseded", state["publications"][f"final-status-{ar.short(handoff['A'])}"]["state"])
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+
+    def built_in_push_with(self, before_push):
+        """Public finalize with the built-in push; before_push runs just before the helper reads the branch."""
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ctl.cfg.pop("push_command")
+        ctl.save()
+        parent = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        real_push = ar.guarded_push
+
+        def racing_push(state, cfg, *args, **kwargs):
+            before_push()
+            return real_push(state, cfg, *args, **kwargs)
+        with mock.patch.object(ar, "guarded_push", racing_push):
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        return parent, reviews
+
+    def test_the_built_in_archive_push_never_publishes_a_later_local_commit(self):  # R22-F2
+        env = self.env
+        made = {}
+        parent, reviews = self.built_in_push_with(
+            lambda: made.setdefault("sha", env.commit("material.txt", "x\n", "a later material commit")))
+        self.assertEqual(parent, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # nothing was pushed
+        self.assertNotIn(made["sha"], git(env.origin, "rev-list", "--all").split())  # the material commit stays local
+        state = env.controller().state
+        self.assertEqual("BLOCKED", state["status"])
+        self.assertIn("local branch moved away from archive commit", state["status_reason"])  # the change recorded
+        self.assertIsNone(state.get("ready_review"))
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_the_built_in_archive_push_never_recreates_a_removed_branch(self):  # R22-F2
+        env = self.env
+        parent, reviews = self.built_in_push_with(
+            lambda: git(env.origin, "update-ref", "-d", f"refs/heads/{env.branch}"))  # SIMULATED: branch removed
+        self.assertEqual("", git(env.origin, "for-each-ref", f"refs/heads/{env.branch}"))  # it stays absent
+        state = self.assert_superseded_for_a_fresh_report(reviews)
+        self.assertIn("no commit", state["status_reason"])
+
+    def test_the_built_in_push_keeps_its_observation_of_a_moved_branch(self):  # R20-F4
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ctl.cfg.pop("push_command")  # the controller's built-in guarded push
+        ctl.save()
+        real_push, real_head = ar.guarded_push, ar.Git.remote_head
+        unavailable = {"on": False}
+
+        def moving_push(state, cfg, *args, **kwargs):  # the branch moves just before the built-in push reads it
+            self.advance_remote("raced")
+            try:
+                return real_push(state, cfg, *args, **kwargs)
+            finally:
+                unavailable["on"] = True  # every later lookup of the branch fails
+
+        def head_or_fail(git_, branch):
+            if unavailable["on"]:
+                raise ar.CommandError(["git", "ls-remote"], argparse.Namespace(stderr="unreachable", stdout="",
+                                                                               returncode=128))
+            return real_head(git_, branch)
+        with mock.patch.object(ar, "guarded_push", moving_push), mock.patch.object(ar.Git, "remote_head", head_or_fail):
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assert_superseded_for_a_fresh_report(reviews)
+
+    def test_a_pending_final_archive_retried_by_the_archive_command_invalidates(self):  # R20-F4
+        env = self.env
+        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("moved")
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assert_superseded_for_a_fresh_report(reviews)
+
+    def test_push_output_never_reaches_the_pr(self):  # R20-F5
+        env = self.env
+        sentinel = "PRIVATE-SENTINEL-" + uuid.uuid4().hex
+        enrollment, good_push = self.fail_archive_push(
+            f"import sys; sys.stderr.write('{sentinel} C:/Users/someone/private'); sys.exit(1)")
+        state = env.controller().state
+        self.assertIn(sentinel, state["status_reason"])  # the local diagnostic keeps the wrapper's output
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive push"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"])  # the unchanged-branch retry
+        public = [c["body"] for c in env.gh.comments_list] + [env.gh.body]
+        public += [p.read_text(encoding="utf-8") for p in (env.dir / "outbox").rglob("*") if p.is_file()]
+        public += [p.read_text(encoding="utf-8") for p in (env.work / "docs").rglob("*") if p.is_file()]
+        self.assertTrue(any("guarded push of archive commit" in text for text in public))  # the failure is visible
+        self.assertFalse([text[:200] for text in public if sentinel in text])  # its output is not
+
+    # -- round 24: reconciliation only under the writer lock; inconclusive reads stay retryable (R21-F1, R23-F2)
+    def moved_and_reset(self):
+        """A landed final archive is superseded by another clone's commit; the movement is recorded through public
+        `resume` while the branch cannot be fetched, and the developer resets onto the moved branch. The superseded
+        intent is left unresolved (by this controller and by earlier ones alike)."""
+        env = self.env
+        enrollment, pending, reviews = self.land_then_advance()
+        real_fetch = ar.Git.fetch
+
+        def branch_unfetchable(git_, branch):  # SIMULATED: the enrolled branch cannot be fetched for now
+            if branch == env.branch:
+                raise ar.CommandError(["git", "fetch"], argparse.Namespace(stderr="unreachable", stdout="",
+                                                                           returncode=128))
+            return real_fetch(git_, branch)
+        with mock.patch.object(ar.Git, "fetch", branch_unfetchable):
+            code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = self.assert_superseded_for_a_fresh_report(reviews)
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])
+        git(env.work, "fetch", "--quiet", "origin")
+        git(env.work, "reset", "--quiet", "--hard", f"origin/{env.branch}")
+        return enrollment, pending, reviews
+
+    def resume_cli(self, enrollment):
+        return run_cli(self.env, ["resume", "--enrollment", enrollment, "--reason", "continue"])
+
+    def test_an_unregistrable_landed_archive_blocks_a_successor_that_removed_its_records(self):  # R21-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        git(env.work, "rm", "--quiet", "--", *[f["rel"] for f in pending["files"]])  # the successor drops them
+        git(env.work, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "drop records")
+        env.push()
+        ledger = ar.records_ledger_path(env.controller().cfg["repository"], env.controller().state["pr"]["number"])
+        real_write = ar.atomic_write_json
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the host records ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):
+            self.resume_cli(enrollment)
+            code, out = self.public_review(enrollment)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))  # no reviewer for an unverifiable candidate
+        state = env.controller().state
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])  # retryable, not decided
+        self.assertIn("not yet established", state["status_reason"])
+        self.resume_cli(enrollment)  # the ledger is writable again: registered under the writer lock
+        code, out = self.public_review(enrollment)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))  # the removed records are now known: still no review
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertIn("was modified or removed", state["status_reason"])
+
+    def fail_git_once(self, match):
+        """SIMULATED: one Git read made after a successful fetch fails (an object that cannot be read now)."""
+        real_run, real_sub = ar.run, ar.subprocess.run
+        armed = {"on": True, "hits": 0}
+
+        def failing(argv):
+            if armed["on"] and match([str(a) for a in argv]):
+                armed["hits"] += 1
+                return subprocess.CompletedProcess(argv, 128, "", "fatal: simulated unreadable object")
+            return None
+
+        def run_(argv, *args, **kwargs):
+            return failing(argv) or real_run(argv, *args, **kwargs)
+
+        def sub_run(argv, *args, **kwargs):
+            done = failing(argv)
+            if done is not None and kwargs.get("capture_output") and not kwargs.get("text"):
+                return subprocess.CompletedProcess(argv, 128, b"", b"fatal: simulated unreadable object")
+            return done or real_sub(argv, *args, **kwargs)
+        return armed, contextlib.ExitStack(), run_, sub_run
+
+    def recover_after_a_failed_read(self, match):
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        armed, stack, run_, sub_run = self.fail_git_once(match)
+        with mock.patch.object(ar, "run", run_), mock.patch.object(ar.subprocess, "run", sub_run):
+            self.resume_cli(enrollment)
+            code, out = self.public_review(enrollment)
+        self.assertTrue(armed["hits"])  # the read really failed
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertIn("not yet established", env.controller().state["status_reason"])  # the landing is unknown
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not decided
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.resume_cli(enrollment)  # the read works again: the admitted report's review proceeds
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), state["handoff"]["A"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_an_unreadable_archive_record_after_the_fetch_stays_retryable(self):  # R21-F1
+        def show_of_a_record(argv):
+            return "show" in argv and any("docs/agent-reviews/" in a for a in argv[argv.index("show") + 1:])
+        self.recover_after_a_failed_read(show_of_a_record)
+
+    def test_a_failed_ancestry_test_is_never_a_negative_answer(self):  # R21-F1
+        def ancestry(argv):
+            return "merge-base" in argv and "--is-ancestor" in argv
+        self.recover_after_a_failed_read(ancestry)
+
+    def seed_unresolved_landed_intent(self):
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        ctl = env.controller()
+        last = ctl.state["archive_commits"][-1]
+        files = []
+        for line in git(env.work, "diff", "--name-only", last["source"], last["commit"]).splitlines():
+            text = git(env.work, "show", f"{last['commit']}:{line}")
+            files.append({"rel": line, "key": Path(line).name, "text": text,
+                          "sha256": ar.sha256_bytes(subprocess.run(["git", "-C", str(env.work), "show",
+                                                                   f"{last['commit']}:{line}"],
+                                                                  capture_output=True).stdout)})
+        # SIMULATED: an enrollment saved by the round-23 controller, whose manual archive could leave a completed
+        # handoff carrying an unresolved (now resolvable: it landed) superseded archive intent
+        ctl.state["superseded_archive_intents"] = [{"commit": last["commit"], "parent": last["source"],
+                                                    "files": files, "reason": "manual", "resolution": None}]
+        ctl.save()
+        return enrollment, handoff
+
+    def test_a_remote_status_check_never_writes_under_another_writer(self):  # R23-F2
+        env = self.env
+        enrollment, handoff = self.seed_unresolved_landed_intent()
+        ctl = env.controller()
+        ledger = ar.records_ledger_path(ctl.cfg["repository"], ctl.state["pr"]["number"])
+        before = ((env.dir / "state.json").read_bytes(), ledger.read_bytes() if ledger.exists() else None)
+        with env.controller().lock("review"):  # another command owns the writer lock
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertIn("not yet established", str(out["handoff_current"]))  # unknown: not settled by status
+        after = ((env.dir / "state.json").read_bytes(), ledger.read_bytes() if ledger.exists() else None)
+        self.assertEqual(before, after)  # neither the enrollment nor the ledger was written
+        code, out = self.resume_cli(enrollment)  # the locked recovery records the resolution
+        self.assertEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff), (state["status"], state["handoff"]))
+
+    # -- R22-F1: a completed handoff is never archived past
+    def test_archive_after_a_handoff_never_advances_past_it_after_a_dirty_stop(self):  # R22-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        before = (env.dir / "state.json").read_bytes()
+        (env.work / "scratch.txt").write_text("uncommitted\n", encoding="utf-8")  # a dirty worktree
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("nothing was changed", out["refused"])
+        (env.work / "scratch.txt").unlink()  # clean retry
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        for _ in (1, 2):
+            run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(handoff["A"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # advertised = actual
+        self.assertEqual(handoff["A"], git(env.work, "rev-parse", "HEAD"))
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff), (state["status"], state["handoff"]))
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+
+    def test_a_branch_moved_after_the_archive_read_reopens_on_the_next_observation(self):  # R22-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        real = ar.Controller.branch_head
+        moved = {}
+
+        def read_then_move(ctl):  # SIMULATED: another clone pushes right after the command's read
+            head = real(ctl)
+            moved.setdefault("sha", self.advance_remote("after-read"))
+            return head
+        with mock.patch.object(ar.Controller, "branch_head", read_then_move):
+            code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_USAGE, code, out)  # current when observed: nothing archived, nothing changed
+        self.assertEqual(moved["sha"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # not advanced by us
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])  # the next observation sees it
+        self.assertEqual(ar.EXIT_OK, code, out)
+        for _ in (1, 2):
+            run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        section = env.gh.body.split("agent-review:status:start")[-1].split("agent-review:status:end")[0]
+        self.assertNotIn("awaiting owner review", section)
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+
+    # -- R23-F1: archive observations use the approved endpoint
+    def stranger(self, with_branch):
+        """SIMULATED: an unrelated repository (optionally holding a same-named branch with unrelated history)."""
+        env = self.env
+        stranger = env.root / f"stranger-{uuid.uuid4().hex[:6]}.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(stranger)], check=True)
+        if with_branch:
+            seed = env.root / f"seed-{uuid.uuid4().hex[:6]}"
+            subprocess.run(["git", "init", "--quiet", str(seed)], check=True)
+            (seed / "other.txt").write_text("unrelated\n", encoding="utf-8")
+            git(seed, "add", "other.txt")
+            git(seed, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "unrelated")
+            git(seed, "push", "--quiet", str(stranger), f"HEAD:refs/heads/{env.branch}")
+        return stranger
+
+    def switch_origin_after_the_guard(self, stranger, approver="verify_inputs"):
+        """SIMULATED: the worktree's origin changes right after its URL is approved (by the command guard, or by the
+        archive observation's own approval)."""
+        env, switched = self.env, {"n": 0}
+        real = ar.Git.remote_url
+
+        def approve_then_switch(git_):
+            url = real(git_)
+            if not switched["n"] and any(f.function == approver for f in __import__("inspect").stack()):
+                git(env.work, "remote", "set-url", "origin", str(stranger))
+                switched["n"] += 1
+            return url
+        return switched, mock.patch.object(ar.Git, "remote_url", approve_then_switch)
+
+    def test_a_completed_handoff_is_judged_only_from_the_approved_repository(self):  # R23-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        approved = git(env.work, "remote", "get-url", "origin")
+        before = (env.dir / "state.json").read_bytes()
+        switched, patch = self.switch_origin_after_the_guard(self.stranger(with_branch=False))
+        with patch:
+            code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertEqual(ar.EXIT_USAGE, code, out)  # never reopened by another repository's missing branch
+        self.assertEqual(before, (env.dir / "state.json").read_bytes())
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        self.assertEqual(handoff, env.controller().state["handoff"])
+
+    def test_a_landed_archive_is_never_decided_by_another_repository(self):  # R23-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)  # its same-named branch has unrelated history
+        switched, patch = self.switch_origin_after_the_guard(stranger)
+        with patch:  # changed after the command guard's check: observed as unavailable, nothing decided
+            code, out = self.resume_cli(enrollment)
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not "unlanded"
+        switched, patch = self.switch_origin_after_the_guard(stranger, approver="fetch_attributed")
+        with patch:  # changed after the observation's own approval: the read is not attributed, nothing decided
+            code, out = self.resume_cli(enrollment)
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.resume_cli(enrollment)  # the enrolled repository decides
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.public_review(enrollment)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+
+    def test_the_outstanding_recovery_cases_together(self):  # R21-F1, R22-F1, R23-F1, R23-F2 interacting
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()  # landing unknown after the recorded movement
+        ledger = ar.records_ledger_path(env.controller().cfg["repository"], env.controller().state["pr"]["number"])
+        snapshot = lambda: ((env.dir / "state.json").read_bytes(), ledger.read_bytes() if ledger.exists() else None)
+        before = snapshot()
+        with env.controller().lock("review"):  # another writer: an observation writes nothing
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(before, snapshot())
+        approved = git(env.work, "remote", "get-url", "origin")
+        switched, patch = self.switch_origin_after_the_guard(self.stranger(with_branch=True))
+        with patch:  # another repository after approval: nothing decided
+            self.resume_cli(enrollment)
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        real_write = ar.atomic_write_json
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):  # landed, but not registrable yet
+            self.resume_cli(enrollment)
+            code, out = self.public_review(enrollment)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))  # never admitted while the inventory is incomplete
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.resume_cli(enrollment)  # everything readable again: registered, then reviewed once
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assert_one_authenticated_copy(pending)
+        handoff = env.controller().state["handoff"]
+        code, out = run_cli(env, ["archive", "--enrollment", enrollment])  # never archived past the handoff
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        self.assertIs(True, out["handoff_current"], out)
+        self.assertEqual(handoff["A"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))
+        self.assertEqual(1, len([k for k, p in env.controller().state["publications"].items()
+                                 if k.startswith("final-status-") and p["state"] == "posted"]))
+
+
+    # -- round 25
+    def test_a_shallow_boundary_never_decides_that_an_archive_did_not_land(self):  # R21-F1 (round 24)
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        shallow = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (shallow if shallow.is_absolute() else env.work / shallow) / "shallow"
+        tip = git(env.work, "rev-parse", "HEAD")  # the successor, whose parent is the landed archive
+        shallow.write_text(tip + "\n", encoding="utf-8")  # SIMULATED: history truncated at the successor
+        try:
+            self.assertEqual("true", git(env.work, "rev-parse", "--is-shallow-repository"))
+            self.resume_cli(enrollment)  # the locked reconciliation sees "not an ancestor" only past the boundary
+            self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not unlanded
+        finally:
+            shallow.unlink()  # full history restored
+        self.reach_a_fresh_handoff(enrollment)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_pruned_obsolete_archive_is_settled_from_the_complete_branch(self):  # R21-F1 (round 24)
+        env = self.env
+        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")  # the archive never landed
+        pending = env.controller().state["archive_pending"]
+        reviews = len(env.reviewer.calls)
+        self.advance_remote("moved")
+        self.restore_push(good_push)
+        code, out = run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive push"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assert_superseded_for_a_fresh_report(reviews)
+        git(env.work, "fetch", "--quiet", "origin")
+        git(env.work, "reset", "--quiet", "--hard", f"origin/{env.branch}")
+        git(env.work, "reflog", "expire", "--expire-unreachable=now", "--all")
+        git(env.work, "gc", "--quiet", "--prune=now")  # the obsolete local archive commit is pruned
+        self.assertNotEqual(0, subprocess.run(["git", "-C", str(env.work), "cat-file", "-e", pending["commit"]],
+                                              capture_output=True).returncode)
+        self.reach_a_fresh_handoff(enrollment)  # settled from the complete approved branch; records archived again
+        self.assertEqual("unlanded", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+
+    def test_an_origin_change_during_the_archive_push_publishes_nothing_elsewhere(self):  # R24-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ctl.cfg.pop("push_command")  # the built-in guarded push
+        ctl.save()
+        parent = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        stranger = self.stranger(with_branch=False)
+        git(env.work, "push", "--quiet", str(stranger), "master:refs/heads/master")  # another writable repository
+        # holding the target branch and no feature branch
+        approved = git(env.work, "remote", "get-url", "origin")
+        real = ar.Git.__call__
+        switched = {"n": 0}
+
+        def switch_after_approval(git_, *args, **kwargs):  # SIMULATED: origin changes after the push URLs' approval
+            out = real(git_, *args, **kwargs)
+            if args[:4] == ("remote", "get-url", "--push", "--all") and not switched["n"]:
+                git(env.work, "remote", "set-url", "origin", str(stranger))
+                switched["n"] += 1
+            return out
+        with mock.patch.object(ar.Git, "__call__", switch_after_approval):
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertEqual("", git(stranger, "for-each-ref", f"refs/heads/{env.branch}"))  # nothing published there
+        self.assertEqual(parent, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # not yet published
+        self.assertEqual(ar.EXIT_PAUSED, code, out)  # a retryable push failure, never another repository's ref
+        state = env.controller().state
+        self.assertIn("origin changed", state["status_reason"])
+        self.assertTrue(state.get("ready_review") and state["archive_pending"]["commit"])  # the review is kept
+        code, out = self.resume_cli(ctl.state["enrollment_id"])  # origin restored: the pending archive completes
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        archive = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        self.assertEqual(archive, env.controller().state["handoff"]["A"])
+        self.assertEqual(0, subprocess.run(["git", "-C", str(env.origin), "merge-base", "--is-ancestor", parent, archive],
+                                           capture_output=True).returncode)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_confirmed_handoff_move_reopens_even_if_local_head_is_unreadable(self):  # R24-F3
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        self.advance_remote("after-handoff")
+        real_head = ar.Git.head
+
+        def head_fails(git_):  # SIMULATED: the local HEAD lookup is unavailable
+            raise ar.CommandError(["git", "rev-parse"], argparse.Namespace(stderr="unavailable", stdout="",
+                                                                           returncode=128))
+        with mock.patch.object(ar.Git, "head", head_fails):
+            code, out = run_cli(env, ["archive", "--enrollment", enrollment])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        for _ in (1, 2):
+            run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        section = env.gh.body.split("agent-review:status:start")[-1].split("agent-review:status:end")[0]
+        self.assertNotIn("awaiting owner review", section)
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+
+    def test_a_ledger_outage_keeps_a_completed_review_for_a_later_retry(self):  # R24-F4
+        env = self.env
+        enrollment, handoff = self.seed_unresolved_landed_intent()
+        ready = env.controller().state["ready_review"]
+        ledger = ar.records_ledger_path(env.controller().cfg["repository"], env.controller().state["pr"]["number"])
+        real_write = ar.atomic_write_json
+        reviews = len(env.reviewer.calls)
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):
+            code, out = self.resume_cli(enrollment)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("the handoff is unchanged", out["refused"])
+        state = env.controller().state
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff, ready), (state["status"], state["handoff"],
+                                                                     state["ready_review"]))
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])
+        code, out = self.resume_cli(enrollment)  # the ledger is back: registered, the handoff verified current
+        self.assertEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff["H"], handoff["A"]),
+                         (state["status"], state["handoff"]["H"], state["handoff"]["A"]))
+        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+
+
+    # -- round 26
+    def test_a_shallow_boundary_at_the_landed_archive_decides_nothing(self):  # R21-F1 (round 25)
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        shallow = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (shallow if shallow.is_absolute() else env.work / shallow) / "shallow"
+        shallow.write_text(pending["commit"] + "\n", encoding="utf-8")  # SIMULATED: the boundary is the archive
+        try:  # its recorded parent stays readable locally, but the walk cannot reach it
+            self.assertEqual(0, subprocess.run(["git", "-C", str(env.work), "cat-file", "-e", pending["parent"]],
+                                               capture_output=True).returncode)
+            self.resume_cli(enrollment)
+            self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not mismatch
+        finally:
+            shallow.unlink()
+        self.reach_a_fresh_handoff(enrollment)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_missing_ancestor_of_the_branch_is_not_a_pruned_nonmember(self):  # R21-F1 (round 25)
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        common = common if common.is_absolute() else env.work / common
+        loose = common / "objects" / pending["commit"][:2] / pending["commit"][2:]
+        self.assertTrue(loose.is_file())  # the landed archive commit, an ancestor of the branch tip
+        moved = loose.with_name(loose.name + ".away")
+        loose.rename(moved)  # SIMULATED: an object of the branch's own history cannot be read
+        try:
+            self.resume_cli(enrollment)
+            self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not unlanded
+        finally:
+            moved.rename(loose)
+        self.reach_a_fresh_handoff(enrollment)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_two_approved_urls_for_one_repository_still_finalize(self):  # R25-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        alias = env.origin.resolve().as_uri()  # a second approved URL for the same repository
+        ctl.cfg.pop("push_command")
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {alias})
+        ctl.save()
+        approved = git(env.work, "remote", "get-url", "origin")
+        git(env.work, "remote", "set-url", "--add", "--push", "origin", approved)
+        git(env.work, "remote", "set-url", "--add", "--push", "origin", alias)
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"),
+                         env.controller().state["handoff"]["A"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_the_push_helper_refuses_when_origin_changes_during_its_checks(self):  # R25-F4
+        env = self.env
+        ctl = env.controller()
+        ctl.cfg.pop("push_command")
+        ctl.save()
+        before = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        stranger = self.stranger(with_branch=False)
+        seed = env.root / "stranger-target"
+        subprocess.run(["git", "init", "--quiet", "-b", "master", str(seed)], check=True)
+        (seed / "other.txt").write_text("a different target history\n", encoding="utf-8")
+        git(seed, "add", "other.txt")
+        git(seed, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "--quiet", "-m", "other target")
+        git(seed, "push", "--quiet", str(stranger), "master:refs/heads/master")
+        env.commit("feature.txt", "v2\n", "an outgoing change")
+        approved = git(env.work, "remote", "get-url", "origin")
+        real = ar.Git.__call__
+        switched = {"n": 0}
+
+        def switch_at_the_target_fetch(git_, *args, **kwargs):  # SIMULATED: origin changes after its approval
+            if args[:1] == ("fetch",) and not switched["n"]:
+                git(env.work, "remote", "set-url", "origin", str(stranger))
+                switched["n"] += 1
+            return real(git_, *args, **kwargs)
+        with mock.patch.object(ar.Git, "__call__", switch_at_the_target_fetch):
+            code, out = run_cli(env, ["push", "--enrollment", ctl.state["enrollment_id"]])
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertIn("origin changed", json.dumps(out))
+        self.assertEqual(before, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # nothing published
+        self.assertEqual("", git(stranger, "for-each-ref", f"refs/heads/{env.branch}"))
+
+    def test_a_confirmed_move_retires_a_handoff_during_a_ledger_outage(self):  # R25-F2
+        env = self.env
+        enrollment, handoff = self.seed_unresolved_landed_intent()
+        ledger = ar.records_ledger_path(env.controller().cfg["repository"], env.controller().state["pr"]["number"])
+        real_write = ar.atomic_write_json
+        self.advance_remote("after-handoff")
+        env.gh.pr_overrides = {"headRefOid": handoff["A"]}  # GitHub's PR view still shows the handoff's archive
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):
+            code, out = self.resume_cli(enrollment)
+        env.gh.pr_overrides = {}
+        self.assertNotEqual(ar.EXIT_USAGE, code, out)  # decided, not held
+        for _ in (1, 2):
+            run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+
+
+    # -- round 27
+    def test_a_rewritten_approved_url_never_decides_a_landing(self):  # R26-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)  # a same-named branch with unrelated history
+        git(env.work, "config", f"url.{approved}.insteadOf", "enrolled-alias:")
+        git(env.work, "remote", "set-url", "origin", "enrolled-alias:")  # expands to the approved URL
+        git(env.work, "config", f"url.{stranger}.insteadOf", approved)  # SIMULATED: which Git would rewrite again
+        self.assertEqual(approved, git(env.work, "remote", "get-url", "origin"))
+        self.resume_cli(enrollment)  # read through the named route, which Git resolves to the approved repository
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        git(env.work, "config", "--unset", f"url.{stranger}.insteadOf")
+        self.reach_a_fresh_handoff(enrollment)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_changed_origin_cannot_retract_a_handoff_during_an_unknown_landing(self):  # R26-F1
+        env = self.env
+        enrollment, handoff = self.seed_unresolved_landed_intent()
+        ready = env.controller().state["ready_review"]
+        reviews = len(env.reviewer.calls)
+        stranger = self.stranger(with_branch=False)
+        git(env.work, "push", "--quiet", str(stranger), "master:refs/heads/master")  # the same target, no feature
+        approved = git(env.work, "remote", "get-url", "origin")
+        switched, patch = self.switch_origin_after_the_guard(stranger, approver="resume")
+        with patch:
+            code, out = self.resume_cli(enrollment)
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertEqual(1, switched["n"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual((handoff, ready), (state["handoff"], state["ready_review"]))
+        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        code, out = self.resume_cli(enrollment)  # the enrolled repository: registered, the same handoff current
+        self.assertEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff["H"], handoff["A"]),
+                         (state["status"], state["handoff"]["H"], state["handoff"]["A"]))
+
+    def test_a_shallow_boundary_at_the_handoff_keeps_it_unchanged(self):  # R26-F2
+        env = self.env
+        enrollment, handoff = self.seed_unresolved_landed_intent()
+        ready = env.controller().state["ready_review"]
+        reviews = len(env.reviewer.calls)
+        shallow = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (shallow if shallow.is_absolute() else env.work / shallow) / "shallow"
+        shallow.write_text(handoff["A"] + "\n", encoding="utf-8")  # SIMULATED: the boundary is the archive A
+        try:
+            self.assertEqual(0, subprocess.run(["git", "-C", str(env.work), "cat-file", "-e", handoff["H"]],
+                                               capture_output=True).returncode)  # its parent H stays readable
+            code, out = self.resume_cli(enrollment)
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("the handoff is unchanged", out["refused"])
+        finally:
+            shallow.unlink()
+        state = env.controller().state
+        self.assertEqual((handoff, ready), (state["handoff"], state["ready_review"]))
+        self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        code, out = self.resume_cli(enrollment)  # full history: the same handoff verifies
+        self.assertEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual(("AWAITING_OWNER_REVIEW", handoff["H"], handoff["A"]),
+                         (state["status"], state["handoff"]["H"], state["handoff"]["A"]))
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+
+    def test_a_rewrite_added_during_the_landing_read_decides_nothing(self):  # R26-F1 (round 27)
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)
+        real = ar.Git.remote_url
+        added = {"n": 0}
+
+        def precheck_then_rewrite(git_):  # SIMULATED: a rewrite to another repository appears after the precheck
+            url = real(git_)
+            if not added["n"] and any(f.function == "fetch_attributed" for f in __import__("inspect").stack()):
+                git(env.work, "config", f"url.{stranger}.insteadOf", approved)
+                added["n"] += 1
+            return url
+        with mock.patch.object(ar.Git, "remote_url", precheck_then_rewrite):
+            self.resume_cli(enrollment)
+        git(env.work, "config", "--unset", f"url.{stranger}.insteadOf")
+        self.assertEqual(1, added["n"])
+        self.assertIsNone(env.controller().state["superseded_archive_intents"][-1]["resolution"])  # not unlanded
+        self.reach_a_fresh_handoff(enrollment)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def test_two_approved_aliases_with_a_two_stage_rewrite_finalize(self):  # R27-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        approved = git(env.work, "remote", "get-url", "origin")
+        alias = env.origin.resolve().as_uri()  # another approved spelling of the same repository
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {alias})
+        ctl.save()
+        git(env.work, "config", f"url.{approved}.insteadOf", "enrolled-alias:")
+        git(env.work, "config", f"url.{alias}.insteadOf", approved)  # supplying it directly reaches the other alias
+        git(env.work, "remote", "set-url", "origin", "enrolled-alias:")
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), env.controller().state["handoff"]["A"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_proven_source_edit_in_a_shallow_checkout_reopens_development(self):  # R27-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        env.commit("feature.txt", "edited after the ready verdict\n", "a source edit on top of H")
+        env.push()
+        shallow = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (shallow if shallow.is_absolute() else env.work / shallow) / "shallow"
+        shallow.write_text(env.base_root + "\n", encoding="utf-8")  # SIMULATED: a boundary older than the merge base
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual("develop", state["phase"])
+        self.assertIsNone(state.get("ready_review"))
+        self.assertIn("material change", state["status_reason"])
+
+
+    def test_readiness_rereads_the_branch_after_waiting_for_the_pr_view(self):  # R28-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        enrollment = ctl.state["enrollment_id"]
+        real_pr = env.gh.pr
+        phase = {"n": 0, "archive": None}
+
+        def lagging_pr(number):  # SIMULATED: the PR view lags the archive push, then catches up while another
+            data = dict(real_pr(number))  # clone advances the branch
+            inside = any(f.function == "readiness" for f in __import__("inspect").stack())
+            if inside and phase["n"] == 0:
+                phase["n"], phase["archive"] = 1, data["headRefOid"]
+                data["headRefOid"] = git(env.origin, "rev-parse", f"{data['headRefOid']}^")
+            elif inside and phase["n"] == 1:
+                phase["n"] = 2
+                self.advance_remote("during-the-wait")
+                data["headRefOid"] = phase["archive"]
+            return data
+        env.gh.pr = lagging_pr
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        env.gh.pr = real_pr
+        self.assertEqual(2, phase["n"])
+        self.assertNotEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        state = env.controller().state
+        self.assertNotEqual("posted", (state["publications"].get(f"final-status-{ar.short(phase['archive'])}")
+                                       or {}).get("state"))
+        self.assertFalse(any("awaiting owner review" in c["body"] for c in env.gh.comments_list))
+
+    def test_the_landing_fetch_reads_the_approved_url_and_leaves_tracking_refs_alone(self):  # R28-F1, R26-F1
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        tracking = f"refs/remotes/origin/{env.branch}"
+        before = git(env.work, "rev-parse", tracking)
+        self.resume_cli(enrollment)  # locked reconciliation through the one-command alias of the approved URL
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(before, git(env.work, "rev-parse", tracking))  # the push scan's tracking ref is untouched
+        self.assertEqual("", git(env.work, "for-each-ref", "refs/agent-review/"))  # no prefix-named refs either
+        self.reach_a_fresh_handoff(enrollment)
+        self.assert_one_authenticated_copy(pending)
+
+    def user_level_rewrite(self, rule_from, rule_to):
+        """A stable user-level Git configuration (GIT_CONFIG_GLOBAL) holding one URL rewrite."""
+        path = self.env.root / f"user-{uuid.uuid4().hex[:6]}.gitconfig"
+        quote = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'  # Git config escaping
+        path.write_text(f"[url {quote(rule_to)}]\n\tinsteadOf = {quote(rule_from)}\n", encoding="utf-8")
+        return mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(path)})
+
+    def test_a_stable_user_level_rewrite_never_decides_a_landing(self):  # R26-F1 (round 29)
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=True)  # a same-named branch with unrelated history
+        git(env.work, "config", f"url.{approved}.insteadOf", "enrolled-alias:")
+        git(env.work, "remote", "set-url", "origin", "enrolled-alias:")  # expands to the approved URL
+        with self.user_level_rewrite(approved, str(stranger)):  # which a user-level rule sends elsewhere if reused
+            self.assertEqual(approved, git(env.work, "remote", "get-url", "origin"))
+            self.resume_cli(enrollment)
+            state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])  # the enrolled repository
+        self.reach_a_fresh_handoff(enrollment)
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_named_origin_reading_from_the_push_helper_is_confirmed_before_it_decides(self):  # R26-F1 (round 29)
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ctl.cfg.pop("push_command")  # the built-in guarded push
+        ctl.save()
+        parent = git(env.origin, "rev-parse", f"refs/heads/{env.branch}")
+        approved = git(env.work, "remote", "get-url", "origin")
+        stranger = self.stranger(with_branch=False)
+        real = ar.Git.remote_head
+        switched = {"n": 0}
+
+        def other_repository_for_the_parent_read(git_, branch):  # SIMULATED: only the helper's parent lookup
+            if not switched["n"] and any(f.function == "guarded_push" for f in __import__("inspect").stack()):
+                switched["n"] += 1
+                git(env.work, "remote", "set-url", "origin", str(stranger))
+                try:
+                    return real(git_, branch)
+                finally:
+                    git(env.work, "remote", "set-url", "origin", approved)
+            return real(git_, branch)
+        with mock.patch.object(ar.Git, "remote_head", other_repository_for_the_parent_read):
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual(1, switched["n"])
+        self.assertEqual(ar.EXIT_PAUSED, code, out)  # unconfirmed: a retryable push failure
+        state = env.controller().state
+        self.assertTrue(state.get("ready_review") and state["archive_pending"]["commit"])  # review and inventory kept
+        self.assertEqual(parent, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))
+        self.assertEqual(0, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
+        code, out = self.resume_cli(ctl.state["enrollment_id"])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def history_override_blocks_then_recovers(self, install, remove):
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        tip = git(env.work, "rev-parse", "HEAD")  # the successor; its parent is the landed archive
+        install(tip, pending["parent"])  # its local ancestry view now omits the archive
+        try:
+            self.assertNotIn(pending["commit"], git(env.work, "rev-list", tip).split())
+            self.resume_cli(enrollment)
+            state = env.controller().state
+            self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])  # never 'unlanded'
+            code, out = self.public_review(enrollment)
+            self.assertNotEqual(ar.EXIT_OK, code, out)
+            self.assertIn("history is altered", env.controller().state["status_reason"])  # actionable
+            self.assertEqual(reviews, len(env.reviewer.calls))
+        finally:
+            remove(tip)  # the developer removes the override; the controller never touches it
+        env.reviewer.script += [{"decision": "ready_for_owner_review"}]
+        code, out = self.resume_cli(enrollment)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        self.assert_one_authenticated_copy(pending)
+
+    def replacement_never_hides_a_landed_archive(self, namespace=None):
+        """Replacement refs are ignored for the archive decision, in whichever namespace Git uses, so the recorded
+        ancestry decides at once; the developer's replacement is left in place."""
+        env = self.env
+        enrollment, pending, reviews = self.moved_and_reset()
+        tip = git(env.work, "rev-parse", "HEAD")
+        extra = {"GIT_REPLACE_REF_BASE": namespace} if namespace else {}
+        with mock.patch.dict(os.environ, extra):
+            git(env.work, "replace", "--graft", tip, pending["parent"])  # the visible view omits the archive
+            self.assertNotIn(pending["commit"], git(env.work, "rev-list", tip).split())
+            if namespace:
+                self.assertEqual("", git(env.work, "for-each-ref", "refs/replace/"))  # the default namespace is empty
+            self.resume_cli(enrollment)
+            self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+            self.assertTrue(git(env.work, "for-each-ref", namespace or "refs/replace/"))  # never changed
+            git(env.work, "replace", "-d", tip)  # the developer removes it before the successor's review
+        self.reach_a_fresh_handoff(enrollment)
+        self.assert_one_authenticated_copy(pending)
+
+    def test_a_replacement_ref_never_makes_a_landed_archive_unlanded(self):  # R29-F1
+        self.replacement_never_hides_a_landed_archive()
+
+    def test_a_replacement_in_another_namespace_never_hides_a_landed_archive(self):  # R29-F1 (round 30)
+        self.replacement_never_hides_a_landed_archive("refs/alt-replace/")
+
+    def test_a_legacy_graft_never_makes_a_landed_archive_unlanded(self):  # R29-F1
+        env = self.env
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+
+        def install(tip, parent):
+            grafts.parent.mkdir(parents=True, exist_ok=True)
+            grafts.write_text(f"{tip} {parent}\n", encoding="utf-8")
+        self.history_override_blocks_then_recovers(install, lambda tip: grafts.unlink())
+
+    def test_observation_refs_never_collide_across_branch_prefixes(self):  # R29-F3
+        env = self.env
+        ctl = env.controller()
+        git(env.work, "push", "--quiet", "origin", "master:refs/heads/release")
+        git(env.work, "update-ref", "refs/agent-review/observed/release", "HEAD")  # an earlier controller's ref
+        first = ctl.fetch_attributed("release")
+        git(env.work, "push", "--quiet", "origin", ":refs/heads/release")  # retired
+        git(env.work, "push", "--quiet", "origin", "master:refs/heads/release/next")  # a later target
+        git(env.work, "fetch", "--quiet", "--prune", "origin")
+        self.assertEqual(first, ctl.fetch_attributed("release/next"))  # no manual cleanup of controller refs
+        refs = git(env.work, "for-each-ref", "--format=%(refname)", "refs/agent-review-observed/").split()
+        self.assertEqual(2, len(refs))
+        self.assertTrue(all(r.count("/") == 2 for r in refs))  # flat digest names
+
+    def ssh_route(self):
+        """SIMULATED transport: an approved ssh:// URL reachable only through the worktree's own core.sshCommand
+        (a local helper that serves the disposable repository); nothing is configured outside the repository."""
+        env = self.env
+        helper = env.root / "fixture-ssh.py"
+        helper.write_text(
+            "import shlex, subprocess, sys\n"
+            "if '-G' in sys.argv: sys.exit(1)\n"
+            "parts = shlex.split(sys.argv[-1])\n"
+            "path = parts[1][1:] if parts[1][:1] == '/' and parts[1][2:3] == ':' else parts[1]\n"
+            "sys.exit(subprocess.run(['git', parts[0][4:], path]).returncode)\n", encoding="utf-8")
+        url = "ssh://fixture-host/" + env.origin.resolve().as_posix().lstrip("/")
+        git(env.work, "config", "core.sshCommand",
+            f'"{Path(sys.executable).as_posix()}" "{helper.resolve().as_posix()}"')
+        git(env.work, "remote", "set-url", "origin", url)
+        ctl = env.controller()
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {url})
+        ctl.save()
+        return url
+
+    def test_repository_scoped_authentication_still_finalizes_and_reverifies(self):  # R29-F2
+        env = self.env
+        url = self.ssh_route()
+        self.assertTrue(git(env.work, "ls-remote", "--heads", "origin"))  # normal Git access works
+        self.assertNotEqual(0, subprocess.run(["git", "ls-remote", url], cwd=str(env.root), capture_output=True)
+                            .returncode)  # and only through the repository's own setting
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        code, out = run_cli(env, ["status", "--enrollment", ctl.state["enrollment_id"], "--remote"])
+        self.assertIs(True, out["handoff_current"], out)
+        code, out = self.resume_cli(ctl.state["enrollment_id"])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_real_branch_read_failure_keeps_git_output_private(self):  # R28-F3, R29-F4
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        enrollment = ctl.state["enrollment_id"]
+        marker = "PRIVATE-GIT-DIAGNOSTIC-" + uuid.uuid4().hex
+        marked = env.root / f"origin-{marker}.git"  # the same repository at a path carrying a harmless marker
+        subprocess.run(["git", "clone", "--quiet", "--bare", str(env.origin), str(marked)], check=True)
+        git(env.work, "remote", "set-url", "origin", str(marked))
+        ctl = env.controller()
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {str(marked)})
+        ctl.save()
+        away = marked.with_name("moved-away.git")
+        real_pr, original = env.gh.pr, env.origin
+        env.origin = marked  # the simulated PR follows the marked repository
+        moved, last = {"n": 0}, {}
+
+        def pr_then_outage(number):  # the simulated GitHub stays available (its last view); the repository goes
+            if marked.exists():
+                last["data"] = real_pr(number)
+            data = dict(last["data"])
+            if not moved["n"] and any(f.function == "readiness" for f in __import__("inspect").stack()):
+                moved["n"] += 1
+                marked.rename(away)
+            return data
+        env.gh.pr = pr_then_outage
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", enrollment])
+        finally:
+            env.gh.pr, env.origin = real_pr, original
+            if away.exists():
+                away.rename(marked)
+        self.assertEqual(1, moved["n"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertIn("could not be read", state["status_reason"])  # actionable
+        public = [c["body"] for c in env.gh.comments_list] + [env.gh.body]
+        public += [p.read_text(encoding="utf-8") for p in (env.dir / "outbox").rglob("*") if p.is_file()]
+        self.assertFalse([text[:200] for text in public if marker in text])
+
+
+    def test_an_established_helper_reading_survives_a_later_outage(self):  # R26-F1 (round 30)
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ctl.cfg.pop("push_command")  # the built-in guarded push
+        ctl.save()
+        real_head, real_pr = ar.Git.remote_head, env.gh.pr
+        away, last, outage, moved = env.origin.with_name("origin-away.git"), {}, {"n": 0}, {}
+
+        def read_then_outage(git_, branch):  # genuine movement just before the helper's parent read, which
+            inside = not outage["n"] and any(f.function == "guarded_push" for f in __import__("inspect").stack())
+            if inside:  # succeeds; then the transport is lost
+                moved["sha"] = self.advance_remote("third")
+            head = real_head(git_, branch)
+            if inside:
+                outage["n"] += 1
+                env.origin.rename(away)
+            return head
+
+        def pr(number):  # the simulated GitHub stays available (its last view)
+            if env.origin.exists():
+                last["data"] = real_pr(number)
+            return dict(last["data"])
+        env.gh.pr = pr
+        try:
+            with mock.patch.object(ar.Git, "remote_head", read_then_outage):
+                code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            env.gh.pr = real_pr
+            if away.exists():
+                away.rename(env.origin)
+        self.assertEqual(1, outage["n"])
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state  # reloaded
+        self.assertIsNone(state.get("ready_review"))  # superseded by the established movement
+        self.assertIn(ar.short(moved["sha"]), state["status_reason"])
+        self.assertTrue(state["superseded_archive_intents"][-1]["files"])  # inventory kept for reconciliation
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def upload_service_route(self, multiline=False, carriage_return=False):
+        """SIMULATED access: origin's approved URL is only reachable through its own per-remote upload and receive
+        services (remote.origin.uploadpack / receivepack), which serve the disposable repository."""
+        env = self.env
+        helper = env.root / "fixture-service.py"
+        # the token as the platform's own named-origin Git passes it: POSIX shells keep the literal carriage return;
+        # Git for Windows' shell drops it for every route alike
+        expected = "marker" if os.name == "nt" else "mark\rer"
+        helper.write_text("import subprocess, sys\n"
+                          + (f"if sys.argv[1] == 'upload-pack' and {expected!r} not in sys.argv: sys.exit(3)  # the exact token Git passes matters\n"
+                             if carriage_return else "")
+                          + f"sys.exit(subprocess.run(['git', sys.argv[1], {str(env.origin.resolve())!r}]).returncode)\n",
+                          encoding="utf-8")
+        url = str(env.root / "reachable-only-through-origin.git")
+        command = f'"{Path(sys.executable).as_posix()}" "{helper.resolve().as_posix()}"'
+        prefix = "FIXTURE_SERVICE=1\n" if multiline else ""  # a stable two-line service command
+        suffix = " 'mark\rer'" if carriage_return else ""  # an argument holding a literal carriage return
+        subprocess.run(["git", "-C", str(env.work), "config", "remote.origin.uploadpack",
+                        f"{prefix}{command} upload-pack{suffix}"], check=True)
+        git(env.work, "config", "remote.origin.receivepack", f"{command} receive-pack")
+        git(env.work, "remote", "set-url", "origin", url)
+        ctl = env.controller()
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {url})
+        ctl.save()
+        return url
+
+    def test_per_remote_access_settings_still_finalize_and_reverify(self):  # R29-F2 (round 30)
+        self.per_remote_access_settings_still_finalize_and_reverify()
+
+    def test_a_multiline_per_remote_setting_is_carried_whole(self):  # R29-F2 (round 31)
+        env = self.env
+        self.per_remote_access_settings_still_finalize_and_reverify(multiline=True)
+        self.assertIn("\n", git(env.work, "config", "remote.origin.uploadpack"))
+
+    def test_a_carriage_return_in_a_per_remote_setting_is_preserved(self):  # R29-F2 (round 32)
+        self.per_remote_access_settings_still_finalize_and_reverify(multiline=True, carriage_return=True)
+
+    def test_a_separate_git_config_file_does_not_hide_origin_settings(self):  # R29-F2 (round 32)
+        env = self.env
+        other = env.root / "queries-only.gitconfig"
+        other.write_text("[user]\n\tname = someone\n", encoding="utf-8")
+        self.per_remote_access_settings_still_finalize_and_reverify(environment={"GIT_CONFIG": str(other)})
+
+    def per_remote_access_settings_still_finalize_and_reverify(self, multiline=False, carriage_return=False,
+                                                                environment=None):
+        env = self.env
+        url = self.upload_service_route(multiline, carriage_return)
+        patch = mock.patch.dict(os.environ, environment or {})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.assertTrue(git(env.work, "ls-remote", "--heads", "origin"))  # normal Git access works
+        self.assertNotEqual(0, subprocess.run(["git", "-C", str(env.work), "ls-remote", url],
+                                              capture_output=True).returncode)  # only through origin's settings
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        code, out = run_cli(env, ["status", "--enrollment", ctl.state["enrollment_id"], "--remote"])
+        self.assertIs(True, out["handoff_current"], out)
+        code, out = self.resume_cli(ctl.state["enrollment_id"])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+
+    def test_an_unreadable_reviewed_commit_leaves_the_handoff_unknown(self):  # R31-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        loose = (common if common.is_absolute() else env.work / common) / "objects" / handoff["H"][:2] / handoff["H"][2:]
+        self.assertTrue(loose.is_file())
+        hidden = loose.with_name(loose.name + ".away")
+        loose.rename(hidden)  # SIMULATED: the reviewed commit cannot be read locally; A, its records and the PR stay
+        try:
+            self.assertNotEqual(0, subprocess.run(["git", "-C", str(env.work), "cat-file", "-e", handoff["H"]],
+                                                  capture_output=True).returncode)
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertTrue(str(out["handoff_current"]).startswith("unknown"), out)
+            code, out = self.resume_cli(enrollment)
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("the handoff is unchanged", out["refused"])
+            self.assertEqual(handoff, env.controller().state["handoff"])
+            self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        finally:
+            hidden.rename(loose)
+        code, out = self.resume_cli(enrollment)  # restored: the same handoff verifies
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(handoff, env.controller().state["handoff"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_target_name_ending_in_a_nonbreaking_space_is_read_exactly(self):  # R31-F2
+        env = self.env
+        ctl = env.controller()
+        target = "release\u00a0"
+        git(env.work, "push", "--quiet", "origin", f"master:refs/heads/{target}")
+        sha = git(env.work, "rev-parse", "master")
+        self.assertEqual(sha, ctl.branch_head(target))  # the advertised SHA under the exact name
+        self.assertIsNone(ctl.branch_head("release"))  # a name without the character is a different, absent branch
+        self.assertEqual(sha, ctl.fetch_attributed(target))  # and its history is observed
+        self.assertEqual(sha, ar.Git(str(env.work)).remote_head(target))
+
+
+    def test_an_approved_url_containing_an_equals_sign_is_observed(self):  # R32-F2
+        env = self.env
+        equals = env.root / "with=equals" / "origin.git"
+        equals.parent.mkdir()
+        subprocess.run(["git", "clone", "--quiet", "--bare", str(env.origin), str(equals)], check=True)
+        env.origin = equals  # the simulated PR follows the same repository
+        git(env.work, "remote", "set-url", "origin", str(equals))
+        ctl = env.controller()
+        ctl.cfg["allowed_remote_urls"] = sorted(set(ctl.cfg["allowed_remote_urls"]) | {str(equals)})
+        ctl.save()
+        named = git(env.work, "ls-remote", "--heads", "origin", f"refs/heads/{env.branch}").split()[0]
+        self.assertEqual(named, env.controller().branch_head())  # the controller reads the same ref
+        self.to_finalize(env.controller())
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        code, out = run_cli(env, ["status", "--enrollment", ctl.state["enrollment_id"], "--remote"])
+        self.assertIs(True, out["handoff_current"], out)
+
+    def hold_then_verify(self, enrollment, handoff, reviews, restore):
+        env = self.env
+        try:
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertTrue(str(out["handoff_current"]).startswith("unknown"), out)
+            code, out = self.resume_cli(enrollment)
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("the handoff is unchanged", out["refused"])
+            self.assertEqual(handoff, env.controller().state["handoff"])
+            self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        finally:
+            restore()
+        code, out = self.resume_cli(enrollment)  # restored: the same handoff verifies
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(handoff, env.controller().state["handoff"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_an_unreadable_archive_tree_is_not_an_altered_transcript(self):  # R32-F1
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        tree = git(env.work, "rev-parse", f"{handoff['A']}^{{tree}}")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        loose = (common if common.is_absolute() else env.work / common) / "objects" / tree[:2] / tree[2:]
+        self.assertTrue(loose.is_file())
+        hidden = loose.with_name(loose.name + ".away")
+        loose.rename(hidden)  # SIMULATED: A's root tree cannot be read locally; the branch and PR stay at A
+        self.hold_then_verify(enrollment, handoff, reviews, lambda: hidden.rename(loose))
+
+    def test_a_shallow_comparison_uses_one_canonical_view(self):  # R32-F3
+        env = self.env
+        enrollment, good_push = self.fail_archive_push("import sys; sys.exit(1)")
+        self.restore_push(good_push)
+        code, out = self.resume_cli(enrollment)  # completes the first archive and archives the stop notice too
+        self.assertEqual(ar.EXIT_OK, code, out)
+        handoff = env.controller().state["handoff"]
+        reviews = len(env.reviewer.calls)
+        between = git(env.work, "rev-list", "--reverse", f"{handoff['H']}..{handoff['A']}").split()
+        self.assertEqual(2, len(between))  # two archive commits after H
+        first = between[0]
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(first + "\n", encoding="utf-8")  # SIMULATED: canonical ancestry hidden at the first
+        git(env.work, "replace", "--graft", handoff["A"], handoff["H"])  # the ordinary view sees H again
+
+        def restore():
+            shallow.unlink()
+            git(env.work, "replace", "-d", handoff["A"])
+        self.hold_then_verify(enrollment, handoff, reviews, restore)
+
+
+    def test_a_url_differing_only_by_a_trailing_character_is_not_approved(self):  # R33-F1
+        env = self.env
+        approved = git(env.work, "remote", "get-url", "origin")
+        lookalike = approved + "\u00a0"  # another repository whose path differs only by a terminal U+00A0
+        subprocess.run(["git", "init", "--quiet", "--bare", lookalike], check=True)
+        self.assertTrue(Path(lookalike).is_dir() and Path(lookalike) != Path(approved))
+        git(env.work, "remote", "set-url", "origin", lookalike)
+        ctl = env.controller()
+        self.assertEqual(lookalike, ctl.git.remote_url())  # read exactly
+        with self.assertRaises(ar.UsageError):
+            ctl.branch_head()  # not approved: nothing is observed
+        git(env.work, "remote", "set-url", "origin", approved)
+        self.assertTrue(env.controller().branch_head())
+
+    def test_a_legacy_graft_on_the_handoff_holds_it_unchanged(self):  # R33-F3
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(handoff["A"] + "\n", encoding="utf-8")  # SIMULATED: a static graft makes A parentless
+        self.assertEqual("false", git(env.work, "rev-parse", "--is-shallow-repository"))
+        self.hold_then_verify(enrollment, handoff, reviews, grafts.unlink)
+
+
+    def test_a_graft_adding_a_parent_holds_the_handoff_unchanged(self):  # R33-F3 (round 34)
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        # SIMULATED: a static graft keeps H as A's first parent and adds another, so A looks like a merge
+        grafts.write_text(f"{handoff['A']} {handoff['H']} {env.base_root}\n", encoding="utf-8")
+        self.assertEqual(0, subprocess.run(["git", "-C", str(env.work), "merge-base", "--is-ancestor", handoff["H"],
+                                            handoff["A"]], capture_output=True).returncode)
+        self.hold_then_verify(enrollment, handoff, reviews, grafts.unlink)
+
+    def test_a_replacement_cannot_add_records_to_the_recorded_archive(self):  # R34-F3
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        folder = env.controller().transcript_folder()
+        git(env.work, "checkout", "--quiet", "--detach", handoff["A"])
+        (env.work / folder / "999-r99-review.md").write_text("an extra record\n", encoding="utf-8")
+        git(env.work, "add", folder)
+        git(env.work, "commit", "--quiet", "-m", "replacement view with an extra record")
+        replacement = git(env.work, "rev-parse", "HEAD")
+        git(env.work, "checkout", "--quiet", env.branch)
+        git(env.work, "replace", handoff["A"], replacement)  # SIMULATED: a static replacement for archive A
+        self.assertIn("999-r99-review.md", git(env.work, "ls-tree", "-r", "--name-only", handoff["A"], "--", folder))
+        try:
+            code, out = self.resume_cli(enrollment)  # the recorded archive decides: still current
+            self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+            self.assertEqual(handoff, env.controller().state["handoff"])
+            self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        finally:
+            git(env.work, "replace", "-d", handoff["A"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+
+    def grafts_file(self):
+        common = Path(git(self.env.work, "rev-parse", "--git-common-dir"))
+        path = (common if common.is_absolute() else self.env.work / common) / "info" / "grafts"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def test_a_graft_cannot_certify_a_hidden_edit_and_revert(self):  # R35-F1
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        ready = ctl.state["ready_review"]
+        env.commit("feature.txt", "an unreviewed edit\n", "edit after the ready verdict")
+        env.commit("feature.txt", git(env.work, "show", f"{ready['H']}:feature.txt") + "\n", "revert it")
+        env.push()
+        tip = git(env.work, "rev-parse", "HEAD")
+        grafts = self.grafts_file()
+        grafts.write_text(f"{tip} {ready['H']}\n", encoding="utf-8")  # SIMULATED: the edit is hidden from the walk
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            grafts.unlink()
+        self.assertNotEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertIsNone(env.controller().state.get("handoff"))  # never certified as archive additions
+        self.assertFalse(any("awaiting owner review" in c["body"] for c in env.gh.comments_list))
+
+    def test_a_replacement_cannot_move_the_target_merge_base(self):  # R35-F1
+        env = Env("foreground", extra_files={"second.txt": "2\n"})  # the target has two commits
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        self.addCleanup(setattr, self, "env", original)
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        self.assertNotEqual(env.base_root, git(env.work, "merge-base", handoff["H"], "master"))
+        git(env.work, "replace", "--graft", handoff["H"], env.base_root)  # SIMULATED: H's apparent parent changes
+        self.assertEqual(env.base_root, git(env.work, "merge-base", handoff["H"], "master"))  # apparent base moved
+        try:
+            code, out = self.resume_cli(enrollment)  # the recorded merge base is unchanged: still current
+            self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+            self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        finally:
+            git(env.work, "replace", "-d", handoff["H"])
+        self.assertEqual(handoff, env.controller().state["handoff"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_source_move_into_the_transcripts_is_a_change_despite_a_graft(self):  # R35-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        folder = ctl.transcript_folder()
+        (env.work / folder).mkdir(parents=True, exist_ok=True)
+        git(env.work, "mv", "feature.txt", f"{folder}/feature.txt")  # a tracked source file moves into the records
+        git(env.work, "commit", "--quiet", "-m", "move a source file")
+        env.push()
+        grafts = self.grafts_file()
+        grafts.write_text(f"{env.base_root}\n", encoding="utf-8")  # SIMULATED: an unrelated static graft
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            grafts.unlink()
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))  # invalidated
+
+    def test_a_landed_archive_under_an_accented_directory_registers_under_default_quoting(self):  # R35-F4
+        env = Env("foreground", cfg_overrides={"transcript_dir": "docs/r\u00e9visions"})
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        try:
+            git(env.work, "config", "core.quotePath", "false")  # the archive lands with quoting off
+            enrollment, pending, reviews = self.moved_and_reset()
+            self.assertTrue(all("r\u00e9visions" in f["rel"] for f in pending["files"]))
+            git(env.work, "config", "--unset", "core.quotePath")  # default quoting for the locked recovery
+            self.reach_a_fresh_handoff(enrollment)
+            self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+            self.assert_one_authenticated_copy(pending)
+        finally:
+            self.env = original
+
+
+    def test_a_replacement_present_from_capture_keeps_one_merge_base(self):  # R36-F4, R37-F4
+        env = Env("foreground", extra_files={"second.txt": "2\n"})  # the target has two commits
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        self.addCleanup(setattr, self, "env", original)
+        head = git(env.work, "rev-parse", "HEAD")
+        git(env.work, "replace", "--graft", head, env.base_root)  # SIMULATED: present from capture to handoff
+        self.addCleanup(git, env.work, "replace", "-d", head)
+        ctl = env.controller()
+        self.to_finalize(ctl)  # admitted: the recorded comparison is read past the replacement
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        state = env.controller().state
+        recorded = git(env.work, "--no-replace-objects", "merge-base", head, "master")
+        self.assertNotEqual(recorded, git(env.work, "merge-base", head, "master"))  # the replaced view differs
+        self.assertEqual(recorded, state["ready_review"]["M"])
+        self.assertEqual({recorded}, {r["M"] for r in state["rounds"]})  # one merge base for every round
+
+    def test_an_uncertain_merge_base_still_checks_the_attributed_target_tip(self):  # R36-F5
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        grafts = self.grafts_file()
+        grafts.write_text(f"{handoff['H']}\n", encoding="utf-8")  # SIMULATED: a graft changes the merge base
+        seen = []
+        real = ar.Controller.sprint_dependency_problem
+
+        def dependency(ctl, tip):  # the pinned-dependency check receives the attributed target tip
+            seen.append(tip)
+            return real(ctl, tip)
+        try:
+            with mock.patch.object(ar.Controller, "sprint_dependency_problem", dependency):
+                run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        finally:
+            grafts.unlink()
+        self.assertEqual([git(env.origin, "rev-parse", "refs/heads/master")], seen)
+
+
+    def test_the_reviewer_receives_the_recorded_comparison_despite_a_replacement(self):  # R37-F4
+        env = self.env
+        ctl = env.controller()
+        merge_base = git(env.work, "merge-base", "HEAD", "master")
+        git(env.work, "checkout", "--quiet", "--detach", merge_base)
+        (env.work / "feature.txt").write_text("v1\n", encoding="utf-8")  # H's change, placed into a fake M
+        git(env.work, "add", "feature.txt")
+        git(env.work, "commit", "--quiet", "-m", "replacement tree for M")
+        fake = git(env.work, "rev-parse", "HEAD")
+        git(env.work, "checkout", "--quiet", env.branch)
+        git(env.work, "replace", merge_base, fake)  # SIMULATED: a stable replacement hides H's change from M..H
+        self.addCleanup(git, env.work, "replace", "-d", merge_base)  # installed throughout the review
+        self.assertEqual("", git(env.work, "diff", "--name-only", merge_base, "HEAD"))  # the ordinary view
+        reviewer_env = ar.CodexReviewer.env(types.SimpleNamespace(home=env.dir / "codex-home"))
+        seen = {}
+
+        def read_instructed_comparison():  # what the reviewer's own Git shows in its worktree
+            call = env.reviewer.calls[-1]
+            argv = ["git", "-C", call["workdir"], "diff", "--name-only", call["request"]["M"], call["request"]["H"]]
+            seen["plain"] = subprocess.run(argv, capture_output=True, text=True).stdout.split()
+            seen["reviewer"] = subprocess.run(argv, capture_output=True, text=True, env=reviewer_env).stdout.split()
+        env.reviewer.during_run = read_instructed_comparison
+        env.reviewer.script += [{"decision": "checkpoint_passed"}]
+        self.assertEqual("checkpoint_passed", self.submit(ctl, "phase-1"))
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertEqual(merge_base, env.reviewer.calls[0]["request"]["M"])
+        self.assertEqual([], seen["plain"])  # the replaced view would hide the repair
+        self.assertEqual(["feature.txt"], seen["reviewer"])  # the reviewer's Git reads the recorded objects
+        rnd_dir = env.dir / "rounds" / "r01"
+        self.assertIn("feature.txt", (rnd_dir / "feature.diff").read_text(encoding="utf-8"))
+        self.assertIn("feature.txt", (rnd_dir / "changed-files.txt").read_text(encoding="utf-8"))
+
+
+class RecordedVerdictScopeTests(Base):
+    def correction_with_a_replaced_previous_candidate(self):
+        """Round 1 changes other.txt and gets a finding; the repair restores it to the merge base's content, so only
+        the recorded repair diff shows it. A stable replacement makes the previous candidate look like the repair
+        plus an unrelated ghost.txt."""
+        env = Env("foreground", extra_files={"other.txt": "base\n"})
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        self.addCleanup(setattr, self, "env", original)
+        first = env.commit("other.txt", "changed\n", "round 1 changes other.txt")
+        env.push()
+        ctl = env.controller()
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1"))
+        repair = env.commit("other.txt", "base\n", "the repair restores other.txt")
+        env.push()
+        git(env.work, "checkout", "--quiet", "--detach", repair)
+        (env.work / "ghost.txt").write_text("ghost\n", encoding="utf-8")
+        git(env.work, "add", "ghost.txt")
+        git(env.work, "commit", "--quiet", "-m", "tree for the replacement")
+        tree = git(env.work, "rev-parse", "HEAD^{tree}")
+        git(env.work, "checkout", "--quiet", env.branch)
+        fake = git(env.work, "commit-tree", tree, "-p", f"{first}^", "-m", "replacement for round 1's candidate")
+        git(env.work, "replace", first, fake)  # SIMULATED: a stable replacement covering the previous candidate
+        self.addCleanup(git, env.work, "replace", "-d", first)
+        self.assertEqual(["ghost.txt"], git(env.work, "diff", "--name-only", first, repair).split())  # ordinary view
+        return env, ctl, repair
+
+    def regression(self, path):
+        return finding("R2-F1", basis={"kind": "regression", "reference": f"{path} behavior",
+                                       "evidence": f"{path} as changed by the repair"})
+
+    def test_a_regression_seen_only_in_the_recorded_repair_diff_is_accepted(self):  # R40-F2
+        env, ctl, repair = self.correction_with_a_replaced_previous_candidate()
+        env.reviewer.script += [{"decision": "changes_required", "findings": [self.regression("other.txt")],
+                                 "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", repair)]))
+        self.assertEqual(2, len(env.reviewer.calls))  # accepted on the first attempt
+        self.assertEqual("open", ctl.state["findings"]["R2-F1"]["status"])
+
+    def test_a_regression_supported_only_by_the_replacement_is_rejected(self):  # R40-F2
+        env, ctl, repair = self.correction_with_a_replaced_previous_candidate()
+        env.reviewer.script += [{"decision": "changes_required", "findings": [self.regression("ghost.txt")],
+                                 "assessments": [("R1-F1", "fix_verified")]},
+                                {"decision": "changes_required", "findings": [self.regression("other.txt")],
+                                 "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", repair)]))
+        self.assertEqual(3, len(env.reviewer.calls))  # the replacement-only attribution was not accepted
+        self.assertIn("other.txt", json.dumps(ctl.state["findings"]["R2-F1"]))
+        self.assertFalse(any("ghost.txt" in json.dumps(e) for e in ctl.state["findings"].values()))
+
 
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
@@ -1416,7 +3155,8 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertEqual(["-a", "never", "exec"], argv[1:4])
         self.assertEqual("read-only", argv[argv.index("--sandbox") + 1])
 
-    def reviewer_shim(self, name, records, linger_s, finish, read_after_s=0.0, child_marker=None, received=None):
+    def reviewer_shim(self, name, records, linger_s, finish, read_after_s=0.0, child_marker=None, received=None,
+                      start_marker=None):
         """A simulated Codex `exec` (the external boundary). It reads its prompt (optionally only after a delay,
         recording how many bytes arrived), starts a thread, writes that thread's rollout in the configured home with
         the given records, optionally starts a child process that writes a marker after 3 s, then either finishes the
@@ -1429,6 +3169,7 @@ class MachinePortabilityTests(unittest.TestCase):
                  f"pathlib.Path({str(child_marker)!r}).write_text('the child kept working')") if child_marker else None
         return self.command_shim(self.env.root / name, "codex", [
             "import json, os, subprocess, sys, time",
+            *([f"open({str(start_marker)!r}, 'w').write('the reviewer ran')"] if start_marker else []),
             f"time.sleep({read_after_s})",
             "data = sys.stdin.buffer.read()",
             *([f"open({str(received)!r}, 'w').write(str(len(data)))"] if received else []),
@@ -1531,6 +3272,634 @@ class MachinePortabilityTests(unittest.TestCase):
             self.run_shim(shim, "unrecorded", on_start=record)
         time.sleep(4.5)  # past the moment the reviewer's child would have written its marker
         self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_reviewer_that_exits_leaves_no_process_running(self):
+        """The reviewer finishes its turn and exits while a child it started is still running: that child is ended
+        with it, so no reviewer work continues after the run returns."""
+        marker = self.env.root / "child-after-exit.txt"
+        shim = self.reviewer_shim("exits", [self.turn_context(approval_policy="never")], 0, True, child_marker=marker)
+        info = self.run_shim(shim, "exits")
+        self.assertTrue(info["completed"])
+        time.sleep(4.5)  # past the moment the child would have written its marker
+        self.assertFalse(marker.exists())
+
+    @staticmethod
+    def windows_alive(pid):
+        """Whether a Windows process is still running (observed through its own handle, never signalled)."""
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+
+    def capture_popen(self):
+        """Record every real process subprocess.Popen creates (so its handle can be observed afterwards)."""
+        created, real = [], subprocess.Popen
+
+        def recording(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+
+            def teardown(proc=proc):  # registered at capture: runs even if the test fails before its own cleanup
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=30)
+            self.addCleanup(teardown)
+            return proc
+        return created, mock.patch.object(ar.subprocess, "Popen", recording)
+
+    def acceptance(self, case, **observed):
+        print(f"ACCEPTANCE {case}: " + ", ".join(f"{k}={v}" for k, v in observed.items()), file=sys.stderr, flush=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_reviewer_that_cannot_be_contained_never_runs(self):
+        """Windows refuses to put the suspended reviewer into its job: its real process handle is signaled (it ended
+        before its first instruction), the containment error says so, and nothing it would have done happens."""
+        started = self.env.root / "reviewer-started.txt"
+        marker = self.env.root / "child-of-uncontained.txt"
+        shim = self.reviewer_shim("uncontained", [self.turn_context(approval_policy="never")], 30, False,
+                                  child_marker=marker, start_marker=started)
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        created, recording = self.capture_popen()
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", refuse), \
+                self.assertRaises(ar.ContainmentError) as caught:
+            self.run_shim(shim, "uncontained")
+        self.assertTrue(caught.exception.confirmed_ended)
+        self.assertIn("ended before it ran", str(caught.exception))  # no resume was attempted
+        self.assertEqual(1, len(created))
+        self.assertIsNotNone(created[0].poll())  # the real handle is signaled
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.acceptance("failed-setup", pid=created[0].pid, exit_code=created[0].returncode, confirmed=True)
+        time.sleep(4.5)
+        self.assertFalse(started.exists())
+        self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_unconfirmed_containment_rollback_is_reported_with_its_identity(self):
+        """The production rollback cannot confirm the refused reviewer's end within the bound (its kill does not
+        take effect): the error names its PID and says it is unconfirmed, and the PID reaches on_start, the
+        controller's attempt recorder, before the failure propagates."""
+        shim = self.reviewer_shim("unconfirmed-rollback", [self.turn_context(approval_policy="never")], 30, False)
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        created, recording = self.capture_popen()
+        recorded = []
+        work = self.env.root / "review-work-unconfirmed-rollback"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with mock.patch.object(subprocess.Popen, "kill", lambda proc: None), recording, \
+                mock.patch.object(ar.WindowsJob, "adopt", refuse), mock.patch.object(ar, "TREE_END_WAIT_S", 1), \
+                self.assertRaises(ar.ContainmentError) as caught:
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True,
+                    on_cleanup=lambda pid, detail, confirmed: recorded.append(pid if not confirmed else None))
+        try:
+            self.assertFalse(caught.exception.confirmed_ended)
+            self.assertIn(f"suspended process {created[0].pid} could not be confirmed ended", str(caught.exception))
+            self.assertEqual([created[0].pid], recorded)
+            self.assertIsNone(created[0].poll())  # truly still there (suspended): the report is accurate
+            self.acceptance("unconfirmed-rollback", pid=created[0].pid, recorded=recorded, confirmed=False)
+        finally:
+            created[0].kill()  # the real suspended process the refused kill left
+            created[0].wait(timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupt_during_creation_never_loses_the_reviewer(self):
+        """Ctrl-C arrives while the reviewer process is being created: it is held back until the process is owned
+        by its job, then the reviewer is ended (its real handle is signaled) and the interrupt propagates."""
+        shim = self.reviewer_shim("interrupted-creation", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)  # Ctrl-C between native creation and ownership
+            return proc
+        with mock.patch.object(ar.subprocess, "Popen", creating), self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-creation")
+        self.assertIsNotNone(created[0].poll())
+        notes = " ".join(getattr(caught.exception, "__notes__", []))
+        self.assertIn("confirmed ended", notes)  # by the launch itself, or by the run's guard once it owns the reviewer
+        self.assertNotIn("NOT confirmed", notes)
+        self.assertTrue(caught.exception.confirmed_ended)
+        self.acceptance("interrupted-creation", pid=created[0].pid, exit_code=created[0].returncode, confirmed=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_second_interrupt_during_launch_cleanup_keeps_the_pid(self):
+        """Ctrl-C held back during creation is delivered once the reviewer is owned; a second interrupt arrives
+        during that cleanup: the PID and an unconfirmed outcome survive, reach on_start and the private record, and
+        closing the job still ends the reviewer."""
+        shim = self.reviewer_shim("second-interrupt", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def interrupted_cleanup(*args, **kwargs):
+            raise KeyboardInterrupt  # the second interrupt
+        recorded, unconfirmed = [], []
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", interrupted_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high",
+                                    "executable": str(shim)})
+            work = self.env.root / "review-work-second-interrupt"
+            work.mkdir()
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True, on_start=recorded.append,
+                    on_cleanup=lambda pid, detail, confirmed: unconfirmed.append((pid, detail, confirmed)))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertIn(recorded, ([], [created[0].pid]))  # the interrupt may precede the ordinary start notice
+        self.assertEqual(created[0].pid, unconfirmed[0][0])  # the PID and outcome are recorded together regardless
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+        self.acceptance("second-interrupt", pid=created[0].pid, recorded=recorded, exit_code=created[0].returncode)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_the_launch_handoff_is_inside_the_cleanup_guard(self):
+        """Ctrl-C arrives as the launch returns, before the run loop: it is held until the reviewer is bound inside
+        the cleanup guard, which then ends it."""
+        shim = self.reviewer_shim("handoff", [self.turn_context(approval_policy="never")], 30, False)
+        real, launched = ar.popen_contained, []
+
+        def launch_then_interrupt(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            launched.append(proc)
+            signal.raise_signal(signal.SIGINT)  # held back by the guard's own section
+            return proc
+        with mock.patch.object(ar, "popen_contained", launch_then_interrupt), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "handoff")
+        self.assertIsNotNone(launched[0].returncode)  # ended and reaped by the guard
+        self.assertIn("confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_unconfirmed_cleanup_under_ctrl_c_persists_in_the_saved_enrollment(self):
+        """Ctrl-C reaches the controller while a real reviewer runs through the controller's own review attempt,
+        and its tree cannot be confirmed ended: the interrupt propagates. Reloading the enrollment from disk shows the
+        attempt's recorded reviewer PID and the unconfirmed cleanup outcome, and the controller's recovery of that
+        attempt reports it instead of a generic interrupted record."""
+        env = self.env
+        shim = self.reviewer_shim("ctrl-c-unconfirmed", [self.turn_context(approval_policy="never")], 30, False)
+        ctl = env.controller()
+        ctl._reviewer = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high",
+                                          "executable": str(shim)})  # the real reviewer class, on the Codex shim
+        ctl.accept_report(report(env, "phase-1"))
+        ctl.transition("review", "t")
+        calls = []
+
+        def interrupt_on_second_poll(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt  # what the terminal's Ctrl-C raises in the controller
+            return None
+        with mock.patch.object(ar, "reviewer_launch_problem", side_effect=interrupt_on_second_poll), \
+                mock.patch.object(ar, "REVIEWER_LAUNCH_POLL_S", 0.2), self.unconfirmed_cleanup(), \
+                self.assertRaises(KeyboardInterrupt):
+            ctl.review_round()
+        saved = env.controller().state  # reloaded from the enrollment's state file
+        rnd = saved["rounds"][-1]
+        attempt = rnd["attempts"][-1]
+        self.assertIn("pid", attempt)
+        gap = attempt["cleanup_unconfirmed"]
+        self.assertEqual(attempt["pid"], gap["pid"])
+        self.assertIn(f"reviewer process tree (pid {attempt['pid']}) NOT confirmed ended (KeyboardInterrupt)",
+                      gap["detail"])
+        self.assertNotIn("ended", attempt)  # no end record yet: recovery decides
+        recovered = env.controller()
+        recovered.reconcile_reviewer_attempt(recovered.state["rounds"][-1],
+                                             recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+        record = env.controller().state["rounds"][-1]["attempts"][-1]  # reloaded again after recovery saved it
+        self.assertIn("interrupted", record["reasons"][0])
+        self.assertIn(f"not confirmed ended when the controller stopped (pid {attempt['pid']}",
+                      " ".join(record["reasons"]))
+        self.acceptance("ctrl-c-persisted", pid=attempt["pid"], cleanup_unconfirmed=gap["detail"],
+                        recovered_reasons=len(record["reasons"]))
+    def controller_review_with(self, name, on_start_hook=None):
+        """A real controller review attempt (review_round) whose reviewer is the real CodexReviewer on a shim."""
+        env = self.env
+        shim = self.reviewer_shim(name, [self.turn_context(approval_policy="never")], 30, False)
+        ctl = env.controller()
+        ctl._reviewer = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high",
+                                          "executable": str(shim)})
+        ctl.accept_report(report(env, "phase-1"))
+        ctl.transition("review", "t")
+        return ctl
+
+    def failed_launch_through_the_controller(self, label, interrupt_at):
+        """A real controller review attempt whose containment is refused and whose rollback cannot confirm the end
+        (the kill does not take effect). Ctrl-C is raised at `interrupt_at`: "handoff" (as the failed launch leaves
+        the launch and before the recorder runs) or "save" (while the record is being saved). Returns the propagated
+        exception and the real reviewer process."""
+        ctl = self.controller_review_with(label)
+
+        def refuse(job, proc):
+            raise OSError("simulated: AssignProcessToJobObject failed")
+        created, recording = self.capture_popen()
+        real_launch, real_save, raised = ar.popen_contained, ar.Controller.save, []
+
+        def launch(*args, **kwargs):
+            try:
+                return real_launch(*args, **kwargs)
+            except ar.ContainmentError:
+                if interrupt_at == "handoff":
+                    raised.append("handoff")
+                    signal.raise_signal(signal.SIGINT)  # after the launch's own section, before the recorder
+                raise
+
+        def save(controller, *args, **kwargs):
+            attempts = controller.state.get("rounds", [{}])[-1].get("attempts") or [{}]
+            if interrupt_at == "save" and "cleanup" in attempts[-1] and not raised:
+                raised.append("save")
+                signal.raise_signal(signal.SIGINT)  # while the record is being saved
+            return real_save(controller, *args, **kwargs)
+        with mock.patch.object(subprocess.Popen, "kill", lambda proc: None), recording, \
+                mock.patch.object(ar.WindowsJob, "adopt", refuse), mock.patch.object(ar, "TREE_END_WAIT_S", 1), \
+                mock.patch.object(ar, "popen_contained", launch), mock.patch.object(ar.Controller, "save", save), \
+                self.assertRaises(BaseException) as caught:
+            ctl.review_round()
+        self.assertEqual([interrupt_at], raised)
+        reviewer = next(p for p in created if label in " ".join(map(str, p.args)))
+        return caught.exception, reviewer
+
+    def assert_failed_launch_recorded(self, exc, reviewer):
+        self.assertIsInstance(exc, ar.ContainmentError)  # the original cause, never a held interrupt
+        self.assertEqual((reviewer.pid, False), (exc.pid, exc.confirmed_ended))
+        self.assertIn("simulated: AssignProcessToJobObject failed", str(exc))
+        self.assertIn("held back", " ".join(getattr(exc, "__notes__", [])))
+        reviewer.kill()  # end it through its real handle, so recovery uses the production liveness check
+        reviewer.wait(timeout=30)
+        saved = self.env.controller().state  # reloaded from the enrollment's state file
+        attempt = saved["rounds"][-1]["attempts"][-1]
+        self.assertEqual(reviewer.pid, attempt["pid"])
+        self.assertEqual((reviewer.pid, False), (attempt["cleanup"]["pid"], attempt["cleanup"]["confirmed"]))
+        self.assertEqual(reviewer.pid, attempt["cleanup_unconfirmed"]["pid"])
+        recovered = self.env.controller()
+        rnd = recovered.state["rounds"][-1]
+        recovered.reconcile_reviewer_attempt(rnd, recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+        reasons = " ".join(self.env.controller().state["rounds"][-1]["attempts"][-1]["reasons"])
+        self.assertIn(f"not confirmed ended when the controller stopped (pid {reviewer.pid}", reasons)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_between_a_failed_launch_and_its_record_is_held(self):
+        """Ctrl-C arrives as the failed launch (rollback unconfirmed) leaves the launch, before the recorder runs:
+        it is held until the PID and unresolved outcome are saved, then noted on the containment error, which keeps
+        propagating with its cause, PID and unconfirmed outcome."""
+        exc, reviewer = self.failed_launch_through_the_controller("handoff-interrupt", "handoff")
+        self.assert_failed_launch_recorded(exc, reviewer)
+        self.acceptance("handoff-interrupt", pid=reviewer.pid, propagated=type(exc).__name__)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_during_the_failure_record_never_replaces_the_cause(self):
+        """Ctrl-C arrives while the failed launch's record is being saved: the record completes, and the original
+        containment error (not a fresh KeyboardInterrupt) propagates with its PID, unconfirmed outcome and a note."""
+        exc, reviewer = self.failed_launch_through_the_controller("save-interrupt", "save")
+        self.assert_failed_launch_recorded(exc, reviewer)
+        self.acceptance("save-interrupt", pid=reviewer.pid, propagated=type(exc).__name__)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_ctrl_c_during_a_started_reviewers_record_never_replaces_the_cause(self):
+        """An already-started reviewer: recording its PID fails with a distinguishable error and its cleanup cannot be
+        confirmed; Ctrl-C arrives while that outcome is recorded. The original error propagates (with the PID, the
+        unconfirmed outcome and the held interrupt noted) and the record is complete."""
+        shim = self.reviewer_shim("started-record", [self.turn_context(approval_policy="never")], 5, False)
+        records = []
+
+        def record(pid):
+            raise OSError("disk full")
+
+        def on_cleanup(pid, detail, confirmed):
+            signal.raise_signal(signal.SIGINT)
+            records.append((pid, confirmed))
+        work = self.env.root / "review-work-started-record"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with self.unconfirmed_cleanup(), self.assertRaises(OSError) as caught:
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True, on_start=record, on_cleanup=on_cleanup)
+        self.assertEqual("disk full", str(caught.exception))
+        self.assertFalse(caught.exception.confirmed_ended)
+        notes = " ".join(getattr(caught.exception, "__notes__", []))
+        self.assertIn("NOT confirmed ended", notes)
+        self.assertIn("held back", notes)
+        self.assertEqual([(caught.exception.pid, False)], records)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_resumed_reviewer_is_recorded_as_launched_even_when_its_end_is_confirmed(self):
+        """Containment fails at the resume return boundary of a real controller review attempt, and rollback confirms
+        the whole job ended: the saved attempt still records the reviewer's PID (launched), the containment diagnosis
+        and the confirmed cleanup, instead of a never-launched attempt."""
+        ctl = self.controller_review_with("resumed-confirmed")
+        real_adopt = ar.WindowsJob.adopt
+
+        def adopt_then_fail(job, proc):
+            real_adopt(job, proc)  # assigned and resumed: it may have run
+            time.sleep(0.5)
+            raise OSError("simulated failure at the resume return boundary")
+        created, recording = self.capture_popen()
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", adopt_then_fail), \
+                self.assertRaises(BaseException):
+            ctl.review_round()
+        reviewer = next(p for p in created if "resumed-confirmed" in " ".join(map(str, p.args)))
+        self.assertIsNotNone(reviewer.poll())
+        attempt = self.env.controller().state["rounds"][-1]["attempts"][-1]
+        self.assertEqual(reviewer.pid, attempt["pid"])
+        self.assertIsNot(False, attempt.get("launched"))
+        self.assertTrue(attempt["cleanup"]["confirmed"])
+        self.assertIn("could not be contained", attempt["cleanup"]["detail"])
+        self.assertIn("may have run briefly", attempt["cleanup"]["detail"])
+        self.assertNotIn("cleanup_unconfirmed", attempt)
+        self.assertTrue(attempt.get("ended"))  # finished: its end is established
+        self.assertIn("confirmed ended", " ".join(attempt["reasons"]))
+        lines = []
+        ar.watch_enrollment(self.env.dir, emit=lines.append, once=True)  # watch reports the execution as finished
+        self.assertFalse([line for line in lines if "reviewer Codex, round" in line and "running" in line.lower()])
+        self.assertTrue(any("no agent running" in line for line in lines), lines)
+        recovered = self.env.controller()
+        rnd = recovered.state["rounds"][-1]
+        with mock.patch.object(ar, "pid_alive", return_value=True):  # its old number now belongs to another process
+            recovered.reconcile_reviewer_attempt(rnd, recovered.dir / "rounds" / f"r{rnd['round']:02d}")
+        self.assertEqual(attempt, self.env.controller().state["rounds"][-1]["attempts"][-1])  # unchanged
+        self.acceptance("resumed-confirmed", pid=reviewer.pid, launched=attempt.get("launched", True),
+                        confirmed=attempt["cleanup"]["confirmed"], ended=bool(attempt.get("ended")))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_cleanup_failure_never_replaces_the_deferred_launch_interrupt(self):
+        """Ctrl-C held back inside the launch is delivered once the process is owned, and the cleanup it triggers
+        fails with a distinguishable error: KeyboardInterrupt still propagates from the launch, carrying the PID and an
+        unconfirmed outcome, with the cleanup failure noted; closing the job still ends the real process."""
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def failing_cleanup(*args, **kwargs):
+            raise OSError("simulated cleanup failure")
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", failing_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            ar.popen_contained([sys.executable, "-c", "import time; time.sleep(60)"], kill_on_close=True)
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertIn("simulated cleanup failure", " ".join(getattr(caught.exception, "__notes__", [])))
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_cleanup_failure_after_a_held_launch_interrupt_keeps_the_interrupt_and_the_pid(self):
+        """The same, through the reviewer run, whose guard holds Ctrl-C until the reviewer is bound: the interrupt
+        propagates with the PID and an unconfirmed outcome, the cleanup failure is noted, and the PID reaches the
+        unconfirmed-cleanup recorder."""
+        shim = self.reviewer_shim("cleanup-error", [self.turn_context(approval_policy="never")], 30, False)
+        created, real = [], subprocess.Popen
+
+        def creating(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        def failing_cleanup(*args, **kwargs):
+            raise OSError("simulated cleanup failure")
+        unconfirmed = []
+        work = self.env.root / "review-work-cleanup-error"
+        work.mkdir()
+        rev = ar.CodexReviewer({"codex_home": self.review_home, "model": "m", "effort": "high", "executable": str(shim)})
+        with mock.patch.object(ar.subprocess, "Popen", creating), mock.patch.object(ar, "kill_tree", failing_cleanup), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            rev.run("prompt", work, work / "schema.json", work / "result.json", work / "events.jsonl",
+                    work / "stderr.txt", 90, skip_git=True,
+                    on_cleanup=lambda pid, detail, confirmed: unconfirmed.append((pid, detail, confirmed)))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertFalse(caught.exception.confirmed_ended)
+        self.assertIn("simulated cleanup failure", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.assertEqual(created[0].pid, unconfirmed[0][0])
+        created[0].wait(timeout=30)  # the closed kill-on-close job ended it
+
+    def resume_boundary_failure(self, label, accounting=None):
+        """Containment fails at the resume return boundary (the real job assignment and resume ran) for a real
+        launcher that starts a child: returns (exception, launcher)."""
+        shim = self.reviewer_shim(label, [self.turn_context(approval_policy="never")], 30, False,
+                                  child_marker=self.env.root / f"{label}-child.txt")
+        real_adopt = ar.WindowsJob.adopt
+
+        def adopt_then_fail(job, proc):
+            real_adopt(job, proc)  # assigned and resumed: it may run and start processes
+            time.sleep(0.5)
+            raise OSError("simulated failure at the resume return boundary")
+        created, recording = self.capture_popen()
+        patches = [mock.patch.object(ar.WindowsJob, "adopt", adopt_then_fail)]
+        if accounting is not None:
+            patches.append(mock.patch.object(ar.WindowsJob, "active_processes", accounting))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(recording)
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(ar, "TREE_END_WAIT_S", 2))
+            with self.assertRaises(ar.ContainmentError) as caught:
+                self.run_shim(shim, label)
+        return caught.exception, created[0]
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_rollback_after_a_resume_attempt_confirms_the_whole_job(self):
+        """Once resume was attempted, rollback ends the whole job: it is confirmed only when the job is empty, and
+        never said to have ended before it ran. With job accounting unavailable it stays unconfirmed, even though the
+        launcher itself has exited."""
+        exc, launcher = self.resume_boundary_failure("resume-boundary")
+        self.assertTrue(exc.confirmed_ended)
+        self.assertIn("it may have run briefly", str(exc))
+        self.assertIsNotNone(launcher.poll())
+        exc, launcher = self.resume_boundary_failure("resume-boundary-unaccounted", accounting=lambda job: None)
+        self.assertFalse(exc.confirmed_ended)
+        self.assertIn(f"process {launcher.pid} could not be confirmed ended", str(exc))
+        self.assertIsNotNone(launcher.wait(timeout=30))  # the launcher exited; the job could not be shown empty
+        self.acceptance("resume-boundary", unavailable_accounting_confirmed=exc.confirmed_ended,
+                        launcher_exit=launcher.returncode)
+
+    def test_a_held_interrupt_follows_the_installed_sigint_disposition(self):
+        """A Ctrl-C held back during the critical section is delivered through the disposition installed before:
+        ignored stays ignored, and a custom handler runs (and its own exception propagates) instead of a forced
+        KeyboardInterrupt."""
+        previous = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        with ar.deferred_interrupt():
+            signal.raise_signal(signal.SIGINT)
+        self.assertEqual(signal.SIG_IGN, signal.getsignal(signal.SIGINT))  # nothing raised; disposition kept
+
+        class Custom(Exception):
+            pass
+        calls = []
+
+        def custom(signum, frame):
+            calls.append(signum)
+            raise Custom("the caller's own handler")
+        signal.signal(signal.SIGINT, custom)
+        with self.assertRaises(Custom):
+            with ar.deferred_interrupt():
+                signal.raise_signal(signal.SIGINT)
+        self.assertEqual([signal.SIGINT], calls)
+        self.assertIs(custom, signal.getsignal(signal.SIGINT))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupted_containment_ends_the_suspended_reviewer(self):
+        """Ctrl-C arrives while the suspended reviewer is being put in its job: it is ended (its real handle is
+        signaled) and the interrupt propagates with that outcome noted."""
+        shim = self.reviewer_shim("interrupted-setup", [self.turn_context(approval_policy="never")], 30, False)
+
+        def interrupted(job, proc):
+            raise KeyboardInterrupt
+        created, recording = self.capture_popen()
+        with recording, mock.patch.object(ar.WindowsJob, "adopt", interrupted), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-setup")
+        self.assertIsNotNone(created[0].poll())
+        self.assertIn("it was ended before it ran", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.assertEqual(created[0].pid, caught.exception.pid)
+        self.assertTrue(caught.exception.confirmed_ended)
+
+    @staticmethod
+    def unconfirmed_cleanup():
+        """Patch the platform's reviewer cleanup so it really ends the tree (nothing leaks into later tests) but
+        reports the end as unconfirmed."""
+        real = ar.kill_tree
+
+        def ended_but_unconfirmed(*args, **kwargs):
+            real(*args, **kwargs)
+            return False
+        return mock.patch.object(ar, "kill_tree", ended_but_unconfirmed)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_cleanup_failure_reaches_the_controller_status_with_its_cause(self):
+        """Recording the PID fails and the reviewer's tree cannot be confirmed ended: through the controller's command
+        guard, the saved status names the original cause, the reviewer's PID and the unconfirmed cleanup."""
+        shim = self.reviewer_shim("unconfirmed-cleanup", [self.turn_context(approval_policy="never")], 5, False)
+        def record(pid):
+            raise OSError("disk full")
+        ctl = self.env.controller()
+        with self.unconfirmed_cleanup(), contextlib.redirect_stdout(io.StringIO()):
+            code = ar.guarded(ctl, "review", lambda: self.run_shim(shim, "unconfirmed-cleanup", on_start=record))
+        self.assertEqual(ar.EXIT_PAUSED, code)
+        reason = self.env.controller().state["status_reason"]
+        self.assertIn("disk full", reason)
+        self.assertRegex(reason, r"reviewer process tree \(pid \d+\) NOT confirmed ended")
+        self.acceptance("cleanup-status", status_reason=reason)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_an_interrupted_cleanup_continues_under_its_first_deadline(self):
+        """The first cleanup attempt is interrupted after part of its budget: the handler continues under the same
+        deadline (it never restarts the 30-second budget), and the run returns within that one budget."""
+        shim = self.reviewer_shim("interrupted-cleanup", [self.turn_context(approval_policy="on-request")], 60, False)
+        name = "kill_tree"
+        real, deadlines = getattr(ar, name), []
+
+        def interrupted_once(proc, *args, **kwargs):
+            deadlines.append(kwargs.get("deadline", args[-1] if args else None))
+            if len(deadlines) == 1:
+                time.sleep(1)
+                raise KeyboardInterrupt
+            return real(proc, *args, **kwargs)
+        began = time.monotonic()
+        with mock.patch.object(ar, name, interrupted_once), mock.patch.object(ar, "TREE_END_WAIT_S", 5), \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_shim(shim, "interrupted-cleanup")
+        elapsed = time.monotonic() - began
+        self.assertEqual(2, len(deadlines))
+        self.assertEqual(deadlines[0], deadlines[1])  # one deadline, kept through the retry
+        self.assertIn("confirmed ended", " ".join(getattr(caught.exception, "__notes__", [])))
+        self.acceptance("interrupted-cleanup", bound_s=5, elapsed_s=round(elapsed, 2), attempts=len(deadlines))
+
+    @unittest.skipUnless(os.name == "nt", "Windows cleanup")
+    def test_a_missing_taskkill_target_does_not_confirm_its_children(self):
+        """The uncontained fallback is asked to end a parent that already exited while its child is still running:
+        `taskkill` finds no target, and that is not reported as an ended tree."""
+        parent = subprocess.Popen([sys.executable, "-c", "import subprocess, sys; print(subprocess.Popen("
+                                   "[sys.executable, '-c', 'import time; time.sleep(60)']).pid, flush=True)"],
+                                  stdout=subprocess.PIPE, text=True)
+        child = int(parent.stdout.readline())
+        parent.wait(timeout=30)
+        parent.stdout.close()
+        try:
+            self.assertTrue(self.windows_alive(child))
+            result = ar.kill_tree(parent)
+            self.assertFalse(result)
+            self.assertTrue(self.windows_alive(child))  # the fallback ended nothing: it says so
+            self.acceptance("missing-target", result=result, child_alive=self.windows_alive(child))
+        finally:
+            subprocess.run(["taskkill", "/PID", str(child), "/F"], capture_output=True, timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows cleanup")
+    def test_a_stalled_taskkill_is_bounded_through_its_shutdown(self):
+        """A real helper that never finishes, whose termination is also delayed (its kill does not take effect): the
+        fallback returns an unconfirmed result at the caller's deadline, helper shutdown included."""
+        target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (target.kill(), target.wait()))
+        stalled = [sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', "
+                   "'import time; time.sleep(5)']); time.sleep(5)"]
+        began = time.monotonic()
+        with mock.patch.object(ar, "TASKKILL_ARGV", stalled), mock.patch.object(subprocess.Popen, "kill",
+                                                                              lambda proc: None):
+            result = ar.kill_tree(target, wait_s=1)
+        elapsed = time.monotonic() - began
+        self.assertFalse(result)
+        self.assertLess(elapsed, 1 + 0.5)
+        self.acceptance("stalled-taskkill", bound_s=1, elapsed_s=round(elapsed, 2), result=result)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_job_that_cannot_be_emptied_is_reported_within_the_bound(self):
+        """A real contained process whose job termination is refused: the job keeps an active process, and cleanup
+        reports that within its bound; once termination works, the same tree is confirmed ended."""
+        proc = ar.popen_contained([sys.executable, "-c", "import time; time.sleep(60)"], kill_on_close=True)
+        self.addCleanup(lambda: (ar.release_job(proc), proc.wait(timeout=30)))
+        began = time.monotonic()
+        with mock.patch.object(ar.WindowsJob, "terminate", lambda job: None):  # simulated refusal
+            result = ar.kill_tree(proc, wait_s=1)
+        elapsed = time.monotonic() - began
+        self.assertFalse(result)
+        self.assertLess(elapsed, 1 + 5)
+        self.assertIsNone(proc.poll())
+        self.assertTrue(ar.kill_tree(proc, wait_s=30))
+        self.assertIsNotNone(proc.wait(timeout=30))
+        self.acceptance("job-bound", bound_s=1, elapsed_s=round(elapsed, 2), result=result, then_ended=True)
+
+    def test_reviewer_cleanup_spares_an_unrelated_process(self):
+        """Ending a reviewer (stopped early, or after its PID could not be recorded) ends only its own tree: an
+        unrelated process started by this test keeps running."""
+        sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(lambda: (sentinel.kill(), sentinel.wait()))
+        stopped = self.run_shim(self.reviewer_shim("stopped", [self.turn_context(approval_policy="on-request")], 60,
+                                                   False), "stopped")
+        self.assertIn("stopped_early", stopped)
+
+        def record(pid):
+            raise OSError("disk full")
+        with self.assertRaises(OSError):
+            self.run_shim(self.reviewer_shim("unrecorded-2", [self.turn_context(approval_policy="never")], 60,
+                                             False), "unrecorded-2", on_start=record)
+        self.assertIsNone(sentinel.poll())
+        self.acceptance("sentinel", pid=sentinel.pid, alive=sentinel.poll() is None)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_a_reviewer_whose_tree_cannot_be_confirmed_ended_is_an_operational_failure(self):
+        """A stopped reviewer whose process tree cannot be confirmed ended fails the run, instead of continuing as
+        if the reviewer were gone."""
+        shim = self.reviewer_shim("unconfirmed", [self.turn_context(approval_policy="on-request")], 3, False)
+        with self.unconfirmed_cleanup(), self.assertRaisesRegex(OSError, "could not be confirmed ended"):
+            self.run_shim(shim, "unconfirmed")
 
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_an_interrupt_as_the_reviewer_exits_still_ends_the_processes_it_started(self):
@@ -2955,6 +5324,188 @@ class DevProcRoundOneTests(CrashFixture, Base):
         self.assertEqual("AWAITING_OWNER_REVIEW", restarted.finalize())
         self.assertEqual(1, len(restarted.state["archive_commits"]))
 
+    def test_interrupted_archive_adoption_under_a_graft_keeps_the_review(self):  # R36-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ready = dict(ctl.state["ready_review"])
+        self.crash_finalize_at(env, "post-commit")  # A exists; its SHA was never saved
+        self.assertIsNone(ar.read_json(env.dir / "state.json")["archive_pending"]["commit"])
+        archive = git(env.work, "rev-parse", "HEAD")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{archive} {ready['H']} {env.base_root}\n", encoding="utf-8")  # an apparent extra parent
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+            self.assertNotEqual(ar.EXIT_OK, code, out)
+            state = env.controller().state
+            self.assertEqual(ready["H"], (state.get("ready_review") or {}).get("H"))  # the review is retained
+            self.assertIsNotNone(state.get("archive_pending"))  # and the intent
+            self.assertIn("altered", state["status_reason"])
+        finally:
+            grafts.unlink()
+        code, out = run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "graft removed"])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        state = env.controller().state
+        self.assertEqual(ready["H"], state["handoff"]["H"])  # recovered with the original review
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_interrupted_archive_adoption_with_a_shallow_boundary_keeps_the_review(self):  # R37-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ready = dict(ctl.state["ready_review"])
+        self.crash_finalize_at(env, "post-commit")  # A exists; its SHA was never saved
+        archive = git(env.work, "rev-parse", "HEAD")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(archive + "\n", encoding="utf-8")  # SIMULATED: a shallow boundary hides A's parent
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+            self.assertNotEqual(ar.EXIT_OK, code, out)
+            state = env.controller().state
+            self.assertEqual(ready["H"], (state.get("ready_review") or {}).get("H"))  # retained, not invalidated
+            self.assertIsNotNone(state.get("archive_pending"))
+            self.assertIsNone(state["archive_pending"]["commit"])  # nothing adopted
+        finally:
+            shallow.unlink()
+        code, out = run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "history restored"])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        self.assertEqual(ready["H"], env.controller().state["handoff"]["H"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_graft_never_lets_a_saved_archive_be_registered(self):  # R38-F4
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        good = list(ctl.cfg["push_command"])
+        ctl.cfg["push_command"] = [sys.executable, "-c", "import sys; sys.stderr.write('push refused'); sys.exit(1)"]
+        ctl.save()
+        run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        pending = env.controller().state["archive_pending"]
+        self.assertTrue(pending["commit"])  # the SHA is saved
+        archived_before = dict(env.controller().state.get("archived", {}))
+        ctl = env.controller()
+        ctl.cfg["push_command"] = good
+        ctl.save()
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{pending['commit']} {pending['parent']}\n", encoding="utf-8")  # SIMULATED: a fixed graft
+        try:
+            run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "retry"])
+        finally:
+            grafts.unlink()
+        state = env.controller().state
+        self.assertEqual(archived_before, state.get("archived", {}))  # never registered under the graft
+        self.assertEqual(pending["parent"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # nor pushed
+
+    def test_interrupted_archive_adoption_with_a_boundary_below_h_recovers(self):  # R38-F4
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        ready = dict(ctl.state["ready_review"])
+        self.crash_finalize_at(env, "post-commit")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(env.base_root + "\n", encoding="utf-8")  # SIMULATED: a boundary below H
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual(ready["H"], env.controller().state["handoff"]["H"])
+
+    def test_a_boundary_below_h_still_decides_a_visible_source_change(self):  # R39-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.crash_finalize_at(env, "pre-commit")  # the archive is interrupted before its commit
+        self.assertIsNone(env.controller().state["archive_pending"]["commit"])
+        env.commit("feature.txt", "changed after the review\n", "a direct successor changes a source file")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(env.base_root + "\n", encoding="utf-8")  # SIMULATED: a boundary below H
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state["ready_review"]))  # decided, not held
+        self.assertIn("moved", state["status_reason"])
+
+    def test_a_commit_unknown_archive_is_located_through_a_visible_interval(self):  # R39-F3, R39-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.crash_finalize_at(env, "post-commit")  # A exists; its SHA was never saved
+        archive = git(env.work, "rev-parse", "HEAD")
+        env.commit("notes.txt", "successor\n", "normal development continues on A")
+        env.push()
+        run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])  # observes the movement
+        intent = env.controller().state["superseded_archive_intents"][-1]
+        self.assertEqual((None, True), (intent["resolution"], intent.get("commit_unknown")))  # never assumed
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(env.base_root + "\n", encoding="utf-8")  # SIMULATED: a boundary below the interval
+        try:
+            run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "continue"])
+        finally:
+            shallow.unlink()
+        state = env.controller().state
+        intent = state["superseded_archive_intents"][-1]
+        self.assertEqual((archive, "landed"), (intent["commit"], intent["resolution"]))
+        self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(archive))  # registered once
+
+    def test_a_hidden_parent_never_suppresses_a_visible_source_change(self):  # R39-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.crash_finalize_at(env, "pre-commit")
+        successor = env.commit("feature.txt", "changed after the review\n", "the interrupted archive's successor")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(successor + "\n", encoding="utf-8")  # SIMULATED: the boundary hides the successor's parent
+        try:
+            run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state["ready_review"]))  # retired durably
+        self.assertIn("moved", state["status_reason"])
+
+    def test_a_truncated_side_of_a_merge_never_proves_an_archive_absent(self):  # R40-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        source = ctl.state["ready_review"]["H"]
+        self.crash_finalize_at(env, "post-commit")  # A exists; its SHA was never saved
+        archive = git(env.work, "rev-parse", "HEAD")
+        git(env.work, "checkout", "--quiet", "--detach", source)
+        sibling = env.commit("notes.txt", "sibling\n", "a sibling of the archive")
+        git(env.work, "checkout", "--quiet", env.branch)
+        git(env.work, "merge", "--quiet", "--no-edit", sibling)
+        env.push()
+        run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])  # observes the movement
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(archive + "\n", encoding="utf-8")  # SIMULATED: A's parent hidden; H visible via the sibling
+        try:
+            run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "retry"])
+        finally:
+            shallow.unlink()
+        intent = env.controller().state["superseded_archive_intents"][-1]
+        self.assertEqual((None, True, None), (intent["resolution"], intent.get("commit_unknown"), intent.get("commit")))
+        run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "history restored"])
+        state = env.controller().state
+        intent = state["superseded_archive_intents"][-1]
+        self.assertEqual((archive, "landed"), (intent["commit"], intent["resolution"]))
+        self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(archive))
+
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
         """F9: a commit missing an intended record fails the inventory check; readiness re-verifies records."""
         env = self.env
@@ -3298,6 +5849,60 @@ class DevProcRoundOneTests(CrashFixture, Base):
         again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))  # genuine records are not foreign
 
 
+    def test_re_enrollment_with_a_new_transcript_directory_keeps_earlier_records(self):  # R33-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+        ctl.cancel("start over")
+        project = env.wf / "projects" / "test.json"
+        cfg = ar.read_json(project)
+        cfg["transcript_dir"] = "docs/agent-transcripts"  # the new enrollment archives elsewhere
+        ar.atomic_write_json(project, cfg)
+        folder, state = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+        self.assertTrue(state["archived"])
+        self.assertTrue(all(rel.startswith("docs/agent-reviews/") for rel in state["archived"]))
+        again = ar.Controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                              sleep=lambda s: None, workflow_root=env.wf)
+        head = git(env.work, "rev-parse", "HEAD")
+        again.verify_transcripts(head)  # carried records are checked at their recorded paths and pass
+        carried = sorted(state["archived"])[0]
+        (env.work / carried).write_text("altered\n", encoding="utf-8")
+        git(env.work, "commit", "--quiet", "-am", "alter a carried record")
+        with self.assertRaises(ar.Stop) as stop:
+            again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))
+        self.assertIn("was modified or removed", stop.exception.reason)
+
+    def test_carried_records_under_an_accented_directory_survive_default_quoting(self):  # R34-F2
+        env = Env("foreground", cfg_overrides={"transcript_dir": "docs/r\u00e9visions"})
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        try:
+            git(env.work, "config", "core.quotePath", "false")  # the earlier enrollment archived with quoting off
+            ctl = env.controller()
+            self.to_finalize(ctl)
+            self.assertEqual("AWAITING_OWNER_REVIEW", ctl.finalize())
+            ctl.cancel("start over")
+            git(env.work, "config", "--unset", "core.quotePath")  # default display quoting from here on
+            self.assertIn('"', git(env.work, "ls-tree", "-r", "--name-only", "HEAD"))  # Git now quotes those paths
+            project = env.wf / "projects" / "test.json"
+            cfg = ar.read_json(project)
+            cfg["transcript_dir"] = "docs/agent-transcripts"
+            ar.atomic_write_json(project, cfg)
+            folder, state = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+            self.assertTrue(all(rel.startswith("docs/r\u00e9visions/") for rel in state["archived"]))
+            again = ar.Controller(folder, github=env.gh, reviewer=env.reviewer, developer=env.developer,
+                                  sleep=lambda s: None, workflow_root=env.wf)
+            again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))  # intact carried records pass
+            carried = sorted(state["archived"])[0]
+            (env.work / carried).write_text("altered\n", encoding="utf-8")
+            git(env.work, "commit", "--quiet", "-am", "alter a carried record")
+            with self.assertRaises(ar.Stop) as stop:
+                again.verify_transcripts(git(env.work, "rev-parse", "HEAD"))
+            self.assertIn("was modified or removed", stop.exception.reason)
+        finally:
+            self.env = original
+
 class DevProcRoundTwoTests(CrashFixture, Base):
     """Regressions for the development-process round-2 review findings (reuses the crash fixture)."""
 
@@ -3326,7 +5931,8 @@ class DevProcRoundTwoTests(CrashFixture, Base):
         env.push()
         with self.assertRaises(ar.Stop):
             ctl.finalize()
-        self.assertIn("the owner-review handoff above is not current", env.gh.comments_list[-1]["body"])
+        self.assertTrue(any("the owner-review handoff above is not current" in c["body"]  # then the paused notice
+                            for c in env.gh.comments_list))
         self.assertTrue(ar.VERDICT_KEY_RE.match("r100-review"))
 
     def test_damaged_receipts_fail_closed_and_passes_recheck_gates(self):
@@ -3880,7 +6486,8 @@ class DevProcRoundThreeTests(CrashFixture, Base):
         git(other, "push", "--quiet", "origin", env.branch)
         with self.assertRaises(ar.Stop):
             ctl.finalize()
-        self.assertIn("handoff above is not current", env.gh.comments_list[-1]["body"])
+        self.assertTrue(any("handoff above is not current" in c["body"]  # then the stop's own notice
+                            for c in env.gh.comments_list))
 
     def test_parseable_damaged_receipt_and_gate_check_before_publication(self):
         """R1-F2."""
@@ -14371,6 +16978,69 @@ class ForegroundSprintTests(unittest.TestCase):
         first_gh.body = saved_body
         first_gh.pr_overrides["state"] = "CLOSED"
         self.assertTrue(second.freshness(candidate))
+
+    def test_a_moved_predecessor_retires_a_stacked_child_handoff_despite_an_uncertain_merge_base(self):  # R37-F5
+        env = self.env
+        contracts = ar.read_json(self.contracts)
+        contracts["children"][1]["after"] = "a"
+        ar.atomic_write_json(self.contracts, contracts)
+        self.create()
+        self.enroll()
+        first = env.controller()
+        first.run_gate("unit")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(first, self.child_report()))
+        first.finalize()
+        head, archive = (first.state["handoff"][key] for key in ("H", "A"))
+        first_work, first_branch, first_gh = env.work, env.branch, env.gh
+        first_gh.env = argparse.Namespace(origin=env.origin, branch=first_branch)
+
+        class StackedGitHub(FakeGitHub):
+            def pr(self, number):
+                if number == 7:
+                    return first_gh.pr(number)
+                return {**super().pr(number), "baseRefName": first_branch}
+
+            def comments(self, number):
+                return first_gh.comments(number) if number == 7 else super().comments(number)
+
+            def comment(self, comment_id):
+                return super().comment(comment_id) or first_gh.comment(comment_id)
+
+        env.work, env.branch = self.second_work, self.second_branch
+        env.gh = StackedGitHub(env)
+        git(env.work, "merge", "--no-edit", head)
+        env.push()
+        self.enroll("b", pr=8)
+        second = env.controller()
+        second.run_gate("unit")
+        data = {**report(env, "final"), "self_review": "Checked the complete child diff and receipts.",
+                "criterion_evidence": {"B1": "second.txt at the candidate"}}
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual("ready_for_owner_review", self.submit(second, data))
+        self.assertEqual("AWAITING_OWNER_REVIEW", second.finalize())
+        child = env.controller().state["handoff"]
+        (first_work / "later.txt").write_text("x\n", encoding="utf-8")  # the predecessor moves beyond its pin
+        git(first_work, "add", "later.txt")
+        git(first_work, "commit", "--quiet", "-m", "predecessor moves")
+        git(first_work, "push", "--quiet", "origin", first_branch)
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(child["H"] + "\n", encoding="utf-8")  # SIMULATED: the child's merge base is uncertain
+        enrollment = env.controller().state["enrollment_id"]
+        try:
+            code, out = run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+            self.assertIs(False, out["handoff_current"], out)
+            self.assertIn("predecessor's draft branch moved", out["handoff_superseded_by"])
+            run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check the dependency"])
+            for _ in (1, 2):
+                run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        finally:
+            grafts.unlink()
+        state = env.controller().state
+        self.assertIsNone(state.get("handoff"))
+        self.assertEqual(1, len([c for c in env.gh.comments_list if "is not current" in c["body"]]))
 
     CLAUDE_ROLE = {"provider": "claude", "model": "opus", "effort": "high"}
     CODEX_ROLE = {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}

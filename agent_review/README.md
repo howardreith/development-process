@@ -106,7 +106,41 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   (recording the reviewer's PID included), it ends the reviewer and its
   process group before the interrupt propagates. On POSIX that is the group
   set up at launch, signalled even when the launcher itself has already
-  exited and left children behind. Its inputs (mission, diff, prior findings, report,
+  exited and left children behind. POSIX reviewer launch and cleanup are
+  otherwise unchanged by the Windows containment below.
+
+  On Windows the reviewer runs inside a kill-on-close job object from before
+  its first instruction: it is created suspended, put in the job, confirmed a
+  member, then resumed, so every process it starts joins the job, including one
+  created while the tree is being ended. Ctrl-C is held back from creation until
+  the reviewer is owned by the controller's cleanup guard, then delivered through
+  the SIGINT disposition installed before (nothing if it was ignored). If Windows
+  refuses a containment step, the suspended process is ended and that is
+  confirmed through its handle; once a resume was attempted, the whole job must
+  be confirmed empty instead. The error (or the held-back interrupt) carries its
+  PID and whether its end was confirmed, a cleanup failure is noted on the
+  original interrupt rather than replacing it, and "ended before it ran" is said
+  only when no resume was attempted. When a launch fails after creating a
+  process that may still run, or that was resumed, the review attempt saves its
+  PID (so it counts as launched), the diagnosis and whether its end was
+  confirmed (`cleanup`), in one save with Ctrl-C held from the failure until that
+  record is written; a confirmed end also closes the attempt (it is finished
+  for `watch` and recovery), while an unresolved one keeps it open so recovery
+  still checks whether it runs. The original error still propagates, with any
+  held interrupt noted on it rather than replacing it. Ending the reviewer (stopped, timed out, interrupted, or
+  after it exits on its own, so nothing it left running survives) terminates
+  its job and waits until the job has no active process, under one 30-second
+  deadline set before the first termination attempt and kept through any retry.
+  An uncontained Windows process falls back to `taskkill /T` without captured
+  output, bounded (its shutdown included) by the same deadline; only its
+  success counts, since a missing target says nothing about descendants. A tree
+  that cannot be confirmed ended fails the run. The original exception always
+  propagates with the cleanup outcome and PID attached: for an ordinary
+  operational failure they appear in the local `status` reason; after Ctrl-C an
+  unconfirmed cleanup is saved on the review attempt (`cleanup` and
+  `cleanup_unconfirmed`) and reported in that attempt's interrupted record when
+  the controller recovers it.
+  Only the reviewer's own tree is touched. Its inputs (mission, diff, prior findings, report,
   gate receipts, headless tool transcript) are copied into a reserved
   `.agent-review-inputs/` folder inside that workspace.
 - The developer chooses their model, reasoning effort and personality. Headless project settings are launch preferences. The independent reviewer has a fixed model and effort.
@@ -339,6 +373,341 @@ are required at every checkpoint of every plan, including the generic `single`
 plan. A plan checkpoint can add gates but cannot drop them. Declare
 supplemental gates and list only the required ones, as development-process
 does (`"required_gates": ["unit"]`).
+
+### Required scenarios (`scenario_evidence.py`)
+
+A passing gate does not show which behavior ran. When a mission needs a
+specific observed scenario, declare it so the controller can check it. A
+scenario can be declared in three places:
+
+- a plan checkpoint (`required_scenarios`);
+- the plan's top level (`required_scenarios`), due at the final checkpoint;
+- a sprint child (`scenarios` in the contracts file).
+
+A scenario names:
+
+- a declared gate;
+- the exact extra arguments, which the gate's `extra_args_pattern` must
+  permit;
+- one or more `observations`, which are regular expressions that a line of
+  the controller-captured log must match.
+
+```json
+{"id": "save-load", "gate": "focused", "args": ["-Filter", "SaveLoadRoundTrip"],
+ "observations": ["^PASS SaveLoadRoundTrip\\b"], "acceptance_ids": ["E1"]}
+```
+
+How the controller checks a scenario:
+
+- **Evidence that counts.** It uses only the newest controller-written
+  receipt, on the candidate, of that gate under its current settings (command,
+  argument policy, deadline and every other declared field) and with exactly
+  those arguments; a run recorded under other settings is history only when
+  its own start marker, written before the gate started, records the same
+  settings as its receipt. An unfinished or damaged run, one from before
+  settings were recorded (in the receipt or its marker), one whose receipt and
+  marker disagree, or one whose settings, run identity or log name is
+  malformed still counts as newest and blocks, so editing a receipt's settings
+  field never revives an older pass. A selected receipt satisfies a scenario
+  only when its start marker records the same current settings as the receipt
+  and, in its own body, the receipt's candidate, gate and exact argument list
+  (a receipt claiming new settings its run never had is refused; so is one
+  whose marker records no settings, or another invocation) (damage stays local to its own receipt and invocation; a
+  supplemental gate's damaged or unreadable receipt never blocks another
+  gate's scenario). A run's start marker is settled only by the receipt of the
+  same invocation (named by both files and recorded in both bodies), run and
+  start (a marker restored under another start's name
+  stays outstanding; so does one without a start record). The reviewer's
+  inputs stage each receipt together with its log, reading both before writing
+  either: a supplemental pair that cannot be read is left out whole; a pair the
+  launch needs (a required gate's latest receipt under the same settings rule
+  as admission, or a bound scenario receipt) that cannot be read stops the
+  launch (as does a required gate that is not passing or has no receipt to
+  stage), and every such pair is verified inside the snapshot before dispatch,
+  receipt bytes and log alike; at the final check before dispatch, every
+  required gate must pass and every due scenario (on a required or a
+  supplemental gate) must be satisfied by exactly the staged receipts, each
+  failure classified by its own invocation (a failed sibling invocation is
+  found even when only its start marker remains), and the request's cited
+  receipt, log and observation lines must be intact both in storage and in the
+  snapshot (every mandatory pair is opened in the snapshot itself, every staged
+  mandatory invocation must still be current, and the reviewer's own request
+  file must carry the round's scenario references);
+  a failure writing the snapshot is a preparation failure. Which recovery
+  applies is decided by invocation, never by wording: losing a scenario's own
+  run (even when its gate is also project-required) returns to development,
+  while an independent required-gate failure takes the gate stop, whichever
+  loss is noticed first. The last check before launch covers the
+  required gates as well as the scenarios and the round's binding; invalid
+  required-gate evidence there takes the established gate stop (paused, not
+  charged; re-run the gates and report).
+  A qualifying receipt needs a well-formed run identity, which its reference
+  records. When a required scenario
+  binds an invocation of a project-required gate, that gate's status for the
+  invocation follows the same settings rule. That receipt must pass and its
+  log must show every observation.
+- **Evidence that does not count.** A prose claim, an unfiltered smoke run, a
+  failed or interrupted run, a receipt for an older commit or a replaced
+  definition, a run under other gate settings, and a run whose log lacks an
+  observation are all refused at `review --report`, before any reviewer is
+  launched.
+- **Lines.** Observations are matched against the saved log's own lines, split
+  only at a newline (a form feed or other separator inside a line never starts
+  a new one; a trailing carriage return is ignored). Standard error always
+  starts on its own line, even after unterminated standard output. Gate names
+  may contain dots.
+- **Several claims from one run.** One run can satisfy several scenarios.
+- **Stable references.** A satisfied scenario becomes a reference: the
+  receipt name, digest and run, the log name and digest, and each
+  observation's line number and the digest of that line's bytes. The request
+  publishes these references in full (and the archive keeps them), and the
+  reviewer receives them in `request.json`, with the receipts in `evidence/`.
+- **A round is bound to its evidence.** The complete set must resolve before
+  a request is recorded. Before a request is replayed or published and before
+  every reviewer attempt (retries and resumed requests included), the
+  scenarios must still be satisfied now (a newer failing or unfinished run
+  blocks) and the round's own references must verify: the same receipt bytes,
+  still valid, under the current settings, with every observation at its line.
+  The reviewer's snapshot receives exactly the receipt and log the request
+  names, checked again after staging. Every verdict, whatever its decision, is
+  accepted only if that binding still verifies, and the handoff checks it
+  again. Another run, even a passing one, cannot stand in for the one the
+  reviewer saw.
+- **When evidence is missing or no longer verifies.** No reviewer is launched
+  and no verdict is accepted or charged. No replay path (`review`, `resume`,
+  `run`) sends a request whose evidence fails, and every new POST of a request
+  part (retries and later parts included) re-checks it last, after the
+  controller's own GitHub reads. A request that is not completely posted never
+  goes to review: it is withdrawn, or completed once its evidence verifies
+  again. The scenarios are checked once more after the reviewer's inputs are
+  staged, immediately before launch, and every verdict is accepted only if they
+  are satisfied now and its binding verifies. Every path that
+  withdraws such a request first reconciles its parts with the PR: unsent
+  parts are never sent, a visible request gets one correction, and a part
+  whose delivery is still unconfirmed is corrected in advance. A withdrawn
+  record is archived like a superseded one: unconfirmed parts are resolved
+  first (the handoff waits), and parts confirmed later are added as an
+  append-only supplement that readiness requires. A
+  reviewer attempt that may still be running is reconciled first: while its
+  process lives, the round is kept and nothing new launches. A verdict is
+  retired and kept as history. The enrollment stays active in develop: run the
+  scenario again and submit a report. At `finalize`, the ready review's
+  scenario conditions are checked directly (satisfied now, and its bound
+  receipts intact) before readiness, after the handoff receipt is posted and
+  at the handoff decision itself, after the PR status edit and the last
+  hosted-check lookup; if they fail at any of these points, the handoff is
+  retired (corrected where visible) and development reopens for a new review
+  (a headless enrollment continues in its `run` loop). An independent
+  readiness failure found together with the loss (an altered published record
+  or a separately failing gate invocation, for example; the scenario's own run
+  is not one) reopens development but holds the enrollment BLOCKED, naming
+  every cause: the handoff is retired and the PR status corrected (queued in
+  the same save, before anything is published), and the owner's resume lets
+  the developer re-verify and report for a new review. Such causes, and the cap
+  reason when reopening exhausts the allowance, and an ordinary not-ready
+  stop's causes, are kept as structured state:
+  every later stop (a failed notice or PR edit, a capped resume, a capped
+  amendment) names them beside its own reason, with its own notice, until the
+  owner resumes with allowance left. Public notices name a failed command
+  only by its name and exit status; its output stays in local state. A late
+  readiness failure at the handoff saves its cause, retires each receipt with
+  one retraction, queues the PR status correction and invalidates the ready
+  result, with the stop and its notice, in one save before any delivery. From
+  the moment the awaiting-owner-review edit may land, any stop (including a
+  restart's, or an operational failure) queues the PR status correction and
+  the receipt retractions without needing to read the PR; likewise from the
+  moment the receipt itself may be posted. Which receipts to retract is decided
+  from the recorded delivery state, so no GitHub read can roll the stop back;
+  source movement on a replay (including a remote-only push found by the
+  archive step, or by the retry of a pending archive through `finalize`,
+  `resume` or `archive`) takes the same durable path, and in the same save the
+  superseded source's pending archive stops being pending with its exact
+  inventory kept. Whether it landed is established afterwards, only by a
+  command holding the enrollment's writer lock (`resume`, `review`, `archive`,
+  `finalize`), from an observation of the approved repository: each read
+  runs in the enrolled worktree through the named `origin` remote, so every
+  setting the enrolled remote uses (authentication, upload service, proxy,
+  URL rewriting) applies exactly as for ordinary Git access, and counts only
+  when origin's effective URL (`remote get-url`, the same single rewrite the
+  transport applies) is approved before the read and unchanged after it;
+  no configuration is written, and only the exact `refs/heads/<branch>` row
+  of the advertisement counts. Fetched history goes to a flat,
+  digest-named controller ref (never the tracking refs the push scan
+  trusts) and counts only when its tip is the head that read reports.
+  A `verify` gate refuses, with no receipt, unless the checkout presents
+  HEAD's recorded tracked source: its status, read on the recorded objects
+  with every submodule compared, is clean (a checkout populated through a
+  replacement ref, or a submodule at another commit hidden by
+  `submodule.<name>.ignore`, is not), and no index entry is marked
+  assume-unchanged or skip-worktree (Git never compares such entries'
+  content, mode or type, so their presence alone refuses; this includes
+  sparse checkouts). The refusal names the paths and how to clear the
+  marks; the controller never changes the index. The gate process itself
+  runs with `GIT_NO_REPLACE_OBJECTS=1`, so a runner that reads its input
+  through Git sees the recorded objects. Replacement refs elsewhere are no
+  obstacle: gates, review inputs, the reviewer (whose Git also runs with
+  `GIT_NO_REPLACE_OBJECTS=1`) and the controller's verdict validation
+  (changed paths, standing rules, correction ancestry, cited fix commits)
+  read the recorded objects. Legacy grafts,
+  which `--no-replace-objects` does not disable, hold review admission and
+  archive adoption, publication and registration with an actionable
+  reason. A shallow boundary holds an archive decision only when it hides
+  the needed parent or membership; a readable parent list, tree or
+  interval still decides (a visible source change, an exact archive).
+  Membership, the reviewed-source-to-archive comparison and its
+  fallback all read the recorded objects (replacement refs are ignored in every
+  namespace; a shallow boundary or legacy graft that hides the ancestry
+  holds the handoff; with a graft the parent walk is never trusted, even
+  when it succeeds, and only a tree-level difference outside the transcript
+  records, both sides of a move included, proves a material change; the
+  target merge base is likewise read from recorded history), every
+  transcript check
+  for a handoff (names, modes, contents, delivered parts) reads archive A's
+  recorded tree with literal path names (inventory comparisons and the
+  archive's own status check included), and during finalization an
+  inconclusive check, failed observation or retryable push failure
+  anywhere holds the ready verdict unless its bound scenario evidence is
+  lost (decided once, from one read; the original stop otherwise stands
+  unchanged), which reopens development with any independently failing
+  required gate, definite stop or readiness cause already observed (such
+  as a runtime lock) held, an ambiguous receipt keeping its retirement
+  obligation (on every route, archive stops and source movement included:
+  zero corrections until delivery is established, then exactly one), a
+  committed pending archive kept as an unresolved intent (registered once
+  if that exact commit lands, even by a later push; an observed landing is
+  recorded durably and holds every review admission, whatever the
+  candidate contains, until its registration completes, and a candidate
+  that contains an archive recorded unlanded, or whose containment its
+  local history cannot establish, is held the same way, so neither an
+  earlier unlanded result nor missing file names establish its inventory; an archive whose
+  SHA was never saved stays unknown until the visible history after its
+  recorded parent locates that exact commit or proves none was made), and
+  an uncommitted one's records removed as an obligation recorded with the
+  reopening (every index stage of a path is read first: only a single
+  stage-zero entry holding exactly the recorded record is unstaged, and
+  only a matching regular file removed; a differently staged or edited
+  version is the user's and stays; conflict stages leave the path
+  untouched and the obligation open; a locked index leaves the obligation
+  for the next writer-locked command; an interrupted archive is never
+  restaged over another staged version); interrupted-archive adoption (held whenever a
+  graft, or a shallow boundary hiding the recorded parent, makes the parent
+  list unreliable), the merge base bound at candidate capture and the review
+  inputs (diff, changed files, snapshot) use the same recorded history as
+  the final checks, and the pinned predecessor check still
+  uses the attributed target tip when the merge base is uncertain; an unreadable archived
+  record, wherever its
+  recorded path lies (including an earlier enrollment's transcript
+  directory), is inconclusive, never an altered transcript; origin's URL
+  is compared byte-exactly as Git prints it; a worktree with legacy grafts, or a shallow
+  boundary that hides the needed history, decides nothing, and the pause names the override, which the
+  controller never changes. A movement the built-in push helper reads from
+  origin (whose URLs it rechecks after the read) is re-read through such an
+  observation; if that read is unavailable, the helper's established
+  reading still supersedes the ready review. The controller assumes a cooperative local
+  environment: deliberately transient substitution of Git configuration,
+  executables, hooks or history overrides during a single operation is
+  outside its guarantees (owner amendment 2; issue #41). Anything
+  unattributable decides nothing: records that reached the
+  branch are registered (state and host ledger in one save), and records that
+  did not are archived again for the next candidate. Only Git's own answers
+  decide, from complete history: membership is read from a complete walk of
+  the fetched branch's commits (so a pruned obsolete archive is settled from
+  the branch alone), and in a shallow repository only a visible commit
+  counts (its absence decides nothing); a failed fetch
+  or walk, an unreadable object, a failed ancestry test or an unwritable
+  ledger leaves the landing unknown, never undoes the recorded
+  movement, and is retried by the next locked command. While any landing is
+  unknown, every transcript check refuses (review admission, archiving and
+  handoff pause), whatever files the candidate holds, and an unknown landing
+  alone is never taken for a superseded handoff: `resume` of a completed
+  handoff refuses with the handoff and its accepted review unchanged until a
+  retry verifies it, while any independently established failure (for
+  example the branch, as the approved repository reports it, observed
+  beyond the handoff's archive after any wait for the PR view, or lost
+  bound scenario evidence) still retires it; a branch or target read, the
+  reviewed-source-to-archive comparison (an unreadable commit or tree is
+  never read as "not an ancestor") or a target merge-base comparison that
+  fails or cannot be attributed is itself inconclusive, and its public
+  description names only the failed operation. Standalone settlement that
+  establishes an interrupted handoff's scenario loss also retires its ready
+  verdict durably, so restored evidence cannot reuse it. A shallow repository is likewise
+  inconclusive for the reviewed-source-to-archive comparison when its
+  boundary hides the ancestry itself: it holds the handoff (or pauses
+  finalization); a readable interval that proves a source edit still
+  invalidates the ready result. Observation never reconciles: `status --remote` reports the
+  handoff as unknown, and a sprint successor's predecessor check refuses,
+  without writing enrollment state or the ledger.
+  The built-in archive push pushes exactly the verified archive commit, only
+  while the local branch is at it and the remote branch was last observed at
+  the recorded parent, through the helper's existing route (the approved
+  `origin` remote by name, so Git's push routing, hooks and the credential
+  scan's base stay those of the configured remote). The helper resolves that
+  name for each step, a property it had before this change; it rechecks
+  that `origin`'s fetch and push URLs are unchanged after its parent
+  observation, before the upload and after its verification, and refuses
+  (retryably, attributing nothing to the enrolled repository) if they
+  changed. Binding every step to one receiver is tracked in issue #41. The
+  parent observation precedes the push and is not atomic with it: the push carries no expected old ref (never
+  force or force-with-lease), so a branch deleted after the observation and
+  before Git's push negotiation can be created again at the archive commit.
+  Atomic archive publication is tracked in issue #40. After a completed
+  handoff, `archive` never archives: one read of the branch at the approved
+  URL decides, before any local read; a branch observed elsewhere reopens the
+  review (one receipt
+  retraction, a PR correction, the handoff cleared), and otherwise, or when
+  the branch cannot be read, it refuses without changes (records delivered
+  later are archived by the next finalization). Movement is
+  what the controller observes by comparing refs, including the built-in
+  push's own reading (an observed ref is never replaced by a later failed
+  lookup); a push wrapper's
+  failure, whatever it says, is a retryable push failure that keeps the ready
+  review and the pending archive, and its output stays in the local `status`
+  reason, never in PR text. A receipt whose POST outcome was
+  ambiguous keeps its retirement obligation until reconciliation records it as
+  delivered (then it is retracted once) or confirms it absent. When the
+  controller ended during the receipt's POST, `settle-publications` uses the
+  recorded handoff intent: if the branch, as the approved repository
+  reports it (the same observation), is observed beyond the
+  handoff's archive, or the ready review's scenario
+  evidence no longer verifies, the
+  receipt is retracted once (or keeps a retirement obligation while its
+  delivery is uncertain, or is closed without a correction once it is known
+  never to have been delivered) and a possibly landed PR edit is corrected;
+  otherwise the receipt is left to `finalize`, and a branch that could not be
+  checked is reported as unresolved. Whenever a stop clears the handoff intent,
+  a receipt known never delivered (for example a rejected POST) is withdrawn;
+  `finalize` sends it again if readiness returns for the same archive. Request
+  identities and scenario references are compared as JSON values, so `true`
+  never stands in for `1`. Command labels in
+  public text carry only the program and its subcommand words. `settle-publications` treats an undecodable PR response
+  as a retryable failure. Re-verifying an existing handoff (`status --remote`,
+  `resume`) applies the same scenario check last.
+- **Distinct IDs.** Scenarios due together (a checkpoint's own, the plan's at
+  the final checkpoint, a sprint child's) need distinct IDs; enrollment
+  refuses a collision before anything is created.
+- **Sprint children.** A child's scenarios are read from the verified frozen
+  sprint plan, never from the enrollment's copy.
+- **Headless developers** are shown, with the required gates, each distinct
+  invocation once: its shell-quoted `verify` command, its exact argument list
+  and the observations every scenario it serves must show.
+
+Projects and plans that declare no scenario behave as before.
+
+**Binding a filtered gate without changing a downstream project.** Use a
+gate the project already declares with a filter argument. For example,
+Kingmaker Gunslinger's `focused` gate (`scripts/Invoke-KmgGate.ps1`,
+`extra_args_pattern` `-Filter [A-Za-z0-9._-]+`):
+
+1. Add the scenario to the mission's plan checkpoint, or to the sprint
+   child's contract entry. Name the gate, the filter arguments and the
+   output line the runner prints for that scenario.
+2. Run it on the committed candidate:
+   `verify --enrollment <id> --gate focused -- -Filter SaveLoadRoundTrip`.
+3. Submit the report. If the requirement is unmet, the refusal names the
+   unmet scenario and what is missing.
+
+Neither the game nor its scripts change. Only the plan or contract that
+governs the mission does.
 
 ## Running a mission
 
@@ -1370,7 +1739,11 @@ activation, the new fingerprint and the recovery step (exit 3).
 **`settle-publications` (owner recovery).** `python $ar settle-publications --enrollment <id> [--confirm-absent]`
 completes public records without resuming the task. Under the writer and helper locks it records every uncertain
 part an authenticated read finds on the PR, then sends queued corrections and completes queued public operations in
-one pass. With `--confirm-absent` (the owner checked the PR), every part still absent is recorded as never delivered:
+one pass. A handoff receipt left by a finalization that ended abruptly is retracted (or kept under a retirement
+obligation while its delivery is uncertain) when the branch, read from the approved origin, has moved beyond its
+archive or the ready review's scenario evidence no longer verifies; otherwise it is left for `finalize`, and a branch
+that cannot be checked is listed under `unresolved` (`result: incomplete`). An obsolete receipt confirmed never
+delivered is withdrawn without a correction. With `--confirm-absent` (the owner checked the PR), every part still absent is recorded as never delivered:
 a superseded or withdrawn record is never sent again, an obsolete review request becomes a known-unsent part that
 activation withdraws without sending, and a still-required correction is sent again. It never sends a review request
 or verdict and never launches a reviewer, and the status, its reason, any stop request and the counters are
