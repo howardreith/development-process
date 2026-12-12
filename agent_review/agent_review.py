@@ -4470,7 +4470,7 @@ class Controller:
         problem = self.sprint_dependency_problem(base)
         if problem:
             raise Stop("BLOCKED", problem)
-        return {"H": head, "B": base, "M": self.git("merge-base", head, base)}
+        return {"H": head, "B": base, "M": StrictGit(self.state["repo_root"])("merge-base", head, base)}
 
     def freshness(self, rnd):
         """Reasons the round's comparison inputs are no longer current (empty = fresh)."""
@@ -4482,7 +4482,7 @@ class Controller:
         if remote != rnd["H"]:
             reasons.append(f"branch head is {short(remote)}, not {short(rnd['H'])}")
         base = self.git.fetch(self.state["target"])
-        merge_base = self.git("merge-base", rnd["H"], base)
+        merge_base = StrictGit(self.state["repo_root"])("merge-base", rnd["H"], base)  # the view M was bound in
         problem = self.sprint_dependency_problem(base)
         if problem:
             reasons.append(problem)
@@ -8293,9 +8293,14 @@ class Controller:
         if pending["commit"] is None and self.git.head() != pending["parent"]:
             # A crash between `git commit` and recording it: adopt the commit only if it is exactly ours.
             head = self.git.head()
-            if not self.archive_commit_problems(pending["parent"], head, expected):
+            strict = StrictGit(self.state["repo_root"])
+            if not self.archive_commit_problems(pending["parent"], head, expected, git=strict):
                 pending["commit"] = head
                 self.save()
+            elif strict.history_overrides():  # an altered parent list proves nothing: retain review and intent
+                raise Stop("PAUSED", "an interrupted archive commit cannot be verified while this worktree's history is "
+                                     "altered (" + ", ".join(strict.history_overrides()) + "; the controller never "
+                                     "changes it); retry once the recorded ancestry is visible")
             else:
                 raise Stop("BLOCKED", "branch moved during an interrupted archive; inspect before resuming",
                            source_moved=True)
@@ -8319,7 +8324,11 @@ class Controller:
         commit = pending["commit"]
         if self.git.head() != commit:
             raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}", source_moved=True)
-        reasons = self.archive_commit_problems(pending["parent"], commit, expected)
+        strict = StrictGit(self.state["repo_root"])
+        reasons = self.archive_commit_problems(pending["parent"], commit, expected, git=strict)
+        if reasons and strict.history_overrides():
+            raise Stop("PAUSED", "the archive commit cannot be verified while this worktree's history is altered ("
+                                 + ", ".join(strict.history_overrides()) + "); retry once the recorded ancestry is visible")
         if reasons:
             raise Stop("BLOCKED", "archive commit failed its exact-inventory check: " + "; ".join(reasons))
         remote = self.branch_head()
@@ -8545,7 +8554,12 @@ class Controller:
         if self.runtime_active():
             reasons.append("a runtime transaction lock is present (" + ", ".join(self.cfg.get("runtime_lock_paths", []))
                            + f"); the developer reported restoration '{report.get('runtime_restoration')}'")
-        missing = self.missing_publications(include_receipt=receipt)
+        try:
+            missing = self.missing_publications(include_receipt=receipt)
+        except (CommandError, OSError, subprocess.TimeoutExpired, NotDelivered) as exc:  # keep what was found
+            self.state.setdefault("notes", []).append(f"{now_iso()} published-record check failed: {exc}")  # local
+            inconclusive.append("the published records could not be checked (" + observation_failure(exc) + ")")
+            missing = []
         try:
             self.verify_transcripts(archive_head)  # every recorded record present and intact at the handoff head
         except LandingUnknown as exc:  # inconclusive on its own: decided below, after every independent check
@@ -8600,12 +8614,12 @@ class Controller:
         if problem:
             reasons.append(problem)
         try:  # the target as the approved repository reports it; otherwise inconclusive, never a verdict
-            base_now = self.fetch_attributed(self.state["target"])
+            base_now = target_tip = self.fetch_attributed(self.state["target"])
         except (UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
             self.state.setdefault("notes", []).append(f"{now_iso()} target observation failed: {exc}")  # local
             inconclusive.append(f"the target {self.state['target']} could not be read from the approved repository ("
                                 + observation_failure(exc) + ")")
-            base_now = None
+            base_now = target_tip = None
         merge_base = ready["M"]
         if base_now:
             try:  # recorded history (replacements ignored); under a graft a different answer proves nothing
@@ -8619,7 +8633,7 @@ class Controller:
                 inconclusive.append(f"the merge base of {short(ready['H'])} and target {short(base_now)} cannot be "
                                     "established (" + observation_failure(exc) + "); retry with complete history")
                 base_now = None
-        problem = self.sprint_dependency_problem(base_now) if base_now else None
+        problem = self.sprint_dependency_problem(target_tip) if target_tip else None  # the attributed tip itself
         if problem:
             reasons.append("merge base moved or dependency stale: " + problem)
         if merge_base != ready["M"]:
@@ -8855,12 +8869,12 @@ class Controller:
                     self.retire_archive_intent()
             raise
 
-    def hold_or_reopen(self, ready, reason):
+    def hold_or_reopen(self, ready, reason, held=()):
         """An inconclusive check during finalization: the ready verdict is held for retry (PAUSED) unless its bound
         scenario evidence is independently lost, which reopens development for a new review."""
         lost = self.ready_scenario_problems(ready)
-        if lost:  # independently failing required gates stay held in the same transition
-            return self.scenario_reopen(lost, self.independent_blockers([], ready))
+        if lost:  # independently failing required gates and observed definite causes stay held in the same transition
+            return self.scenario_reopen(lost, self.independent_blockers(list(held), ready))
         raise Stop("PAUSED", reason)
 
     def finalize(self):
@@ -8872,13 +8886,18 @@ class Controller:
             raise Stop("PAUSED", "no ready review to finalize")
         try:  # an inconclusive observation anywhere below holds the verdict unless its bound evidence is lost
             return self._finalize(ready)
-        except (LandingUnknown, CommandError, OSError, subprocess.TimeoutExpired) as exc:
-            reason = exc.reason if isinstance(exc, Stop) else ("finalization could not complete an observation ("
-                                                               + observation_failure(exc) + "); retry")
-            if self.state.get("ready_review"):  # inconclusive: held unless the bound evidence is lost meanwhile
-                if self.ready_scenario_problems(self.state["ready_review"]):
-                    return self.hold_or_reopen(self.state["ready_review"], reason)
-            raise
+        except (Stop, UsageError, CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            current = self.state.get("ready_review")
+            receipt_in_flight = any(part.get("posting_since") and not part.get("comment_id")
+                                    for key, pub in self.state.get("publications", {}).items()
+                                    if key.startswith("final-status-") for part in pub["parts"])
+            if isinstance(exc, RefusedUnchanged) or getattr(exc, "persisted", False) or not current \
+                    or receipt_in_flight or not self.ready_scenario_problems(current):
+                raise  # a completed transition, an ambiguous receipt POST (the guard keeps its retirement
+                # obligation), or evidence still intact: the stop stands (retryable)
+            # the bound evidence is gone: reopen; a definite (BLOCKED) cause seen on the way stays held with it
+            held = [exc.reason] if isinstance(exc, Stop) and exc.status == "BLOCKED" else []
+            return self.hold_or_reopen(current, str(exc), held=held)
 
     def _finalize(self, ready):
         if self.state.get("archive_pending"):
@@ -9128,6 +9147,7 @@ class Controller:
                 self.state.setdefault("superseded_handoffs", []).append({**(self.state.get("handoff") or {}),
                                                                          "why": moved, "at": now_iso()})
                 self.state.setdefault("superseded_ready", []).append(self.state.get("ready_review"))
+            self.retire_archive_intent()  # a pending archive of the superseded source: kept, unresolved, for recovery
             self.state.update(ready_review=None, last_report_for=None, handoff=None, develop_context="reopened",
                               status=status, status_reason=reason)
             self.queue_status("REOPENED", f"The owner-review handoff was superseded ({moved}); review reopened. The "

@@ -2217,6 +2217,40 @@ class ArchiveRecoveryTests(Base):
             self.env = original
 
 
+    def test_a_replacement_present_from_capture_keeps_one_merge_base(self):  # R36-F4
+        env = Env("foreground", extra_files={"second.txt": "2\n"})  # the target has two commits
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        self.addCleanup(setattr, self, "env", original)
+        head = git(env.work, "rev-parse", "HEAD")
+        git(env.work, "replace", "--graft", head, env.base_root)  # SIMULATED: present before candidate capture
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(env.work), "replace", "-d", head], capture_output=True))
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        state = env.controller().state
+        self.assertEqual(state["ready_review"]["M"], git(env.work, "--no-replace-objects", "merge-base", head, "master"))
+
+    def test_an_uncertain_merge_base_still_checks_the_attributed_target_tip(self):  # R36-F5
+        env = self.env
+        enrollment, handoff = self.handed_off()
+        grafts = self.grafts_file()
+        grafts.write_text(f"{handoff['H']}\n", encoding="utf-8")  # SIMULATED: a graft changes the merge base
+        seen = []
+        real = ar.Controller.sprint_dependency_problem
+
+        def dependency(ctl, tip):  # the pinned-dependency check receives the attributed target tip
+            seen.append(tip)
+            return real(ctl, tip)
+        try:
+            with mock.patch.object(ar.Controller, "sprint_dependency_problem", dependency):
+                run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        finally:
+            grafts.unlink()
+        self.assertEqual([git(env.origin, "rev-parse", "refs/heads/master")], seen)
+
+
 class StaleCandidateTests(Base):
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""
@@ -5199,6 +5233,34 @@ class DevProcRoundOneTests(CrashFixture, Base):
         restarted = env.controller()
         self.assertEqual("AWAITING_OWNER_REVIEW", restarted.finalize())
         self.assertEqual(1, len(restarted.state["archive_commits"]))
+
+    def test_interrupted_archive_adoption_under_a_graft_keeps_the_review(self):  # R36-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        reviews = len(env.reviewer.calls)
+        ready = dict(ctl.state["ready_review"])
+        self.crash_finalize_at(env, "post-commit")  # A exists; its SHA was never saved
+        self.assertIsNone(ar.read_json(env.dir / "state.json")["archive_pending"]["commit"])
+        archive = git(env.work, "rev-parse", "HEAD")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{archive} {ready['H']} {env.base_root}\n", encoding="utf-8")  # an apparent extra parent
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+            self.assertNotEqual(ar.EXIT_OK, code, out)
+            state = env.controller().state
+            self.assertEqual(ready["H"], (state.get("ready_review") or {}).get("H"))  # the review is retained
+            self.assertIsNotNone(state.get("archive_pending"))  # and the intent
+            self.assertIn("history is altered", state["status_reason"])
+        finally:
+            grafts.unlink()
+        code, out = run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "graft removed"])
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+        state = env.controller().state
+        self.assertEqual(ready["H"], state["handoff"]["H"])  # recovered with the original review
+        self.assertEqual(reviews, len(env.reviewer.calls))
 
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
         """F9: a commit missing an intended record fails the inventory check; readiness re-verifies records."""

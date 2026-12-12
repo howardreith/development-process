@@ -545,9 +545,15 @@ How the controller checks a scenario:
   for a handoff (names, modes, contents, delivered parts) reads archive A's
   recorded tree with literal path names (inventory comparisons and the
   archive's own status check included), and during finalization an
-  inconclusive check or failed observation anywhere holds the ready
-  verdict unless its bound scenario evidence is lost, which reopens
-  development with any independently failing required gate held; an unreadable archived
+  inconclusive check, failed observation or retryable push failure
+  anywhere holds the ready verdict unless its bound scenario evidence is
+  lost, which reopens development with any independently failing required
+  gate, definite stop or readiness cause (such as a runtime lock) held,
+  and with a pending archive kept as an unresolved intent so its landed
+  records register once for the successor; interrupted-archive adoption
+  and the merge base bound at candidate capture use the same recorded
+  history as the final checks, and the pinned predecessor check still
+  uses the attributed target tip when the merge base is uncertain; an unreadable archived
   record, wherever its
   recorded path lies (including an earlier enrollment's transcript
   directory), is inconclusive, never an altered transcript; origin's URL

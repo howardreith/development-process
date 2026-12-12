@@ -3368,6 +3368,100 @@ class RecoveryPathTests(unittest.TestCase):
             self.assertIn(cause, state["status_reason"])
         self.assertEqual(1, len(env.reviewer.calls))  # nothing further dispatched
 
+    def push_wrapper(self, env, code):
+        """A configured push wrapper (fixture): code runs in place of the push."""
+        ctl = env.controller()
+        ctl.cfg["push_command"] = [sys.executable, "-c", code]
+        ctl.save()
+
+    def test_a_failed_archive_push_during_an_outage_holds_or_reopens(self):  # R34-F1 (round 36)
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        away = env.origin.with_name("origin-away.git")
+        outage = (f"import os, sys; os.rename({str(env.origin)!r}, {str(away)!r}); "
+                  "sys.exit(1)")  # SIMULATED: the transport is lost during the push and its confirming read
+        real_pr, last = env.gh.pr, {}
+
+        def pr(number):
+            if env.origin.exists():
+                last["data"] = real_pr(number)
+            return dict(last["data"])
+        env.gh.pr = pr
+        self.push_wrapper(env, outage)
+        try:
+            code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])  # the parent read succeeds first
+            self.assertNotEqual(0, code, out)
+            state = env.controller().state
+            self.assertTrue(state.get("ready_review") and state["archive_pending"])  # intact: held for retry
+            away.rename(env.origin)
+            self.bound_logs_removed(env)
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])
+        finally:
+            if away.exists():
+                away.rename(env.origin)
+            env.gh.pr = real_pr
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))  # lost: reopened
+        self.assertIsNone(state.get("archive_pending"))  # its inventory kept for reconciliation instead
+        self.assertTrue(state["superseded_archive_intents"][-1]["files"])
+        self.assertEqual(0, self.corrections(env))  # no receipt had been posted
+
+    def test_a_reopen_keeps_a_landed_archive_for_the_successor(self):  # R36-F1
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        self.push_wrapper(env, "import subprocess, sys; subprocess.run(['git', 'push', '--quiet', 'origin', "
+                               "'HEAD:refs/heads/" + env.branch + "'], check=True); sys.stderr.write('failed after pushing'); "
+                               "sys.exit(1)")  # lands, then reports failure
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual(0, code, out)
+        pending = env.controller().state["archive_pending"]
+        self.assertEqual(pending["commit"], t.git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # landed
+        self.bound_logs_removed(env)
+        with self.origin_unavailable(env):  # reopened during a transport outage
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))
+        self.assertIsNone(state["superseded_archive_intents"][-1]["resolution"])  # kept, unresolved
+        self.push_wrapper(env, "import subprocess, sys; sys.exit(subprocess.run(['git', 'push', '--quiet', 'origin', "
+                               "'HEAD:refs/heads/" + env.branch + "']).returncode)")
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "transport restored"])
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])  # fresh evidence on the candidate carrying A
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        reviews = len(env.reviewer.calls)
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)  # admitted: the landed records were registered
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))
+
+    def test_a_later_lookup_failure_keeps_an_observed_runtime_hold(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        lock = Path(env.controller().cfg["runtime_lock_paths"][0])
+        lock.write_text("held\n", encoding="utf-8")  # a real configured runtime lock
+        self.bound_logs_removed(env)
+        real_comments, failed = env.gh.comments, {"n": 0}
+
+        def comments_once_failing(number):  # SIMULATED GitHub: the comment listing fails once during readiness
+            if not failed["n"] and any(f.function == "missing_publications" for f in __import__("inspect").stack()):
+                failed["n"] += 1
+                raise ar.CommandError(["gh", "api"], argparse.Namespace(stderr="HTTP 502", stdout="", returncode=1))
+            return real_comments(number)
+        env.gh.comments = comments_once_failing
+        reviews = len(env.reviewer.calls)
+        try:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        finally:
+            env.gh.comments = real_comments
+            lock.unlink()
+        self.assertEqual(1, failed["n"])
+        state = env.controller().state
+        self.assertEqual(("BLOCKED", "develop", None), (state["status"], state["phase"], state["ready_review"]))
+        for cause in ("runtime transaction lock", "scenario evidence cannot be verified"):
+            self.assertIn(cause, state["status_reason"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
     def test_settlement_with_a_stable_user_level_rewrite_reads_the_enrolled_repository(self):  # R26-F1 (r29)
         env = self.ready_fixture()
         enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive
