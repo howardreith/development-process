@@ -534,13 +534,20 @@ How the controller checks a scenario:
   of the advertisement counts. Fetched history goes to a flat,
   digest-named controller ref (never the tracking refs the push scan
   trusts) and counts only when its tip is the head that read reports.
-  While replacement refs (in Git's effective namespace) or legacy grafts
-  exist, `verify` gates and review admission refuse with an actionable
-  reason (no receipt, no reviewer launch), and archive publication or
-  registration holds: checkouts, diffs and parent lists might not be the
-  recorded objects, and the controller never changes the overrides. A
-  shallow boundary holds an archive decision only when it hides the needed
-  parent. Membership, the reviewed-source-to-archive comparison and its
+  A `verify` gate refuses, with no receipt, unless the checkout presents
+  HEAD's recorded tracked source: its status read on the recorded objects
+  is clean (a checkout populated through a replacement ref is not), and
+  every index entry marked assume-unchanged or skip-worktree matches HEAD's
+  recorded blob. The refusal names the paths and how to clear the marks;
+  the controller never changes the index. Replacement refs elsewhere are
+  no obstacle: gates, review inputs and the reviewer (whose Git runs with
+  `GIT_NO_REPLACE_OBJECTS=1`) read the recorded objects. Legacy grafts,
+  which `--no-replace-objects` does not disable, hold review admission and
+  archive adoption, publication and registration with an actionable
+  reason. A shallow boundary holds an archive decision only when it hides
+  the needed parent or membership; a readable parent list, tree or
+  interval still decides (a visible source change, an exact archive).
+  Membership, the reviewed-source-to-archive comparison and its
   fallback all read the recorded objects (replacement refs are ignored in every
   namespace; a shallow boundary or legacy graft that hides the ancestry
   holds the handoff; with a graft the parent walk is never trusted, even
@@ -557,19 +564,29 @@ How the controller checks a scenario:
   unchanged), which reopens development with any independently failing
   required gate, definite stop or readiness cause already observed (such
   as a runtime lock) held, an ambiguous receipt keeping its retirement
-  obligation, a committed pending archive kept as an unresolved intent
-  (registered once if that exact commit lands, even by a later push) and
-  an uncommitted one's staged records removed; interrupted-archive adoption
-  (held whenever a shallow boundary or graft makes the parent list
-  unreliable), the merge base bound at candidate capture and the review
+  obligation (on every route, archive stops and source movement included:
+  zero corrections until delivery is established, then exactly one), a
+  committed pending archive kept as an unresolved intent (registered once
+  if that exact commit lands, even by a later push; an observed landing is
+  recorded durably and holds every review admission, whatever the
+  candidate contains, until its registration completes; an archive whose
+  SHA was never saved stays unknown until the visible history after its
+  recorded parent locates that exact commit or proves none was made), and
+  an uncommitted one's records removed as an obligation recorded with the
+  reopening (only index entries and files whose content is exactly the
+  recorded record; a differently staged or edited version is the user's
+  and stays; a locked index leaves the obligation for the next
+  writer-locked command); interrupted-archive adoption (held whenever a
+  graft, or a shallow boundary hiding the recorded parent, makes the parent
+  list unreliable), the merge base bound at candidate capture and the review
   inputs (diff, changed files, snapshot) use the same recorded history as
   the final checks, and the pinned predecessor check still
   uses the attributed target tip when the merge base is uncertain; an unreadable archived
   record, wherever its
   recorded path lies (including an earlier enrollment's transcript
   directory), is inconclusive, never an altered transcript; origin's URL
-  is compared byte-exactly as Git prints it; a worktree with legacy grafts or a shallow
-  boundary decides nothing, and the pause names the override, which the
+  is compared byte-exactly as Git prints it; a worktree with legacy grafts, or a shallow
+  boundary that hides the needed history, decides nothing, and the pause names the override, which the
   controller never changes. A movement the built-in push helper reads from
   origin (whose URLs it rechecks after the read) is re-read through such an
   observation; if that read is unavailable, the helper's established
@@ -582,7 +599,8 @@ How the controller checks a scenario:
   did not are archived again for the next candidate. Only Git's own answers
   decide, from complete history: membership is read from a complete walk of
   the fetched branch's commits (so a pruned obsolete archive is settled from
-  the branch alone), and a shallow repository decides nothing; a failed fetch
+  the branch alone), and in a shallow repository only a visible commit
+  counts (its absence decides nothing); a failed fetch
   or walk, an unreadable object, a failed ancestry test or an unwritable
   ledger leaves the landing unknown, never undoes the recorded
   movement, and is retried by the next locked command. While any landing is

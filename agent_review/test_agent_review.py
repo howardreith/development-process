@@ -23,6 +23,7 @@ import stat
 import tempfile
 import threading
 import time
+import types
 import uuid
 import unittest
 from unittest import mock
@@ -2218,29 +2219,23 @@ class ArchiveRecoveryTests(Base):
             self.env = original
 
 
-    def test_a_replacement_present_from_capture_keeps_one_merge_base(self):  # R36-F4
+    def test_a_replacement_present_from_capture_keeps_one_merge_base(self):  # R36-F4, R37-F4
         env = Env("foreground", extra_files={"second.txt": "2\n"})  # the target has two commits
         self.addCleanup(env.cleanup)
         original, self.env = self.env, env
         self.addCleanup(setattr, self, "env", original)
         head = git(env.work, "rev-parse", "HEAD")
-        git(env.work, "replace", "--graft", head, env.base_root)  # SIMULATED: present before candidate capture
+        git(env.work, "replace", "--graft", head, env.base_root)  # SIMULATED: present from capture to handoff
+        self.addCleanup(git, env.work, "replace", "-d", head)
         ctl = env.controller()
-        env.reviewer.script += [{"decision": "checkpoint_passed"}]
-        with self.assertRaises(ar.Stop) as stop:
-            self.submit(ctl, "phase-1")
-        self.assertIn("review not dispatched", stop.exception.reason)  # an actionable hold before dispatch
-        self.assertIn("replacement refs", stop.exception.reason)
-        self.assertEqual(0, len(env.reviewer.calls))
-        git(env.work, "replace", "-d", head)  # removed: one consistent comparison from here on
-        env.reviewer.script = []
-        ctl = env.controller()
-        ctl.transition("develop", "test reset")
-        self.to_finalize(ctl)
+        self.to_finalize(ctl)  # admitted: the recorded comparison is read past the replacement
         code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
         state = env.controller().state
-        self.assertEqual(state["ready_review"]["M"], git(env.work, "--no-replace-objects", "merge-base", head, "master"))
+        recorded = git(env.work, "--no-replace-objects", "merge-base", head, "master")
+        self.assertNotEqual(recorded, git(env.work, "merge-base", head, "master"))  # the replaced view differs
+        self.assertEqual(recorded, state["ready_review"]["M"])
+        self.assertEqual({recorded}, {r["M"] for r in state["rounds"]})  # one merge base for every round
 
     def test_an_uncertain_merge_base_still_checks_the_attributed_target_tip(self):  # R36-F5
         env = self.env
@@ -2272,18 +2267,23 @@ class ArchiveRecoveryTests(Base):
         fake = git(env.work, "rev-parse", "HEAD")
         git(env.work, "checkout", "--quiet", env.branch)
         git(env.work, "replace", merge_base, fake)  # SIMULATED: a stable replacement hides H's change from M..H
-        try:
-            self.assertEqual("", git(env.work, "diff", "--name-only", merge_base, "HEAD"))  # the ordinary view
-            env.reviewer.script += [{"decision": "checkpoint_passed"}]
-            with self.assertRaises(ar.Stop) as stop:
-                self.submit(ctl, "phase-1")
-            self.assertIn("review not dispatched", stop.exception.reason)  # the reviewer never sees a replaced view
-            self.assertEqual(0, len(env.reviewer.calls))
-        finally:
-            git(env.work, "replace", "-d", merge_base)
-        ctl = env.controller()
-        ctl.transition("review", "retry after removing the replacement")
-        ctl.review_round()  # the recorded comparison reaches the reviewer
+        self.addCleanup(git, env.work, "replace", "-d", merge_base)  # installed throughout the review
+        self.assertEqual("", git(env.work, "diff", "--name-only", merge_base, "HEAD"))  # the ordinary view
+        reviewer_env = ar.CodexReviewer.env(types.SimpleNamespace(home=env.dir / "codex-home"))
+        seen = {}
+
+        def read_instructed_comparison():  # what the reviewer's own Git shows in its worktree
+            call = env.reviewer.calls[-1]
+            argv = ["git", "-C", call["workdir"], "diff", "--name-only", call["request"]["M"], call["request"]["H"]]
+            seen["plain"] = subprocess.run(argv, capture_output=True, text=True).stdout.split()
+            seen["reviewer"] = subprocess.run(argv, capture_output=True, text=True, env=reviewer_env).stdout.split()
+        env.reviewer.during_run = read_instructed_comparison
+        env.reviewer.script += [{"decision": "checkpoint_passed"}]
+        self.assertEqual("checkpoint_passed", self.submit(ctl, "phase-1"))
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertEqual(merge_base, env.reviewer.calls[0]["request"]["M"])
+        self.assertEqual([], seen["plain"])  # the replaced view would hide the repair
+        self.assertEqual(["feature.txt"], seen["reviewer"])  # the reviewer's Git reads the recorded objects
         rnd_dir = env.dir / "rounds" / "r01"
         self.assertIn("feature.txt", (rnd_dir / "feature.diff").read_text(encoding="utf-8"))
         self.assertIn("feature.txt", (rnd_dir / "changed-files.txt").read_text(encoding="utf-8"))
@@ -5366,6 +5366,48 @@ class DevProcRoundOneTests(CrashFixture, Base):
             shallow.unlink()
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
         self.assertEqual(ready["H"], env.controller().state["handoff"]["H"])
+
+    def test_a_boundary_below_h_still_decides_a_visible_source_change(self):  # R39-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.crash_finalize_at(env, "pre-commit")  # the archive is interrupted before its commit
+        self.assertIsNone(env.controller().state["archive_pending"]["commit"])
+        env.commit("feature.txt", "changed after the review\n", "a direct successor changes a source file")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(env.base_root + "\n", encoding="utf-8")  # SIMULATED: a boundary below H
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state["ready_review"]))  # decided, not held
+        self.assertIn("moved", state["status_reason"])
+
+    def test_a_commit_unknown_archive_is_located_through_a_visible_interval(self):  # R39-F3, R39-F2
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        self.crash_finalize_at(env, "post-commit")  # A exists; its SHA was never saved
+        archive = git(env.work, "rev-parse", "HEAD")
+        env.commit("notes.txt", "successor\n", "normal development continues on A")
+        env.push()
+        run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])  # observes the movement
+        intent = env.controller().state["superseded_archive_intents"][-1]
+        self.assertEqual((None, True), (intent["resolution"], intent.get("commit_unknown")))  # never assumed
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(env.base_root + "\n", encoding="utf-8")  # SIMULATED: a boundary below the interval
+        try:
+            run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "continue"])
+        finally:
+            shallow.unlink()
+        state = env.controller().state
+        intent = state["superseded_archive_intents"][-1]
+        self.assertEqual((archive, "landed"), (intent["commit"], intent["resolution"]))
+        self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(archive))  # registered once
 
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
         """F9: a commit missing an intended record fails the inventory check; readiness re-verifies records."""
