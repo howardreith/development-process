@@ -534,8 +534,14 @@ How the controller checks a scenario:
   of the advertisement counts. Fetched history goes to a flat,
   digest-named controller ref (never the tracking refs the push scan
   trusts) and counts only when its tip is the head that read reports.
-  Membership, the reviewed-source-to-archive comparison and its fallback
-  all read the recorded objects (replacement refs are ignored in every
+  While replacement refs (in Git's effective namespace) or legacy grafts
+  exist, `verify` gates and review admission refuse with an actionable
+  reason (no receipt, no reviewer launch), and archive publication or
+  registration holds: checkouts, diffs and parent lists might not be the
+  recorded objects, and the controller never changes the overrides. A
+  shallow boundary holds an archive decision only when it hides the needed
+  parent. Membership, the reviewed-source-to-archive comparison and its
+  fallback all read the recorded objects (replacement refs are ignored in every
   namespace; a shallow boundary or legacy graft that hides the ancestry
   holds the handoff; with a graft the parent walk is never trusted, even
   when it succeeds, and only a tree-level difference outside the transcript

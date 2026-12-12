@@ -3562,6 +3562,186 @@ class RecoveryPathTests(unittest.TestCase):
         public += [p.read_text(encoding="utf-8") for p in (env.controller().dir / "outbox").rglob("*") if p.is_file()]
         self.assertFalse([text[:200] for text in public if marker in text])
 
+    def graft_head(self, env):
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(t.git(env.work, "rev-parse", "HEAD") + "\n", encoding="utf-8")  # SIMULATED: H hidden
+        return grafts
+
+    def test_a_replacement_only_pass_cannot_reach_a_reviewer(self):  # R38-F1
+        env = self.make(SAVE_LOAD)  # recorded H still fails save/load
+        head = t.git(env.work, "rev-parse", "HEAD")
+        t.git(env.work, "checkout", "--quiet", "--detach", head)
+        (env.work / "feature.txt").write_text("fixed\n", encoding="utf-8")
+        t.git(env.work, "commit", "--quiet", "-am", "replacement tree that would pass")
+        fake = t.git(env.work, "rev-parse", "HEAD")
+        t.git(env.work, "checkout", "--quiet", env.branch)
+        t.git(env.work, "replace", head, fake)  # SIMULATED: a stable tree-changing replacement for H
+        try:
+            with self.assertRaises(ar.UsageError) as refused:
+                env.controller().run_gate("smoke", ["--scenario", "save_load"])
+            self.assertIn("nothing was recorded", str(refused.exception))
+            env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+            code, out = self.review(env)
+            self.assertNotEqual(0, code, out)
+            self.assertEqual(0, len(env.reviewer.calls))  # no reviewer for a replacement-only pass
+        finally:
+            t.git(env.work, "replace", "-d", head)
+
+    def test_a_possibly_committed_archive_survives_reopening(self):  # R38-F2
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        t.CrashFixture.crash_finalize_at(self, env, "post-commit")  # A exists; its SHA was never saved
+        archive = t.git(env.work, "rev-parse", "HEAD")
+        pending = env.controller().state["archive_pending"]
+        self.assertIsNone(pending["commit"])
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(archive + "\n", encoding="utf-8")  # SIMULATED: a shallow boundary hides A's parent
+        self.bound_logs_removed(env)
+        try:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        finally:
+            shallow.unlink()
+        state = env.controller().state
+        self.assertEqual(("develop", None, None), (state["phase"], state.get("ready_review"), state.get("archive_pending")))
+        intent = state["superseded_archive_intents"][-1]
+        self.assertEqual((None, True), (intent["resolution"], intent.get("commit_unknown")))  # kept, unresolved
+        tracked = t.git(env.work, "ls-files", "--", "docs/agent-reviews").split()
+        self.assertTrue(all(f["rel"] in tracked for f in pending["files"]))  # A's files intact
+        self.assertEqual("", t.git(env.work, "status", "--porcelain"))
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "history restored"])  # A located
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")  # the exact A lands
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        reviews = len(env.reviewer.calls)
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+        state = env.controller().state
+        self.assertEqual((archive, "landed"), (state["superseded_archive_intents"][-1]["commit"],
+                                               state["superseded_archive_intents"][-1]["resolution"]))
+
+    def test_a_locked_index_keeps_staged_archive_work_for_a_retry(self):  # R37-F1 (round 38)
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        hook = env.work / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")  # SIMULATED: the archive commit fails
+        hook.chmod(0o755)
+        lock = env.work / ".git" / "index.lock"
+        try:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+            self.bound_logs_removed(env)
+            lock.write_text("", encoding="utf-8")  # SIMULATED: the index cannot be written during recovery
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])
+            state = env.controller().state
+            self.assertTrue(state.get("archive_pending"))  # inventory kept for the retry
+            lock.unlink()
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "index available"])
+        finally:
+            hook.unlink()
+            if lock.exists():
+                lock.unlink()
+        state = env.controller().state
+        self.assertEqual(("develop", None, None), (state["phase"], state.get("ready_review"), state.get("archive_pending")))
+        self.assertEqual("", t.git(env.work, "status", "--porcelain"))
+
+    def test_a_later_landing_with_a_pending_registration_is_retryable(self):  # R38-F3
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        self.push_wrapper(env, "import sys; sys.stderr.write('push refused'); sys.exit(1)")
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        pending = env.controller().state["archive_pending"]
+        self.bound_logs_removed(env)
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])
+        self.push_wrapper(env, "import subprocess, sys; sys.exit(subprocess.run(['git', 'push', '--quiet', 'origin', "
+                               "'HEAD:refs/heads/" + env.branch + "']).returncode)")
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "continue"])
+        self.assertEqual("unlanded", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")  # the exact A lands later
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        ctl = env.controller()
+        ledger = ar.records_ledger_path(ctl.cfg["repository"], ctl.state["pr"]["number"])
+        real_write = ar.atomic_write_json
+
+        def ledger_unavailable(path, data, *args, **kwargs):  # SIMULATED: the ledger cannot be written
+            if Path(path) == Path(ledger):
+                raise PermissionError(13, "simulated: the records ledger is unavailable", str(path))
+            return real_write(path, data, *args, **kwargs)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        reviews = len(env.reviewer.calls)
+        with mock.patch.object(ar, "atomic_write_json", ledger_unavailable):
+            code, out = self.review(env)
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertIn("registration has not completed", json.dumps(out) + env.controller().state["status_reason"])
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "ledger available"])
+        code, out = self.review(env) if env.controller().state["phase"] == "develop" else (0, {})
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertTrue(all(state["archived"].get(f["rel"]) == f["sha256"] for f in pending["files"]))
+        self.assertEqual(reviews + 1, len(env.reviewer.calls))
+
+    def test_hidden_ancestry_keeps_an_ambiguous_receipt_obligation(self):  # R38-F5
+        for delivered in (True, False):
+            with self.subTest(delivered=delivered):
+                env = self.ready_fixture()
+                enrollment, receipts = self.interrupt_during_receipt_post(env)
+                if not delivered:  # SIMULATED: the POST was never stored after all
+                    env.gh.comments_list[:] = [c for c in env.gh.comments_list
+                                               if "awaiting owner review" not in c["body"]]
+                grafts = self.graft_head(env)
+                self.bound_logs_removed(env)
+                try:
+                    t.run_cli(env, ["finalize", "--enrollment", enrollment])
+                finally:
+                    grafts.unlink()
+                state = env.controller().state
+                self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))
+                self.assertEqual(0, self.corrections(env))  # nothing retracted before delivery is known
+                self.assertTrue(any(state["publications"][k].get("retire_when_delivered") for k in receipts))
+                command = ["settle-publications", "--enrollment", enrollment] + ([] if delivered else ["--confirm-absent"])
+                for _ in (1, 2):
+                    t.run_cli(env, command)
+                self.assertEqual(1 if delivered else 0, self.corrections(env))
+
+    def test_a_non_object_envelope_keeps_the_observed_causes(self):  # R36-F2 (round 38)
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)
+        lock = Path(env.controller().cfg["runtime_lock_paths"][0])
+        lock.write_text("held\n", encoding="utf-8")
+        self.bound_logs_removed(env)
+        request = next(c for c in env.gh.comments_list if "review request \u2014 round 1" in c["body"])
+        request["body"] += "\nedited on GitHub after it was posted"  # SIMULATED: an altered published record
+        state = env.controller().state
+        envelope = Path(next(r for r in state["rounds"] if r["round"] == state["ready_review"]["round"])["envelope_path"])
+        saved = envelope.read_bytes()
+        envelope.write_text("[]", encoding="utf-8")  # SIMULATED: a parseable but non-object envelope
+        try:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        finally:
+            envelope.write_bytes(saved)
+            lock.unlink()
+        state = env.controller().state
+        self.assertEqual(("BLOCKED", "develop", None), (state["status"], state["phase"], state["ready_review"]))
+        for cause in ("runtime transaction lock", "missing or altered", "scenario evidence cannot be verified"):
+            self.assertIn(cause, state["status_reason"])
+
+    def test_reopening_keeps_the_private_push_diagnostic_locally(self):  # R37-F3 (round 38)
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        marker = "PRIVATE-PUSH-OUTPUT-" + uuid.uuid4().hex
+        self.push_wrapper(env, f"import sys; sys.stderr.write('{marker}'); sys.exit(1)")
+        self.bound_logs_removed(env)  # the bound evidence is genuinely unavailable
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))
+        self.assertTrue(any(marker in note for note in state.get("notes", [])))  # kept privately
+        public = [c["body"] for c in env.gh.comments_list] + [env.gh.body]
+        public += [p.read_text(encoding="utf-8") for p in (env.controller().dir / "outbox").rglob("*") if p.is_file()]
+        self.assertFalse([text[:200] for text in public if marker in text])
+
     def test_settlement_with_a_stable_user_level_rewrite_reads_the_enrolled_repository(self):  # R26-F1 (r29)
         env = self.ready_fixture()
         enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive

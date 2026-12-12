@@ -1751,7 +1751,8 @@ class ArchiveRecoveryTests(Base):
             self.resume_cli(enrollment)
             self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
             self.assertTrue(git(env.work, "for-each-ref", namespace or "refs/replace/"))  # never changed
-            self.reach_a_fresh_handoff(enrollment)
+            git(env.work, "replace", "-d", tip)  # the developer removes it before the successor's review
+        self.reach_a_fresh_handoff(enrollment)
         self.assert_one_authenticated_copy(pending)
 
     def test_a_replacement_ref_never_makes_a_landed_archive_unlanded(self):  # R29-F1
@@ -2224,8 +2225,17 @@ class ArchiveRecoveryTests(Base):
         self.addCleanup(setattr, self, "env", original)
         head = git(env.work, "rev-parse", "HEAD")
         git(env.work, "replace", "--graft", head, env.base_root)  # SIMULATED: present before candidate capture
-        self.addCleanup(lambda: subprocess.run(["git", "-C", str(env.work), "replace", "-d", head], capture_output=True))
         ctl = env.controller()
+        env.reviewer.script += [{"decision": "checkpoint_passed"}]
+        with self.assertRaises(ar.Stop) as stop:
+            self.submit(ctl, "phase-1")
+        self.assertIn("review not dispatched", stop.exception.reason)  # an actionable hold before dispatch
+        self.assertIn("replacement refs", stop.exception.reason)
+        self.assertEqual(0, len(env.reviewer.calls))
+        git(env.work, "replace", "-d", head)  # removed: one consistent comparison from here on
+        env.reviewer.script = []
+        ctl = env.controller()
+        ctl.transition("develop", "test reset")
         self.to_finalize(ctl)
         code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
@@ -2265,9 +2275,15 @@ class ArchiveRecoveryTests(Base):
         try:
             self.assertEqual("", git(env.work, "diff", "--name-only", merge_base, "HEAD"))  # the ordinary view
             env.reviewer.script += [{"decision": "checkpoint_passed"}]
-            self.submit(ctl, "phase-1")
+            with self.assertRaises(ar.Stop) as stop:
+                self.submit(ctl, "phase-1")
+            self.assertIn("review not dispatched", stop.exception.reason)  # the reviewer never sees a replaced view
+            self.assertEqual(0, len(env.reviewer.calls))
         finally:
             git(env.work, "replace", "-d", merge_base)
+        ctl = env.controller()
+        ctl.transition("review", "retry after removing the replacement")
+        ctl.review_round()  # the recorded comparison reaches the reviewer
         rnd_dir = env.dir / "rounds" / "r01"
         self.assertIn("feature.txt", (rnd_dir / "feature.diff").read_text(encoding="utf-8"))
         self.assertIn("feature.txt", (rnd_dir / "changed-files.txt").read_text(encoding="utf-8"))
@@ -5275,7 +5291,7 @@ class DevProcRoundOneTests(CrashFixture, Base):
             state = env.controller().state
             self.assertEqual(ready["H"], (state.get("ready_review") or {}).get("H"))  # the review is retained
             self.assertIsNotNone(state.get("archive_pending"))  # and the intent
-            self.assertIn("truncated or altered", state["status_reason"])
+            self.assertIn("altered", state["status_reason"])
         finally:
             grafts.unlink()
         code, out = run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "graft removed"])
@@ -5308,6 +5324,48 @@ class DevProcRoundOneTests(CrashFixture, Base):
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
         self.assertEqual(ready["H"], env.controller().state["handoff"]["H"])
         self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_graft_never_lets_a_saved_archive_be_registered(self):  # R38-F4
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        good = list(ctl.cfg["push_command"])
+        ctl.cfg["push_command"] = [sys.executable, "-c", "import sys; sys.stderr.write('push refused'); sys.exit(1)"]
+        ctl.save()
+        run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        pending = env.controller().state["archive_pending"]
+        self.assertTrue(pending["commit"])  # the SHA is saved
+        archived_before = dict(env.controller().state.get("archived", {}))
+        ctl = env.controller()
+        ctl.cfg["push_command"] = good
+        ctl.save()
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{pending['commit']} {pending['parent']}\n", encoding="utf-8")  # SIMULATED: a fixed graft
+        try:
+            run_cli(env, ["resume", "--enrollment", ctl.state["enrollment_id"], "--reason", "retry"])
+        finally:
+            grafts.unlink()
+        state = env.controller().state
+        self.assertEqual(archived_before, state.get("archived", {}))  # never registered under the graft
+        self.assertEqual(pending["parent"], git(env.origin, "rev-parse", f"refs/heads/{env.branch}"))  # nor pushed
+
+    def test_interrupted_archive_adoption_with_a_boundary_below_h_recovers(self):  # R38-F4
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        ready = dict(ctl.state["ready_review"])
+        self.crash_finalize_at(env, "post-commit")
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(env.base_root + "\n", encoding="utf-8")  # SIMULATED: a boundary below H
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertEqual(ready["H"], env.controller().state["handoff"]["H"])
 
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
         """F9: a commit missing an intended record fails the inventory check; readiness re-verifies records."""

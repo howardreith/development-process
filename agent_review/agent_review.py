@@ -296,6 +296,14 @@ def exact_head(advertisement, branch):
     return None
 
 
+def envelope_object(path):
+    """An accepted review envelope as a JSON object; anything else (a damaged file, an array, null) is ValueError."""
+    doc = read_json(path)
+    if not isinstance(doc, dict):
+        raise ValueError(f"the review envelope {path} is not a JSON object")
+    return doc
+
+
 def observation_failure(exc):
     """Publication-safe text for a failed observation: the controller's own refusal, or the failed operation."""
     return str(exc) if isinstance(exc, UsageError) else public_failure(exc)
@@ -1447,6 +1455,11 @@ class Git:
 
     def is_ancestor(self, a, b) -> bool:
         return self.ok("merge-base", "--is-ancestor", a, b)
+
+    def replacement_refs(self):
+        """Whether replacement refs exist in Git's effective replacement namespace (GIT_REPLACE_REF_BASE)."""
+        base = os.environ.get("GIT_REPLACE_REF_BASE") or "refs/replace/"
+        return bool(run(["git", "-C", self.root, "for-each-ref", "--count=1", base]).stdout.strip())
 
     def history_overrides(self):
         """Static overrides that change the ancestry Git presents even with replacement refs disabled (legacy
@@ -4527,6 +4540,11 @@ class Controller:
             if actual.get(rel) != digest:
                 raise Stop("BLOCKED", f"archived record {rel} was modified or removed in {short(commit)}")
         foreign = [p for p in names if p not in archived]
+        later = self.pending_registration(set(foreign))
+        if later:  # the controller's own archive has landed since: registration is pending, retry
+            raise LandingUnknown("PAUSED", "the candidate carries the controller's archive "
+                                 + ", ".join(short(i["commit"]) for i in later) + " whose registration has not completed "
+                                 "yet; a writer-locked resume, review, archive or finalize registers it")
         if foreign:
             raise Stop("BLOCKED", "unapproved transcript records in the candidate: " + ", ".join(foreign[:5]))
         for path, mode in modes.items():
@@ -4537,8 +4555,8 @@ class Controller:
         """Everything the review diff excludes (the whole transcript tree, any PR) must be the controller's own
         records for this PR: added as plain files, positively listed in its inventory, with readable matching content."""
         archived = self.state.get("archived", {})
-        raw = self.git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", base, head, "--",
-                       self.cfg["transcript_dir"].strip("/"))
+        raw = StrictGit(self.state["repo_root"])("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", base, head,
+                                                 "--", self.cfg["transcript_dir"].strip("/"))
         fields = raw.split("\0")
         for meta, path in zip(fields[0::2], fields[1::2]):
             if not meta:
@@ -4941,6 +4959,9 @@ class Controller:
         candidate = self.capture_candidate()
         if "sprint" in self.state and candidate["M"] != self.state["sprint"]["base"]:
             raise Stop("BLOCKED", "foreground sprint child no longer has its recorded merge base")
+        problem = self.history_override_problem()
+        if problem:  # the reviewer's inputs and worktree must be the recorded objects
+            raise Stop("PAUSED", "review not dispatched: " + problem)
         self.reconcile_archives()  # under the writer lock: a superseded archive's landing, before the records check
         self.verify_transcripts(candidate["H"])
         self.verify_transcript_delta(candidate["M"], candidate["H"])
@@ -6739,12 +6760,16 @@ class Controller:
                            + ", ".join(gates))
         return out
 
-    def scenario_reopen(self, lost, blockers=(), confirmed_only=False):
+    def scenario_reopen(self, lost, blockers=(), confirmed_only=None):
         """The ready review's scenario evidence is lost: its handoff receipts are retired (corrected where visible),
         the PR status updated and development reopened (reopen). Headless continues in its run loop; foreground is
         told how to recover. An exhausted round allowance still stops (reopen raises BLOCKED). An independent
         readiness failure found with the loss takes the established not-ready stop instead, naming both: nothing is
         reopened until the owner resolves it, and the next finalization checks again."""
+        if confirmed_only is None:  # an ambiguous receipt POST keeps its retirement obligation, whatever the route
+            confirmed_only = any(part.get("posting_since") and not part.get("comment_id")
+                                 for key, pub in self.state.get("publications", {}).items()
+                                 if key.startswith("final-status-") for part in pub["parts"])
         self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost),
                     held=list(blockers), confirmed_only=confirmed_only)  # independent causes stay held (BLOCKED)
         if self.state["mode"] != "foreground":
@@ -6781,6 +6806,9 @@ class Controller:
         extra = [a for a in extra if a != "--"]
         if extra and not (gate.get("extra_args_pattern") and re.fullmatch(gate["extra_args_pattern"], " ".join(extra))):
             raise UsageError(f"extra arguments {extra} are not permitted for gate {gate_id}")
+        problem = self.history_override_problem()
+        if problem:  # the checkout may not hold the recorded source: no receipt is issued
+            raise UsageError("gate refused; nothing was recorded: " + problem)
         if not self.git.clean():
             raise UsageError("gates run on a committed candidate: commit (and push) first")
         head = self.git.head()
@@ -8296,12 +8324,15 @@ class Controller:
             # A crash between `git commit` and recording it: adopt the commit only if it is exactly ours.
             head = self.git.head()
             strict = StrictGit(self.state["repo_root"])
-            unreliable = (["a shallow boundary"] if strict.shallow() else []) + strict.history_overrides()
-            if unreliable:  # the recorded parent cannot be established: neither adopt nor declare movement
+            if strict.history_overrides():  # a graft can fake the parent list: neither adopt nor declare movement
                 raise Stop("PAUSED", "an interrupted archive commit cannot be verified while this worktree's history is "
-                                     "truncated or altered (" + ", ".join(unreliable) + "; the controller never "
+                                     "altered (" + ", ".join(strict.history_overrides()) + "; the controller never "
                                      "changes it); retry once the recorded ancestry is visible")
-            if not self.archive_commit_problems(pending["parent"], head, expected, git=strict):
+            problems = self.archive_commit_problems(pending["parent"], head, expected, git=strict)
+            if problems and strict.shallow():  # a boundary can hide the parent, never fake it: hold, never decide
+                raise Stop("PAUSED", "an interrupted archive commit cannot be verified while a shallow boundary hides "
+                                     "its recorded parent; retry once the recorded ancestry is visible")
+            if not problems:
                 pending["commit"] = head
                 self.save()
             else:
@@ -8328,8 +8359,11 @@ class Controller:
         if self.git.head() != commit:
             raise Stop("BLOCKED", f"local branch moved away from archive commit {short(commit)}", source_moved=True)
         strict = StrictGit(self.state["repo_root"])
+        if strict.history_overrides():  # before pushing or registering: a graft could make an ineligible list pass
+            raise Stop("PAUSED", "the archive commit cannot be verified while this worktree's history is altered ("
+                                 + ", ".join(strict.history_overrides()) + "); retry once the recorded ancestry is visible")
         reasons = self.archive_commit_problems(pending["parent"], commit, expected, git=strict)
-        if reasons and (strict.shallow() or strict.history_overrides()):
+        if reasons and strict.shallow():
             raise Stop("PAUSED", "the archive commit cannot be verified while this worktree's history is altered ("
                                  + ", ".join(strict.history_overrides()) + "); retry once the recorded ancestry is visible")
         if reasons:
@@ -8403,10 +8437,18 @@ class Controller:
             return
         if pending.get("commit"):
             return self.retire_archive_intent()
+        if self.git.head() != pending["parent"]:  # a commit may exist (its SHA unsaved): keep everything for recovery
+            self.state.setdefault("superseded_archive_intents", []).append(
+                {**pending, "resolution": None, "commit_unknown": True, "superseded_at": now_iso()})
+            self.state["archive_pending"] = None
+            return
         rels = [f["rel"] for f in pending["files"]]
-        run(["git", "-C", self.state["repo_root"], "reset", "--quiet", "--", *rels], check=False)
+        reset = run(["git", "-C", self.state["repo_root"], "reset", "--quiet", "--", *rels], check=False)
+        if reset.returncode != 0:  # the index cannot be cleaned now: abort the transition, keep the inventory
+            raise Stop("PAUSED", "the controller's staged archive records could not be unstaged; retry once the Git "
+                                 "index is available")
         for f in pending["files"]:
-            path = Path(self.state["repo_root"]) / f["rel"]
+            path = self.record_path(f["rel"])  # the existing link, junction and containment checks
             if path.is_file() and sha256_file(path) == f["sha256"]:
                 path.unlink()
         self.state["archive_pending"] = None
@@ -8461,6 +8503,18 @@ class Controller:
         if not self.writer_held():
             raise RuntimeError("archive reconciliation runs only under the enrollment's writer lock")
         for index in pending:
+            intent = self.state["superseded_archive_intents"][index]
+            if intent.get("commit_unknown") and not intent.get("commit"):
+                found = self.locate_unknown_archive(intent)
+                if found is None:
+                    continue  # still unknown: the inventory stays unresolved
+                with contextlib.suppress(*RECOVERY_FAILURES):
+                    with self.txn():
+                        entry = self.state["superseded_archive_intents"][index]
+                        entry.update(commit=found or None, commit_unknown=False)
+                        if not found:  # proven never committed: its records are archived again later
+                            entry.update(resolution="unlanded", resolved_at=now_iso())
+                continue
             landing = self.archive_landing(self.state["superseded_archive_intents"][index])
             if landing is None or landing == self.state["superseded_archive_intents"][index].get("resolution"):
                 continue  # unknown, or unchanged (an unlanded commit may still land through a later approved push)
@@ -8471,10 +8525,45 @@ class Controller:
                         self.register_archive(entry, entry["commit"])
                     entry.update(resolution=landing, resolved_at=now_iso())
 
+    def locate_unknown_archive(self, intent):
+        """The archive commit an interrupted archive may have created (its SHA unsaved): the first commit after its
+        recorded parent on the local branch that is exactly that archive, "" when the branch proves none was made,
+        or None while recorded ancestry cannot be established (a shallow boundary or graft) or Git fails."""
+        strict = StrictGit(self.state["repo_root"])
+        try:
+            if strict.shallow() or strict.history_overrides():
+                return None
+            expected = {f["rel"]: f["sha256"] for f in intent["files"]}
+            for commit in strict("rev-list", "--reverse", "--ancestry-path", f"{intent['parent']}..HEAD").split():
+                if not self.archive_commit_problems(intent["parent"], commit, expected, git=strict):
+                    return commit
+            return ""
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            return None
+
     def unresolved_superseded_archives(self):
         """Superseded archive intents whose landing is not yet established."""
         return [intent for intent in self.state.get("superseded_archive_intents") or []
                 if not intent.get("resolution") and "files" in intent]
+
+    def pending_registration(self, present):
+        """Unlanded intents whose exact records the candidate carries: a later landing whose registration is not yet
+        complete (retryable), never unapproved records."""
+        return [intent for intent in self.state.get("superseded_archive_intents") or []
+                if intent.get("resolution") == "unlanded" and intent.get("commit")
+                and any(f["rel"] in present for f in intent.get("files", []))]
+
+    def history_override_problem(self):
+        """A description when replacement refs or legacy grafts make what Git presents differ from the recorded
+        objects (checkouts, diffs and parent lists), else None. Gates and review admission refuse while it holds:
+        the controller never changes the overrides."""
+        git = Git(self.state["repo_root"])
+        found = (["replacement refs"] if git.replacement_refs() else []) + git.history_overrides()
+        if not found:
+            return None
+        return ("this worktree's Git history is altered (" + ", ".join(found) + "), so checkouts, diffs and parent "
+                "lists may not be the recorded objects; remove the overrides (the controller never changes them) and "
+                "retry")
 
     def classify_comparison(self, git, source, head, ok, why):
         """("ok" | "hidden" | "changed", why) for the reviewed-source-to-archive comparison read through git (canonical). A legacy graft
@@ -8589,8 +8678,11 @@ class Controller:
             inconclusive.append(exc.reason)
         except Stop as stop:
             reasons.append(stop.reason)
+        if missing:  # recorded as soon as established, so a later failure keeps it
+            reasons.append("published records are missing or altered on the PR: " + ", ".join(missing[:5]))
+            missing = []
         accepted = next((r for r in self.state["rounds"] if r["round"] == ready["round"]), {})
-        if accepted.get("envelope_path") and read_json(accepted["envelope_path"]).get("workflow_fingerprint") != \
+        if accepted.get("envelope_path") and envelope_object(accepted["envelope_path"]).get("workflow_fingerprint") != \
                 self.state["workflow"]["fingerprint"]:
             reasons.append("the ready review was produced under a different workflow version")
         try:
@@ -8598,7 +8690,7 @@ class Controller:
             bound = {self.binding_of(ready), self.binding_of(accepted),
                      self.binding_of(self.state.get("last_report_guidance"))}
             if accepted.get("envelope_path"):
-                bound.add(self.binding_of(read_json(accepted["envelope_path"])))
+                bound.add(self.binding_of(envelope_object(accepted["envelope_path"])))
             if bound != {guidance}:  # a result bound to another revision, or to none, is not ready for this one
                 reasons.append("owner guidance changed: the ready review and report are bound to "
                                + ", ".join(sorted(self.binding_text(b) for b in bound))
@@ -8610,7 +8702,7 @@ class Controller:
             bound = {self.binding_of(ready, "amendments"), self.binding_of(accepted, "amendments"),
                      self.binding_of(self.state.get("last_report_amendments"), "amendments")}
             if accepted.get("envelope_path"):
-                bound.add(self.binding_of(read_json(accepted["envelope_path"]), "amendments"))
+                bound.add(self.binding_of(envelope_object(accepted["envelope_path"]), "amendments"))
             if bound != {amendments}:  # a result for an earlier task revision is not ready for the amended task
                 reasons.append("owner amendments changed: the ready review and report are bound to "
                                + ", ".join(sorted(self.binding_text(b) for b in bound))
@@ -8917,14 +9009,12 @@ class Controller:
             lost = self.ready_scenario_problems(current)
             if not lost:
                 raise  # evidence intact: the original stop stands, with its own public and private descriptions
-            receipt_in_flight = any(part.get("posting_since") and not part.get("comment_id")
-                                    for key, pub in self.state.get("publications", {}).items()
-                                    if key.startswith("final-status-") for part in pub["parts"])
             held = list(self._observed_reasons)  # causes already observed stay held with the loss
             if isinstance(exc, Stop) and exc.status == "BLOCKED":
                 held.append(exc.public)  # a definite stop, by its public description
-            return self.scenario_reopen(lost, self.independent_blockers(held, current),
-                                        confirmed_only=receipt_in_flight)  # an ambiguous receipt keeps its obligation
+            self.state.setdefault("notes", []).append(  # the original diagnostic stays in local state
+                f"{now_iso()} finalization stopped before reopening on scenario loss: {exception_detail(exc)}")
+            return self.scenario_reopen(lost, self.independent_blockers(held, current))
 
     def _finalize(self, ready):
         if self.state.get("archive_pending"):
