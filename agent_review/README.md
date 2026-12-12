@@ -541,14 +541,22 @@ How the controller checks a scenario:
   `submodule.<name>.ignore`, is not), and no index entry is marked
   assume-unchanged or skip-worktree (Git never compares such entries'
   content, mode or type, so their presence alone refuses; this includes
-  sparse checkouts). The refusal names the paths and how to clear the
-  marks; the controller never changes the index. The gate process itself
+  sparse checkouts). On POSIX with `core.fileMode=false`, executable bits
+  are compared with the index directly, and every initialized submodule
+  is checked the same way (its status and its own index marks). The
+  refusal names the paths and how to clear the marks; the controller
+  never changes the index. Controller comparisons (review inputs, verdict
+  attribution, archive-only checks) always include gitlink changes,
+  whatever `diff.ignoreSubmodules` says. The gate process itself
   runs with `GIT_NO_REPLACE_OBJECTS=1`, so a runner that reads its input
   through Git sees the recorded objects. Replacement refs elsewhere are no
   obstacle: gates, review inputs, the reviewer (whose Git also runs with
   `GIT_NO_REPLACE_OBJECTS=1`) and the controller's verdict validation
   (changed paths, standing rules, correction ancestry, cited fix commits)
-  read the recorded objects. Legacy grafts,
+  read the recorded objects, and each cited fix commit is resolved once
+  there. The repository's own unit suite clears that variable for its
+  disposable fixture repositories, which exercise replacement refs
+  explicitly. Legacy grafts,
   which `--no-replace-objects` does not disable, hold review admission and
   archive adoption, publication and registration with an actionable
   reason. A shallow boundary holds an archive decision only when it hides
@@ -578,12 +586,15 @@ How the controller checks a scenario:
   recorded durably and holds every review admission, whatever the
   candidate contains, until its registration completes, and a candidate
   that contains an archive recorded unlanded, or whose containment its
-  local history cannot establish, is held the same way, so neither an
+  local history cannot establish (an unreadable archive commit counts as
+  absent only when a complete walk of the candidate's history succeeds),
+  is held the same way, so neither an
   earlier unlanded result nor missing file names establish its inventory; an archive whose
   SHA was never saved stays unknown until the visible history after its
   recorded parent locates that exact commit or proves none was made), and
   an uncommitted one's records removed as an obligation recorded with the
-  reopening (every index stage of a path is read first: only a single
+  reopening (every index stage of a path is read first, from the recorded
+  objects the index names: only a single
   stage-zero entry holding exactly the recorded record is unstaged, and
   only a matching regular file removed; a differently staged or edited
   version is the user's and stays; conflict stages leave the path

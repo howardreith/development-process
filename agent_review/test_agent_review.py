@@ -43,6 +43,10 @@ HERE = Path(__file__).resolve().parent
 # The controller records resolved paths. Some hosts give TEMP in a short or linked form (a Windows 8.3 name such as
 # RUNNER~1 on CI runners, /tmp behind a symlink): resolve it once so fixture paths compare equal to recorded ones.
 tempfile.tempdir = str(Path(tempfile.gettempdir()).resolve())
+# A controller-run gate gives its process GIT_NO_REPLACE_OBJECTS=1 so the enrolled source is read from recorded objects.
+# The fixtures build their own disposable repositories and exercise replacement refs explicitly: they define their own
+# Git view, so the suite behaves the same whether it is run by hand or as that gate.
+os.environ.pop("GIT_NO_REPLACE_OBJECTS", None)
 
 # Tests of Windows path handling (%VAR% templates, PATHEXT, .cmd/.bat launchers, drive letters, backslash separators,
 # where.exe): their inputs have no POSIX meaning, so they run on Windows only.
@@ -2339,6 +2343,28 @@ class RecordedVerdictScopeTests(Base):
         self.assertEqual(3, len(env.reviewer.calls))  # the replacement-only attribution was not accepted
         self.assertIn("other.txt", json.dumps(ctl.state["findings"]["R2-F1"]))
         self.assertFalse(any("ghost.txt" in json.dumps(e) for e in ctl.state["findings"].values()))
+
+
+class RecordedCitationTests(Base):
+    def test_a_relative_citation_resolves_in_the_recorded_history(self):  # R40-F2
+        env = self.env
+        ctl = env.controller()
+        first = git(env.work, "rev-parse", "HEAD")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                               {"decision": "changes_required", "findings": [finding("R2-F1")],
+                                "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1"))
+        repair = env.commit("feature.txt", "v2\n", "the repair")
+        env.commit("notes.txt", "notes\n", "a later commit")
+        env.push()
+        git(env.work, "replace", "--graft", "HEAD", first)  # SIMULATED: ordinary Git now resolves HEAD^ to round 1's H
+        self.addCleanup(git, env.work, "replace", "-d", git(env.work, "--no-replace-objects", "rev-parse", "HEAD"))
+        self.assertEqual(first, git(env.work, "rev-parse", "HEAD^"))
+        dispositions = [{"finding_id": "R1-F1", "disposition": "fixed", "commits": ["HEAD^"],
+                         "evidence": "simulated focused test"}]
+        self.assertEqual("changes_required", self.submit(ctl, "phase-1", dispositions))
+        self.assertEqual({"R1-F1": [repair]}, ctl.state["last_report_fix_commits"])  # the recorded parent
+        self.assertEqual({"R1-F1": [repair]}, ctl.state["rounds"][-1]["fix_commits"])
 
 
 class StaleCandidateTests(Base):
@@ -5505,6 +5531,37 @@ class DevProcRoundOneTests(CrashFixture, Base):
         intent = state["superseded_archive_intents"][-1]
         self.assertEqual((archive, "landed"), (intent["commit"], intent["resolution"]))
         self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(archive))
+
+    def test_a_saved_archive_with_a_source_change_retires_readiness(self):  # R39-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        hook = env.work / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\necho formatted >> feature.txt\ngit add feature.txt\n", encoding="utf-8")
+        hook.chmod(0o755)  # SIMULATED: a formatting hook adds a source change to the archive commit
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            hook.unlink()
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", out.get("result"), out)
+        state = env.controller().state
+        self.assertEqual((None, None), (state["ready_review"], state.get("handoff")))  # retired durably
+
+    def test_a_shallow_source_changing_successor_retires_readiness(self):  # R39-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        successor = env.commit("feature.txt", "changed after the review\n", "a source change after the review")
+        env.push()
+        common = Path(git(env.work, "rev-parse", "--git-common-dir"))
+        shallow = (common if common.is_absolute() else env.work / common) / "shallow"
+        shallow.write_text(successor + "\n", encoding="utf-8")  # SIMULATED: the boundary hides its parent
+        try:
+            run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            shallow.unlink()
+        state = env.controller().state
+        self.assertEqual((None, None), (state["ready_review"], state.get("handoff")))
 
     def test_archive_commit_must_contain_exactly_the_intended_records(self):
         """F9: a commit missing an intended record fails the inventory check; readiness re-verifies records."""

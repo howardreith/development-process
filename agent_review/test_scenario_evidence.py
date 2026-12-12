@@ -3835,6 +3835,179 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual(0, code, out)
         self.assertEqual(1, len(env.reviewer.calls))
 
+    def add_library(self, env, pinned="HEAD"):
+        """A real submodule `library` (two commits) recorded at `pinned` of its history; returns its commits."""
+        library = env.root / "library-src"
+        subprocess.run(["git", "init", "--quiet", str(library)], check=True)
+        commits = []
+        for text in ("one\n", "two\n", "three\n"):
+            (library / "data.txt").write_text(text, encoding="utf-8")
+            t.git(library, "add", "data.txt")
+            t.git(library, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", text)
+            commits.append(t.git(library, "rev-parse", "HEAD"))
+        t.git(env.work, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(library), "library")
+        t.git(env.work / "library", "checkout", "--quiet", commits[0])
+        t.git(env.work, "add", "library")
+        t.git(env.work, "commit", "--quiet", "-m", "add the library")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        return commits
+
+    def test_a_marked_edit_inside_a_submodule_earns_no_receipt(self):  # R39-F1
+        env = self.fixed()
+        self.add_library(env)
+        sub = env.work / "library"
+        (sub / "data.txt").write_text("edited only here\n", encoding="utf-8")
+        t.git(sub, "update-index", "--assume-unchanged", "data.txt")  # SIMULATED: hidden in the submodule's index
+        self.assertEqual("", t.git(env.work, "status", "--porcelain", "--ignore-submodules=none"))
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("submodule library", str(refused.exception))
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(0, len(env.reviewer.calls))
+        t.git(sub, "update-index", "--no-assume-unchanged", "data.txt")
+        t.git(sub, "checkout", "--quiet", "--", "data.txt")  # the recorded source again
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    @unittest.skipIf(os.name == "nt", "an executable bit is a POSIX file mode")
+    def test_an_executable_mode_hidden_by_filemode_earns_no_receipt(self):  # R39-F1
+        env = self.make(SAVE_LOAD)
+        t.git(env.work, "config", "core.fileMode", "false")  # SIMULATED: Git ignores executable bits here
+        os.chmod(env.work / "runner.py", 0o755)  # H records the helper as 100644
+        self.assertEqual("", t.git(env.work, "status", "--porcelain"))
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("runner.py", str(refused.exception))
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, len(env.reviewer.calls))
+        t.git(env.work, "update-index", "--chmod=+x", "runner.py")
+        t.git(env.work, "commit", "--quiet", "-m", "the helper is executable")
+        self.assertIn("100755", t.git(env.work, "ls-tree", "HEAD", "runner.py"))
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])  # a receipt for the committed mode
+
+    def test_a_gitlink_change_reaches_the_review_and_retires_readiness(self):  # R41-F2
+        env = self.fixed()
+        commits = self.add_library(env)
+        t.git(env.work, "config", "diff.ignoreSubmodules", "all")  # SIMULATED: a stable display setting
+        t.git(env.work / "library", "checkout", "--quiet", commits[1])
+        t.git(env.work, "add", "library")
+        t.git(env.work, "commit", "--quiet", "-m", "pin the library at its second commit")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        rnd_dir = env.controller().dir / "rounds" / "r01"
+        self.assertIn("library", (rnd_dir / "feature.diff").read_text(encoding="utf-8"))
+        self.assertIn("library", (rnd_dir / "changed-files.txt").read_text(encoding="utf-8").split())
+        t.git(env.work / "library", "checkout", "--quiet", commits[2])  # only the gitlink advances after review
+        t.git(env.work, "add", "library")
+        t.git(env.work, "commit", "--quiet", "-m", "pin the library at its third commit")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", out.get("result"), out)
+        state = env.controller().state
+        self.assertEqual((None, None), (state.get("ready_review"), state.get("handoff")))
+
+    def test_staged_ownership_reads_the_recorded_object(self):  # R37-F1
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        hook = env.work / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        try:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        finally:
+            hook.unlink()
+        record = env.controller().state["archive_pending"]["files"][0]
+        ours = t.git(env.work, "rev-parse", f":{record['rel']}")  # the controller's record blob
+        path = env.work / record["rel"]
+        path.write_text("the user's staged version\n", encoding="utf-8")
+        t.git(env.work, "add", "--", record["rel"])
+        mine = t.git(env.work, "rev-parse", f":{record['rel']}")
+        t.git(env.work, "replace", mine, ours)  # SIMULATED: the user's blob displays as the controller's record
+        self.addCleanup(t.git, env.work, "replace", "-d", mine)
+        path.write_text(record["text"], encoding="utf-8", newline="")
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry the archive"])
+        self.assertEqual(mine, t.git(env.work, "rev-parse", f":{record['rel']}"))  # never restaged over
+        self.bound_logs_removed(env)
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "evidence lost: reopen and clean up"])
+        state = env.controller().state
+        self.assertIsNone(state.get("ready_review"))
+        self.assertEqual(mine, t.git(env.work, "rev-parse", f":{record['rel']}"))  # never reset as the controller's
+        self.assertEqual("the user's staged version", t.git(env.work, "--no-replace-objects", "show", f":{record['rel']}"))
+
+    def test_an_unreadable_archive_ancestor_never_proves_absence(self):  # R38-F3
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        self.push_wrapper(env, "import sys; sys.stderr.write('push refused'); sys.exit(1)")
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        pending = env.controller().state["archive_pending"]
+        self.bound_logs_removed(env)
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry"])
+        self.push_wrapper(env, "import subprocess, sys; sys.exit(subprocess.run(['git', 'push', '--quiet', 'origin', "
+                               "'HEAD:refs/heads/" + env.branch + "']).returncode)")
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "continue"])
+        intent = env.controller().state["superseded_archive_intents"][-1]
+        self.assertEqual("unlanded", intent["resolution"])
+        t.git(env.work, "rm", "--quiet", "--", *[f["rel"] for f in pending["files"]])
+        t.git(env.work, "commit", "--quiet", "-m", "a successor removes the archive's records")
+        candidate = t.git(env.work, "rev-parse", "HEAD")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        objects = (common if common.is_absolute() else env.work / common) / "objects"
+        loose = objects / intent["commit"][:2] / intent["commit"][2:]
+        self.assertTrue(loose.is_file())
+        moved = loose.with_name(loose.name + ".away")
+        loose.rename(moved)  # SIMULATED: the archive commit, a member of the candidate's history, is unreadable
+        try:
+            with self.assertRaises(ar.LandingUnknown):  # the admission check holds: absence is not established
+                env.controller().verify_transcripts(candidate)
+        finally:
+            moved.rename(loose)
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "object readable again"])
+        state = env.controller().state
+        self.assertEqual("landed", state["superseded_archive_intents"][-1]["resolution"])
+        self.assertEqual(1, [c["commit"] for c in state["archive_commits"]].count(intent["commit"]))
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        reviews = len(env.reviewer.calls)
+        code, out = self.review(env)
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(reviews, len(env.reviewer.calls))
+        self.assertIn("was modified or removed", json.dumps(out) + env.controller().state["status_reason"])
+
+    def test_malformed_part_metadata_keeps_every_established_cause(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)
+        self.bound_logs_removed(env)
+        state = env.controller().state
+        posted = [k for k, p in state["publications"].items() if p["state"] == "posted"
+                  and not k.startswith("final-status-")]
+        altered = posted[:-1]
+        for key in altered:  # SIMULATED: every earlier publication altered on GitHub
+            cid = state["publications"][key]["parts"][0]["comment_id"]
+            comment = next(c for c in env.gh.comments_list if c["id"] == cid)
+            comment["body"] += "\nedited on GitHub after it was posted"
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"][posted[-1]]["parts"][0].pop("sha256")  # SIMULATED: a later part missing its digest
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))
+        kept = state["status_reason"] + " ".join(state.get("notes", []))
+        self.assertIn(f"the preserved record of {posted[-1]} part 1 is malformed", kept)
+        self.assertIn("scenario evidence cannot be verified", kept)
+        for key in altered:
+            self.assertIn(key, kept)
+
     def test_a_gate_reading_through_git_sees_the_recorded_objects(self):  # R40-F1
         env = self.make(GIT_SAVE_LOAD)  # recorded H's feature.txt fails save/load
         recorded = t.git(env.work, "rev-parse", "HEAD:feature.txt")

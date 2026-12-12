@@ -1585,7 +1585,7 @@ def check_archive_only(git: Git, source: str, archive: str, transcript_dir: str,
 
 def raw_changes(git: Git, a: str, b: str):
     """[(raw metadata, literal path)] of `git diff --raw -z --no-renames` (no display quoting of paths)."""
-    fields = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", a, b).split("\0")
+    fields = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", a, b).split("\0")
     return [(meta, path) for meta, path in zip(fields[0::2], fields[1::2]) if meta]
 
 
@@ -4577,7 +4577,8 @@ class Controller:
         """Everything the review diff excludes (the whole transcript tree, any PR) must be the controller's own
         records for this PR: added as plain files, positively listed in its inventory, with readable matching content."""
         archived = self.state.get("archived", {})
-        raw = StrictGit(self.state["repo_root"])("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", base, head,
+        raw = StrictGit(self.state["repo_root"])("diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
+                                                 "--ignore-submodules=none", base, head,
                                                  "--", self.cfg["transcript_dir"].strip("/"))
         fields = raw.split("\0")
         for meta, path in zip(fields[0::2], fields[1::2]):
@@ -4904,12 +4905,12 @@ class Controller:
                 if not item["commits"]:
                     return f"{item['finding_id']} is marked fixed without a commit"
                 for commit in item["commits"]:
-                    if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.recorded_ancestor(commit, head):
+                    resolved = self.recorded_commit(commit)
+                    if not resolved or not self.recorded_ancestor(resolved, head):
                         return f"{item['finding_id']} cites {commit}, which is not in the candidate history"
         # each cited fix as the full commit ID it names now, while HEAD and abbreviations still identify this candidate:
         # repair attempts are compared by commit, never by how the developer spelled the revision
-        fix_commits = {item["finding_id"]: sorted({self.git("rev-parse", "--verify", f"{c}^{{commit}}")
-                                                   for c in item["commits"]})
+        fix_commits = {item["finding_id"]: sorted({self.recorded_commit(c) for c in item["commits"]})
                        for item in report["dispositions"] if item["disposition"] == "fixed"}
         for item in report["dispositions"]:
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
@@ -5346,8 +5347,9 @@ class Controller:
     def write_review_inputs(self, rnd, rnd_dir, snapshot, guidance_rec=None):
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
         recorded = StrictGit(self.state["repo_root"])  # the objects the round is bound to (replacements ignored)
-        diff = recorded("diff", "--no-ext-diff", rnd["M"], rnd["H"], "--", ".", exclude)
-        names = recorded("diff", "--name-status", "--no-renames", rnd["M"], rnd["H"], "--", ".", exclude)
+        diff = recorded("diff", "--no-ext-diff", "--ignore-submodules=none", rnd["M"], rnd["H"], "--", ".", exclude)
+        names = recorded("diff", "--name-status", "--no-renames", "--ignore-submodules=none", rnd["M"], rnd["H"], "--",
+                         ".", exclude)
         write_text(rnd_dir / "feature.diff", diff + "\n")
         write_text(rnd_dir / "changed-files.txt", names + "\n")
         full = self.full_findings()
@@ -5702,7 +5704,8 @@ class Controller:
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
 
         def changed_between(a, b):  # complete, unquoted repository paths
-            out = recorded("-c", "core.quotepath=false", "diff", "-z", "--name-only", "--no-renames", a, b, "--", ".",
+            out = recorded("-c", "core.quotepath=false", "diff", "-z", "--name-only", "--no-renames",
+                           "--ignore-submodules=none", a, b, "--", ".",
                            exclude)
             return [p for p in out.split("\0") if p]
         changed = set(changed_between(rnd["M"], rnd["H"]))
@@ -6096,6 +6099,12 @@ class Controller:
                 and self.recorded_ancestor(previous["H"], rnd["H"])):
             return previous
         return None
+
+    def recorded_commit(self, revision):
+        """The full SHA a revision names in the recorded history (replacements ignored), or None."""
+        proc = run(["git", "--no-replace-objects", "-C", self.state["repo_root"], "rev-parse", "--verify", "--quiet",
+                    f"{revision}^{{commit}}"], check=False)
+        return proc.stdout.strip() or None if proc.returncode == 0 else None
 
     def recorded_ancestor(self, a, b):
         """Whether a is an ancestor of b in the recorded history (replacements ignored); a failed test is no."""
@@ -8410,8 +8419,9 @@ class Controller:
                 and not self.visible_source_changes(strict, pending["parent"], commit):
             raise Stop("PAUSED", "the archive commit cannot be verified while a shallow boundary hides its recorded "
                                  "parent; retry once the recorded ancestry is visible")
-        if reasons:
-            raise Stop("BLOCKED", "archive commit failed its exact-inventory check: " + "; ".join(reasons))
+        if reasons:  # a readable source change in the archive itself is material movement, never a retryable stop
+            raise Stop("BLOCKED", "archive commit failed its exact-inventory check: " + "; ".join(reasons),
+                       source_moved=bool(self.visible_source_changes(strict, pending["parent"], commit)))
         remote = self.branch_head()
         if remote != commit:
             if remote != pending["parent"]:
@@ -8501,9 +8511,10 @@ class Controller:
             if path != rel:
                 continue
             mode, oid, stage = meta.split()[:3]
-            blob = subprocess.run(["git", "-C", root, "cat-file", "-p", oid], capture_output=True, timeout=300)
+            argv = ["git", "--no-replace-objects", "-C", root, "cat-file", "-p", oid]  # the recorded object
+            blob = subprocess.run(argv, capture_output=True, timeout=300)
             if blob.returncode != 0:
-                raise CommandError(["git", "cat-file", "-p", oid], blob)
+                raise CommandError(argv, blob)
             out.append((mode, sha256_bytes(blob.stdout), int(stage)))
         return out
 
@@ -8706,7 +8717,13 @@ class Controller:
                     if strict.history_overrides():
                         contained = None
                     elif not strict.ok("cat-file", "-e", f"{intent['commit']}^{{commit}}"):
-                        contained = None if strict.shallow() else False  # complete local history lacks it
+                        # unreadable: a nonmember only if a complete walk of the candidate's history succeeds (an
+                        # unreadable member makes the walk fail, which stays unknown below)
+                        if strict.shallow():
+                            contained = None
+                        else:
+                            strict("rev-list", "--count", candidate)  # CommandError when any ancestor is unreadable
+                            contained = False
                     elif strict.ancestry(intent["commit"], candidate):
                         contained = True
                     else:
@@ -8729,27 +8746,58 @@ class Controller:
         return ("this worktree's Git history is altered (" + ", ".join(found) + "), so parent lists and merge bases "
                 "may not be the recorded ones; remove the grafts (the controller never changes them) and retry")
 
-    def tested_source_problem(self):
+    def tested_source_problem(self, root=None, depth=0):
         """Why the checkout may not present HEAD's recorded tracked source to a gate, else None. Status is read on
         the recorded objects with every submodule compared (a checkout populated through a replacement ref, or a
         submodule at another commit hidden by `submodule.<name>.ignore`, is not clean). Index entries marked
         assume-unchanged or skip-worktree are never compared by Git (content, mode or type), so their presence is
-        refused outright with the paths and the safe next step; the controller never changes the index."""
-        root = self.state["repo_root"]
+        refused outright; on POSIX with `core.fileMode=false`, executable bits are compared directly; and every
+        initialized submodule is checked the same way. The controller never changes the index; the refusal names
+        the paths and the safe next step."""
+        root = root or self.state["repo_root"]
+        where = "" if not depth else f" in submodule {Path(root).name}"
         try:
             if StrictGit(root)("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
-                return ("the checkout does not match HEAD's recorded tree (for example files checked out through a "
-                        "replacement ref, or a submodule at another commit); restore the recorded checkout and retry")
+                return ("the checkout does not match HEAD's recorded tree" + where + " (for example files checked out "
+                        "through a replacement ref, or a submodule at another commit); restore the recorded checkout "
+                        "and retry")
             listed = run(["git", "-C", root, "ls-files", "-v", "-z"]).stdout
+            staged = run(["git", "-C", root, "ls-files", "-s", "-z"]).stdout
+            filemode = run(["git", "-C", root, "config", "--bool", "core.fileMode"], check=False).stdout.strip()
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
-            return "the checkout could not be compared with HEAD's recorded source (" + observation_failure(exc) + ")"
+            return ("the checkout could not be compared with HEAD's recorded source" + where + " ("
+                    + observation_failure(exc) + ")")
         marked = [entry[2:] for entry in listed.split("\0") if len(entry) > 2
                   and (entry[0].islower() or entry[0] == "S")]  # h/s: assume-unchanged, S: skip-worktree
         if marked:
             return (f"{len(marked)} index entr{'y is' if len(marked) == 1 else 'ies are'} marked assume-unchanged or "
-                    "skip-worktree (" + ", ".join(marked[:5]) + "), so Git does not compare them with HEAD; clear "
-                    "the marks (`git update-index --no-assume-unchanged --no-skip-worktree -- <path>`, or disable "
-                    "sparse checkout) and retry")
+                    "skip-worktree" + where + " (" + ", ".join(marked[:5]) + "), so Git does not compare them with "
+                    "HEAD; clear the marks (`git update-index --no-assume-unchanged --no-skip-worktree -- <path>`, or "
+                    "disable sparse checkout) and retry")
+        entries = []
+        for entry in staged.split("\0"):
+            meta, _, rel = entry.partition("\t")
+            if rel:
+                entries.append((meta.split()[0], rel))
+        if os.name != "nt" and filemode == "false":  # Git ignores executable bits here: compared directly
+            differ = []
+            for mode, rel in entries:
+                path = Path(root) / rel
+                if mode in ("100644", "100755") and path.is_file() and not path.is_symlink() \
+                        and bool(path.stat().st_mode & 0o111) != (mode == "100755"):
+                    differ.append(rel)
+                    if len(differ) == 5:
+                        break
+            if differ:
+                return ("executable modes differ from the index" + where + " while core.fileMode=false hides them ("
+                        + ", ".join(differ) + "); commit or restore the modes and retry")
+        if depth < 8:
+            for mode, rel in entries:
+                sub = Path(root) / rel
+                if mode == "160000" and (sub / ".git").exists():  # an initialized submodule: its own index too
+                    problem = self.tested_source_problem(str(sub), depth + 1)
+                    if problem:
+                        return problem
         return None
 
     def classify_comparison(self, git, source, head, ok, why):
@@ -8758,7 +8806,9 @@ class Controller:
         records (independent of parents, both sides of a move) establishes a material change; anything else is
         hidden, never certified. A shallow boundary hides a failed comparison when Git cannot establish the
         ancestry."""
-        if git.history_overrides():  # the walk is unreliable whatever it answered, positive results included
+        if git.history_overrides() or (not ok and git.shallow() and not git.is_ancestor(source, head)):
+            # a graft makes the walk unreliable whatever it answered; a boundary hides a negative one. Readable trees
+            # still decide: a difference outside the transcript records is a material change
             prefix = self.cfg["transcript_dir"].strip("/") + "/"
             changed = [path for _, path in raw_changes(git, source, head)  # both sides of a move are listed
                        if not path.startswith(prefix)]
@@ -8767,8 +8817,6 @@ class Controller:
             return "hidden", why
         if ok:
             return "ok", why
-        if git.shallow() and not git.is_ancestor(source, head):
-            return "hidden", why
         return "changed", why
 
     def readiness(self, archive_head, receipt=None, status_section=None):
@@ -8861,9 +8909,16 @@ class Controller:
         except (CommandError, OSError, subprocess.TimeoutExpired, NotDelivered, ValueError) as exc:
             self.state.setdefault("notes", []).append(f"{now_iso()} published-record check failed: {exc}")  # local
             inconclusive.append("the published records could not be checked (" + observation_failure(exc) + ")")
+        except (KeyError, TypeError, AttributeError) as exc:  # other malformed metadata: a durable cause too
+            reasons.append(f"a preserved publication record is malformed ({type(exc).__name__}: {exc})")
         finally:
             if missing:  # established before any later failure, whatever ended the check: kept
-                reasons.append("published records are missing or altered on the PR: " + ", ".join(missing[:5]))
+                reasons.append("published records are missing or altered on the PR: " + ", ".join(missing[:5])
+                               + (f" and {len(missing) - 5} more (all listed in the local notes)"
+                                  if len(missing) > 5 else ""))
+                if len(missing) > 5:
+                    self.state.setdefault("notes", []).append(
+                        f"{now_iso()} published records missing or altered: " + ", ".join(missing))
         missing = []
         try:
             self.verify_transcripts(archive_head)  # every recorded record present and intact at the handoff head
@@ -9375,7 +9430,11 @@ class Controller:
                                 for i, m in enumerate(numbering)):
                 missing.append(key + " (incomplete part inventory)")
                 continue
-            for part in pub["parts"]:
+            for index, part in enumerate(pub["parts"], 1):
+                if not isinstance(part, dict) or not all(isinstance(part.get(k), str)
+                                                         for k in ("marker", "sha256", "body_file")):
+                    raise Stop("BLOCKED", f"the preserved record of {key} part {index} is malformed (its marker, "
+                                          "digest or body file is missing); repair or withdraw it, then retry")
                 copies = [c for c in listing if c.get("user") == self.cfg["expected_actor"]
                           and (c.get("body") or "").startswith(part["marker"])]
                 if pub["state"] == "withdrawn" and not part.get("comment_id"):
