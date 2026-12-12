@@ -693,7 +693,7 @@ class ArchiveRecoveryTests(Base):
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
         state = env.controller().state
         self.assertEqual(git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), state["handoff"]["A"])
-        names = [p.name for p in (env.work / "docs/agent-reviews/pr-7").iterdir()]
+        names = [p.name for p in (env.work / env.controller().transcript_folder()).iterdir()]
         self.assertEqual(len(names), len({n[4:] for n in names}))  # every record archived once
         return state
 
@@ -2136,6 +2136,85 @@ class ArchiveRecoveryTests(Base):
         finally:
             git(env.work, "replace", "-d", handoff["A"])
         self.assertEqual(reviews, len(env.reviewer.calls))
+
+
+    def grafts_file(self):
+        common = Path(git(self.env.work, "rev-parse", "--git-common-dir"))
+        path = (common if common.is_absolute() else self.env.work / common) / "info" / "grafts"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def test_a_graft_cannot_certify_a_hidden_edit_and_revert(self):  # R35-F1
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        ready = ctl.state["ready_review"]
+        env.commit("feature.txt", "an unreviewed edit\n", "edit after the ready verdict")
+        env.commit("feature.txt", git(env.work, "show", f"{ready['H']}:feature.txt") + "\n", "revert it")
+        env.push()
+        tip = git(env.work, "rev-parse", "HEAD")
+        grafts = self.grafts_file()
+        grafts.write_text(f"{tip} {ready['H']}\n", encoding="utf-8")  # SIMULATED: the edit is hidden from the walk
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            grafts.unlink()
+        self.assertNotEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out.get("result")), out)
+        self.assertIsNone(env.controller().state.get("handoff"))  # never certified as archive additions
+        self.assertFalse(any("awaiting owner review" in c["body"] for c in env.gh.comments_list))
+
+    def test_a_replacement_cannot_move_the_target_merge_base(self):  # R35-F1
+        env = Env("foreground", extra_files={"second.txt": "2\n"})  # the target has two commits
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        self.addCleanup(setattr, self, "env", original)
+        enrollment, handoff = self.handed_off()
+        reviews = len(env.reviewer.calls)
+        self.assertNotEqual(env.base_root, git(env.work, "merge-base", handoff["H"], "master"))
+        git(env.work, "replace", "--graft", handoff["H"], env.base_root)  # SIMULATED: H's apparent parent changes
+        self.assertEqual(env.base_root, git(env.work, "merge-base", handoff["H"], "master"))  # apparent base moved
+        try:
+            code, out = self.resume_cli(enrollment)  # the recorded merge base is unchanged: still current
+            self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, env.controller().state["status"]), out)
+            self.assertFalse(any("is not current" in c["body"] for c in env.gh.comments_list))
+        finally:
+            git(env.work, "replace", "-d", handoff["H"])
+        self.assertEqual(handoff, env.controller().state["handoff"])
+        self.assertEqual(reviews, len(env.reviewer.calls))
+
+    def test_a_source_move_into_the_transcripts_is_a_change_despite_a_graft(self):  # R35-F3
+        env = self.env
+        ctl = env.controller()
+        self.to_finalize(ctl)
+        folder = ctl.transcript_folder()
+        (env.work / folder).mkdir(parents=True, exist_ok=True)
+        git(env.work, "mv", "feature.txt", f"{folder}/feature.txt")  # a tracked source file moves into the records
+        git(env.work, "commit", "--quiet", "-m", "move a source file")
+        env.push()
+        grafts = self.grafts_file()
+        grafts.write_text(f"{env.base_root}\n", encoding="utf-8")  # SIMULATED: an unrelated static graft
+        try:
+            code, out = run_cli(env, ["finalize", "--enrollment", ctl.state["enrollment_id"]])
+        finally:
+            grafts.unlink()
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        state = env.controller().state
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))  # invalidated
+
+    def test_a_landed_archive_under_an_accented_directory_registers_under_default_quoting(self):  # R35-F4
+        env = Env("foreground", cfg_overrides={"transcript_dir": "docs/r\u00e9visions"})
+        self.addCleanup(env.cleanup)
+        original, self.env = self.env, env
+        try:
+            git(env.work, "config", "core.quotePath", "false")  # the archive lands with quoting off
+            enrollment, pending, reviews = self.moved_and_reset()
+            self.assertTrue(all("r\u00e9visions" in f["rel"] for f in pending["files"]))
+            git(env.work, "config", "--unset", "core.quotePath")  # default quoting for the locked recovery
+            self.reach_a_fresh_handoff(enrollment)
+            self.assertEqual("landed", env.controller().state["superseded_archive_intents"][-1]["resolution"])
+            self.assert_one_authenticated_copy(pending)
+        finally:
+            self.env = original
 
 
 class StaleCandidateTests(Base):

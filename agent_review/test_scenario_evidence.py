@@ -3318,6 +3318,56 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual("develop", state["phase"])
         self.assert_handoff_retracted(env, enrollment)
 
+    def test_an_interrupted_finalization_during_an_outage_holds_or_reopens(self):  # R34-F1 (round 35)
+        env = self.ready_fixture()
+        enrollment = self.handoff_edit_then_crash(env)  # the archive is recorded; finalization was interrupted
+        with self.origin_unavailable(env):  # the approved transport fails; GitHub keeps serving the PR
+            code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+            self.assertNotEqual(0, code, out)
+            state = env.controller().state
+            self.assertTrue(state.get("ready_review"))  # intact evidence: held for retry
+            self.assertEqual("finalize", state["phase"])
+            self.bound_logs_removed(env)
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "retry during the outage"])
+            state = env.controller().state
+            self.assertIsNone(state.get("ready_review"))  # lost evidence: reopened despite the outage
+            self.assertEqual("develop", state["phase"])
+        self.assert_handoff_retracted(env, enrollment)
+
+    def test_a_reopen_after_hidden_ancestry_keeps_an_independent_gate_failure(self):  # R35-F2
+        env = self.fixed()
+        flag = env.root / "fail-other"
+        other = {"argv": [sys.executable, "-c", f"import os, sys; sys.exit(1 if os.path.exists({str(flag)!r}) else 0)"],
+                 "timeout_minutes": 5}
+        ctl = env.controller()
+        ctl.state["project"]["gates"]["other"] = other
+        ctl.state["project"]["required_gates"] = ["other"]  # a separately required gate
+        ctl.save()
+        ctl = env.controller()
+        ctl.run_gate("smoke", ["--scenario", "save_load"])
+        passed_other = ctl.run_gate("other")
+        self.assertTrue(passed_other["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        enrollment = self.handoff_edit_then_crash(env)
+        head = t.git(env.work, "rev-parse", "HEAD")
+        common = Path(t.git(env.work, "rev-parse", "--git-common-dir"))
+        grafts = (common if common.is_absolute() else env.work / common) / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(head + "\n", encoding="utf-8")  # SIMULATED: a static graft hides H
+        (env.controller().dir / "evidence" / passed_other["log"]).unlink()  # the separate gate's passing log is gone
+        self.bound_logs_removed(env)  # and the bound save/load log too
+        try:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        finally:
+            grafts.unlink()
+        state = env.controller().state  # reloaded
+        self.assertEqual(("BLOCKED", "develop", None), (state["status"], state["phase"], state["ready_review"]))
+        for cause in ("other", "scenario evidence cannot be verified"):
+            self.assertIn(cause, state["status_reason"])
+        self.assertEqual(1, len(env.reviewer.calls))  # nothing further dispatched
+
     def test_settlement_with_a_stable_user_level_rewrite_reads_the_enrolled_repository(self):  # R26-F1 (r29)
         env = self.ready_fixture()
         enrollment, receipts = self.interrupt_during_receipt_post(env)  # the enrolled branch stays at its archive

@@ -1552,7 +1552,7 @@ def check_archive_only(git: Git, source: str, archive: str, transcript_dir: str,
             continue
         reasons += [f"{short(ids[0])}: {r}" for r in _additions_only(git, ids[1], ids[0], pattern)]
     if expected is not None and not reasons:
-        added = [ln.partition("\t")[2] for ln in git("diff", "--raw", "--no-renames", source, archive).splitlines() if ln]
+        added = [path for _, path in raw_changes(git, source, archive)]
         for path in added:
             if path not in expected:
                 reasons.append(f"{path}: not a record the controller wrote")
@@ -1561,11 +1561,15 @@ def check_archive_only(git: Git, source: str, archive: str, transcript_dir: str,
     return not reasons, reasons
 
 
+def raw_changes(git: Git, a: str, b: str):
+    """[(raw metadata, literal path)] of `git diff --raw -z --no-renames` (no display quoting of paths)."""
+    fields = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", a, b).split("\0")
+    return [(meta, path) for meta, path in zip(fields[0::2], fields[1::2]) if meta]
+
+
 def _additions_only(git: Git, a: str, b: str, pattern):
     reasons = []
-    raw = git("diff", "--raw", "--no-renames", "--no-ext-diff", a, b)
-    for line in filter(None, raw.splitlines()):
-        meta, _, path = line.partition("\t")
+    for meta, path in raw_changes(git, a, b):
         fields = meta.split()
         old_mode, new_mode, status = fields[0].lstrip(":"), fields[1], fields[4]
         if status != "A":
@@ -8271,7 +8275,7 @@ class Controller:
     def archive_commit_problems(self, parent, commit, expected, git=None):
         git = git or self.git
         parents = git("rev-list", "--parents", "-n", "1", commit).split()[1:]
-        added = {ln.partition("\t")[2] for ln in git("diff", "--raw", "--no-renames", parent, commit).splitlines() if ln}
+        added = {path for _, path in raw_changes(git, parent, commit)}
         problems = [] if parents == [parent] else ["the archive commit's parent is not the recorded parent"]
         if added != set(expected):
             problems.append("the archive commit does not contain exactly the intended records")
@@ -8296,7 +8300,9 @@ class Controller:
                 raise Stop("BLOCKED", "branch moved during an interrupted archive; inspect before resuming",
                            source_moved=True)
         if pending["commit"] is None:
-            dirty = {line[3:] for line in self.git("status", "--porcelain", "--untracked-files=all").splitlines() if line}
+            listed = run(["git", "-C", self.state["repo_root"], "status", "--porcelain", "-z",
+                          "--untracked-files=all"]).stdout  # literal paths (no display quoting)
+            dirty = {entry[3:] for entry in listed.split("\0") if len(entry) > 3}
             if dirty - set(rels):
                 raise Stop("BLOCKED", "unexpected changes alongside an interrupted archive: " + ", ".join(sorted(dirty - set(rels))))
             for f in pending["files"]:
@@ -8440,22 +8446,23 @@ class Controller:
                 if not intent.get("resolution") and "files" in intent]
 
     def classify_comparison(self, git, source, head, ok, why):
-        """(hidden, why) for the reviewed-source-to-archive comparison read through git (canonical). A legacy graft
-        makes the parent walk unreliable, so only a tree-level difference outside the transcript records (independent
-        of parents) establishes a material change; otherwise the comparison is hidden. A shallow boundary hides it
-        when Git cannot establish the ancestry."""
-        if ok:
-            return False, why
-        if git.history_overrides():
+        """("ok" | "hidden" | "changed", why) for the reviewed-source-to-archive comparison read through git (canonical). A legacy graft
+        makes the parent walk unreliable whatever it answered: only a tree-level difference outside the transcript
+        records (independent of parents, both sides of a move) establishes a material change; anything else is
+        hidden, never certified. A shallow boundary hides a failed comparison when Git cannot establish the
+        ancestry."""
+        if git.history_overrides():  # the walk is unreliable whatever it answered, positive results included
             prefix = self.cfg["transcript_dir"].strip("/") + "/"
-            changed = [p for p in git("diff", "--name-only", "-z", source, head).split("\0")
-                       if p and not p.startswith(prefix)]
+            changed = [path for _, path in raw_changes(git, source, head)  # both sides of a move are listed
+                       if not path.startswith(prefix)]
             if changed:
-                return False, ["source files differ from the reviewed candidate: " + ", ".join(changed[:5])]
-            return True, why
-        if git.shallow():
-            return not git.is_ancestor(source, head), why
-        return False, why
+                return "changed", ["source files differ from the reviewed candidate: " + ", ".join(changed[:5])]
+            return "hidden", why
+        if ok:
+            return "ok", why
+        if git.shallow() and not git.is_ancestor(source, head):
+            return "hidden", why
+        return "changed", why
 
     def readiness(self, archive_head, receipt=None, status_section=None):
         ready = self.state.get("ready_review")
@@ -8469,19 +8476,19 @@ class Controller:
         try:  # an unreadable commit or tree raises instead of reading as "not an ancestor"
             ok, why = check_archive_only(canonical, ready["H"], archive_head, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], self.state.get("archived", {}))
-            hidden, why = self.classify_comparison(canonical, ready["H"], archive_head, ok, why)
+            verdict, why = self.classify_comparison(canonical, ready["H"], archive_head, ok, why)
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # unreadable history: inconclusive
             self.state.setdefault("notes", []).append(f"{now_iso()} archive comparison failed: {exc}")  # local
             inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} could not be completed ("
                                 + observation_failure(exc) + ")")
-            ok, why, hidden = True, [], False
-        if hidden:
+            verdict, why = "ok", []
+        if verdict == "hidden":
             # a shallow boundary hides the ancestry itself; a readable H..A interval still proves a source change
             inconclusive.append(f"the comparison {short(ready['H'])}..{short(archive_head)} cannot be established: "
                                 "this worktree's history is truncated or altered ("
                                 + ", ".join((["a shallow boundary"] if canonical.shallow() else [])
                                             + canonical.history_overrides()) + "; the controller never changes it)")
-        elif not ok:
+        elif verdict == "changed":
             reasons.append("material change after the reviewed candidate: " + "; ".join(why))
         pr = self.pr_view()
         def observe_branch():  # the approved repository's branch; a failed read is inconclusive, never a verdict
@@ -8601,8 +8608,12 @@ class Controller:
             base_now = None
         merge_base = ready["M"]
         if base_now:
-            try:
-                merge_base = self.git("merge-base", ready["H"], base_now)
+            try:  # recorded history (replacements ignored); under a graft a different answer proves nothing
+                merge_base = canonical("merge-base", ready["H"], base_now)
+                if merge_base != ready["M"] and canonical.history_overrides():
+                    inconclusive.append(f"the merge base of {short(ready['H'])} and target {short(base_now)} cannot be "
+                                        "established through legacy grafts (the controller never changes them)")
+                    merge_base, base_now = ready["M"], None
             except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # hidden ancestry, timeout: inconclusive
                 self.state.setdefault("notes", []).append(f"{now_iso()} target comparison failed: {exc}")  # local
                 inconclusive.append(f"the merge base of {short(ready['H'])} and target {short(base_now)} cannot be "
@@ -8848,8 +8859,8 @@ class Controller:
         """An inconclusive check during finalization: the ready verdict is held for retry (PAUSED) unless its bound
         scenario evidence is independently lost, which reopens development for a new review."""
         lost = self.ready_scenario_problems(ready)
-        if lost:
-            return self.scenario_reopen(lost)
+        if lost:  # independently failing required gates stay held in the same transition
+            return self.scenario_reopen(lost, self.independent_blockers([], ready))
         raise Stop("PAUSED", reason)
 
     def finalize(self):
@@ -8859,6 +8870,17 @@ class Controller:
         ready = self.state.get("ready_review")
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
+        try:  # an inconclusive observation anywhere below holds the verdict unless its bound evidence is lost
+            return self._finalize(ready)
+        except (LandingUnknown, CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            reason = exc.reason if isinstance(exc, Stop) else ("finalization could not complete an observation ("
+                                                               + observation_failure(exc) + "); retry")
+            if self.state.get("ready_review"):  # inconclusive: held unless the bound evidence is lost meanwhile
+                if self.ready_scenario_problems(self.state["ready_review"]):
+                    return self.hold_or_reopen(self.state["ready_review"], reason)
+            raise
+
+    def _finalize(self, ready):
         if self.state.get("archive_pending"):
             try:
                 self.complete_archive(self.state["archive_pending"])  # finish an interrupted archive transaction first
@@ -8869,16 +8891,16 @@ class Controller:
         try:  # an unreadable commit or tree is a retryable pause, never an invalidation
             ok, why = check_archive_only(canonical, ready["H"], head, self.cfg["transcript_dir"],
                                          self.state["pr"]["number"], self.state.get("archived", {}))
-            hidden, why = self.classify_comparison(canonical, ready["H"], head, ok, why)
+            verdict, why = self.classify_comparison(canonical, ready["H"], head, ok, why)
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             return self.hold_or_reopen(ready, f"the comparison {short(ready['H'])}..{short(head)} could not be "
                                               f"completed ({observation_failure(exc)}); retry once the repository's "
                                               "objects are readable")
-        if hidden:  # hidden ancestry: retry, unless the bound scenario evidence is independently lost
+        if verdict == "hidden":  # hidden ancestry: retry, unless the bound scenario evidence is independently lost
             return self.hold_or_reopen(ready, f"the comparison {short(ready['H'])}..{short(head)} cannot be "
                                               "established in a truncated or grafted history; retry once the recorded "
                                               "ancestry is visible")
-        if not ok:
+        if verdict == "changed":
             self.invalidate_ready_durably("; ".join(why))
         try:
             for _ in range(3):  # corrections of older receipts are archived before the new receipt is posted
