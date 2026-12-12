@@ -4506,10 +4506,17 @@ class Controller:
         problem = self.sprint_dependency_problem(base)
         if problem:
             raise Stop("BLOCKED", problem)
-        if self.git.shallow():  # a truncated path can make merge-base answer an older ancestor successfully
-            raise Stop("PAUSED", "review not dispatched: this repository is shallow, so the merge base given to the "
-                                 "reviewer cannot be certified; deepen it (`git fetch --unshallow`) and retry")
-        return {"H": head, "B": base, "M": StrictGit(self.state["repo_root"])("merge-base", head, base)}
+        strict = StrictGit(self.state["repo_root"])
+        try:
+            merge_base = strict("merge-base", head, base)
+        except CommandError as exc:
+            raise Stop("PAUSED", "review not dispatched: the merge base of the candidate and the target cannot be read ("
+                                 + observation_failure(exc) + ")" + ("; this repository is shallow: deepen it (`git "
+                                 "fetch --unshallow`) and retry" if strict.shallow() else "")) from exc
+        problem = self.merge_base_uncertified(strict, merge_base)
+        if problem:  # a truncated path can make merge-base answer an older ancestor successfully
+            raise Stop("PAUSED", "review not dispatched: " + problem)
+        return {"H": head, "B": base, "M": merge_base}
 
     def freshness(self, rnd):
         """Reasons the round's comparison inputs are no longer current (empty = fresh)."""
@@ -4521,7 +4528,11 @@ class Controller:
         if remote != rnd["H"]:
             reasons.append(f"branch head is {short(remote)}, not {short(rnd['H'])}")
         base = self.git.fetch(self.state["target"])
-        merge_base = StrictGit(self.state["repo_root"])("merge-base", rnd["H"], base)  # the view M was bound in
+        strict = StrictGit(self.state["repo_root"])
+        merge_base = strict("merge-base", rnd["H"], base)  # the view M was bound in
+        problem = self.merge_base_uncertified(strict, merge_base)
+        if problem:  # undecided, never a verdict: retried once history is complete
+            raise Stop("PAUSED", "the reviewed comparison cannot be revalidated: " + problem)
         problem = self.sprint_dependency_problem(base)
         if problem:
             reasons.append(problem)
@@ -6860,6 +6871,7 @@ class Controller:
             causes += self.ready_scenario_problems(ready)
         except (RECOVERY_FAILURES + (KeyError, TypeError, AttributeError)):
             pass  # unreadable now: decided by the normal path, never assumed either way
+        self.persist_loss(causes)  # saved before the comparison below can fail or be interrupted
         try:
             changed = self.visible_source_changes(StrictGit(self.state["repo_root"]), ready["H"], self.git.head())
         except (CommandError, OSError, subprocess.TimeoutExpired):
@@ -6867,9 +6879,14 @@ class Controller:
         if changed:
             causes.append("material change after the reviewed candidate: source files differ from "
                           + short(ready["H"]) + " (" + ", ".join(changed[:5]) + ")")
-        if causes:
+        self.persist_loss(causes)
+
+    def persist_loss(self, causes):
+        """Save, at once and before any further fallible step, that the ready verdict is retired for these causes."""
+        ready = self.state.get("ready_review")
+        if causes and ready and not ready.get("retired"):
             with self.txn():
-                self.state["ready_review"]["retired"] = {"causes": causes, "at": now_iso()}
+                self.state["ready_review"]["retired"] = {"causes": list(causes), "at": now_iso()}
 
     def ready_scenario_problems(self, ready):
         """The ready review's scenario conditions, checked directly: the scenarios are satisfied now on its candidate,
@@ -6913,6 +6930,7 @@ class Controller:
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + extra
         exec_root, checkout = self.state["repo_root"], None
         if gate.get("checkout") == "isolated":
+            self.retry_gate_checkouts()
             checkout = self.dir / "checkouts" / f"{gate_id}-{uuid.uuid4().hex[:12]}"
             checkout.parent.mkdir(parents=True, exist_ok=True)
             try:  # the project's own hooks run, as for any checkout; the verifier then reads what is present
@@ -6936,13 +6954,18 @@ class Controller:
         pending.parent.mkdir(parents=True, exist_ok=True)
         run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
         marker = {"gate": gate_id, "argv": argv, "candidate": head, "started": started, "run_id": run_id,
-                  "pid": os.getpid(),
+                  "pid": os.getpid(), "executed": {"argv": exec_argv, "cwd": exec_root},
                   # the settings this invocation runs under, written before it starts: a receipt's own settings field
                   # alone can never make its run history for other settings (attested_settings)
                   "gate_settings_sha256": gate_settings_id(gate)}
         # visible to every readiness check until done. Both marker writes are atomic: a write that fails partway
         # leaves the previous marker (and its run id, which the receipt answers) intact
-        atomic_write_json(pending, marker)
+        try:
+            atomic_write_json(pending, marker)
+        except BaseException:  # nothing ran: the controller's checkout is removed (targeted), or kept for retry
+            if checkout is not None:
+                self.remove_gate_checkout(checkout)
+            raise
 
         def record_gate_process(pid):  # the gate can outlive this helper: its own PID shows whether it still runs.
             # It starts only after this returns: a failure here (or this helper ending first) means it never runs
@@ -6951,6 +6974,7 @@ class Controller:
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
+        finished = False
         try:
             code, out, err, problem = stream_process(exec_argv, exec_root, timeout_s,
                                                      lambda row: live.line(f"gate {gate_id} | {row}"),
@@ -6958,12 +6982,13 @@ class Controller:
                                                      on_start=record_gate_process,
                                                      # its Git reads see the recorded objects, as the preflight did
                                                      env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"})
+            finished = True
             # the inputs the run used, verified again after it (the enrolled worktree must also be unchanged)
             clean_after = self.git.head() == head and self.git.clean() and not self.tested_source_problem() and (
                 checkout is None or not self.tested_source_problem(checkout, head))
         finally:
-            if checkout is not None:
-                self.remove_gate_checkout(checkout)
+            if checkout is not None:  # removed only once the run has ended; otherwise kept for later cleanup
+                self.remove_gate_checkout(checkout) if finished else self.defer_gate_checkout(checkout)
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
         elif problem and problem.startswith("not started"):
@@ -6982,6 +7007,7 @@ class Controller:
                    "started": started, "run_id": run_id, "recorded_at": stamp, "duration_s": round(time.monotonic() - t0, 1), "exit_code": code,
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
                    "checkout": "isolated" if checkout is not None else "in-place",
+                   "executed": {"argv": exec_argv, "cwd": exec_root},
                    "log": log_path.name, "log_sha256": sha256_file(log_path),
                    "gate_settings_sha256": gate_settings_id(gate),  # every declared setting, the deadline included
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
@@ -6989,11 +7015,40 @@ class Controller:
         return receipt
 
     def remove_gate_checkout(self, checkout):
-        """Remove a controller-owned gate checkout (never the enrolled worktree); a failure is noted, not fatal."""
+        """Remove exactly one controller-owned gate checkout (never the enrolled worktree, never a repository-wide
+        prune). A failure keeps it recorded for a later retry."""
         proc = run(["git", "-C", self.state["repo_root"], "worktree", "remove", "--force", str(checkout)], check=False)
         if proc.returncode != 0 or Path(checkout).exists():
-            shutil.rmtree(checkout, ignore_errors=True)
-            run(["git", "-C", self.state["repo_root"], "worktree", "prune"], check=False)
+            self.defer_gate_checkout(checkout)
+            return False
+        with contextlib.suppress(*RECOVERY_FAILURES):
+            pending = [p for p in self.state.get("gate_checkouts") or [] if p != str(checkout)]
+            if pending != (self.state.get("gate_checkouts") or []):
+                with self.txn():
+                    self.state["gate_checkouts"] = pending
+        return True
+
+    def defer_gate_checkout(self, checkout):
+        """Record a controller-owned gate checkout whose removal must wait (its run may still be active, or removal
+        failed); retry_gate_checkouts removes it later, targeted, once no gate run is active."""
+        with contextlib.suppress(*RECOVERY_FAILURES):
+            with self.txn():
+                listed = self.state.setdefault("gate_checkouts", [])
+                if str(checkout) not in listed:
+                    listed.append(str(checkout))
+
+    def retry_gate_checkouts(self):
+        """Remove recorded gate checkouts once no gate process recorded for this enrollment is still running."""
+        if not self.state.get("gate_checkouts"):
+            return
+        for marker in (self.dir / "evidence").glob("gate-*.pending"):
+            with contextlib.suppress(OSError, ValueError):
+                data = read_json(marker)
+                if pid_alive(data.get("gate_pid")) and data.get("executed", {}).get("cwd") in \
+                        self.state["gate_checkouts"]:
+                    return  # still in use: kept
+        for checkout in list(self.state["gate_checkouts"]):
+            self.remove_gate_checkout(checkout)
 
     def runtime_active(self, cfg=None):
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
@@ -7883,6 +7938,11 @@ class Controller:
             invalidated.append("ready result")
             self.state["phase"] = "review"  # same candidate and report: a fresh review under the new rules
         for key, pub in self.state.get("publications", {}).items():
+            if changed and key.startswith("final-status-") and VERDICT_KEY_RE.match(key) and parts_of(pub) is None:
+                if isinstance(pub, dict):  # unknown inventory: its recorded state stays; retirement waits as a duty
+                    pub["retire_when_delivered"] = "A new workflow version was activated; the candidate will be " \
+                                                   "reviewed again."
+                continue
             if (changed and key.startswith("final-status-") and VERDICT_KEY_RE.match(key)
                     and pub["state"] not in ("superseded", "withdrawn") and key not in confirmed):
                 if key in uncertain:  # kept for reconciliation (settle-publications); never sent again
@@ -7967,6 +8027,11 @@ class Controller:
             if unchecked:  # its branch could not be verified: reported as unresolved, never as settled
                 unresolved.append(unchecked)
             self.honor_receipt_obligations()  # recorded as delivered: its retraction is queued and sent below
+            unresolved += [f"{key} (its part inventory is missing, so its delivery and retirement cannot be "
+                           "reconciled until the record is repaired)"
+                           for key, pub in self.state.get("publications", {}).items()
+                           if parts_of(pub) is None and isinstance(pub, dict)
+                           and (pub.get("retire_when_delivered") or pub.get("state") == "posted")]
             self.save()
             sent = []
             for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
@@ -8714,6 +8779,24 @@ class Controller:
             return None
         return "mismatch" if problems else "landed"
 
+    def merge_base_uncertified(self, strict, merge_base):
+        """Why a merge base read from this repository cannot be certified, else None. In a shallow repository a
+        truncated path can make merge-base answer an older ancestor successfully; the answer is certified only when
+        every shallow boundary commit is an ancestor of it (the truncated region then lies wholly below it, so every
+        path above it is complete)."""
+        if not strict.shallow():
+            return None
+        shallow = Path(strict("rev-parse", "--git-path", "shallow"))
+        shallow = shallow if shallow.is_absolute() else Path(self.state["repo_root"]) / shallow
+        try:
+            boundary = [s for s in shallow.read_text(encoding="utf-8").split() if s]
+            if all(strict.ancestry(s, merge_base) for s in boundary):
+                return None
+        except (CommandError, OSError, subprocess.TimeoutExpired):
+            pass
+        return ("this repository is shallow above the merge base, so the merge base cannot be certified; deepen it "
+                "(`git fetch --unshallow`) and retry")
+
     def visible_source_changes(self, strict, source, commit):
         """Paths outside the transcript records whose recorded trees differ between source and commit: a material
         change established from readable trees alone, whatever a boundary hides of the parent list."""
@@ -8862,6 +8945,14 @@ class Controller:
                           "--untracked-files=all", "--ignore-submodules=none"]).stdout
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             return "the checkout could not be compared with the recorded source (" + observation_failure(exc) + ")"
+        try:  # the checkout must be at exactly the commit it is verified against (a hook may commit in it)
+            at, wanted = (run(["git", "--no-replace-objects", "-C", root, "rev-parse", "--verify", f"{rev}^{{commit}}"])
+                          .stdout.strip() for rev in ("HEAD", commit))
+        except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
+            return "the checkout's commit could not be read (" + observation_failure(exc) + ")"
+        if at != wanted:
+            return (f"the checkout is at {short(at)}, not {short(wanted)} (for example a checkout hook committed in "
+                    "it); remove that commit or the hook's change and retry")
         unexpected = [e for e in listed.split("\0") if e and not (e.startswith("?? ") and any(
             e[3:] == name or e[3:].startswith(name + "/") for name in allow_untracked))]
         if unexpected:
@@ -8896,28 +8987,52 @@ class Controller:
                     return (f"the tracked path {name!r}{where} cannot be verified exactly (not UTF-8, or it contains a "
                             "line break); rename it and retry")
                 entries.append((mode, oid, rel))
-            problems, regular = [], []
+            problems = []
+            object_format = run(["git", "-C", root, "rev-parse", "--show-object-format"]).stdout.strip() or "sha1"
+            symlinks = run(["git", "-C", root, "config", "--bool", "core.symlinks"], check=False).stdout.strip() != "false"
             for mode, oid, rel in entries:
                 path = Path(root) / rel
                 if mode in ("100644", "100755"):
                     if path.is_symlink() or not path.is_file():
                         problems.append(f"{rel} (missing or not a regular file)")
-                    elif os.name != "nt" and bool(path.stat().st_mode & 0o100) != (mode == "100755"):
+                        continue
+                    if os.name != "nt" and bool(path.stat().st_mode & 0o100) != (mode == "100755"):
                         problems.append(f"{rel} (executable mode differs from {mode})")
-                    else:
-                        regular.append((oid, rel))
+                        continue
+                    data = path.read_bytes()  # the bytes a runner reads, hashed here: no path parsing, no stat cache
+                    if hashlib.new(object_format, b"blob %d\0" % len(data) + data).hexdigest() == oid:
+                        continue
+                    # different bytes: acceptable only if they are exactly what a checkout of the recorded blob
+                    # writes at this path (line endings, filters); a clean conversion never stands in for them
+                    expected = subprocess.run(["git", "--no-replace-objects", "-C", root, "cat-file", "--filters",
+                                               f"--path={rel}", oid], capture_output=True, timeout=600)
+                    if expected.returncode != 0:
+                        problems.append(f"{rel} (its checkout form could not be produced)")
+                    elif expected.stdout != data:
+                        problems.append(f"{rel} (contents differ)")
                 elif mode == "120000":
                     target = subprocess.run(["git", "--no-replace-objects", "-C", root, "cat-file", "blob", oid],
-                                            capture_output=True, timeout=300).stdout
-                    present = os.fsencode(os.readlink(path)) if path.is_symlink() else \
-                        path.read_bytes() if path.is_file() else None
-                    if present != target:
-                        problems.append(f"{rel} (symbolic link differs)")
+                                            capture_output=True, timeout=300)
+                    if target.returncode != 0:
+                        problems.append(f"{rel} (its recorded link target could not be read)")
+                    elif path.is_symlink():
+                        if os.fsencode(os.readlink(path)) != target.stdout:
+                            problems.append(f"{rel} (symbolic link differs)")
+                    elif symlinks or not path.is_file() or path.read_bytes() != target.stdout:
+                        problems.append(f"{rel} (not the recorded symbolic link)")  # a plain file only with
+                        # core.symlinks=false, holding exactly the link text
                 elif mode == "160000":
-                    if (path / ".git").exists():
+                    if path.exists() and not path.is_dir():
+                        problems.append(f"{rel} (a file where the recorded submodule belongs)")
+                    elif (path / ".git").exists():
                         if depth >= 8:
                             return (f"submodules are nested deeper than the controller verifies{where} ({rel}); "
                                     "flatten or deinitialize them and retry")
+                        sub = Git(str(path))
+                        altered = sub.history_overrides() + (["a shallow boundary"] if sub.shallow() else [])
+                        if altered:  # history-dependent inputs inside the submodule cannot be certified either
+                            return (f"the submodule {rel}{where} has altered or truncated history ("
+                                    + ", ".join(altered) + "); deepen it or remove the grafts and retry")
                         checked_out = run(["git", "-C", str(path), "rev-parse", "HEAD"]).stdout.strip()
                         if checked_out != oid:
                             problems.append(f"{rel} (submodule at another commit)")
@@ -8927,14 +9042,6 @@ class Controller:
                                 return nested
                     elif path.is_dir() and any(path.iterdir()):
                         problems.append(f"{rel} (populated but not an initialized submodule)")
-            if regular:
-                hashed = subprocess.run(["git", "--no-replace-objects", "-C", root, "hash-object", "--stdin-paths"],
-                                        input=("\n".join(rel for _, rel in regular) + "\n").encode("utf-8"),
-                                        capture_output=True, timeout=1800)
-                found = hashed.stdout.decode("ascii", "replace").split()
-                if hashed.returncode != 0 or len(found) != len(regular):
-                    raise CommandError(["git", "hash-object", "--stdin-paths"], hashed)
-                problems += [f"{rel} (contents differ)" for (oid, rel), got in zip(regular, found) if got != oid]
         except (CommandError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
             return ("the tracked source" + where + " could not be compared with the recorded objects ("
                     + observation_failure(exc) + ")")
@@ -9136,7 +9243,11 @@ class Controller:
         merge_base = ready["M"]
         if base_now:
             try:  # recorded history (replacements ignored); under a graft a different answer proves nothing
-                merge_base = canonical("merge-base", ready["H"], base_now)
+                answer = canonical("merge-base", ready["H"], base_now)
+                if self.merge_base_uncertified(canonical, answer):  # nor does one from truncated history
+                    raise CommandError(["git", "merge-base", "(shallow above the merge base)"],
+                                       subprocess.CompletedProcess([], 1, "", "the merge base cannot be certified"))
+                merge_base = answer
                 if merge_base != ready["M"] and canonical.history_overrides():
                     inconclusive.append(f"the merge base of {short(ready['H'])} and target {short(base_now)} cannot be "
                                         "established through legacy grafts (the controller never changes them)")
@@ -9392,6 +9503,7 @@ class Controller:
         scenario evidence is independently lost, which reopens development for a new review."""
         lost = self.ready_scenario_problems(ready)
         if lost:  # independently failing required gates and observed definite causes stay held in the same transition
+            self.persist_loss(lost)
             return self.scenario_reopen(lost, self.independent_blockers(list(held), ready))
         raise Stop("PAUSED", reason)
 
@@ -9414,6 +9526,7 @@ class Controller:
             lost = self.ready_scenario_problems(current)
             if not lost:
                 raise  # evidence intact: the original stop stands, with its own public and private descriptions
+            self.persist_loss(lost)
             held = list(self._observed_reasons)  # causes already observed stay held with the loss
             if isinstance(exc, Stop) and exc.status == "BLOCKED":
                 held.append(exc.public)  # a definite stop, by its public description
@@ -9459,6 +9572,7 @@ class Controller:
         except Stop as stop:
             self.archive_stop(stop)
         lost = self.ready_scenario_problems(ready)
+        self.persist_loss(lost)  # first observed here: saved before readiness can fail or evidence return
         try:
             reasons, notes = self.readiness(archive_head)  # also with a loss: independent blockers are carried
         except LandingUnknown as unknown:  # inconclusive alone holds; independently lost evidence still reopens
