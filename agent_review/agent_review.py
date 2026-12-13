@@ -116,7 +116,7 @@ COMPATIBLE_ASSESSMENTS = {
 }
 DECISIONS_BY_TYPE = {
     "intermediate": {"changes_required", "checkpoint_passed", "blocked"},
-    "final": {"changes_required", "ready_for_owner_review", "blocked"},
+    "final": {"changes_required", "ready_for_owner_review", "review_passed_qualification_pending", "blocked"},
 }
 DEVELOPER_SELF_REVIEW = """Before submitting a checkpoint_ready report, perform one deliberate self-review of the
 completed checkpoint. A finished PR-sized chunk may have its own agreed scope; it need not deliver the entire sprint.
@@ -1021,6 +1021,9 @@ except OSError as exc:
     sys.stderr.write("agent-review: the gate could not be started: %s\\n" % exc)
     sys.exit(127)
 """
+
+
+GATE_NOT_STARTED = "agent-review: the gate could not be started:"  # GATE_LAUNCHER's own message
 
 
 def unanswered_gate_markers(evidence):
@@ -2815,9 +2818,11 @@ GUIDANCE_SCOPE = ("It supplies the owner's approach within the enrolled mission.
 # approach-only guidance can never replace the task's amendment history.
 AMENDMENTS_MAX_BYTES = 256 * 1024
 AMENDMENT_STATES = {("BLOCKED", "develop"), ("PAUSED", "develop"), ("BLOCKED", "review"), ("PAUSED", "review"),
+                    ("BLOCKED", "qualify"), ("PAUSED", "qualify"),
                     ("BLOCKED", "finalize"), ("PAUSED", "finalize"), ("AWAITING_OWNER_REVIEW", "done")}
 # a foreground enrollment between the interactive session's own commands (see amendment_refusal)
-FOREGROUND_AMENDMENT_STATES = {("ACTIVE", "develop"), ("ACTIVE", "review"), ("ACTIVE", "finalize")}
+FOREGROUND_AMENDMENT_STATES = {("ACTIVE", "develop"), ("ACTIVE", "review"), ("ACTIVE", "qualify"),
+                               ("ACTIVE", "finalize")}
 AMENDMENTS_HEADER = ("# Owner amendments to the mission\n\n"
                      "Cumulative record kept by the agent-review controller. Each owner message below was applied by the "
                      "owner through `resume --amend-mission` and is preserved verbatim, in order, between its labeled "
@@ -3684,6 +3689,12 @@ class Controller:
                            f"on the evidence), commit, {self.push_instruction()}, run the required gates with `verify "
                            f"--enrollment {self.state['enrollment_id']} --gate <id>`, then submit `review --report "
                            "<file>` for the corrected candidate.")
+        elif phase == "qualify":
+            due = ", ".join((self.state.get("provisional_review") or {}).get("due") or [])
+            out["next"] = (f"Review passed; qualification pending (not ready for owner review). Run `qualify "
+                           f"--enrollment {self.state['enrollment_id']}`: the controller runs the delayed gates "
+                           f"({due}) on exactly the reviewed candidate, then the normal finalization. Do not change "
+                           "the branch.")
         elif phase == "finalize":
             out["next"] = "Run `finalize` to archive the records and post the owner-review handoff."
         elif phase == "done":
@@ -4136,6 +4147,12 @@ class Controller:
                            f"`ready_for_owner_review` decision above for `{short(ready['H'])}` no longer applies: {why}. "
                            "The review is preserved for the record; the work returns to development under the amended "
                            "task.\n\n_Automated workflow status; not a human review._\n")
+        if s.get("provisional_review"):  # it answered the earlier task revision: it can no longer lead to a handoff
+            prov = s["provisional_review"]
+            self.provisional_correction(prov, why)
+            s.setdefault("superseded_provisional", []).append({**prov, "why": why, "at": now_iso()})
+            invalidated.append("provisional review (qualification pending)")
+            s.update(provisional_review=None, qualification=None)
         if public_handoff:
             self.queue_status("REOPENED", f"The owner amended the task (owner amendment {n}). The earlier owner-review "
                                           "handoff is preserved above and is no longer current; the work returns to "
@@ -4549,10 +4566,19 @@ class Controller:
         failing = [v["command"] for v in report["validation"] if v["required"] and v["result"] != "pass"]
         if failing:
             return "required validation is not passing: " + "; ".join(failing) + " (fix it or report blocked)"
-        missing_gates = self.missing_gates(head)  # controller-run receipts, not report text
+        plan = self.gate_plan()  # the complete requirement, or with staged validation the gates due before review
+        missing_gates = self.missing_gates(head, gates=plan["review"])  # controller-run receipts, not report text
         if missing_gates:
             return ("the checkpoint requires passing controller-run gates on this candidate: " + ", ".join(missing_gates)
                     + f" (run `verify --enrollment {self.state['enrollment_id']} --gate <id>`)")
+        failed = self.deferred_failures(head, plan["deferred"])
+        if failed:  # a known required failure is never hidden by scheduling the gate after review
+            return ("delayed gate(s) " + ", ".join(failed) + " already failed on this candidate; a known required "
+                    "failure cannot be scheduled for later. Fix it, commit and validate the correction")
+        earlier = [f for f in self.state.get("qualification_failures") or [] if f.get("H") == head]
+        if earlier:  # a later green run of the same candidate does not erase a known product failure
+            return (f"candidate {short(head)} failed qualification (gate {earlier[-1]['gate']} after round "
+                    f"{earlier[-1]['round']}); commit a correction and submit it for a new review")
         pending = set(self.state.get("pending_findings", []))
         ledger = self.state.get("findings", {})
         disposed = [d["finding_id"] for d in report["dispositions"]]
@@ -4688,7 +4714,8 @@ class Controller:
                    "fix_commits": self.state.get("last_report_fix_commits"),
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
-                   "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments")}
+                   "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments"),
+                   **self.staged_round_fields(candidate["H"])}
             self.state["rounds"].append(rnd)
             self.state["active_round"] = number
             self.save()
@@ -5099,9 +5126,16 @@ class Controller:
             if result[key] != ours:
                 reasons.append(f"echoed {key} {result[key]!r} does not match controller value {ours!r}")
         decision = result["decision"]
-        passing = decision in ("checkpoint_passed", "ready_for_owner_review")
+        passing = decision in ("checkpoint_passed", "ready_for_owner_review", STAGED_DECISION)
         if decision not in DECISIONS_BY_TYPE[rnd["checkpoint_type"]]:
             reasons.append(f"decision {decision} is not valid for a {rnd['checkpoint_type']} checkpoint")
+        due = rnd.get("qualification_due") or []
+        if decision == STAGED_DECISION and not due:
+            reasons.append(f"{STAGED_DECISION} is available only when staged validation has delayed gates outstanding "
+                           "for this candidate; none are")
+        if decision == "ready_for_owner_review" and due:  # never an early ready verdict, never rewritten into one
+            reasons.append("delayed gates " + ", ".join(due) + " have not run on this candidate: a passing final "
+                           f"decision must be {STAGED_DECISION}")
         blocking = [f for f in result["findings"] if f["blocks_readiness"]]
         if passing and blocking:
             reasons.append("a passing decision lists findings that block readiness")
@@ -5170,7 +5204,7 @@ class Controller:
                           if (ledger.get(fid) or {}).get("blocks_readiness") or fid in {f["id"] for f in blocking}]
         if passing and blocking_after:
             reasons.append("blocking findings would remain open after this passing decision: " + ", ".join(sorted(blocking_after)))
-        if result["decision"] == "ready_for_owner_review":
+        if result["decision"] in ("ready_for_owner_review", STAGED_DECISION):
             obligation = {fid for fid, e in ledger.items() if e.get("category") == "defect" or e.get("correctness_obligation")}
             obligation |= {f["id"] for f in result["findings"] if f["category"] == "defect"}
             defects = sorted(fid for fid in open_after if fid in obligation)  # a restated category cannot remove it
@@ -5209,9 +5243,8 @@ class Controller:
         if stale:
             self.make_historical(rnd, envelope, stale)
         cp_now = self.checkpoint
-        if envelope["result"]["decision"] in ("checkpoint_passed", "ready_for_owner_review") and \
-                self.missing_gates(rnd["H"], cp_now):
-            missing = self.missing_gates(rnd["H"], cp_now)
+        if self.decision_gate_gaps(rnd, envelope["result"]["decision"], cp_now):
+            missing = self.decision_gate_gaps(rnd, envelope["result"]["decision"], cp_now)
             with self.txn():  # retirement and invalidation persist together
                 self.retire_verdict(rnd, "required gate evidence for the candidate is no longer valid: " + ", ".join(missing))
                 rnd["status"] = "invalidated"  # not accepted and not charged
@@ -5239,8 +5272,8 @@ class Controller:
         stale = self.freshness(rnd)  # publication may have taken minutes of retries
         if stale:
             self.make_historical(rnd, envelope, stale, correction=True)
-        if result["decision"] in ("checkpoint_passed", "ready_for_owner_review") and self.missing_gates(rnd["H"], cp_now):
-            missing = self.missing_gates(rnd["H"], cp_now)  # re-checked immediately before acceptance
+        if self.decision_gate_gaps(rnd, result["decision"], cp_now):
+            missing = self.decision_gate_gaps(rnd, result["decision"], cp_now)  # re-checked just before acceptance
             with self.txn():
                 self.queue(f"r{rnd['round']:02d}-review-superseded",
                            f"### Workflow — correction — round {rnd['round']} review is not accepted\n\nRequired gate "
@@ -5322,6 +5355,18 @@ class Controller:
             self.state["checkpoint_index"] += 1
             self.state["develop_context"] = "advanced"
             self.transition("develop", f"checkpoint {cp['id']} passed; advancing to {self.checkpoint['id']}", save=False)
+        elif decision == STAGED_DECISION:  # review passed, qualification pending: never a ready review
+            self.state["provisional_review"] = {
+                "round": rnd["round"], "H": rnd["H"], "B": rnd["B"], "B_at_acceptance": rnd.get("B_at_acceptance"),
+                "M": rnd["M"], "summary": result["summary"], "decision": decision,
+                "review_gates": list(rnd["gate_plan"]["review"]), "due": list(rnd["qualification_due"]),
+                "envelope_sha256": rnd.get("envelope_sha256"), "accepted_at": rnd["accepted_at"],
+                "workflow": self.state["workflow"]["fingerprint"],
+                "guidance_revision": rnd.get("guidance_revision"), "guidance_sha256": rnd.get("guidance_sha256"),
+                "amendment_revision": rnd.get("amendment_revision"), "amendment_sha256": rnd.get("amendment_sha256")}
+            self.state.update(qualification=None, develop_context=None)
+            self.transition("qualify", f"round {rnd['round']} review passed; qualification of {short(rnd['H'])} "
+                                       f"pending ({', '.join(rnd['qualification_due'])})", save=False)
         elif decision == "ready_for_owner_review":
             self.state["ready_review"] = {"round": rnd["round"], "H": rnd["H"], "B": rnd["B"],
                                           "B_at_acceptance": rnd.get("B_at_acceptance"),
@@ -5415,6 +5460,17 @@ class Controller:
                 lines += ["", "**Evidence references:**", *[f"- {e}" for e in report["evidence_refs"]]]
         if rnd["pending_findings"]:
             lines += ["", "**Prior findings to assess:** " + ", ".join(f"`{f}`" for f in rnd["pending_findings"])]
+        if rnd.get("gate_plan"):  # controller-derived, never the developer's claim
+            due = rnd.get("qualification_due") or []
+            lines += ["", "**Staged validation (controller gate plan):** passed before review (controller receipts on "
+                      "H): " + (", ".join(f"`{g}`" for g in rnd["gate_plan"]["review"]) or "none") + "; due after a "
+                      "provisional review, not run (no evidence yet): " + (", ".join(f"`{g}`" for g in due) or "none")
+                      + "."]
+        failure = self.qualification_failure_for_review(rnd)
+        if failure:
+            lines += ["", f"**Previous qualification failure:** delayed gate `{failure['gate']}` failed (exit "
+                      f"{failure['exit_code']}) on the round {failure['round']} candidate `{short(failure['H'])}`; "
+                      "this candidate is its correction."]
         lines += self.amendments_public_section(rnd, amendments_text)
         lines += self.guidance_public_section(rnd, guidance_text)
         lines += ["", "_Posted by the agent-review controller through the owner's GitHub account on behalf of the "
@@ -5431,6 +5487,12 @@ class Controller:
             lines += [f"**Historical:** comparison inputs changed before acceptance ({'; '.join(stale)}). "
                       "This review is preserved but is not a current verdict.", ""]
         lines += [f"**Decision:** `{result['decision']}` — {result['decision_rationale']}", ""]
+        if result["decision"] == STAGED_DECISION:
+            lines += ["**Review passed; qualification pending.** This is not readiness for owner review. The "
+                      "controller must still run the delayed gates " + ", ".join(f"`{g}`" for g in
+                                                                       rnd.get("qualification_due") or [])
+                      + f" on exactly `{rnd['H']}`; no handoff exists until that qualification and the normal "
+                      "finalization succeed.", ""]
         if result["findings"]:
             lines.append("#### Findings\n")
             for f in result["findings"]:
@@ -5506,8 +5568,26 @@ class Controller:
             "plan_notes": plan.get("notes", ""),
         }
 
+    def qualification_failure_for_review(self, rnd):
+        """The latest qualification failure, when it is the most recent outcome before this round (a correction)."""
+        failures = self.state.get("qualification_failures") or []
+        if not failures:
+            return None
+        accepted = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
+                    and r["round"] < rnd["round"]]
+        return failures[-1] if accepted and accepted[-1]["round"] == failures[-1]["round"] else None
+
     def review_scope(self, rnd):
         """Describe the comparison to inspect. Every review still receives the whole feature diff."""
+        failure = self.qualification_failure_for_review(rnd)
+        if failure and failure["H"] != rnd["H"] and self.git.is_ancestor(failure["H"], rnd["H"]):
+            tail = " ".join((failure.get("output_tail") or "").split())[-600:]
+            return (f"Correction after a failed qualification. Round {failure['round']} passed review provisionally, "
+                    f"then the delayed gate `{failure['gate']}` failed on that candidate `{failure['H']}` (exit "
+                    f"{failure['exit_code']}; output tail: {tail or 'none'}). Inspect the repair with `git diff "
+                    f"{failure['H']} {rnd['H']}` and the behavior it affects; use the full feature diff when a specific "
+                    "risk requires it. Decide the complete final scope again: the earlier provisional decision does "
+                    "not carry over.")
         previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"), None)
         if (rnd["pending_findings"] and previous and previous.get("decision") == "changes_required"
                 and previous.get("contract") is not None
@@ -5560,7 +5640,23 @@ class Controller:
                 f"requirement the owner explicitly withdrew, while unrelated requirements stay binding. {AMENDMENT_REVIEW}")
         else:
             fields["amendments"] = "- Owner amendments: none (the mission applies as enrolled)."
+        fields["staged_validation"] = self.staged_review_note(rnd)
         return fields
+
+    def staged_review_note(self, rnd):
+        """The reviewer's description of a staged round's gate plan (empty for every other round)."""
+        due = rnd.get("qualification_due") or []
+        if not due:
+            return ""
+        review = ", ".join(f"`{g}`" for g in (rnd.get("gate_plan") or {}).get("review") or [])
+        later = ", ".join(f"`{g}`" for g in due)
+        return ("- Staged validation (approved project policy, pinned at enrollment): the review gates " + review +
+                " have passing controller receipts on H (in `evidence/`). The delayed gates " + later + " have NOT run "
+                "on H; they are no evidence of anything yet. They are mechanical pass/fail checks that the controller "
+                "runs on exactly H after a provisional decision; a failure returns the work for repair. If the "
+                "checkpoint is otherwise complete and your decision does not depend on their output, decide "
+                f"`{STAGED_DECISION}` (not `ready_for_owner_review`). If deciding needs an observation only they "
+                "would provide, raise a `required_gap` finding that names it.")
 
     # -- headless developer loop ---------------------------------------------------------
     def allowed_commands(self):
@@ -5667,10 +5763,320 @@ class Controller:
                 status[gate] = (False, status.get(gate, (False, []))[1])
         return status
 
-    def missing_gates(self, commit, checkpoint=None):
+    def missing_gates(self, commit, checkpoint=None, gates=None):
+        """The gates (by default the checkpoint's complete requirement) without a valid passing receipt on commit."""
         cp = checkpoint or self.checkpoint
         status = self.gate_status(commit)
-        return [g for g in self.required_gates(cp) if not status.get(g, (False, []))[0]]
+        return [g for g in (self.required_gates(cp) if gates is None else gates) if not status.get(g, (False, []))[0]]
+
+    @property
+    def staged(self):
+        return bool(self.state.get("staged_validation"))
+
+    def gate_plan(self, checkpoint=None):
+        """The checkpoint's gate sets ({required, review, deferred}). Legacy enrollments, and enrollments whose policy
+        has no effective delay, review with the complete requirement. A staged enrollment uses the plan it pinned at
+        enrollment, re-derived from the pinned project and checked against the pinned record; a policy that cannot be
+        established or no longer matches stops the enrollment rather than reduce coverage."""
+        cp = checkpoint or self.checkpoint
+        full = self.required_gates(cp)
+        pinned = self.state.get("staged_validation")
+        if not pinned:
+            return {"required": full, "review": full, "deferred": []}
+        try:
+            plan = staged_gate_plan(self.cfg, cp)
+            digest = staged_policy_digest(self.cfg)
+        except (UsageError, KeyError, TypeError) as exc:
+            raise Stop("BLOCKED", f"the staged validation policy pinned at enrollment cannot be established "
+                                  f"({exc}); nothing is delayed or handed off") from exc
+        if not isinstance(pinned, dict) or any(plan[k] != pinned.get(k) for k in ("required", "review", "deferred")) \
+                or digest != pinned.get("policy_sha256") or plan["required"] != full:
+            raise Stop("BLOCKED", "the staged validation policy no longer matches the policy pinned at enrollment; "
+                                  "nothing is delayed or handed off under a changed policy")
+        return plan
+
+    def deferred_failures(self, commit, gates):
+        """Delayed gates whose latest run on commit is a known failure: a valid receipt with an intact log that did not
+        pass (and was not a launch that never started). Scheduling a gate later never hides such a result."""
+        return [gate for gate in gates if self.gate_run_state(commit, gate)[0] == "failed"]
+
+    def gate_run_state(self, commit, gate):
+        """(kind, receipt or marker name) of a gate's latest evidence on commit, under the gate_status rules:
+        passed       a valid passing receipt of the current definition
+        absent       no run of the current definition on this commit
+        failed       a valid receipt with an intact log that did not pass: a known result
+        not_started  a valid receipt recording that the gate process never started
+        running      a run marker without a receipt whose helper or gate process is still alive
+        unstarted    a run marker without a receipt whose gate process was never recorded, with its helper gone
+        unknown      anything else (a damaged or altered receipt, or an unanswered marker whose gate process was
+                     recorded and is gone): the outcome cannot be established"""
+        status = self.gate_status(commit).get(gate)
+        if status and status[0]:
+            return "passed", None
+        decl = (self.cfg.get("gates") or {}).get(gate)
+        current = [(p, d, i) for p, d, i in self.gate_receipts(commit, gate)
+                   if decl and i["definition"] == gate_definition_id(decl)]
+        if not current:
+            return "absent", None
+        unanswered = {path.name: (marker, live) for path, marker, live in unanswered_gate_markers(self.dir / "evidence")
+                      if f"-{commit[:12]}-" in path.name and path.name.startswith(f"gate-{gate}-")}
+        for name, (_, live) in unanswered.items():  # any run of this gate still in progress holds everything
+            if live:
+                return "running", name
+        path, data, _ = max(current, key=lambda item: item[2]["stamp"])
+        if path.suffix == ".pending":
+            marker, _ = unanswered.get(path.name, (None, False))
+            if path.name not in unanswered:
+                return "unknown", path.name  # answered by a receipt that is not newer: inconsistent evidence
+            return ("unstarted", path.name) if marker and not marker.get("gate_pid") else ("unknown", path.name)
+        problems = self.receipt_problems(path, data, commit)
+        if data.get("damaged") or "log missing or altered" in problems or "receipt is damaged or unreadable" in problems:
+            return "unknown", path.name
+        if data.get("launch_problem"):
+            return "not_started", path.name
+        return "failed", path.name
+
+    def staged_round_fields(self, head):
+        """What a staged round records at request time: its gate plan and the delayed gates still due on its candidate
+        (a delayed gate that already passed on these same inputs is not due again)."""
+        if not self.staged:
+            return {}
+        plan = self.gate_plan()
+        return {"gate_plan": {"review": plan["review"], "deferred": plan["deferred"]},
+                "qualification_due": [g for g in plan["deferred"] if self.gate_run_state(head, g)[0] != "passed"]}
+
+    def decision_gate_gaps(self, rnd, decision, checkpoint):
+        """Gates a passing decision still needs on its candidate: the complete requirement for a ready or passed
+        checkpoint; the round's review gates for a provisional staged decision (its delayed gates are due later)."""
+        if decision == STAGED_DECISION:
+            gates = (rnd.get("gate_plan") or {}).get("review")
+            if gates != self.gate_plan(checkpoint)["review"]:
+                return ["(the staged review gate set differs from the round's request)"]
+            return self.missing_gates(rnd["H"], checkpoint, gates=gates)
+        if decision in ("checkpoint_passed", "ready_for_owner_review"):
+            return self.missing_gates(rnd["H"], checkpoint)
+        return []
+
+    def qualify(self, rerun_unknown=False):
+        """The guarded step from a provisional review (`review_passed_qualification_pending`) to the normal handoff. It
+        runs only the delayed gates still outstanding on exactly the reviewed candidate H, rechecks the review's
+        inputs and evidence, records the mechanical qualification against that review (no second reviewer verdict),
+        then continues into the normal finalization. Restartable: a recorded success is never run again."""
+        s = self.state
+        if not self.staged:
+            raise UsageError("qualify applies only to an enrollment that pinned a staged validation policy")
+        if s["phase"] == "finalize" and (s.get("ready_review") or {}).get("qualification"):
+            return self.finalize()  # qualification is recorded: only the normal finalization remains
+        if s["phase"] != "qualify":
+            raise UsageError(f"phase is {s['phase']}; qualify follows a {STAGED_DECISION} review decision")
+        prov = s.get("provisional_review")
+        if not prov:
+            raise Stop("BLOCKED", "the enrollment is in qualification without a recorded provisional review")
+        self.require_qualifier()
+        self.settle_publications()
+        head = prov["H"]
+        if not self.git.clean():
+            return self.qualification_hold(f"the worktree has uncommitted changes; restore it to the reviewed "
+                                           f"candidate {short(head)} before qualification. Nothing was launched")
+        problems = self.provisional_problems(prov)
+        if problems:
+            self.invalidate_provisional("; ".join(problems))
+        if self.runtime_active():
+            return self.qualification_hold("a runtime transaction lock is present; qualification waits for its "
+                                           "restoration. Nothing was launched")
+        for gate in prov["due"]:
+            kind, name = self.gate_run_state(head, gate)
+            if kind == "passed":
+                continue  # a durable success is never repeated
+            if kind == "failed":
+                return self.qualification_failed(prov, gate, name)
+            if kind == "running":
+                return self.qualification_hold(f"a run of delayed gate {gate} on {short(head)} is still in progress "
+                                               f"({name}); nothing new was launched. Run `qualify` again once it has "
+                                               "ended")
+            if kind == "unknown":  # its helper and gate process are gone (else it is running) but its result is not
+                if not rerun_unknown:
+                    return self.qualification_hold(
+                        f"the outcome of an earlier run of delayed gate {gate} on {short(head)} cannot be established "
+                        f"({name}): its receipt is damaged or altered, or its process ended without one. Nothing was "
+                        "launched and the evidence is kept. After inspecting it, `qualify --enrollment "
+                        f"{s['enrollment_id']} --rerun-unknown` records that decision and starts one fresh run of this "
+                        "gate only")
+                with self.txn():
+                    s.setdefault("qualification_reruns", []).append(
+                        {"H": head, "gate": gate, "evidence": name, "at": now_iso(),
+                         "by": self.foreground_caller(), "why": "the earlier run's outcome could not be established"})
+            # absent, demonstrably never started, or an acknowledged unknown run: launch the outstanding gate only
+            receipt = self.run_gate(gate)
+            kind, name = self.gate_run_state(head, gate)
+            if kind == "passed":
+                continue
+            if kind == "failed":
+                return self.qualification_failed(prov, gate, name)
+            if kind == "not_started":
+                return self.qualification_hold(f"delayed gate {gate} could not be started "
+                                               f"({receipt.get('launch_problem')}); earlier results on {short(head)} "
+                                               "are kept. Run `qualify` again to retry the outstanding gate only")
+            return self.qualification_hold(f"the run of delayed gate {gate} on {short(head)} left no usable evidence "
+                                           f"({kind}: {name}); nothing further was launched")
+        problems = self.provisional_problems(prov)  # the runs can take minutes: the inputs are checked again
+        if problems:
+            self.invalidate_provisional("; ".join(problems))
+        missing = self.missing_gates(head, self.state["plan"]["checkpoints"][-1])
+        if missing:
+            return self.qualification_hold("qualification is incomplete: " + ", ".join(missing)
+                                           + f" lack a valid passing receipt on {short(head)}")
+        status = self.gate_status(head)
+        record = {"H": head, "round": prov["round"], "gates": list(prov["due"]), "completed_at": now_iso(),
+                  "receipts": {g: [p.name for p in status[g][1]] for g in prov["due"]},
+                  "result": "passed: mechanical qualification by the controller (no reviewer verdict)"}
+        with self.txn():
+            s["qualification"] = record
+            s["ready_review"] = {**{k: prov.get(k) for k in (
+                "round", "H", "B", "B_at_acceptance", "M", "summary", "guidance_revision", "guidance_sha256",
+                "amendment_revision", "amendment_sha256")}, "decision": STAGED_DECISION, "qualification": record}
+            self.transition("finalize", f"qualification of {short(head)} complete: {', '.join(prov['due'])} passed",
+                            save=False)
+        return self.finalize()
+
+    def qualification_hold(self, reason):
+        """A safe hold inside qualification: nothing (further) is launched, the obligation and every recorded result are
+        kept, and the enrollment stays ACTIVE in qualification so that its developer can run `qualify` again once the
+        named condition is resolved. The command exits non-zero."""
+        self.state.setdefault("qualification_holds", []).append({"at": now_iso(), "reason": reason})
+        self.save()
+        return "HOLD: " + reason
+
+    def require_qualifier(self):
+        """Qualification is driven by the enrolled foreground session (the developer), like its other commands."""
+        caller = self.foreground_caller()
+        if ambiguous_caller():
+            raise UsageError(f"qualify refused: {AMBIGUOUS_CALLER}. Nothing was launched")
+        if not caller or caller != self.state.get("foreground_session"):
+            raise UsageError(f"qualify refused: only the enrolled foreground session "
+                             f"({self.state.get('foreground_session')}) may run it; this process reports session "
+                             f"{caller}. Nothing was launched")
+
+    def provisional_problems(self, prov):
+        """Why the provisional review can no longer authorize qualification of its candidate (empty: usable). A moved
+        head or comparison, changed instructions, workflow or gate policy, a missing or altered review result, and lost
+        review evidence each prevent its use. Observation failures propagate (and stop the command)."""
+        s, head, problems = self.state, prov["H"], []
+        if self.git.head() != head:
+            problems.append(f"the worktree HEAD is {short(self.git.head())}, not the reviewed {short(head)}")
+        problems += self.freshness(dict(prov))  # PR head, branch head and merge base
+        if self.instructions_of(prov) != self.current_instructions():
+            problems.append("the owner guidance or amendments changed after the provisional review")
+        if prov.get("workflow") != s["workflow"]["fingerprint"]:
+            problems.append("a different workflow version is active")
+        rnd = next((r for r in s["rounds"] if r.get("round") == prov.get("round")), None)
+        path = Path(rnd["envelope_path"]) if rnd and rnd.get("envelope_path") else None
+        if not rnd or rnd.get("status") != "accepted" or rnd.get("decision") != STAGED_DECISION or rnd["H"] != head \
+                or not path or not path.is_file() or sha256_file(path) != prov.get("envelope_sha256") \
+                or sha256_file(path) != rnd.get("envelope_sha256"):
+            problems.append("the provisional review's preserved result is missing, altered or not the accepted one")
+        plan = self.gate_plan()
+        if prov.get("review_gates") != plan["review"] or not set(prov.get("due") or []) <= set(plan["deferred"]):
+            problems.append("the gate plan differs from the one the review was given")
+        missing = self.missing_gates(head, gates=plan["review"])
+        if missing:
+            problems.append("required review evidence is no longer valid: " + ", ".join(missing))
+        if s.get("last_report_for") != head:
+            problems.append("the accepted developer report is not bound to the reviewed candidate")
+        return problems
+
+    def provisional_correction(self, prov, why):
+        """Queue (inside the caller's transaction) a public correction beside a delivered provisional verdict."""
+        n = prov.get("round")
+        pub = self.state.get("publications", {}).get(f"r{n:02d}-review") if isinstance(n, int) else None
+        if pub and any(q.get("comment_id") or q.get("posting_since") for q in pub["parts"]):
+            self.queue(f"r{n:02d}-provisional-superseded-{len(self.state.get('superseded_provisional') or [])}",
+                       f"### Workflow — correction — round {n} provisional review is not current\n\nThe "
+                       f"`{STAGED_DECISION}` decision above for `{short(prov.get('H'))}` can no longer lead to a "
+                       f"handoff: {why}. It is preserved for the record.\n\n"
+                       "_Automated workflow status; not a human review._\n")
+
+    def invalidate_provisional(self, why):
+        """The provisional review cannot be used: it is preserved as superseded, any qualification or ready record
+        derived from it is cleared, and the work returns to development for a fresh report and review."""
+        s = self.state
+        prov = s.get("provisional_review") or {}
+        with self.txn():
+            self.provisional_correction(prov, why)
+            s.setdefault("superseded_provisional", []).append({**prov, "why": why, "at": now_iso()})
+            s.update(provisional_review=None, qualification=None, ready_review=None, last_report_for=None,
+                     develop_context="needs_report")
+            self.transition("develop", "provisional review cannot be used: " + why, save=False)
+        self.settle_publications()
+        raise Stop("PAUSED", f"the provisional review of {short(prov.get('H'))} cannot be used ({why}); validate the "
+                             "current candidate and submit a report for a fresh review")
+
+    def qualification_failed(self, prov, gate, evidence):
+        """A delayed gate failed on the reviewed candidate: the failure is recorded durably (the same candidate cannot
+        be resubmitted, whatever a later run shows), the provisional review stops authorizing anything, a public status
+        says so, and the work returns to development for a correction, its own checks, review and qualification."""
+        s, head = self.state, prov["H"]
+        path = self.dir / "evidence" / evidence
+        data = read_json(path) if path.is_file() else {}
+        failure = {"H": head, "round": prov["round"], "gate": gate, "receipt": evidence, "at": now_iso(),
+                   "exit_code": data.get("exit_code"), "worktree_unchanged": data.get("worktree_unchanged"),
+                   "output_tail": (data.get("output_tail") or "")[-1500:]}
+        why = f"delayed gate {gate} failed on it (exit {data.get('exit_code')})"
+        with self.txn():
+            s.setdefault("qualification_failures", []).append(failure)
+            s.setdefault("superseded_provisional", []).append({**prov, "why": why, "at": now_iso()})
+            s.update(provisional_review=None, qualification=None, ready_review=None, last_report_for=None,
+                     develop_context="qualification_failed")
+            self.queue(f"r{prov['round']:02d}-qualification-failed",
+                       f"### Workflow — qualification failed — round {prov['round']} candidate `{short(head)}`\n\n"
+                       f"The delayed gate `{gate}` failed on the reviewed candidate `{head}` (exit "
+                       f"{data.get('exit_code')}; controller receipt `{evidence}`). The round {prov['round']} decision "
+                       f"`{STAGED_DECISION}` does not authorize a handoff. The candidate returns for repair: a "
+                       "correction needs its own checks, an independent review and qualification.\n\n"
+                       "_Automated workflow status; not a human review._\n")
+            self.transition("develop", f"qualification of {short(head)} failed: {gate}", save=False)
+        self.settle_publications()
+        return f"QUALIFICATION_FAILED: delayed gate {gate} failed on {short(head)}; commit a correction and submit it"
+
+    def staged_status(self):
+        """Read-only view of the staged gate plan for status: what passed, failed, is unproven or is still due on the
+        candidate, and the next supported step. A delayed gate is never shown as passed or optional because it is
+        scheduled."""
+        s = self.state
+        try:
+            plan = self.gate_plan()
+        except Stop as stop:
+            return {"policy": s.get("staged_validation"), "problem": stop.reason}
+        prov, qual = s.get("provisional_review"), s.get("qualification")
+        candidate = (prov or {}).get("H") or self.git.head()
+        gates = {}
+        for gate in plan["required"]:
+            kind, name = self.gate_run_state(candidate, gate)
+            label = {"passed": "passed", "failed": "failed", "running": "running",
+                     "not_started": "unproven (its last run never started)"}.get(kind, "unproven")
+            if gate in plan["deferred"] and kind not in ("passed", "failed", "running"):
+                label = ("due now: qualification has not run it (not evidence)" if prov else
+                         "due after a provisional review (not run; not evidence)")
+            gates[gate] = {"stage": "after review" if gate in plan["deferred"] else "before review", "result": label,
+                           **({"evidence": name} if name else {})}
+        if s["phase"] == "qualify":
+            step = (f"Run `qualify --enrollment {s['enrollment_id']}`: it runs the delayed gates still due on "
+                    f"{short(prov['H'])} and continues into the normal finalization." if prov else
+                    "Inconsistent: qualification without a provisional review.")
+        elif s["phase"] == "finalize":
+            step = "Run `finalize` (or `qualify`) to complete the archive and owner-review handoff."
+        elif s["phase"] == "done":
+            step = "Owner review: the handoff is recorded."
+        elif s.get("develop_context") == "qualification_failed":
+            step = "Qualification failed: commit a correction, run the review gates and submit `review --report`."
+        else:
+            step = ("Run the review gates (" + ", ".join(plan["review"]) + ") with `verify`, then submit "
+                    "`review --report`; the delayed gates run after a provisional review.")
+        return {"policy": s.get("staged_validation"), "candidate": candidate, "gates": gates,
+                "provisional_review": ({k: prov.get(k) for k in ("round", "H", "decision", "due", "accepted_at")}
+                                       if prov else None),
+                "qualification": qual, "qualification_failures": s.get("qualification_failures") or [],
+                "ready_for_owner_review": bool(s.get("handoff")), "next_step": step}
 
     def required_gates(self, checkpoint=None):
         """The gates required at a checkpoint: the project's required gates (its own validation policy; by default
@@ -5735,6 +6141,10 @@ class Controller:
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
                    "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
+        # established by the controller, never by the gate's own output: the launcher could not start the command
+        # (its own message is the first thing on stderr and the gate never ran), or the gate process was never released
+        if (problem or "").startswith("not started") or (code == 127 and err.startswith(GATE_NOT_STARTED)):
+            receipt["launch_problem"] = (problem or err.splitlines()[0])[:500]
         atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
         return receipt
 
@@ -6088,6 +6498,7 @@ class Controller:
                 if isinstance(raw_round, dict) and raw_round.get("status") in ("accepted", "historical", "superseded"):
                     raw_round = None
                 if (raw_round is not None or state.get("ready_review") or state.get("handoff")
+                        or state.get("provisional_review")
                         or state.get("archive_pending") or state.get("public_ops") or self.pending_publications()):
                     raise UsageError("settle the existing review, archive or publication before transferring")
                 if state["phase"] == "review" and state.get("active_round") is not None:
@@ -6620,6 +7031,14 @@ class Controller:
             self.state["ready_review"] = None
             invalidated.append("ready result")
             self.state["phase"] = "review"  # same candidate and report: a fresh review under the new rules
+        if self.state.get("provisional_review") and changed:  # validated under the previous rules: not reused
+            prov = self.state["provisional_review"]
+            self.provisional_correction(prov, "a new workflow version was activated")
+            self.state.setdefault("superseded_provisional", []).append({**prov, "why": "workflow activation",
+                                                                        "at": now_iso()})
+            self.state.update(provisional_review=None, qualification=None, ready_review=None)
+            invalidated.append("provisional review (qualification pending)")
+            self.state["phase"] = "review"
         for key, pub in self.state.get("publications", {}).items():
             if (changed and key.startswith("final-status-") and VERDICT_KEY_RE.match(key)
                     and pub["state"] not in ("superseded", "withdrawn") and key not in confirmed):
@@ -6974,6 +7393,8 @@ class Controller:
             return result
         if self.state["phase"] == "finalize":
             return self.finalize()
+        if self.state["phase"] == "qualify":  # the developer's own guarded step runs the delayed gates
+            return f"ACTIVE (foreground: continue with `qualify --enrollment {self.state['enrollment_id']}`)"
         if self.state["phase"] == "develop":
             self.require_sprint_time()
         return "ACTIVE (foreground: continue with `review --report`)"
@@ -7009,6 +7430,10 @@ class Controller:
 
     def archive(self, reason):
         """Commit unarchived records as a transcript-only commit; restartable at every step."""
+        if reason == "manual" and self.state.get("phase") == "qualify":
+            raise UsageError(f"archive refused: qualification of the reviewed candidate "
+                             f"{short((self.state.get('provisional_review') or {}).get('H'))} is pending; the records "
+                             "are archived by the normal finalization after `qualify`. Nothing was changed")
         self.assert_no_active_developer()
         if self.state.get("archive_pending"):
             return self.complete_archive(self.state["archive_pending"])
@@ -7398,11 +7823,32 @@ class Controller:
         finally:
             self._settling_ops = False
 
+    def requalify(self, ready, gaps):
+        """Staged finalization found the qualification proof missing or invalid before archiving: the ready record is
+        withdrawn and, while the provisional review is still the one it came from, the enrollment returns to
+        qualification (its review decision stands; nothing was archived or handed off)."""
+        why = ", ".join(gaps)
+        prov = self.state.get("provisional_review")
+        if not prov or prov.get("H") != ready.get("H") or prov.get("round") != ready.get("round"):
+            raise Stop("PAUSED", f"required gates lack a valid passing receipt on the reviewed source "
+                                 f"{short(ready.get('H'))} ({why}); nothing was archived or handed off")
+        with self.txn():
+            self.state.setdefault("superseded_ready", []).append({**ready, "why": f"qualification proof invalid: {why}",
+                                                                  "at": now_iso()})
+            self.state.update(ready_review=None, qualification=None)
+            self.transition("qualify", f"qualification proof missing or invalid before archive: {why}", save=False)
+        raise Stop("PAUSED", f"qualification proof for {short(ready['H'])} is missing or invalid ({why}); nothing was "
+                             "archived or handed off. Run `qualify` to establish it again")
+
     def invalidate_ready(self, why):
         self.retire_receipts(f"Ready result invalidated: {why}")
         ready = self.state.get("ready_review")
         self.state.setdefault("superseded_ready", []).append({**(ready or {}), "why": why, "at": now_iso()})
-        self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report")
+        if self.state.get("provisional_review"):
+            self.state.setdefault("superseded_provisional", []).append(
+                {**self.state["provisional_review"], "why": why, "at": now_iso()})
+        self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report",
+                          provisional_review=None, qualification=None)
         self.transition("develop", "ready result invalidated: " + why)
         raise Stop("PAUSED", f"material change after the ready review ({why}); the new candidate needs a developer "
                              "report and a fresh review")
@@ -7413,6 +7859,14 @@ class Controller:
         ready = self.state.get("ready_review")
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
+        if self.staged:  # nothing is archived or handed off before the complete requirement is proven on H
+            gaps = self.missing_gates(ready["H"], self.state["plan"]["checkpoints"][-1])
+            qual = ready.get("qualification")
+            if ready.get("decision") == STAGED_DECISION and (
+                    not qual or qual.get("H") != ready["H"] or self.state.get("qualification") != qual):
+                gaps = gaps or ["(the qualification record does not match the reviewed candidate)"]
+            if gaps:
+                self.requalify(ready, gaps)
         if self.state.get("archive_pending"):
             self.complete_archive(self.state["archive_pending"])  # finish an interrupted archive transaction first
         head = self.git.head()
@@ -7449,6 +7903,10 @@ class Controller:
         lines = [f"### Workflow — awaiting owner review — source `{short(ready['H'])}`, archive `{short(archive_head)}`\n",
                  f"- Reviewed source candidate H: `{ready['H']}` (review round {ready['round']}, "
                  f"Codex `{self.cfg['reviewer']['model']}` / `{self.cfg['reviewer']['effort']}`)",
+                 *([f"- Review decision: `{STAGED_DECISION}` (round {ready['round']}); mechanical qualification by "
+                    "the controller, not a reviewer verdict: " + ", ".join(
+                        f"`{g}` passed on H" for g in ready["qualification"]["gates"])
+                    + f" ({ready['qualification']['completed_at']})"] if ready.get("qualification") else []),
                  f"- Archive commit A: `{archive_head}` — "
                  + ("identical to H." if archive_head == ready["H"] else
                     "adds only the controller's append-only transcript records under "
@@ -7603,8 +8061,11 @@ class Controller:
                 self.state.setdefault("superseded_handoffs", []).append({**(self.state.get("handoff") or {}),
                                                                          "why": moved, "at": now_iso()})
                 self.state.setdefault("superseded_ready", []).append(self.state.get("ready_review"))
+            if self.state.get("provisional_review"):
+                self.state.setdefault("superseded_provisional", []).append(
+                    {**self.state["provisional_review"], "why": moved, "at": now_iso()})
             self.state.update(ready_review=None, last_report_for=None, handoff=None, develop_context="reopened",
-                              status=status, status_reason=reason)
+                              status=status, status_reason=reason, provisional_review=None, qualification=None)
             self.queue_status("REOPENED", f"The owner-review handoff was superseded ({moved}); review reopened. The "
                                           "earlier receipt is preserved above and is no longer current."
                               + (" The review-round budget is exhausted; the enrollment is BLOCKED until the owner "
@@ -7774,6 +8235,8 @@ class Controller:
                 out["amendments"]["selected"]["shown_in_foreground_session_at"] = shown
                 if problem:
                     out["amendments"]["selected"]["foreground_delivery_problem"] = problem
+        if self.staged:
+            out["staged_validation"] = self.staged_status()
         if remote and s["status"] == "AWAITING_OWNER_REVIEW":
             try:
                 moved = self.handoff_superseded()
@@ -7982,6 +8445,82 @@ def project_required_gates(cfg):
     return list(cfg["required_gates"]) if "required_gates" in cfg else sorted(declared)
 
 
+# Staged validation (opt-in pilot). The project's `required_gates` stays the complete list, so a reader that ignores
+# `staged_validation` still demands every gate. The opt-in names project-required, fixed-command gates whose run the
+# approved project policy lets the controller delay until after a provisional independent review of a single final
+# checkpoint. The delayed gates then run on exactly the reviewed candidate before the normal archive and handoff.
+STAGED_MODES = ("review_then_qualify",)
+STAGED_KEYS = {"mode", "deferred_gates", "reason"}
+STAGED_DECISION = "review_passed_qualification_pending"
+
+
+def staged_policy_problems(cfg):
+    """Why a project's `staged_validation` opt-in is unusable (empty when absent or valid). An eligibility declaration
+    is deliberate: only the listed IDs are delayed, and nothing is inferred from a gate's name or command."""
+    if "staged_validation" not in cfg:
+        return []
+    raw = cfg["staged_validation"]
+    if not isinstance(raw, dict):
+        return ["staged_validation must be an object"]
+    problems = [f"staged_validation.{k} is not a recognized setting" for k in sorted(set(raw) - STAGED_KEYS)]
+    if raw.get("mode") not in STAGED_MODES:
+        problems.append(f"staged_validation.mode {raw.get('mode')!r} is not supported "
+                        f"(supported: {', '.join(STAGED_MODES)})")
+    if "reason" in raw and not isinstance(raw["reason"], str):
+        problems.append("staged_validation.reason must be a string")
+    ids = raw.get("deferred_gates")
+    if not isinstance(ids, list) or not ids or not all(isinstance(g, str) and g for g in ids):
+        return problems + ["staged_validation.deferred_gates must be a non-empty list of gate IDs"]
+    if len(ids) != len(set(ids)):
+        problems.append("staged_validation.deferred_gates lists a gate more than once")
+    declared, required = cfg.get("gates") or {}, set(project_required_gates(cfg))
+    for gate in ids:
+        if gate not in declared:
+            problems.append(f"staged_validation defers {gate!r}, which the project does not declare")
+        elif gate not in required:
+            problems.append(f"staged_validation defers {gate!r}, which is not one of the project's required gates")
+        elif not isinstance(declared[gate], dict) or declared[gate].get("extra_args_pattern"):
+            problems.append(f"staged_validation cannot defer {gate!r}: only a fixed-command gate (no "
+                            "extra_args_pattern) is eligible")
+    if cfg.get("runtime_lock_paths"):
+        problems.append("staged_validation is not available to a project with runtime lock paths: game, runtime and "
+                        "restoration gates are outside this pilot")
+    return problems
+
+
+def staged_gate_plan(cfg, checkpoint):
+    """The gate sets of a checkpoint: `required` is the existing complete requirement (project gates P together with
+    the checkpoint's additions C), `review` must pass before an independent review ((P minus D) together with C) and
+    `deferred` is what is still due after a provisional review (D minus C: a checkpoint requirement keeps a gate early).
+    Without an opt-in every required gate is a review gate. Raises UsageError for an unusable opt-in or an empty
+    review set."""
+    full = sorted(set(project_required_gates(cfg)) | set(checkpoint.get("required_gates", [])))
+    if "staged_validation" not in cfg:
+        return {"required": full, "review": full, "deferred": []}
+    problems = staged_policy_problems(cfg)
+    if problems:
+        raise UsageError("; ".join(problems))
+    early = set(checkpoint.get("required_gates", []))
+    delayed = set(cfg["staged_validation"]["deferred_gates"]) - early
+    review = sorted(set(full) - delayed)
+    if not review:
+        raise UsageError("staged_validation leaves no gate to pass before the independent review; keep at least one "
+                         "quick gate early")
+    return {"required": full, "review": review, "deferred": sorted(delayed)}
+
+
+def staged_policy_digest(cfg):
+    """Identity of the staged policy an enrollment pinned: the opt-in, the complete requirement and the definitions of
+    the gates it names."""
+    gates = cfg.get("gates") or {}
+    deferred = (cfg.get("staged_validation") or {}).get("deferred_gates") or []
+    named = sorted(set(project_required_gates(cfg)) | set(deferred if isinstance(deferred, list) else []))
+    return sha256_text(json.dumps({"staged_validation": cfg.get("staged_validation"),
+                                   "required_gates": project_required_gates(cfg),
+                                   "gates": {g: gate_definition_id(gates[g]) for g in named if g in gates}},
+                                  sort_keys=True))
+
+
 def check_policy(cfg):
     for role, required in POLICY.items():
         for key, value in required.items():
@@ -8177,6 +8716,9 @@ def load_project_effective(name_or_path, root=HERE):
     unknown = sorted(set(project_required_gates(cfg)) - set(cfg.get("gates") or {}))
     if unknown:
         raise UsageError(f"{path} requires undeclared gates: {unknown}")
+    staged = staged_policy_problems(cfg)
+    if staged:
+        raise UsageError(f"{path}: " + "; ".join(staged))
     return cfg, machine_identity(profile)
 
 
@@ -8675,6 +9217,7 @@ def enroll(args, github=None, root=HERE, developer=None):
     if cfg.get("enrollment_allowed") is False:  # the repository's own instructions forbid this workflow's actions
         raise UsageError(f"project {cfg['project_id']} does not allow enrollment: {cfg.get('enrollment_blocked_reason')}")
     plan = load_plan(args.plan, root)
+    staged = enrollment_staged_policy(cfg, plan, args.mode, getattr(args, "sprint", None))
     git = Git(args.worktree)
     top = git.toplevel()
     branch = git.branch()
@@ -8728,14 +9271,37 @@ def enroll(args, github=None, root=HERE, developer=None):
         folder.mkdir()
         try:
             return _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root,
-                                foreground_session, machine, codex, sprint, mission_text)
+                                foreground_session, machine, codex, sprint, mission_text, staged)
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)  # a refused enrollment leaves no partial state
             raise
 
 
+def enrollment_staged_policy(cfg, plan, mode, sprint):
+    """The staged validation policy a new enrollment pins, or None (normal behavior). A project that opts in can be
+    enrolled only as an ordinary foreground enrollment with a single final checkpoint; anything else is refused before
+    anything is created. A checkpoint that requires every delayed gate early leaves no effective delay, so the
+    enrollment keeps the normal behavior."""
+    if "staged_validation" not in cfg:
+        return None
+    if mode != "foreground" or sprint:
+        raise UsageError("enrollment refused; nothing was created: the project opts into staged validation, which "
+                         "supports only an ordinary foreground enrollment (not headless, not a sprint child)")
+    if len(plan["checkpoints"]) != 1:
+        raise UsageError("enrollment refused; nothing was created: staged validation supports only a plan with a "
+                         "single final checkpoint")
+    try:
+        gates = staged_gate_plan(cfg, plan["checkpoints"][0])
+    except UsageError as exc:
+        raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
+    if not gates["deferred"]:
+        return None
+    return {"mode": cfg["staged_validation"]["mode"], **gates, "policy_sha256": staged_policy_digest(cfg),
+            "pinned_at": now_iso()}
+
+
 def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, branch, reg, root, foreground_session,
-                 machine=None, codex=None, sprint=None, mission_text=None):
+                 machine=None, codex=None, sprint=None, mission_text=None, staged=None):
     snapshot = folder / "mission" / (f"{sprint['chunk']}.md" if sprint else mission.name)
     snapshot.parent.mkdir()
     if sprint:
@@ -8806,6 +9372,8 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
     }
     if sprint:
         state.update(schema_version=SPRINT_STATE_SCHEMA, sprint=sprint)
+    if staged:
+        state["staged_validation"] = staged
     ledger = records_ledger_path(cfg["repository"], number)
     if ledger.exists():  # records an earlier (cancelled) enrollment wrote for this PR stay recognized
         head = git.head()
@@ -9666,7 +10234,7 @@ def check_pr_states(rows, github=None):
 
 # the commands an enrollment whose worktree folder is gone still accepts
 WORKTREELESS_COMMANDS = frozenset({"status", "cancel"})
-COMMAND_STATUSES = {"run": {"ACTIVE"}, "review": {"ACTIVE"}, "finalize": {"ACTIVE"},
+COMMAND_STATUSES = {"run": {"ACTIVE"}, "review": {"ACTIVE"}, "finalize": {"ACTIVE"}, "qualify": {"ACTIVE"},
                     "archive": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
                     "resume": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
                     "cancel": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
@@ -9936,6 +10504,8 @@ def build_parser():
                                                     "queued corrections without resuming the task or its stop"),
                             ("review", "foreground: submit a developer report and run one review round"),
                             ("finalize", "archive records, check readiness, post owner handoff"),
+                            ("qualify", "staged validation: run the delayed gates on the provisionally reviewed "
+                                        "candidate, then finalize"),
                             ("archive", "commit pending transcript records (transcript-only commit)"),
                             ("cancel", "end an enrollment (owner decision); records and history are preserved"),
                             ("watch", "read-only live view of any enrollment's agent activity (also older headless "
@@ -9944,6 +10514,10 @@ def build_parser():
         p.add_argument("--enrollment", required=True)
         if name == "review":
             p.add_argument("--report", required=True)
+        if name == "qualify":
+            p.add_argument("--rerun-unknown", action="store_true",
+                           help="after confirming that no process remains for an earlier delayed-gate run whose outcome "
+                                "cannot be established: record that decision and start one fresh run of that gate")
         if name == "activate":
             p.add_argument("--refresh-project", help="also replace the pinned project config with this reviewed one")
             p.add_argument("--sprint-child-reason",
@@ -10197,6 +10771,19 @@ def dispatch(args, root=HERE):
                     raise UsageError(f"phase is {controller.state['phase']}; finalize follows a ready review")
                 return controller.finalize()
             return guarded(controller, "finalize", _finalize, honor_stop=True)
+        if args.command == "qualify":
+            outcome = {}
+
+            def _qualify():
+                outcome["result"] = controller.qualify(args.rerun_unknown)
+                return outcome["result"]
+            code = guarded(controller, "qualify", _qualify, honor_stop=True)
+            result = str(outcome.get("result") or "")
+            if code == EXIT_OK and result.startswith("QUALIFICATION_FAILED"):
+                return EXIT_BLOCKED  # returned to development (still ACTIVE): the command did not succeed
+            if code == EXIT_OK and result.startswith("HOLD:"):
+                return EXIT_PAUSED  # held in qualification (still ACTIVE): nothing further was launched
+            return code
         if args.command == "archive":
             return guarded(controller, "archive", lambda: controller.archive("manual"))
         if args.command == "cancel":

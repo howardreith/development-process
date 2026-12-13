@@ -12,15 +12,12 @@ worktree before it checks the tracked sample, so the tests count actual launches
 
 Run: python -m unittest agent_review/test_staged_validation.py -v
 """
-import contextlib
-import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import uuid
 from pathlib import Path
@@ -32,7 +29,7 @@ if _HERE not in sys.path:
 if getattr(sys.modules.get("agent_review"), "__file__", None) is None:
     sys.modules.pop("agent_review", None)
 import agent_review as ar  # noqa: E402
-from test_agent_review import Env, finding, fixed, git, report, run_cli  # noqa: E402
+from test_agent_review import Env, finding, fixed, git, receipt_path, report, run_cli  # noqa: E402
 
 STAGED = "review_passed_qualification_pending"
 GOOD = '{"values": [1, 2, 3], "sum": 6}\n'
@@ -52,6 +49,8 @@ record = json.loads(Path("sample.json").read_text(encoding="utf-8"))
 values = record["values"]
 if not isinstance(values, list) or not values or not all(type(v) is int for v in values):
     sys.exit("expected nonempty integer samples")
+if (log.parent / ("fail-" + name)).exists():  # an external failing condition the test controls
+    sys.exit("forced failure: the test's failing condition is present")
 if name == "full" and sum(values) != record["sum"]:
     sys.exit("computed sum differs from the recorded sum")
 if name == "second" and values != sorted(values):
@@ -64,7 +63,7 @@ class StagedFixture:
     """A foreground enrollment with one final checkpoint, real gate subprocesses and launch counting."""
 
     def make_env(self, staged=True, required=("quick", "full"), deferred=("full",), gates=("quick", "full"),
-                 checkpoint_gates=None, max_rounds=6, cfg=None, sample=GOOD):
+                 checkpoint_gates=None, max_rounds=6, cfg=None, sample=GOOD, extra_gates=None):
         tools = Path(tempfile.gettempdir()) / f"agent-review-gates-{uuid.uuid4().hex[:8]}"
         tools.mkdir()
         self.addCleanup(shutil.rmtree, tools, True)
@@ -74,6 +73,7 @@ class StagedFixture:
         overrides = {"gates": {g: {"argv": [sys.executable, str(script), g, str(log)], "timeout_minutes": 5}
                                for g in gates},
                      "required_gates": list(required), "runtime_lock_paths": []}
+        overrides["gates"].update(extra_gates or {})
         if staged:
             overrides["staged_validation"] = {"mode": "review_then_qualify", "deferred_gates": list(deferred)}
         overrides.update(cfg or {})
@@ -198,6 +198,578 @@ class SixCandidateComparisonTests(StagedFixture, unittest.TestCase):
         self.assertEqual(1, len(self.handoffs(env)))
         self.assertEqual(6, len(env.reviewer.calls))
         self.assertEqual(6, len(self.launches(env, "full")))
+
+
+class ProvisionalFixture(StagedFixture):
+    """Reach the provisional stage: one candidate, its quick gate, one review that passes provisionally."""
+
+    def provisional(self, env, sample=None, decision=STAGED):
+        head = self.candidate(env, 1, sample=sample)
+        self.verify(env, "quick")
+        env.reviewer.script = [{"decision": decision}]
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        state = self.state(env)
+        self.assertEqual(("ACTIVE", "qualify"), (state["status"], state["phase"]))
+        return head
+
+    def status(self, env):
+        code, out = self.cli(env, "status")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        return out
+
+    def resume(self, env, reason="owner checked the hold"):
+        code, out = self.cli(env, "resume", "--reason", reason)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        return out
+
+
+class PolicyTests(StagedFixture, unittest.TestCase):
+    """T1: the gate plan never reduces the complete requirement; invalid staging is refused."""
+
+    CP = {"id": "final", "type": "final", "scope": "s", "exit_conditions": ["e"]}
+
+    @staticmethod
+    def cfg(required=("fast", "full"), deferred=None, gates=("fast", "full"), **extra):
+        cfg = {"gates": {g: {"argv": ["python", f"{g}.py"]} for g in gates}, "runtime_lock_paths": []}
+        if required is not None:
+            cfg["required_gates"] = list(required)
+        if deferred is not None:
+            cfg["staged_validation"] = {"mode": "review_then_qualify", "deferred_gates": list(deferred)}
+        cfg.update(extra)
+        return cfg
+
+    def plan(self, cfg, adds=()):
+        return ar.staged_gate_plan(cfg, {**self.CP, **({"required_gates": list(adds)} if adds else {})})
+
+    def test_the_documented_examples(self):
+        legacy = self.plan(self.cfg())
+        self.assertEqual({"required": ["fast", "full"], "review": ["fast", "full"], "deferred": []}, legacy)
+        pilot = self.plan(self.cfg(deferred=["full"]))
+        self.assertEqual({"required": ["fast", "full"], "review": ["fast"], "deferred": ["full"]}, pilot)
+        early = self.plan(self.cfg(deferred=["full"], gates=("fast", "full", "witness")), adds=("full", "witness"))
+        self.assertEqual({"required": ["fast", "full", "witness"], "review": ["fast", "full", "witness"],
+                          "deferred": []}, early)
+        partial = self.plan(self.cfg(required=("fast", "full", "integration"), deferred=["full", "integration"],
+                                     gates=("fast", "full", "integration")), adds=("integration",))
+        self.assertEqual({"required": ["fast", "full", "integration"], "review": ["fast", "integration"],
+                          "deferred": ["full"]}, partial)
+
+    def test_omitted_project_list_still_requires_every_declared_gate(self):
+        plan = self.plan(self.cfg(required=None, deferred=["full"], gates=("a", "full", "z")))
+        self.assertEqual(["a", "full", "z"], plan["required"])
+        self.assertEqual(["full"], plan["deferred"])
+
+    def test_no_required_id_ever_disappears(self):
+        gates = ("a", "b", "c", "d")
+        for deferred in (["a"], ["b", "c"], ["a", "b", "c"]):
+            for adds in ((), ("a",), ("d",), ("a", "b", "c")):
+                cfg = self.cfg(required=("a", "b", "c"), deferred=deferred, gates=gates)
+                if not ({"a", "b", "c"} - set(deferred)) | set(adds):
+                    with self.assertRaises(ar.UsageError):  # an empty review set is refused, never reduced
+                        self.plan(cfg, adds)
+                    continue
+                plan = self.plan(cfg, adds)
+                self.assertEqual(sorted({"a", "b", "c"} | set(adds)), plan["required"])
+                self.assertEqual(set(plan["required"]), set(plan["review"]) | set(plan["deferred"]))
+                self.assertFalse(set(plan["review"]) & set(plan["deferred"]))
+                self.assertTrue(set(adds) <= set(plan["review"]), "a checkpoint requirement stays early")
+
+    def test_malformed_and_ineligible_opt_ins_are_refused(self):
+        cases = {
+            "not an object": self.cfg(staged_validation=["full"]),
+            "unknown setting": self.cfg(staged_validation={"mode": "review_then_qualify", "deferred_gates": ["full"],
+                                                           "skip": True}),
+            "unsupported mode": self.cfg(staged_validation={"mode": "after_handoff", "deferred_gates": ["full"]}),
+            "empty list": self.cfg(deferred=[]),
+            "duplicate": self.cfg(deferred=["full", "full"]),
+            "undeclared": self.cfg(deferred=["slow"]),
+            "not required": self.cfg(required=("fast",), deferred=["full"]),
+            "variable command": self.cfg(deferred=["full"], gates=("fast", "full"))
+            | {"gates": {"fast": {"argv": ["f"]}, "full": {"argv": ["g"], "extra_args_pattern": ".*"}}},
+            "runtime project": self.cfg(deferred=["full"], runtime_lock_paths=["C:/lab/runtime.lock"]),
+        }
+        for label, cfg in cases.items():
+            with self.subTest(label):
+                self.assertTrue(ar.staged_policy_problems(cfg))
+                with self.assertRaises(ar.UsageError):
+                    self.plan(cfg)
+        with self.assertRaises(ar.UsageError) as empty:  # nothing would be checked before review
+            self.plan(self.cfg(required=("full",), deferred=["full"], gates=("full",)))
+        self.assertIn("no gate to pass before the independent review", str(empty.exception))
+
+    def test_project_load_refuses_a_malformed_opt_in(self):
+        env = self.make_env(staged=False)
+        bad = ar.read_json(env.wf / "projects" / "test.json")
+        bad["staged_validation"] = {"mode": "review_then_qualify", "deferred_gates": ["missing"]}
+        ar.atomic_write_json(env.wf / "projects" / "bad.json", bad)
+        with self.assertRaises(ar.UsageError) as refused:
+            ar.load_project("bad", env.wf)
+        self.assertIn("does not declare", str(refused.exception))
+
+    def test_unsupported_enrollments_are_refused_before_anything_is_created(self):
+        env = self.make_env(staged=False)
+        cfg = ar.read_json(env.wf / "projects" / "test.json")
+        cfg["staged_validation"] = {"mode": "review_then_qualify", "deferred_gates": ["full"]}
+        ar.atomic_write_json(env.wf / "projects" / "test.json", cfg)
+        two = {"schema_version": "agent-review.plan.v1", "mission_id": "fixture", "checkpoints": [
+            {"id": "one", "type": "intermediate", "scope": "s", "exit_conditions": ["e"]},
+            {"id": "final", "type": "final", "scope": "s", "exit_conditions": ["e"]}]}
+        ar.atomic_write_json(env.wf / "plans" / "two.json", two)
+        state_root = env.root / "other-state"
+        for label, args in (("headless", env.args(mode="headless", state_root=str(state_root))),
+                            ("two checkpoints", env.args(plan=str(env.wf / "plans" / "two.json"),
+                                                         state_root=str(state_root)))):
+            with self.subTest(label), self.assertRaises(ar.UsageError) as refused:
+                ar.enroll(args, github=env.gh, root=env.wf, developer=env.developer)
+            self.assertIn("nothing was created", str(refused.exception))
+        self.assertFalse(state_root.exists() and any(state_root.iterdir()))
+
+    def test_an_early_override_of_every_delayed_gate_keeps_normal_behavior(self):
+        env = self.make_env(staged=True, checkpoint_gates=["full"])
+        self.assertNotIn("staged_validation", self.state(env))
+        self.candidate(env, 1)
+        self.verify(env, "quick")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertIn("full", out["refused"])  # the override wins: full is due before review
+        self.assertEqual([], env.reviewer.calls)
+
+    def test_a_changed_policy_after_enrollment_stops_instead_of_reducing_coverage(self):
+        env = self.make_env(staged=True)
+        self.candidate(env, 1)
+        self.verify(env, "quick")
+        state = self.state(env)
+        state["project"]["staged_validation"]["deferred_gates"] = ["full", "quick"]  # supervisor-level tampering
+        ar.atomic_write_json(env.dir / "state.json", state)
+        code, out = self.review(env)
+        self.assertNotEqual(ar.EXIT_OK, code)
+        self.assertEqual([], env.reviewer.calls)
+        self.assertEqual("BLOCKED", self.state(env)["status"])
+
+
+class AdmissionTests(ProvisionalFixture, unittest.TestCase):
+    """T2: invalid submissions never reach the reviewer; valid pending work is disclosed and review proceeds."""
+
+    def test_missing_stale_and_claimed_only_proof_are_refused_without_a_review(self):
+        env = self.make_env()
+        first = self.candidate(env, 1)
+        code, out = self.review(env)  # no quick receipt at all
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertIn("quick", out["refused"])
+        self.verify(env, "quick")
+        self.candidate(env, 2)  # the receipt now belongs to the previous candidate
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertIn("quick", out["refused"])
+        claimed = [{"command": g, "required": True, "result": "pass", "duration": "1s", "scope_and_limits": "claimed"}
+                   for g in ("quick", "full")]
+        code, out = self.review(env, validation=claimed)  # a report claiming success is not a receipt
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertEqual(0, len(env.reviewer.calls))
+        self.assertEqual([first], self.launches(env, "quick"))
+
+    def test_valid_quick_proof_with_the_suite_due_is_disclosed_and_reviewed(self):
+        env = self.make_env()
+        head = self.candidate(env, 1)
+        self.verify(env, "quick")
+        env.reviewer.script = [{"decision": STAGED}]
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+        prompt = env.reviewer.calls[0]["prompt"]
+        self.assertIn("have NOT run on H", prompt)
+        self.assertIn(STAGED, prompt)
+        request = next(c["body"] for c in env.gh.comments_list if "review request" in c["body"])
+        self.assertIn("due after a provisional review, not run (no evidence yet): `full`", request)
+        self.assertEqual([], self.launches(env, "full"))
+        self.assertIn("qualify", out["review"]["next"])
+        self.assertIn("not ready for owner review", out["review"]["next"])
+        self.assertEqual(head, self.state(env)["provisional_review"]["H"])
+
+    def test_a_known_failure_of_a_delayed_gate_cannot_be_scheduled_later(self):
+        env = self.make_env()
+        self.candidate(env, 1, sample=BAD_SUM)
+        self.verify(env, "quick")
+        self.verify(env, "full", expect=ar.EXIT_BLOCKED)  # the developer ran it voluntarily and it failed
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertIn("already failed", out["refused"])
+        self.assertEqual([], env.reviewer.calls)
+
+    def test_a_delayed_gate_that_already_passed_on_these_inputs_is_not_due_again(self):
+        env = self.make_env()
+        head = self.candidate(env, 1)
+        self.verify(env, "quick")
+        self.verify(env, "full")
+        env.reviewer.script = [{"decision": STAGED}] * 3  # nothing is outstanding: a provisional decision is invalid
+        code, _ = self.review(env)
+        self.assertNotEqual(ar.EXIT_OK, code)
+        env2 = self.make_env()
+        head2 = self.candidate(env2, 1)
+        self.verify(env2, "quick")
+        self.verify(env2, "full")
+        env2.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env2)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual("finalize", self.state(env2)["phase"])
+        code, out = self.cli(env2, "finalize")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual([head2], self.launches(env2, "full"), "no duplicate run")
+        self.assertEqual([head], self.launches(env, "full"))
+
+
+class DecisionTests(ProvisionalFixture, unittest.TestCase):
+    """G2: the provisional decision is distinct, never an early ready verdict, and never available elsewhere."""
+
+    def invalid(self, env, item, expect_reason, full_runs=0):
+        env.reviewer.script = [item, item, item]  # every attempt of the round returns the same invalid result
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertIn(expect_reason, out["reason"] + json.dumps(self.state(env)["rounds"][-1]["attempts"]))
+        state = self.state(env)
+        self.assertIsNone(state.get("provisional_review"))
+        self.assertIsNone(state.get("ready_review"))
+        self.assertEqual(full_runs, len(self.launches(env, "full")))
+
+    def test_an_early_ready_verdict_is_rejected_while_gates_are_delayed(self):
+        env = self.make_env()
+        self.candidate(env, 1)
+        self.verify(env, "quick")
+        self.invalid(env, {"decision": "ready_for_owner_review"}, "must be review_passed_qualification_pending")
+
+    def test_the_provisional_decision_is_unavailable_without_staging(self):
+        env = self.make_env(staged=False)
+        self.candidate(env, 1)
+        self.verify(env, "quick")
+        self.verify(env, "full")
+        self.invalid(env, {"decision": STAGED}, "available only when staged validation", full_runs=1)
+
+    def test_a_provisional_pass_with_an_essential_missing_observation_is_rejected(self):
+        env = self.make_env()
+        self.candidate(env, 1)
+        self.verify(env, "quick")
+        gaps = {"inspected": ["notes.md"], "executed_verification": [], "source_inspection_only": [],
+                "required_gaps": ["the loader trace for the changed entry"], "limitations": []}
+        self.invalid(env, {"decision": STAGED, "override": {"evidence_assessment": gaps}}, "required evidence gaps")
+
+    def test_a_provisional_pass_over_an_unresolved_blocker_is_rejected(self):
+        env = self.make_env()
+        head = self.candidate(env, 1)
+        self.verify(env, "quick")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual(ar.EXIT_OK, self.review(env)[0])
+        head = self.candidate(env, 2)
+        self.verify(env, "quick")
+        rejected = {"decision": STAGED, "findings": [finding("R1-F1")], "assessments": [("R1-F1", "fix_rejected")]}
+        env.reviewer.script = [rejected] * 3
+        code, out = self.review(env, [fixed("R1-F1", head)])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertIsNone(self.state(env).get("provisional_review"))
+        self.assertEqual([], self.launches(env, "full"))
+
+    def test_an_unresolved_blocker_disposition_or_pending_restoration_stops_before_review(self):
+        env = self.make_env()
+        self.candidate(env, 1)
+        self.verify(env, "quick")
+        path = env.root / "pending.json"
+        path.write_text(json.dumps(report(env, "final", restoration="pending")), encoding="utf-8")
+        code, out = self.cli(env, "review", "--report", str(path))
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertIn("restoration", out["reason"])
+        self.assertEqual([], env.reviewer.calls)
+        self.assertEqual([], self.launches(env, "full"))
+
+
+class ProvisionalStageTests(ProvisionalFixture, unittest.TestCase):
+    """T4: the provisional stage is visible and cannot be turned into readiness by any other route."""
+
+    def test_status_bypasses_and_reload(self):
+        env = self.make_env()
+        head = self.provisional(env)
+        status = self.status(env)
+        staged = status["staged_validation"]
+        self.assertEqual("passed", staged["gates"]["quick"]["result"])
+        self.assertTrue(staged["gates"]["full"]["result"].startswith("due now"))
+        self.assertFalse(staged["ready_for_owner_review"])
+        self.assertIn("qualify", staged["next_step"])
+        self.assertEqual(head, staged["provisional_review"]["H"])
+        published = "\n".join(c["body"] for c in env.gh.comments_list)
+        self.assertIn("Review passed; qualification pending", published)
+        self.assertNotIn("awaiting owner review", published)
+        self.assertNotIn("awaiting owner review", env.gh.body)
+        for argv, fragment in ((("finalize",), "follows a ready review"), (("archive",), "qualification"),
+                               (("verify", "--gate", "full"), "helpers act only during development"),
+                               (("review", "--report", str(env.root / "none.json")), "nothing to review")):
+            with self.subTest(argv[0]):
+                code, out = self.cli(env, *argv)
+                self.assertEqual(ar.EXIT_USAGE, code, out)
+                self.assertIn(fragment, out["refused"])
+        state = self.state(env)  # reloaded from disk
+        self.assertEqual(("ACTIVE", "qualify"), (state["status"], state["phase"]))
+        self.assertIsNone(state.get("ready_review"))
+        self.assertIsNone(state.get("handoff"))
+        self.assertEqual(head, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), "no archive commit")
+        self.assertEqual([], self.launches(env, "full"))
+        self.assertIn("qualify", self.status(env)["staged_validation"]["next_step"])  # still discoverable
+
+    def test_qualify_is_refused_to_another_session(self):
+        env = self.make_env()
+        self.provisional(env)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "another-session"}):
+            code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertIn("only the enrolled foreground session", out["refused"])
+        self.assertEqual([], self.launches(env, "full"))
+
+
+class QualificationFailureTests(ProvisionalFixture, unittest.TestCase):
+    """T5: a failing delayed gate blocks the handoff; only a reviewed and qualified correction is handed off."""
+
+    def test_failure_then_reviewed_correction(self):
+        env = self.make_env()
+        bad = self.provisional(env, sample=BAD_SUM)
+        code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        state = self.state(env)
+        self.assertEqual(("ACTIVE", "develop"), (state["status"], state["phase"]))
+        self.assertEqual([bad], [f["H"] for f in state["qualification_failures"]])
+        self.assertIsNone(state.get("provisional_review"))
+        self.assertEqual([], self.handoffs(env))
+        self.assertTrue(any("qualification failed" in c["body"] for c in env.gh.comments_list))
+        self.assertEqual([bad], self.launches(env, "full"))
+        code, out = self.review(env)  # the failed candidate is never resubmitted
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertIn("failed", out["refused"])
+        good = self.candidate(env, 2, sample=GOOD)
+        self.verify(env, "quick")
+        env.reviewer.script = [{"decision": STAGED}]
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertIn("Correction after a failed qualification", env.reviewer.calls[-1]["prompt"])
+        code, out = self.cli(env, "qualify")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual([bad, good], self.launches(env, "full"))
+        self.assertEqual(2, len(env.reviewer.calls))
+        self.assertEqual(1, len(self.handoffs(env)))
+        self.assertEqual(good, self.state(env)["handoff"]["H"])
+
+    def test_a_later_green_run_does_not_erase_a_known_failure(self):
+        env = self.make_env()
+        head = self.provisional(env)
+        flag = env.launch_log.parent / "fail-full"
+        flag.write_text("present\n", encoding="utf-8")
+        self.assertEqual(ar.EXIT_BLOCKED, self.cli(env, "qualify")[0])
+        flag.unlink()
+        self.verify(env, "full")  # green now, on the same candidate
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertIn("failed qualification", out["refused"])
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertEqual([], self.handoffs(env))
+        self.assertEqual([head, head], self.launches(env, "full"))
+
+
+class RestartTests(ProvisionalFixture, unittest.TestCase):
+    """T6: retry only missing work when it demonstrably never started; unknown work holds; no duplicates."""
+
+    def second_gate_env(self):
+        """Two delayed gates. `second` is a launcher that does not exist yet: its first launch cannot start."""
+        tools = Path(tempfile.gettempdir()) / f"agent-review-second-{uuid.uuid4().hex[:8]}"
+        tools.mkdir()
+        self.addCleanup(shutil.rmtree, tools, True)
+        launcher = tools / ("second.cmd" if os.name == "nt" else "second")
+        env = self.make_env(required=("quick", "full", "second"), deferred=("full", "second"),
+                            extra_gates={"second": {"argv": [str(launcher)], "timeout_minutes": 5}})
+        return env, launcher
+
+    @staticmethod
+    def write_launcher(env, launcher):
+        if os.name == "nt":
+            launcher.write_text(f'@"{sys.executable}" "{env.gate_script}" second "{env.launch_log}"\n',
+                                encoding="utf-8")
+        else:
+            launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{env.gate_script}" second "{env.launch_log}"\n',
+                                encoding="utf-8")
+            launcher.chmod(0o755)
+
+    def test_retry_only_the_gate_that_never_started(self):
+        env, launcher = self.second_gate_env()
+        head = self.provisional(env)
+        code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertIn("could not be started", out["result"])
+        state = self.state(env)
+        self.assertEqual(("ACTIVE", "qualify"), (state["status"], state["phase"]))
+        self.assertEqual([head], self.launches(env, "full"))
+        self.write_launcher(env, launcher)  # the infrastructure problem is resolved
+        code, out = self.cli(env, "qualify")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual([head], self.launches(env, "full"), "the earlier success is kept, not repeated")
+        self.assertEqual([head], self.launches(env, "second"))
+        code, out = self.cli(env, "qualify")  # restart once every success is durable
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(([head], [head]), (self.launches(env, "full"), self.launches(env, "second")))
+        self.assertEqual(1, len(self.handoffs(env)))
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def unanswered_marker(self, env, head, pid):
+        """A run marker for `full` on head with no receipt, as an interrupted helper leaves it."""
+        ctl = env.controller()
+        path = receipt_path(ctl, head, "full").with_suffix(".pending")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        argv = [a.replace("{repo_root}", ctl.state["repo_root"]) for a in ctl.cfg["gates"]["full"]["argv"]]
+        ar.atomic_write_json(path, {"gate": "full", "argv": argv, "candidate": head, "started": ar.now_iso(),
+                                    "run_id": uuid.uuid4().hex, "pid": pid, "gate_pid": pid})
+        return path
+
+    def test_a_running_or_unknown_run_holds_until_explicitly_resolved(self):
+        env = self.make_env()
+        head = self.provisional(env)
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(live.wait)
+        self.addCleanup(live.kill)
+        marker = self.unanswered_marker(env, head, live.pid)
+        code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertIn("still in progress", out["result"])
+        self.assertEqual([], self.launches(env, "full"), "no parallel launch")
+        live.kill()
+        live.wait()
+        code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertIn("cannot be established", out["result"])
+        self.assertEqual([], self.launches(env, "full"))
+        self.assertTrue(marker.is_file(), "the evidence is kept")
+        code, out = self.cli(env, "qualify", "--rerun-unknown")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual([head], self.launches(env, "full"))
+        reruns = self.state(env)["qualification_reruns"]
+        self.assertEqual([("full", marker.name)], [(r["gate"], r["evidence"]) for r in reruns])
+        self.assertTrue(marker.is_file())
+
+    def test_an_interrupted_finalization_resumes_without_repeating_qualification(self):
+        env = self.make_env()
+        head = self.provisional(env)
+        real = ar.Controller.finalize
+        calls = []
+
+        def interrupted(ctl):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt("simulated interruption after the qualification was recorded")
+            return real(ctl)
+        with mock.patch.object(ar.Controller, "finalize", interrupted), self.assertRaises(KeyboardInterrupt):
+            self.cli(env, "qualify")
+        state = self.state(env)
+        self.assertEqual(("ACTIVE", "finalize"), (state["status"], state["phase"]))
+        self.assertEqual(head, state["qualification"]["H"])
+        code, out = self.cli(env, "qualify")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual([head], self.launches(env, "full"))
+        self.assertEqual(1, len(self.handoffs(env)))
+
+
+class StalenessTests(ProvisionalFixture, unittest.TestCase):
+    """T7: a moved head or comparison, lost review evidence or altered qualification evidence never leads to a stale
+    handoff, and a stale review never authorizes another candidate."""
+
+    def assert_invalidated(self, env, fragment):
+        code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertIn(fragment, out["reason"])
+        state = self.state(env)
+        self.assertEqual("develop", state["phase"])
+        self.assertIsNone(state.get("provisional_review"))
+        self.assertEqual(fragment in state["superseded_provisional"][-1]["why"], True)
+        self.assertEqual([], self.launches(env, "full"))
+        self.assertEqual([], self.handoffs(env))
+        self.assertTrue(any("provisional review is not current" in c["body"] for c in env.gh.comments_list))
+        return state
+
+    def test_a_moved_head_invalidates_the_provisional_review(self):
+        env = self.make_env()
+        self.provisional(env)
+        env.commit("notes.md", "# Notes\n\nunreviewed change\n", "unreviewed change")
+        env.push()
+        self.assert_invalidated(env, "not the reviewed")
+        self.resume(env)
+        code, out = self.cli(env, "qualify")  # the stale review cannot authorize the new head
+        self.assertEqual(ar.EXIT_USAGE, code)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_a_moved_merge_base_invalidates_the_provisional_review(self):
+        env = self.make_env()
+        self.provisional(env)
+        git(env.origin, "update-ref", "refs/heads/master", env.base_root)  # the target no longer contains M
+        self.assert_invalidated(env, "merge base moved")
+
+    def test_lost_review_evidence_invalidates_the_provisional_review(self):
+        env = self.make_env()
+        head = self.provisional(env)
+        ctl = env.controller()
+        _, paths = ctl.gate_status(head)["quick"]
+        log = paths[-1].with_name(ar.read_json(paths[-1])["log"])
+        log.write_text("edited\n", encoding="utf-8")
+        self.assert_invalidated(env, "required review evidence is no longer valid: quick")
+
+    def test_altered_qualification_evidence_is_re_established_before_any_archive(self):
+        env = self.make_env()
+        head = self.provisional(env)
+        real = ar.Controller.finalize
+        calls = []
+
+        def interrupted(ctl):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt("simulated interruption after the qualification was recorded")
+            return real(ctl)
+        with mock.patch.object(ar.Controller, "finalize", interrupted), self.assertRaises(KeyboardInterrupt):
+            self.cli(env, "qualify")
+        ctl = env.controller()
+        _, paths = ctl.gate_status(head)["full"]
+        log = paths[-1].with_name(ar.read_json(paths[-1])["log"])
+        log.write_text("edited\n", encoding="utf-8")
+        code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertIn("qualification proof", out["reason"])
+        state = self.state(env)
+        self.assertEqual("qualify", state["phase"])
+        self.assertIsNone(state.get("ready_review"))
+        self.assertEqual(head, git(env.origin, "rev-parse", f"refs/heads/{env.branch}"), "nothing was archived")
+        self.assertEqual([], self.handoffs(env))
+        self.resume(env)
+        code, out = self.cli(env, "qualify")  # the altered receipt's outcome cannot be established: hold
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertIn("cannot be established", out["result"])
+        code, out = self.cli(env, "qualify", "--rerun-unknown")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual([head, head], self.launches(env, "full"))
+        self.assertEqual(1, len(self.handoffs(env)))
+        self.assertEqual(1, len(env.reviewer.calls))
+
+
+class HostedCheckTests(ProvisionalFixture, unittest.TestCase):
+    """T8: a withheld required hosted check stops the handoff even when every mechanical gate is green; once it is
+    available the unchanged candidate finishes through the supported path with no extra review or gate run."""
+
+    def test_withheld_required_check(self):
+        env = self.make_env()
+        head = self.provisional(env)
+        env.gh.required = [{"context": "ci", "app_id": None}]
+        code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertIn("required check ci", out["reason"])
+        self.assertEqual([], self.handoffs(env))
+        self.assertEqual([head], self.launches(env, "full"))
+        env.gh.check_results[head] = [{"name": "ci", "status": "completed", "conclusion": "success", "app_id": 1}]
+        code, out = self.cli(env, "resume", "--reason", "the required check has completed")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", self.state(env)["status"])
+        self.assertEqual(1, len(self.handoffs(env)))
+        self.assertEqual([head], self.launches(env, "full"))
+        self.assertEqual(1, len(env.reviewer.calls))
 
 
 if __name__ == "__main__":
