@@ -1,0 +1,102 @@
+{
+ "captured": "2026-12-07",
+ "source": "GitHub REST: actions/runs/{id} and actions/runs/{id}/jobs",
+ "runs": [
+  {
+   "id": 47858813587,
+   "event": "push",
+   "head_sha": "51c3cce5a8f7c6d809127391cfd610d4bdf65ca2",
+   "head_branch": "claude/factory-ci-work",
+   "path": ".github/workflows/unit.yml",
+   "status": "completed",
+   "conclusion": "success",
+   "jobs": [
+    {
+     "id": 146767004382,
+     "name": "unit (windows-latest)",
+     "head_sha": "51c3cce5a8f7c6d809127391cfd610d4bdf65ca2",
+     "status": "completed",
+     "conclusion": "success",
+     "started_at": "2026-12-07T15:49:42Z",
+     "completed_at": "2026-12-07T16:09:54Z"
+    },
+    {
+     "id": 146767005094,
+     "name": "unit (ubuntu-latest)",
+     "head_sha": "51c3cce5a8f7c6d809127391cfd610d4bdf65ca2",
+     "status": "completed",
+     "conclusion": "success",
+     "started_at": "2026-12-07T15:49:41Z",
+     "completed_at": "2026-12-07T15:51:19Z"
+    },
+    {
+     "id": 146767007547,
+     "name": "scope",
+     "head_sha": "51c3cce5a8f7c6d809127391cfd610d4bdf65ca2",
+     "status": "completed",
+     "conclusion": "skipped",
+     "started_at": "2026-12-07T15:49:39Z",
+     "completed_at": "2026-12-07T15:49:39Z"
+    }
+   ]
+  },
+  {
+   "id": 47858835389,
+   "event": "pull_request",
+   "head_sha": "51c3cce5a8f7c6d809127391cfd610d4bdf65ca2",
+   "head_branch": "claude/factory-ci-work",
+   "path": ".github/workflows/unit.yml",
+   "status": "completed",
+   "conclusion": "success",
+   "jobs": [
+    {
+     "id": 146767078672,
+     "name": "scope",
+     "head_sha": "51c3cce5a8f7c6d809127391cfd610d4bdf65ca2",
+     "status": "completed",
+     "conclusion": "success",
+     "started_at": "2026-12-07T15:49:47Z",
+     "completed_at": "2026-12-07T15:49:52Z"
+    },
+    {
+     "id": 146767162878,
+     "name": "unit",
+     "head_sha": "51c3cce5a8f7c6d809127391cfd610d4bdf65ca2",
+     "status": "completed",
+     "conclusion": "skipped",
+     "started_at": "2026-12-07T15:49:52Z",
+     "completed_at": "2026-12-07T15:49:52Z"
+    }
+   ]
+  },
+  {
+   "id": 47850870457,
+   "event": "pull_request",
+   "head_sha": "3acf98f3c479375efd1035db0270cc20341b4cf4",
+   "head_branch": "claude/factory-ci-work",
+   "path": ".github/workflows/unit.yml",
+   "status": "completed",
+   "conclusion": "success",
+   "jobs": [
+    {
+     "id": 146738886949,
+     "name": "scope",
+     "head_sha": "3acf98f3c479375efd1035db0270cc20341b4cf4",
+     "status": "completed",
+     "conclusion": "success",
+     "started_at": "2026-12-07T15:11:00Z",
+     "completed_at": "2026-12-07T15:11:06Z"
+    },
+    {
+     "id": 146738999582,
+     "name": "unit",
+     "head_sha": "3acf98f3c479375efd1035db0270cc20341b4cf4",
+     "status": "completed",
+     "conclusion": "skipped",
+     "started_at": "2026-12-07T15:11:07Z",
+     "completed_at": "2026-12-07T15:11:06Z"
+    }
+   ]
+  }
+ ]
+}

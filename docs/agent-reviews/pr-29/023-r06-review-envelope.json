@@ -1,0 +1,124 @@
+{
+  "B": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "H": "223ebf72a34337715cdfca85ab18b4a2323868f2",
+  "M": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "amendment_revision": null,
+  "amendment_sha256": "none",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 208.5,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.174.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.2-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.2-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 377472,
+        "input_tokens": 425397,
+        "output_tokens": 8094,
+        "reasoning_output_tokens": 4360,
+        "total_tokens": 433491
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.2-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a251d9-a6b0-71a2-8589-7d1db37b6aca",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "ci-work",
+    "sha256": "e9df39b0a0a55008f54acdea4b9f13623387836eb03147aa3d9b1661e9071daf"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-factory-ci-work-20261207101050-5142\\rounds\\r06\\envelope-1.json",
+  "pr": 29,
+  "project_sha256": "e553578daa0a64ae5953a7843b628e089ad1afb14d36d5277d079860d8802bdf",
+  "protocol": "agent-review.v1",
+  "publication": "r06-review",
+  "published": [
+    {
+      "comment_id": 7492825746,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/29#issuecomment-7492825746"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-factory-ci-work-20261207101050-5142-r06-82d305",
+  "response_sha256": "6bdc78b755cd76a82debeffe7cf0d69ce0485fe567a4a48a7fc7103785f28ac0",
+  "result": {
+    "candidate_commit": "223ebf72a34337715cdfca85ab18b4a2323868f2",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "ready_for_owner_review",
+    "decision_rationale": "C1 is satisfied. The repair closes R5-F1 by reusing completed push checks for the exact commit even when the PR branch falls outside the push filter. The required unit gate passed, and the final hosted records show successful Ubuntu and Windows checks on the reviewed commit.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "The controller ran `python agent_review/run_tests.py` on the candidate. It ran 521 tests with seven skips, exited zero in 544.1 seconds, and recorded an unchanged worktree. The gate log's SHA-256 matches the receipt.",
+        "Push run 47888468344 initially recorded Ubuntu success and Windows failure. After the rerun, the same run recorded success for Ubuntu job 146883370765 and Windows job 146883368180 on the candidate.",
+        "PR run 47888481839 recorded success for scope job 146871946282 and skipped matrix job 146881883776. The scope job occupied an Ubuntu runner for 14 minutes 5 seconds."
+      ],
+      "inspected": [
+        "Compared the round 5 commit with the candidate in `agent_review/ci_scope.py` and `agent_review/test_ci_scope.py`. Confirmed the snapshot HEAD and mission digest against the request.",
+        "Inspected `.github/workflows/unit.yml`, the controller's hosted-check readiness logic, the normal and stacked draft audit in `docs/CI-SCHEDULING.md`, and the candidate's hosted records in Git blobs `0b3441e6` and `d6abdc91`."
+      ],
+      "limitations": [
+        "The cross-branch and same-source/different-base regressions use real temporary Git checkouts with simulated GitHub responses. The hosted records for this candidate cover `claude/factory-ci-work`.",
+        "The hosted records establish the first Windows failure and the successful rerun. They omit the failing assertion, so the developer's process-cleanup diagnosis remains unverified."
+      ],
+      "required_gaps": [],
+      "source_inspection_only": [
+        "The workflow preserves both platforms for eligible pushes, manual dispatches and PRs with distinct merge trees. It adds no cross-run cancellation. Controller readiness checks failures on the reviewed commit independently of the PR scope result."
+      ]
+    },
+    "findings": [],
+    "prior_finding_assessments": [
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R5-F1",
+        "rationale": "The old branch check returned before looking up the commit. The repair performs that lookup and uses the branch filter only to prevent waiting. In the passing gate, the `feature/review` regression asserts `run=false` with completed jobs 1100 and 1101, then `run=true` after one request with an empty run list. The companion clock test confirms zero polling delay with the normal 45-minute allowance."
+      }
+    ],
+    "request_id": "devproc-claude-factory-ci-work-20261207101050-5142-r06-82d305",
+    "round": 6,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "An equal-tree PR can reuse both completed platform checks from a push of the same commit on another branch. An out-of-filter PR without that proof starts its own matrix immediately. The historical audit projects about 47.5 net runner-minutes saved across 11 duplicate matrices after polling costs. It reports elapsed wait separately from runner time and model usage.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "Decide whether to accept and merge draft PR #29."
+      ],
+      "scope_reviewed": "The ci-work child's C1 scheduling and proof requirements, with round 6 focused on the branch-filter repair and its candidate-bound evidence.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 6,
+  "validated_at": "2026-12-07T18:55:56Z",
+  "workflow_fingerprint": "8239db9610e6a19406f33b7f477136f710975eadba2272f9946598d6ee9d8fca"
+}
