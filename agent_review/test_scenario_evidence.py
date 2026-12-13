@@ -4443,7 +4443,8 @@ class RecoveryPathTests(unittest.TestCase):
         away = other.with_name("other-worktree-away")
         other.rename(away)  # SIMULATED: a linked worktree that is temporarily unavailable
         self.addCleanup(lambda: away.rename(other) if away.exists() else None)
-        self.install_hook(env, "post-checkout", 'case "$PWD" in *checkouts*) git worktree lock "$PWD";; esac\n')
+        self.install_hook(env, "post-checkout", 'case "$PWD" in *checkouts*) git worktree unlock "$PWD" && '
+                                                'git worktree lock --reason "held by someone else" "$PWD";; esac\n')
         env.controller().run_gate("smoke", ["--scenario", "save_load"])  # its removal fails: the checkout is locked
         listed = t.git(env.work, "worktree", "list", "--porcelain")
         self.assertIn("other-worktree", listed)  # never pruned
@@ -4611,31 +4612,42 @@ class RecoveryPathTests(unittest.TestCase):
         owned = ctl.dir / "checkouts"
         owned.mkdir(parents=True, exist_ok=True)
         head = t.git(env.work, "rev-parse", "HEAD")
-        crashed, live = owned / ("a" * 32), owned / ("b" * 32)
-        for path in (crashed, live):  # SIMULATED: checkouts left by a helper that ended abruptly
-            t.git(env.work, "worktree", "add", "--quiet", "--detach", str(path), head)
+
+        def ours(run_id):  # SIMULATED: a checkout left by a helper that ended abruptly, created as run_gate creates it
+            path = owned / run_id
+            t.git(env.work, "worktree", "add", "--quiet", "--lock", "--reason", ctl.gate_checkout_reason(run_id),
+                  "--detach", str(path), head)
+            return path
+        crashed, live, timed_out = ours("a" * 32), ours("b" * 32), ours("d" * 32)
+        manual = owned / "manual-review"  # someone's own worktree placed here while investigating
+        t.git(env.work, "worktree", "add", "--quiet", "--detach", str(manual), head)
         evidence = ctl.dir / "evidence"
         evidence.mkdir(parents=True, exist_ok=True)
         ar.atomic_write_json(evidence / "gate-smoke-x-live.pending",  # its runner may still be active
                              {"run_id": "b" * 32, "pid": os.getpid(), "gate_pid": os.getpid(),
                               "executed": {"argv": [], "cwd": str(live)}})
+        ar.atomic_write_json(evidence / "gate-smoke-x-timeout.pending", {"run_id": "d" * 32, "pid": 999999999})
+        ar.atomic_write_json(evidence / "gate-smoke-x-timeout.json",  # a timed-out run: a descendant may survive
+                             {"run_id": "d" * 32, "process_ended": False})
         other = env.root / "unrelated"
         t.git(env.work, "worktree", "add", "--quiet", "--detach", str(other), head)
         self.assertFalse(ctl.remove_gate_checkout(other))  # never outside this enrollment's checkouts
+        self.assertFalse(ctl.remove_gate_checkout(manual))  # never a child that is not provably ours
         ctl.run_gate("smoke", ["--scenario", "save_load"])
-        self.assertFalse(crashed.exists())  # never started: reclaimed (targeted)
+        self.assertFalse(crashed.exists())  # ours, never started: reclaimed (targeted)
         self.assertTrue(live.exists())  # possibly still running: held
-        self.assertTrue(other.exists())
-        (evidence / "gate-smoke-y-damaged.pending").write_text("{", encoding="utf-8")  # an unreadable marker
-        again = owned / ("c" * 32)
-        t.git(env.work, "worktree", "add", "--quiet", "--detach", str(again), head)
+        self.assertTrue(timed_out.exists())  # its process was not confirmed ended: held
+        self.assertTrue(manual.exists() and other.exists())
+        ar.atomic_write_json(evidence / "gate-smoke-y-damaged.pending", {"run_id": "", "gate_pid": os.getpid()})
+        again = ours("c" * 32)
         ctl.run_gate("smoke", ["--scenario", "save_load"])
-        self.assertTrue(again.exists())  # liveness cannot be ruled out: held
+        self.assertTrue(again.exists())  # an unidentifiable run record could own it: held
         (evidence / "gate-smoke-y-damaged.pending").unlink()
         (evidence / "gate-smoke-x-live.pending").unlink()
         ctl.run_gate("smoke", ["--scenario", "save_load"])  # the obstruction has cleared
         self.assertFalse(live.exists())
         self.assertFalse(again.exists())
+        self.assertTrue(timed_out.exists() and manual.exists() and other.exists())
 
     def test_activation_keeps_an_inconclusive_receipt_and_a_pending_duty(self):  # R44-F4
         env = self.ready_fixture()
@@ -4695,6 +4707,86 @@ class RecoveryPathTests(unittest.TestCase):
         code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
         self.assertNotEqual("AWAITING_OWNER_REVIEW", out.get("result"), out)
         self.assertIsNone(env.controller().state.get("handoff"))
+
+    def test_an_archive_expansion_never_stands_in_for_a_checkout(self):  # R46-F1
+        env = self.fixed()
+        (env.work / ".gitattributes").write_bytes(b"version.txt export-subst\n")
+        (env.work / "version.txt").write_bytes(b"$Format:%H$\n")
+        t.git(env.work, "add", ".gitattributes", "version.txt")
+        t.git(env.work, "commit", "--quiet", "-m", "a version fixture expanded only in archives")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        head = t.git(env.work, "rev-parse", "HEAD")
+        version = env.work / "version.txt"
+        version.write_bytes(head.encode("ascii") + b"\n")  # SIMULATED: a packaging step left the expanded copy
+        t.git(env.work, "update-index", "--assume-unchanged", "version.txt")
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("version.txt (contents differ", str(refused.exception))
+        t.git(env.work, "update-index", "--no-assume-unchanged", "version.txt")
+        t.git(env.work, "checkout", "--", "version.txt")
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+
+    @unittest.skipUnless(os.name == "nt", "directory junctions are an NTFS feature")
+    def test_a_junction_never_stands_in_for_a_recorded_submodule(self):  # R44-F2
+        env = self.fixed()
+        self.add_library(env)
+        t.git(env.work, "update-index", "--assume-unchanged", "library")  # SIMULATED: the parent skips the gitlink
+        sub = env.work / "library"
+        moved = env.root / "library-elsewhere"
+        shutil.move(str(sub), str(moved))
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(sub), str(moved)], check=True, capture_output=True)
+        self.addCleanup(lambda: os.rmdir(sub) if os.path.lexists(sub) else None)
+        self.assertTrue(sub.is_dir() and not sub.is_symlink())  # what an is_dir check alone accepts
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("library (not a directory where the recorded submodule belongs)", str(refused.exception))
+
+    def test_the_observed_loss_is_saved_even_if_the_log_returns_at_once(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        evidence = env.controller().dir / "evidence"
+        logs = {log: log.read_bytes() for log in evidence.glob("gate-smoke-*.log")}
+        real_missing, seen = ar.Controller.missing_gates, {"lost": False}
+
+        def missing_gates(ctl, *args, **kwargs):  # the first post-archive readiness check observes the loss...
+            if not seen["lost"] and ctl.state.get("archive_commits"):
+                for log in logs:
+                    log.unlink()
+                seen["lost"] = True
+                try:
+                    return real_missing(ctl, *args, **kwargs)
+                finally:
+                    for log, data in logs.items():  # ...and the log is back before anything reads it again
+                        log.write_bytes(data)
+            return real_missing(ctl, *args, **kwargs)
+        with mock.patch.object(ar.Controller, "missing_gates", missing_gates):
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertTrue(seen["lost"])
+        state = env.controller().state
+        self.assertTrue(state.get("ready_review") is None or state["ready_review"].get("retired"))
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "evidence restored"])
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", out.get("result"), out)
+        self.assertIsNone(env.controller().state.get("handoff"))
+
+    def test_activation_keeps_a_posted_receipt_and_corrects_the_handoff(self):  # R44-F4
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = f"final-status-{ar.short(handoff['A'])}"
+        for part in raw["publications"][receipt]["parts"]:
+            part["comment_id"] = None  # SIMULATED: the part lost its recorded comment ID; it stays posted on the PR
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        (env.wf / "prompts" / "reviewer.md").write_text("new rules\n", encoding="utf-8")
+        ctl = env.controller()
+        ctl.activate()
+        with contextlib.suppress(*ar.RECOVERY_FAILURES):
+            ctl.settle_after_activation()
+        state = env.controller().state
+        self.assertNotEqual("withdrawn", state["publications"][receipt]["state"])  # never "never sent"
+        section = env.gh.body.split("agent-review:status:start")[-1].split("agent-review:status:end")[0]
+        self.assertNotIn("awaiting owner review", section)  # the completed handoff is no longer advertised
+        self.assertEqual(1, self.corrections(env))  # the posted receipt is corrected exactly once
 
     def test_a_gate_reading_through_git_sees_the_recorded_objects(self):  # R40-F1
         env = self.make(GIT_SAVE_LOAD)  # recorded H's feature.txt fails save/load

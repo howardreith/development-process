@@ -534,35 +534,73 @@ How the controller checks a scenario:
   of the advertisement counts. Fetched history goes to a flat,
   digest-named controller ref (never the tracking refs the push scan
   trusts) and counts only when its tip is the head that read reports.
-  A `verify` gate refuses, with no receipt, unless the checkout presents
-  HEAD's recorded tracked source: its status, read on the recorded objects
-  with every submodule compared, is clean (a checkout populated through a
-  replacement ref, or a submodule at another commit hidden by
-  `submodule.<name>.ignore`, is not), and no index entry is marked
-  assume-unchanged or skip-worktree (Git never compares such entries'
-  content, mode or type, so their presence alone refuses; this includes
-  sparse checkouts); legacy grafts also refuse it, since a gate reading
-  earlier commits (`HEAD^`, merge bases) would not see the recorded
-  history. On POSIX with `core.fileMode=false`, the owner execute bit Git
-  records is compared with the index directly, and every initialized
-  submodule is checked the same way (its status and its own index marks);
-  a populated gitlink that is not an initialized submodule, or nesting
-  deeper than eight levels, refuses as unverifiable. The
-  refusal names the paths and how to clear the marks; the controller
-  never changes the index. Controller comparisons (review inputs, verdict
-  attribution, archive-only checks) always include gitlink changes,
-  whatever `diff.ignoreSubmodules` says. The gate process itself
-  runs with `GIT_NO_REPLACE_OBJECTS=1`, so a runner that reads its input
-  through Git sees the recorded objects. Replacement refs elsewhere are no
-  obstacle: gates, review inputs, the reviewer (whose Git also runs with
-  `GIT_NO_REPLACE_OBJECTS=1`) and the controller's verdict validation
-  (changed paths, standing rules, correction ancestry, cited fix commits)
-  read the recorded objects, and each cited fix commit is resolved once
-  there and stored exactly as validated (a report citing fixes is refused,
-  with nothing saved, while legacy grafts exist). A correction reviewer is
-  told to inspect `git diff --ignore-submodules=none <previous H> <H>`. The repository's own unit suite clears that variable for its
-  disposable fixture repositories, which exercise replacement refs
-  explicitly. Legacy grafts,
+  One source verifier serves gates and reviewer preparation. It first
+  checks that the checkout is at exactly the commit (a checkout hook that
+  commits is caught). It refuses legacy grafts and shallow history, since
+  history-dependent inputs cannot be certified there and deepening never
+  rehabilitates a receipt (none is issued). Status, read on the recorded
+  objects with every submodule compared, must show no untracked or staged
+  files. It then compares every entry of the commit's recorded tree with
+  what is actually present, never trusting Git's stat cache or index marks:
+  - regular files byte for byte against exactly what a checkout of the
+    commit writes. Git's own checkout produces those bytes (a temporary
+    index read from the commit, checked out into a temporary directory),
+    with the repository's line-ending rules, filters and the commit's
+    attributes, never archive attributes such as `export-subst`. The
+    comparison runs file by file in fixed-size chunks, so memory stays
+    bounded;
+  - the POSIX owner execute bit against the recorded mode;
+  - symbolic links in the representation a checkout writes: a real link,
+    or with `core.symlinks=false` a plain file holding the link text;
+  - gitlinks as real directories (never a link or Windows junction). Each
+    initialized submodule is verified recursively in the same way: commit,
+    history, untracked or staged files, and contents. A populated gitlink
+    that is not an initialized submodule, or nesting deeper than eight
+    levels, refuses.
+  Path names are read losslessly, and a name Git output cannot carry
+  exactly (not UTF-8, or containing a line break) is refused. The refusal
+  names the paths and the safe next step; the controller never changes
+  the index, the files or the hooks.
+  - A `verify` gate runs the verifier before and after the run.
+  - A self-contained gate may declare `"checkout": "isolated"` to run in a
+    controller-owned checkout of exactly H, verified after the project's
+    checkout hooks and again after the run. Its receipt keeps the enrolled
+    invocation identity and records `"checkout": "isolated"` together with
+    the command and directory it actually executed. That record must agree
+    between the receipt and its own start marker for the receipt to count.
+  - The isolated checkout lives at `<enrollment>/checkouts/<run id>`,
+    created with a worktree lock whose reason names this enrollment and
+    run (its proof of ownership). The directory and lock are the record,
+    and nothing is written to enrollment state. Only such a checkout is
+    ever removed, never a double-forced foreign lock or a repository-wide
+    prune.
+  - It is removed once its run is over: no start marker exists, or a
+    single receipt records that the process ended and every recorded
+    process is gone. It is held otherwise: after a timeout or lost
+    capture, while a process may live, or while any run record cannot be
+    identified. Root-bound gates stay in place, verified; no project is
+    migrated.
+  - The reviewer's detached checkout is verified after checkout hooks and
+    input preparation, before launch. An altered snapshot launches no
+    reviewer.
+  - A merge base from a shallow repository (at capture, at freshness
+    revalidation and at handoff readiness) counts only when every shallow
+    boundary commit is an ancestor of it. Otherwise review holds and a
+    handoff stays unknown, never superseded. Legacy grafts also hold the
+    revalidation of a preserved review.
+  - A correction reviewer receives `.agent-review-inputs/correction.diff`,
+    the controller's exact previous-H-to-H comparison (no external diff
+    helper, no text conversion, gitlinks included).
+  - Controller comparisons (review inputs, verdict attribution,
+    archive-only checks) always include gitlink changes.
+  - Gates run with `GIT_NO_REPLACE_OBJECTS=1`, and the reviewer's Git and
+    verdict validation (changed paths, standing rules, correction ancestry,
+    cited fix commits) read recorded objects. Each cited fix commit is
+    resolved once and stored as validated; a report citing fixes is
+    refused, with nothing saved, while legacy grafts exist. The
+    repository's own unit suite clears that variable for its disposable
+    fixture repositories, which exercise replacement refs explicitly.
+  Legacy grafts,
   which `--no-replace-objects` does not disable, hold review admission and
   archive adoption, publication and registration with an actionable
   reason. A shallow boundary holds an archive decision only when it hides
@@ -645,7 +683,23 @@ How the controller checks a scenario:
   reviewed-source-to-archive comparison (an unreadable commit or tree is
   never read as "not an ancestor") or a target merge-base comparison that
   fails or cannot be attributed is itself inconclusive, and its public
-  description names only the failed operation. A malformed preserved
+  description names only the failed operation.
+  - Finalization records, in its own save before any later fallible step,
+    that the ready verdict is retired once its bound scenario evidence is
+    confirmed lost (wherever first observed, including inside a readiness
+    check, from the observation itself) or a readable tree change
+    separates the candidate from the reviewed H. From then on the verdict
+    counts as lost everywhere, so restored evidence or a later failure
+    cannot make it current. The public side (receipt duties, PR status,
+    reopening) completes now or on retry.
+  - A malformed or empty receipt part inventory keeps its recorded state,
+    and its delivery decision waits as an obligation through settlement
+    (reported as unresolved) and workflow activation. At activation, a
+    recorded posted state counts as delivery, and a superseded completed
+    handoff's PR description is corrected. A superseded receipt whose
+    delivery is still uncertain keeps its duty until reconciliation
+    decides it (one correction if it was delivered).
+  A malformed preserved
   publication record (no part inventory, or part metadata missing) is a
   named readiness cause, kept unchanged, and finalization still makes its
   scenario-loss decision. Standalone settlement that
