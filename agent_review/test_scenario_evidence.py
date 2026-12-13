@@ -5569,7 +5569,7 @@ class RecoveryPathTests(unittest.TestCase):
         self.no_handoff_published(env)
 
     def test_an_empty_or_blank_retirement_still_retires(self):  # R51-F3
-        for retired in ({}, {"causes": [""], "at": "2026-12-13T00:00:00Z"}):
+        for retired in ({}, {"causes": [""], "at": "2026-12-13T00:00:00Z"}, None):  # R51-F3 (round 53: null)
             with self.subTest(retired=retired):
                 env = self.ready_fixture()
                 enrollment = env.controller().state["enrollment_id"]
@@ -5584,10 +5584,79 @@ class RecoveryPathTests(unittest.TestCase):
         env, enrollment, handoff, reviews = self.handed_off_scenario()
         path = env.controller().dir / "state.json"
         raw = json.loads(path.read_text(encoding="utf-8"))
-        raw["ready_review"]["retired"] = {"causes": [""], "at": ar.now_iso()}  # SIMULATED: a blank surviving cause
+        for retired in ({"causes": [""], "at": ar.now_iso()}, None):  # SIMULATED: a blank cause; a null value
+            raw["ready_review"]["retired"] = retired
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            moved = env.controller().handoff_superseded()
+            self.assertTrue(moved and moved.strip(), (retired, moved))  # superseded, with a nonblank reason
+
+    def test_every_scenario_failure_of_one_scan_is_saved(self):  # R53-F2
+        env = self.fixed(SAVE_LOAD, WHERE)
+        ctl = env.controller()
+        receipts = [ctl.run_gate("smoke", ["--scenario", "save_load"]), ctl.run_gate("smoke", ["--scenario", "where"])]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        enrollment = env.controller().state["enrollment_id"]
+        logs = [env.controller().dir / "evidence" / r["log"] for r in receipts]
+        saved = {log: log.read_bytes() for log in logs}
+        for log in logs:
+            log.unlink()  # both scenarios fail in the first scan
+        real_round = ar.Controller.round_scenario_problems
+
+        def interrupted(ctl, *args, **kwargs):  # interrupted after both failures were observed
+            raise KeyboardInterrupt("simulated interruption after the current-scenario scan")
+        with mock.patch.object(ar.Controller, "round_scenario_problems", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        for log, data in saved.items():
+            log.write_bytes(data)
+        causes = env.controller().state["ready_review"]["retired"]["causes"]
+        self.assertTrue(any("scenario save-load" in c for c in causes), causes)
+        self.assertTrue(any("scenario where" in c for c in causes), causes)
+
+    def test_a_damaged_request_keeps_its_withdrawal_until_repaired(self):  # R50-F5
+        env = self.fixed()
+        record = self.two_part_record(env, "r01-request")
+        part2 = dict(record["parts"][1])
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c["id"] != part2["comment_id"]]  # never stored
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"]["r01-request"].update(state="pending", parts=raw["publications"]["r01-request"]["parts"][:1])
+        path.write_text(json.dumps(raw), encoding="utf-8")  # SIMULATED: the unsent part 2/2 was lost from the record
+        head = t.git(env.work, "rev-parse", "HEAD").strip()
+        ctl = env.controller()
+        with ctl.txn():  # the scenario becomes ineligible: the round's request is withdrawn
+            ctl.withdraw_request({"round": 1, "H": head}, "its scenario evidence no longer verifies")
+        request = env.controller().state["publications"]["r01-request"]
+        self.assertNotEqual("posted", request["state"])  # never promoted from a truncated inventory
+        self.assertTrue(request.get("withdrawal_due"))
+        raw = json.loads(path.read_text(encoding="utf-8"))  # the record is repaired: part 2 restored, never sent
+        part2.update(comment_id=None, url=None, post_attempted=False)
+        raw["publications"]["r01-request"]["parts"].append(part2)
         path.write_text(json.dumps(raw), encoding="utf-8")
-        moved = env.controller().handoff_superseded()
-        self.assertTrue(moved and moved.strip(), moved)  # superseded, with a nonblank reason
+        enrollment = env.controller().state["enrollment_id"]
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual("withdrawn", state["publications"]["r01-request"]["state"])
+        self.assertEqual(1, self.count(env, "round 1 review request is withdrawn"))
+        self.assertFalse([c for c in env.gh.comments_list if part2["marker"] in c["body"]])  # never published
+
+    def test_settlement_keeps_a_damaged_withdrawn_record_with_an_open_attempt(self):  # R53-F1
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        self.two_part_record(env, "probe-withdrawn")
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        record = raw["publications"]["probe-withdrawn"]
+        record["state"] = "withdrawn"
+        record["parts"][1].update(comment_id=None, url=None, post_attempted=True, marker="damaged")  # SIMULATED
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)
+        self.assertIn("probe-withdrawn", json.dumps(out.get("unresolved")))
+        self.assertIn("probe-withdrawn", out.get("pending_publications", []))
 
     def two_part_record(self, env, key):
         """A real two-part publication, fully delivered through the controller (COMMENT_LIMIT lowered)."""

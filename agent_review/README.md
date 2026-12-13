@@ -721,8 +721,9 @@ How the controller checks a scenario:
     next one is read, from the first pre-archive scan through every
     mutating recovery path; status stays read-only). The saved
     retirement is decisive whenever the field is present, even if it is
-    empty or its causes are blank or lost (a nonblank reason is
-    supplied): no
+    null, empty or its causes are blank or lost (a nonblank reason is
+    supplied), and every further distinct cause observed for it is
+    added: no
     handoff receipt is created or published for a retired verdict, even
     once its evidence returns
     or a readable tree change
@@ -748,6 +749,9 @@ How the controller checks a scenario:
     the parts the archive records and gates final readiness, and governs
     amendment reconciliation, review-request withdrawal on every route
     (an attempted request is corrected in advance) and verdict retirement.
+    A request whose inventory is damaged when its round is superseded is
+    never promoted or sent; it records a withdrawal duty that settlement
+    completes once the record is repaired.
     At activation a receipt recorded as posted is
     retracted even while its comment ID is being recovered. A part
     inventory must be complete, and every part numbered (part i of n),
@@ -756,8 +760,9 @@ How the controller checks a scenario:
     replay included. A recorded duty makes the PR
     be read by marker, and an inconclusive lookup never clears it.
     Settlement never indexes a damaged part inventory, and reports a
-    damaged record that is still owed (a pending correction included) as
-    unresolved. An independently failing gate stays the ordinary
+    damaged record that still owes anything (a pending correction, an
+    owed withdrawal, or a surviving unresolved attempt on a terminal
+    record) as unresolved and pending. An independently failing gate stays the ordinary
     not-ready hold and never retires a review.
   A malformed preserved
   publication record (no part inventory, or part metadata missing) is a

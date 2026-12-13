@@ -327,6 +327,18 @@ def part_uncertain(part, duty=False):
     return bool(duty) and "post_attempted" not in part
 
 
+def damaged_record_owed(pub):
+    """For a record whose inventory is damaged (parts_of is None): whether something is still owed, so that it must
+    stay unresolved and pending: not a dict, a recorded duty or owed withdrawal, a non-terminal state, or any surviving
+    part whose delivery is unresolved."""
+    if not isinstance(pub, dict):
+        return True
+    if pub.get("retire_when_delivered") or pub.get("withdrawal_due") or pub.get("state") not in ("superseded", "withdrawn"):
+        return True
+    parts = pub.get("parts")
+    return isinstance(parts, list) and any(isinstance(part, dict) and part_uncertain(part, True) for part in parts)
+
+
 def parts_of(pub):
     """A publication's part list, or None for a malformed record (named by readiness; never indexed, never changed:
     its delivery decision waits for a repaired record)."""
@@ -4489,8 +4501,10 @@ class Controller:
         request = self.state.get("publications", {}).get(f"r{rnd['round']:02d}-request")
         if not request or request["state"] in ("superseded", "withdrawn"):
             return
-        if parts_of(request) is None:
-            return  # damaged: kept unchanged and named by readiness; never classified from a guess
+        if parts_of(request) is None:  # damaged: never classified from a guess; the withdrawal is owed
+            if isinstance(request, dict) and not request.get("withdrawal_due"):
+                request["withdrawal_due"] = {"round": rnd["round"], "H": rnd["H"], "why": why}
+            return
         delivered = [q for q in request["parts"] if q.get("comment_id")]
         if not delivered and any(part_uncertain(q) for q in request["parts"]) \
                 and f"r{rnd['round']:02d}-request-withdrawn" not in self.state.get("publications", {}):
@@ -6855,7 +6869,10 @@ class Controller:
         delivery is still unconfirmed is corrected in advance; a request found fully delivered is settled."""
         key = f"r{rnd['round']:02d}-request"
         request = self.state.get("publications", {}).get(key)
-        if not request or request["state"] in ("superseded", "withdrawn"):
+        if not request or request.get("state") in ("superseded", "withdrawn"):
+            return
+        if parts_of(request) is None:  # damaged: the withdrawal duty is recorded and finished after repair
+            self.retire_request(rnd, reason)
             return
         self.visible_parts(key, request)
         uncertain = any(part_uncertain(q) for q in request["parts"])
@@ -6954,7 +6971,7 @@ class Controller:
         the transcript records separates the candidate from ready_review.H. The verdict then counts as lost
         everywhere (ready_scenario_problems), so restored evidence or a later failure cannot make it current; the
         public side (receipt duties, PR status, reopening) is completed by the normal recovery, now or on retry."""
-        if not ready or ready.get("retired"):
+        if not ready or "retired" in ready:
             return
         causes = []
         try:
@@ -6974,15 +6991,25 @@ class Controller:
     def persist_loss(self, causes):
         """Save, at once and before any further fallible step, that the ready verdict is retired for these causes."""
         ready = self.state.get("ready_review")
-        if causes and ready and not ready.get("retired"):
+        causes = [c for c in causes or [] if isinstance(c, str) and c.strip()]
+        if not causes or not ready:
+            return
+        if "retired" not in ready:
             with self.txn():
                 self.state["ready_review"]["retired"] = {"causes": list(causes), "at": now_iso()}
+            return
+        retired = ready["retired"]
+        known = retired.get("causes") if isinstance(retired, dict) and isinstance(retired.get("causes"), list) else None
+        added = [c for c in causes if known is not None and c not in known]
+        if added:  # the first retirement stays; every further distinct cause observed for it is added
+            with self.txn():
+                self.state["ready_review"]["retired"]["causes"] = list(known) + added
 
     def saved_retirement(self, ready):
         """The retirement saved for this ready verdict, read from current state (never from a stale copy)."""
         saved = self.state.get("ready_review")
         for record in (ready, saved):
-            if isinstance(record, dict) and record.get("retired") is not None and "retired" in record \
+            if isinstance(record, dict) and "retired" in record \
                     and record.get("H") == ready.get("H") and record.get("round") == ready.get("round"):
                 causes = record["retired"].get("causes") if isinstance(record["retired"], dict) else None
                 if isinstance(causes, list) and causes and all(isinstance(c, str) and c.strip() for c in causes):
@@ -7435,7 +7462,7 @@ class Controller:
             parts = parts_of(publication)
             state = publication.get("state") if isinstance(publication, dict) else None
             if parts is None:
-                if state not in ("superseded", "withdrawn") or publication.get("retire_when_delivered"):
+                if damaged_record_owed(publication):
                     pending.append(key)
             elif state not in ("posted", "superseded", "withdrawn") or any(
                     part_uncertain(part, publication.get("retire_when_delivered")) for part in parts):
@@ -8171,12 +8198,13 @@ class Controller:
             unchecked = self.retire_interrupted_handoff_intent()  # an interrupted finalization's receipt, if obsolete
             if unchecked:  # its branch could not be verified: reported as unresolved, never as settled
                 unresolved.append(unchecked)
+            self.finish_due_withdrawals()  # a repaired request owed a withdrawal is withdrawn now
             self.honor_receipt_obligations()  # recorded as delivered: its retraction is queued and sent below
-            unresolved += [f"{key} (its part inventory is missing, so its delivery and retirement cannot be "
-                           "reconciled until the record is repaired)"
+            unresolved += [f"{key} (its part inventory is missing or damaged: absent, malformed, unnumbered or "
+                           "truncated parts; its delivery, retirement or withdrawal cannot be reconciled until the "
+                           "record is repaired)"
                            for key, pub in self.state.get("publications", {}).items()
-                           if parts_of(pub) is None and (not isinstance(pub, dict) or pub.get("retire_when_delivered")
-                                                          or pub.get("state") not in ("superseded", "withdrawn"))]
+                           if parts_of(pub) is None and damaged_record_owed(pub)]
             self.save()
             sent = []
             for key, pub in sorted(self.state.get("publications", {}).items(),
@@ -9985,20 +10013,42 @@ class Controller:
         and handoff receipts are excluded: finish_round/finalize re-check their prerequisites before sending them."""
         if getattr(self, "_txn_depth", 0):
             return  # deferred to the caller, after the transaction is persisted
-        if any(pub.get("retire_when_delivered") for pub in self.state.get("publications", {}).values()):
+        if any(isinstance(pub, dict) and (pub.get("retire_when_delivered") or pub.get("withdrawal_due"))
+               for pub in self.state.get("publications", {}).values()):
             with self.txn():
+                self.finish_due_withdrawals()
                 self.honor_receipt_obligations()
         # in the persisted numeric order the messages were queued (never the state file's key order, which is
         # lexical after a reload: status-10 would precede status-7)
-        for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
-            if pub["state"] == "pending" and not VERDICT_KEY_RE.match(key) and not self.request_held(key):
-                self.send(key, pub)
+        for key, pub in sorted(self.state.get("publications", {}).items(),
+                               key=lambda item: item[1].get("seq", 0) if isinstance(item[1], dict) else 0):
+            if isinstance(pub, dict) and pub.get("state") == "pending" and not VERDICT_KEY_RE.match(key) \
+                    and not self.request_held(key):
+                self.send(key, pub)  # a damaged inventory is held by send itself, named
         if self.state.get("public_ops"):
             self.settle_public_ops()
 
+    def finish_due_withdrawals(self):
+        """Inside a transaction: a request whose withdrawal was owed while its inventory was damaged is withdrawn once
+        the inventory is valid again (retire_request); while still damaged it stays owed (and is never sent)."""
+        for key, pub in list(self.state.get("publications", {}).items()):
+            due = pub.get("withdrawal_due") if isinstance(pub, dict) else None
+            if not due or parts_of(pub) is None:
+                continue
+            pub.pop("withdrawal_due")
+            if pub.get("state") not in ("superseded", "withdrawn"):
+                self.visible_parts(key, pub)
+                self.retire_request({"round": due.get("round"), "H": due.get("H") or ""}, due.get("why") or
+                                    "the round was superseded while this record was damaged")
+                if pub["state"] == "pending" and all(q.get("comment_id") for q in pub["parts"]):
+                    pub["state"] = "posted"  # delivered in full: settled, corrected by retire_request
+
     def request_held(self, key):
         """A review request whose round's scenario evidence fails is never sent by any replay path (resume, review,
-        run): the review path withdraws it instead (scenario_stop)."""
+        run): the review path withdraws it instead (scenario_stop). A request owed a withdrawal is never sent."""
+        pub = self.state.get("publications", {}).get(key)
+        if isinstance(pub, dict) and pub.get("withdrawal_due"):
+            return True
         m = re.fullmatch(r"r(\d{2,})-request", key)
         rounds = self.state.get("rounds") or []
         if not m or not 0 < int(m.group(1)) <= len(rounds):
