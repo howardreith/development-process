@@ -5524,9 +5524,9 @@ class RecoveryPathTests(unittest.TestCase):
         if made.returncode != 0:
             self.skipTest("per-directory case sensitivity is unavailable: " + (made.stdout + made.stderr).strip())
         (env.work / "Data").mkdir()
-        (env.work / "data").mkdir()
-        if len({p.name for p in env.work.iterdir()} & {"Data", "data"}) != 2:
+        if (env.work / "data").exists():  # the setting was accepted but lookups still fold case
             self.skipTest("the directory did not become case-sensitive")
+        (env.work / "data").mkdir()
         t.git(env.work, "config", "core.ignorecase", "false")
         (env.work / "Data" / "menu.txt").write_text("menu\n", encoding="utf-8")
         (env.work / "data" / "save.txt").write_text("save\n", encoding="utf-8")
