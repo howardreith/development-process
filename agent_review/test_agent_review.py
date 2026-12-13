@@ -200,11 +200,18 @@ class FakeReviewer:
         return self.prov.get(thread_id, {"rollout_found": False})
 
 
-def finding(fid, blocks=True, category="defect"):
+SIMULATED_BASIS = {"kind": "requirement", "reference": "mission", "consequence": "simulated consequence",
+                   "evidence": "simulated evidence", "origin": "earlier_omission",
+                   "origin_rationale": "simulated: material and needed now", "related_to": []}
+
+
+def finding(fid, blocks=True, category="defect", **basis):
+    """A simulated reviewer finding. Its default basis (a requirement of the authenticated mission, raised as a material
+    earlier omission) is acceptable in any round; tests of the basis rules override fields through **basis."""
     return {"id": fid, "priority": "P1", "category": category, "blocks_readiness": blocks,
             "blocking_rationale": "simulated", "title": f"simulated finding {fid}", "trigger": "t", "expected": "e",
             "actual": "a", "location": {"file": "feature.txt", "line": 1}, "acceptance_ids": ["X1"],
-            "requested_correction": "c", "requested_evidence": "v"}
+            "basis": {**SIMULATED_BASIS, **basis}, "requested_correction": "c", "requested_evidence": "v"}
 
 
 def review_result(request, decision, findings=(), assessments=()):
@@ -278,13 +285,27 @@ class FakeDeveloper:
                 "transcript_models": getattr(action, "transcript_models", [model])}
 
 
-def report(env, checkpoint, dispositions=(), status="checkpoint_ready", restoration="not_applicable", validation=None):
+def report(env, checkpoint, dispositions=(), status="checkpoint_ready", restoration="not_applicable", validation=None,
+           evidence_delta=None):
+    """A simulated developer report. Unless a test supplies evidence_delta, it carries one unique simulated
+    observation, so a resubmission of an unchanged candidate is admissible; the dispatch tests pass their own."""
+    if evidence_delta is None:
+        token = uuid.uuid4().hex[:8]
+        evidence_delta = [{"kind": "observation", "reference": f"simulated-observation-{token}", "finding_ids": [],
+                           "shows": f"simulated new observation {token}"}]
     return {"schema_version": "agent-review.developer.v1", "status": status, "checkpoint_id": checkpoint,
             "candidate_commit": git(env.work, "rev-parse", "HEAD"), "summary": "simulated developer report",
             "validation": validation or [{"command": "python -m unittest", "required": True, "result": "pass",
                                           "duration": "1s", "scope_and_limits": "simulated"}],
-            "dispositions": list(dispositions), "evidence_refs": [], "runtime_restoration": restoration,
-            "blocker": None, "owner_decision_needed": None}
+            "dispositions": list(dispositions), "evidence_refs": [], "evidence_delta": list(evidence_delta),
+            "runtime_restoration": restoration, "blocker": None, "owner_decision_needed": None}
+
+
+def diagnosis(fid, evidence):
+    """A simulated repair diagnosis for the obligation of fid, with distinct new evidence."""
+    return {"finding_id": fid, "underlying_blocker": "simulated obligation", "why_repairs_failed": "simulated",
+            "required_property": "simulated property", "changed_approach": "simulated new approach",
+            "new_evidence": f"simulated discriminating evidence: {evidence}"}
 
 
 def fixed(fid, sha):
@@ -403,9 +424,13 @@ class Base(unittest.TestCase):
         self.env = Env(self.mode)
         self.addCleanup(self.env.cleanup)
 
-    def submit(self, ctl, checkpoint, dispositions=()):
-        """Foreground developer: submit a report, then run one review round."""
-        error = ctl.accept_report(report(self.env, checkpoint, dispositions))
+    def submit(self, ctl, checkpoint, dispositions=(), diagnose=False):
+        """Foreground developer: submit a report, then run one review round. diagnose: attach a fresh diagnosis for
+        every obligation the controller requires one for (after two unsuccessful repairs)."""
+        data = report(self.env, checkpoint, dispositions)
+        if diagnose:
+            data["repair_diagnoses"] = [diagnosis(fid, uuid.uuid4().hex[:8]) for fid in ctl.required_repair_diagnoses()]
+        error = ctl.accept_report(data)
         self.assertIsNone(error)
         ctl.transition("review", "test submit")
         return ctl.review_round()
@@ -1002,7 +1027,7 @@ class LimitTests(Base):
         for n in range(4):
             sha = env.commit("feature.txt", f"repair attempt {n}" + chr(10), f"repair attempt {n}")
             env.push()
-            self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", sha)]))
+            self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", sha)], diagnose=True))
         self.assertEqual("ACTIVE", ctl.state["status"])
         self.assertEqual((5, 0), (ctl.state["findings"]["R1-F1"]["rounds_open"],
                                   ctl.state["findings"]["R1-F1"]["stalled_rounds"]))
@@ -1025,12 +1050,12 @@ class LimitTests(Base):
         for n in range(2):
             env.commit("other.txt", f"unrelated {n}" + chr(10), f"unrelated {n}")
             env.push()
-            self.submit(ctl, "phase-1", [fixed("R1-F1", fix)])  # the same rejected fix again
+            self.submit(ctl, "phase-1", [fixed("R1-F1", fix)], diagnose=True)  # the same rejected fix again
         self.assertEqual(2, ctl.state["findings"]["R1-F1"]["stalled_rounds"])
         env.commit("other.txt", "unrelated 2" + chr(10), "unrelated 2")
         env.push()
         with self.assertRaises(ar.Stop) as stop:
-            self.submit(ctl, "phase-1", [fixed("R1-F1", fix)])
+            self.submit(ctl, "phase-1", [fixed("R1-F1", fix)], diagnose=True)
         self.assertIn("no progress: R1-F1 open without a new repair attempt", stop.exception.reason)
 
     def test_the_same_fix_cited_under_other_spellings_is_not_a_new_attempt(self):
@@ -1049,11 +1074,11 @@ class LimitTests(Base):
         for n, spelling in enumerate((fix[:10], fix[:8])):
             env.commit("other.txt", f"unrelated {n}" + chr(10), f"unrelated {n}")
             env.push()
-            self.submit(ctl, "phase-1", [fixed("R1-F1", spelling)])
+            self.submit(ctl, "phase-1", [fixed("R1-F1", spelling)], diagnose=True)
         env.commit("other.txt", "unrelated 2" + chr(10), "unrelated 2")
         env.push()
         with self.assertRaises(ar.Stop) as stop:
-            self.submit(ctl, "phase-1", [fixed("R1-F1", fix[:12])])
+            self.submit(ctl, "phase-1", [fixed("R1-F1", fix[:12])], diagnose=True)
         self.assertIn("no progress: R1-F1", stop.exception.reason)
 
     def test_new_repairs_each_cited_as_head_are_new_attempts(self):
@@ -1069,7 +1094,7 @@ class LimitTests(Base):
         for n in range(4):
             env.commit("feature.txt", f"repair {n}" + chr(10), f"repair {n}")
             env.push()
-            self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", "HEAD")]))
+            self.assertEqual("changes_required", self.submit(ctl, "phase-1", [fixed("R1-F1", "HEAD")], diagnose=True))
         self.assertEqual(("ACTIVE", 0), (ctl.state["status"], ctl.state["findings"]["R1-F1"]["stalled_rounds"]))
         cited = [r["fix_commits"]["R1-F1"] for r in ctl.state["rounds"][1:]]
         self.assertEqual(4, len({c[0] for c in cited}))  # four distinct full commit IDs
@@ -7516,7 +7541,11 @@ class ResumeGuidanceTests(Base):
                          ar.read_json(env.dir / "state.json")["last_report_guidance"])
         self.assert_needs_report(env)  # the revision number alone makes it stale
 
-        env.developer.script += [rebut_again]  # a fresh revision-3 report on that same commit is reviewed
+        def rebut_diagnosed(e):  # two rebuttals of R1-F1 were rejected: the next submission carries a diagnosis
+            data = rebut_again(e)
+            data["repair_diagnoses"] = [diagnosis("R1-F1", "revision 3 approach")]
+            return data
+        env.developer.script += [rebut_diagnosed]  # a fresh revision-3 report on that same commit is reviewed
         env.reviewer.script += [self.NO_PROGRESS]
         code, out = self.resume(env.controller(), "continue under revision 3")
         self.assertEqual(ar.EXIT_BLOCKED, code)
@@ -8593,7 +8622,7 @@ class ReviewerContinuationTests(OwnerFlowFixture, Base):
         self.assertIn("evidence that the owner's mission, amendments or this checkpoint's contract explicitly require "
                       "and that is still missing", correction["prompt"])  # owner-required evidence can still block
         self.assertNotIn(settled, first["prompt"])
-        self.assertIn("A first review\n   must be complete", first["prompt"])
+        self.assertIn("deliberately examine the complete relevant implementation", first["prompt"])  # consolidated
         self.assertEqual("feature.txt", git(env.work, "diff", "--name-only", r1["H"], fix["sha"]))
         nxt = env.developer.calls[1]
         self.assertTrue(nxt["resume"])  # an ordinary continuation of the same session
@@ -15859,7 +15888,11 @@ class ForegroundSprintTests(unittest.TestCase):
             # an explicitly empty diagnosis list means the same as an omitted one
             self.assertIn("unchanged", incoming.admit_report({**same, "repair_diagnoses": []}, "other template"))
             self.assertEqual(2, len(env.reviewer.calls))  # no review was spent on it
-            changed = {**same, "dispositions": [{**fixed("R1-F1", head), "evidence": "fixture covers the boundary"}]}
+            # materially new evidence on the same commit: a specific new item (reworded disposition prose alone is
+            # a redundant resubmission under the dispatch rules and earns no review)
+            changed = {**same, "dispositions": [{**fixed("R1-F1", head), "evidence": "fixture covers the boundary"}],
+                       "evidence_delta": [{"kind": "source", "reference": "feature.txt", "finding_ids": ["R1-F1"],
+                                           "shows": "the fixture covers the failed boundary"}]}
             env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
             self.assertIsNone(incoming.admit_report(changed, "materially new evidence"))
             self.assertEqual("ready_for_owner_review", incoming.review_round())

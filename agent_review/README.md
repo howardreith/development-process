@@ -732,6 +732,30 @@ Limits of this pilot:
 - Qualification evidence that becomes invalid after the archive commit needs a fresh review, because the delayed
   gates cannot run on the archive commit.
 
+### Review convergence: materiality, evidence deltas and diagnosis
+
+Protocol section 6.1 is the contract. Every enrollment of this version follows these rules.
+
+- **Reviewer findings carry a `basis`.** The review request lists the references accepted for that round. A
+  blocking finding without a material basis, or a late blocker without a checkable origin, makes the whole result
+  invalid. The controller retries with its reasons and never rewrites the verdict. Follow-ups are recorded and
+  never block.
+- **Resubmitting the same candidate needs new evidence.** Add `evidence_delta` items to the report. Each has a
+  `kind` (`gate`, `source`, `contract` or `observation`), a `reference`, `finding_ids` and `shows`. A reworded
+  rebuttal, a repeated claim, a rerun gate with the same outcome, or the same claim at another line number is
+  refused before any reviewer is launched. The refusal names the prior assessment.
+- **Diagnose after two unsuccessful repairs of one obligation.** `status` lists them under
+  `repair_diagnoses_required`. Add a `repair_diagnoses` entry naming any finding of the obligation before
+  resubmitting.
+- **Direct CLI review.** Use `prompts/direct-review.md`, then judge the result with the same rules:
+
+  ```
+  python $ar check-review --result <result.json> --context <context.json>
+  python $ar check-review --enrollment <id> [--round N] [--result <result.json>]
+  ```
+
+  Without `--result`, the command prints the round's context. A rejected result is not a verdict.
+
 ### Owner transfer to an interactive Codex thread or Claude session
 
 The enrollment belongs to the task; its foreground developer assignment can be replaced. An owner instruction to

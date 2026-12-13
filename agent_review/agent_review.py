@@ -48,6 +48,22 @@ DIAGNOSIS_FIELDS = ("underlying_blocker", "why_repairs_failed", "required_proper
 REVIEW_SCHEMA_FILE = "review-result.v1.schema.json"
 REPORT_SCHEMA_FILE = "developer-report.v1.schema.json"
 HERE = Path(__file__).resolve().parent
+
+
+def _package_module(name):
+    """A behavior module of this same immutable package, loaded by path, so another version's copy on sys.path or in
+    sys.modules can never stand in for it."""
+    import importlib.util
+    key = f"_agent_review_{name}_{abs(hash(str(HERE))):x}"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, HERE / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+review_policy = _package_module("review_policy")  # the verdict and dispatch rules, shared with check-review
 COMMENT_LIMIT = 60000
 EXIT_OK, EXIT_BLOCKED, EXIT_PAUSED, EXIT_USAGE = 0, 2, 3, 4
 
@@ -105,19 +121,10 @@ STATUS_KEY_RE = re.compile(r"status-\d+-[a-z_]+")
 VERDICT_KEY_RE = re.compile(r"^(r\d+-review|final-status-[0-9a-f]{10})$")
 NEW_FINDING_ID = "R{round}-F"
 UNCERTAIN_SEND_WINDOW_S = 600
-POSITIVE_ASSESSMENTS = {"fix_verified", "rebuttal_accepted", "deferral_accepted"}
-REJECTING_ASSESSMENTS = {"fix_rejected", "rebuttal_rejected", "deferral_rejected", "still_open"}
-COMPATIBLE_ASSESSMENTS = {
-    "fixed": {"fix_verified", "fix_rejected", "still_open"},
-    "rebutted": {"rebuttal_accepted", "rebuttal_rejected", "still_open"},
-    "deferred_optional": {"deferral_accepted", "deferral_rejected", "still_open"},
-    "unresolved_blocker": {"still_open"},
-    None: {"still_open"},
-}
-DECISIONS_BY_TYPE = {
-    "intermediate": {"changes_required", "checkpoint_passed", "blocked"},
-    "final": {"changes_required", "ready_for_owner_review", "review_passed_qualification_pending", "blocked"},
-}
+POSITIVE_ASSESSMENTS = review_policy.POSITIVE_ASSESSMENTS
+REJECTING_ASSESSMENTS = review_policy.REJECTING_ASSESSMENTS
+COMPATIBLE_ASSESSMENTS = review_policy.COMPATIBLE_ASSESSMENTS
+DECISIONS_BY_TYPE = review_policy.DECISIONS_BY_TYPE
 DEVELOPER_SELF_REVIEW = """Before submitting a checkpoint_ready report, perform one deliberate self-review of the
 completed checkpoint. A finished PR-sized chunk may have its own agreed scope; it need not deliver the entire sprint.
 - On the first submission, inspect the full proposed diff and relevant surrounding code against the checkpoint's
@@ -3163,40 +3170,93 @@ class Controller:
             raise Stop("BLOCKED", f"foreground sprint {sprint['id']} exhausted its shared work allowance")
 
     def required_repair_diagnoses(self):
-        """Count rejected correction submissions, excluding discovery and unchanged open blockers."""
-        if "sprint" not in self.state:
-            return {}
+        """{group representative: rejected correction rounds} for every open blocking obligation whose repairs were
+        rejected at least twice. Findings linked by related_to share one obligation, so changing IDs cannot hide
+        repeated failed repairs. Discovery and unchanged open blockers are not repairs."""
+        ledger = self.state.get("findings", {})
+        groups = review_policy.obligation_groups(ledger)
+        members = collections.defaultdict(list)
+        for fid, root in groups.items():
+            members[root].append(fid)
         required = {}
-        for fid, entry in self.state.get("findings", {}).items():
-            if entry["status"] != "open" or not entry.get("blocks_readiness"):
+        for root, fids in members.items():
+            if not any(ledger[f]["status"] == "open" and ledger[f].get("blocks_readiness") for f in fids):
                 continue
-            rounds = {a["round"] for a in entry.get("assessments", [])
+            # an unsuccessful repair of the obligation: a member's repair was rejected, or a verified repair was
+            # followed by a new finding that continues the same obligation (the same failure, another example)
+            rounds = {a["round"] for f in fids for a in ledger[f].get("assessments", [])
                       if a["assessment"] in REJECTING_ASSESSMENTS}
+            rounds |= {ledger[f].get("first_round") for f in fids if ledger[f].get("related_to")}
             corrections = [r for r in self.state["rounds"] if r["round"] in rounds and r["status"] == "accepted"
-                           and any(d["finding_id"] == fid and d["disposition"] in ("fixed", "rebutted")
-                                   for d in r["report"]["dispositions"])]
+                           and any(d["finding_id"] in fids and d["disposition"] in ("fixed", "rebutted")
+                                   for d in (r.get("report") or {}).get("dispositions", []))]
             if len(corrections) >= 2:
-                required[fid] = corrections
+                required[root] = corrections
         return required
 
     def repair_diagnosis_problem(self, report):
         supplied = report.get("repair_diagnoses", [])
-        diagnoses = {d["finding_id"]: d for d in supplied}
+        groups = review_policy.obligation_groups(self.state.get("findings", {}))
+        diagnoses = {groups.get(d["finding_id"], d["finding_id"]): d for d in supplied}
         required = self.required_repair_diagnoses()
         if len(supplied) != len(diagnoses) or diagnoses.keys() != required.keys():
-            return "repair_diagnoses must contain one entry for each required finding: " + ", ".join(sorted(required))
-        for fid, corrections in required.items():
-            diagnosis = diagnoses[fid]
+            return ("repair_diagnoses must contain one entry for each required finding: " + ", ".join(sorted(required))
+                    + " (one per obligation; any finding of the obligation may carry it)")
+        for root, corrections in required.items():
+            diagnosis = diagnoses[root]
             if any(not diagnosis[k].strip() for k in DIAGNOSIS_FIELDS):
-                return f"{fid}: every diagnosis field needs a specific answer"
+                return f"{root}: every diagnosis field needs a specific answer"
+            fids = {f for f, r in groups.items() if r == root}
             evidence = diagnosis["new_evidence"].strip()
             previous = {d["evidence"].strip() for r in corrections for d in r["report"]["dispositions"]
-                        if d["finding_id"] == fid}
+                        if d["finding_id"] in fids}
             previous.update(d["new_evidence"].strip() for r in corrections for d in r["report"].get("repair_diagnoses", [])
-                            if d["finding_id"] == fid)
+                            if groups.get(d["finding_id"], d["finding_id"]) == root)
             if evidence in previous:
-                return f"{fid}: a rejected correction's evidence cannot be resubmitted as new evidence"
+                return f"{root}: a rejected correction's evidence cannot be resubmitted as new evidence"
         return None
+
+    def gate_outcomes(self, commit):
+        """{declared gate: passed, failed or absent} on commit, from controller receipts."""
+        status = self.gate_status(commit)
+        return {g: ("passed" if status[g][0] else "failed") if g in status else "absent"
+                for g in sorted(self.cfg.get("gates") or {})}
+
+    def dispatch_problem(self, report, head):
+        """(refusal or None, new evidence references) for a checkpoint_ready report on head. After a rejected review
+        of the same substantive candidate (the same commit, or one whose only differences are transcript records)
+        under the same owner amendments, the report must bring evidence that is new by deterministic comparison
+        (review_policy.novel_evidence). Rewording, a repeated assertion or rebuttal, and regenerated identical
+        evidence earn no review."""
+        delta = report.get("evidence_delta") or []
+        problems = review_policy.evidence_delta_problems(delta, {
+            "tracked_paths": lambda path: bool(path) and self.git.ok("cat-file", "-e", f"{head}:{path}"),
+            "requirement_refs": self.requirement_refs(), "gates": sorted(self.cfg.get("gates") or {})})
+        if problems:
+            return "; ".join(problems), []
+        refs = [f"{i['kind']}:{i['reference']}" for i in delta]
+        rounds = [r for r in self.state["rounds"] if r.get("status") == "accepted"
+                  and r.get("checkpoint_id") == self.checkpoint["id"]]
+        previous = rounds[-1] if rounds else None
+        if not previous or previous.get("decision") != "changes_required" \
+                or self.binding_of(previous, "amendments") != self.current_binding("amendments") \
+                or (previous["H"] != head and self.changed_paths(previous["H"], head)):
+            return None, refs  # a changed candidate, an amended task or a first review: every item is available
+        same = [r for r in rounds if r["H"] == head or not self.changed_paths(r["H"], head)]
+        earlier_items = [i for r in same for i in (r.get("report") or {}).get("evidence_delta") or []]
+        earlier_gates = [(r.get("policy_inputs") or {}).get("gate_outcomes") or {} for r in same]
+        new = review_policy.novel_evidence(delta, earlier_items, self.gate_outcomes(head), earlier_gates)
+        if new:
+            return None, [f"{i['kind']}:{i['reference']}" for i in new]
+        ledger = self.state.get("findings", {})
+        prior = "; ".join(f"{fid}: " + (((ledger.get(fid) or {}).get("assessments") or [{}])[-1].get("assessment")
+                                        or f"raised in round {(ledger.get(fid) or {}).get('first_round')}")
+                          for fid in self.state.get("pending_findings", [])) or "no open findings"
+        return (f"round {previous['round']} already reviewed this candidate ({short(previous['H'])}) and required "
+                f"changes ({prior}). This report adds no new evidence: rewording, a repeated assertion or rebuttal, "
+                "and regenerated identical evidence earn no new review. Commit a correction, or add an evidence_delta "
+                "item not cited before that shows something new (a changed gate outcome, a source location, a "
+                "contract reference or an observation)"), []
 
     def worktree_missing(self):
         """The enrolled worktree folder no longer exists (for example removed after the PR merged)."""
@@ -4503,12 +4563,7 @@ class Controller:
             string_type = {"type": "string"}
             schema["properties"].update(
                 self_review=string_type,
-                criterion_evidence={"type": "object", "additionalProperties": string_type},
-                repair_diagnoses={"type": "array", "items": {
-                    "type": "object", "additionalProperties": False,
-                    "required": ["finding_id", *DIAGNOSIS_FIELDS],
-                    "properties": {k: string_type for k in ("finding_id", *DIAGNOSIS_FIELDS)},
-                }})
+                criterion_evidence={"type": "object", "additionalProperties": string_type})
         errors = validate_schema(report, schema)
         if errors:
             return "report does not match agent-review.developer.v1: " + "; ".join(errors[:8])
@@ -4542,6 +4597,11 @@ class Controller:
             if previous and previous["H"] == report["candidate_commit"] and all(
                     substance(previous["report"], k) == substance(report, k) for k in evidence_keys):
                 return "the candidate and its submitted evidence are unchanged; investigate before asking for another review"
+        if "sprint" not in self.state and report["status"] == "checkpoint_ready" \
+                and report["runtime_restoration"] != "pending":
+            problem = self.repair_diagnosis_problem(report)  # every enrollment (sprint children above)
+            if problem:
+                return problem
         # headless: the guidance included in the input of the invocation that returned this report (foreground
         # enrollments never carry guidance)
         report_binding = self.binding_of(self.state["developer"].get("launch")) \
@@ -4597,6 +4657,9 @@ class Controller:
         if earlier:  # a later green run of the same candidate does not erase a known product failure
             return (f"candidate {short(head)} failed qualification (gate {earlier[-1]['gate']} after round "
                     f"{earlier[-1]['round']}); commit a correction and submit it for a new review")
+        problem, new_evidence = self.dispatch_problem(report, head)
+        if problem:  # nothing a review could decide differently: no reviewer is launched
+            return problem
         pending = set(self.state.get("pending_findings", []))
         ledger = self.state.get("findings", {})
         disposed = [d["finding_id"] for d in report["dispositions"]]
@@ -4610,8 +4673,7 @@ class Controller:
         for item in report["dispositions"]:
             entry = ledger[item["finding_id"]]
             if item["disposition"] == "deferred_optional" and (entry["blocks_readiness"] or
-                                                               entry.get("correctness_obligation") or
-                                                               entry.get("category") == "defect"):
+                                                               review_policy.entry_obligation(entry)):
                 return (f"{item['finding_id']} blocks readiness or is an actionable correctness finding and cannot "
                         "be deferred as optional")
             if item["disposition"] == "fixed":
@@ -4629,7 +4691,7 @@ class Controller:
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
-                          last_report_fix_commits=fix_commits,
+                          last_report_fix_commits=fix_commits, last_report_new_evidence=new_evidence,
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
                                                 "guidance_sha256": report_binding[1]},
@@ -4733,7 +4795,7 @@ class Controller:
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
                    "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments"),
-                   **self.staged_round_fields(candidate["H"])}
+                   **self.staged_round_fields(candidate["H"]), "policy_inputs": self.round_policy_inputs(candidate)}
             self.state["rounds"].append(rnd)
             self.state["active_round"] = number
             self.save()
@@ -5137,99 +5199,57 @@ class Controller:
                 "raw_result_if_rejected": raw.decode("utf-8", "replace")[:4000] if reasons else None}
 
     def semantic_problems(self, rnd, result):
-        reasons = []
-        for key, ours in (("request_id", rnd["request_id"]), ("round", rnd["round"]),
-                          ("checkpoint_id", rnd["checkpoint_id"]), ("checkpoint_type", rnd["checkpoint_type"]),
-                          ("candidate_commit", rnd["H"])):
-            if result[key] != ours:
-                reasons.append(f"echoed {key} {result[key]!r} does not match controller value {ours!r}")
-        decision = result["decision"]
-        passing = decision in ("checkpoint_passed", "ready_for_owner_review", STAGED_DECISION)
-        if decision not in DECISIONS_BY_TYPE[rnd["checkpoint_type"]]:
-            reasons.append(f"decision {decision} is not valid for a {rnd['checkpoint_type']} checkpoint")
-        due = rnd.get("qualification_due") or []
-        if decision == STAGED_DECISION and not due:
-            reasons.append(f"{STAGED_DECISION} is available only when staged validation has delayed gates outstanding "
-                           "for this candidate; none are")
-        if decision == "ready_for_owner_review" and due:  # never an early ready verdict, never rewritten into one
-            reasons.append("delayed gates " + ", ".join(due) + " have not run on this candidate: a passing final "
-                           f"decision must be {STAGED_DECISION}")
-        blocking = [f for f in result["findings"] if f["blocks_readiness"]]
-        if passing and blocking:
-            reasons.append("a passing decision lists findings that block readiness")
-        if passing and result["evidence_assessment"]["required_gaps"]:
-            reasons.append("a passing decision lists required evidence gaps")
-        if decision == "changes_required" and not blocking:
-            reasons.append("changes_required without any finding that blocks readiness")
-        for label, text in (("decision_rationale", result["decision_rationale"]),
-                            ("summary.delivered_behavior", result["summary"]["delivered_behavior"]),
-                            ("summary.scope_reviewed", result["summary"]["scope_reviewed"])):
-            if not text.strip():
-                reasons.append(f"{label} is blank")
-        evidence = result["evidence_assessment"]
-        for key, items in evidence.items():
-            if any(not item.strip() for item in items):
-                reasons.append(f"evidence_assessment.{key} contains a blank entry")
-        if passing and not [i for i in evidence["inspected"] if i.strip()]:
-            reasons.append("a passing decision names no inspected evidence")
-        for a in result["prior_finding_assessments"]:
-            if not a["rationale"].strip():
-                reasons.append(f"{a['finding_id']}: assessment rationale is blank")
-        for f in result["findings"]:
-            if f["id"] not in self.state.get("findings", {}) and \
-                    not re.fullmatch(rf"R{rnd['round']}-F[1-9]\d*", f["id"]):
-                reasons.append(f"new finding ID {f['id']!r} does not use the form R{rnd['round']}-F<n>")
-            for field in ("title", "trigger", "expected", "actual", "blocking_rationale", "requested_correction",
-                          "requested_evidence"):
-                if not f[field].strip():
-                    reasons.append(f"{f['id']}: {field} is blank")
-        ids = [f["id"] for f in result["findings"]]
-        if len(ids) != len(set(ids)):
-            reasons.append("duplicate finding IDs")
-        ledger = self.state.get("findings", {})
-        for f in result["findings"]:
-            if f["category"] == "required_gap" and not f["blocks_readiness"]:
-                reasons.append(f"{f['id']}: a required_gap must block readiness (contradictory classification)")
-            prior = ledger.get(f["id"])
-            if prior and prior.get("status") == "open" and prior.get("blocks_readiness") and not f["blocks_readiness"]:
-                reasons.append(f"{f['id']}: an open blocking finding cannot be restated as non-blocking")
-        pending = set(rnd["pending_findings"])
-        assessed = [a["finding_id"] for a in result["prior_finding_assessments"]]
-        if len(assessed) != len(set(assessed)):
-            reasons.append("duplicate prior-finding assessments")
-        if pending - set(assessed):
-            reasons.append("prior findings not assessed: " + ", ".join(sorted(pending - set(assessed))))
-        if set(assessed) - pending:
-            reasons.append("assessments for findings that were not pending: " + ", ".join(sorted(set(assessed) - pending)))
-        open_after = {fid for fid, e in ledger.items() if e["status"] == "open"} | set(ids)
-        for a in result["prior_finding_assessments"]:
-            entry = ledger.get(a["finding_id"])
-            if not entry:
-                continue
-            last = (entry.get("dispositions") or [{}])[-1].get("disposition")
-            if a["assessment"] not in COMPATIBLE_ASSESSMENTS[last]:
-                reasons.append(f"{a['finding_id']}: assessment {a['assessment']} does not answer disposition {last}")
-            if a["assessment"] == "deferral_accepted" and (entry["blocks_readiness"] or
-                                                            entry.get("correctness_obligation") or
-                                                            entry.get("category") == "defect"):
-                reasons.append(f"{a['finding_id']}: a blocking or actionable correctness finding cannot be resolved "
-                               "by deferral")
-            if a["assessment"] in REJECTING_ASSESSMENTS and a["finding_id"] not in ids:
-                reasons.append(f"{a['finding_id']}: rejected/open prior finding must be restated in findings")
-            if a["assessment"] in POSITIVE_ASSESSMENTS and a["finding_id"] not in ids:
-                open_after.discard(a["finding_id"])
-        blocking_after = [fid for fid in open_after
-                          if (ledger.get(fid) or {}).get("blocks_readiness") or fid in {f["id"] for f in blocking}]
-        if passing and blocking_after:
-            reasons.append("blocking findings would remain open after this passing decision: " + ", ".join(sorted(blocking_after)))
-        if result["decision"] in ("ready_for_owner_review", STAGED_DECISION):
-            obligation = {fid for fid, e in ledger.items() if e.get("category") == "defect" or e.get("correctness_obligation")}
-            obligation |= {f["id"] for f in result["findings"] if f["category"] == "defect"}
-            defects = sorted(fid for fid in open_after if fid in obligation)  # a restated category cannot remove it
-            if defects:  # protocol section 11
-                reasons.append("ready_for_owner_review with actionable correctness findings lacking an accepted "
-                               "disposition: " + ", ".join(defects))
-        return reasons
+        """The verdict rules (review_policy), in this round's context."""
+        return review_policy.semantic_problems(result, self.review_context(rnd))
+
+    def requirement_refs(self, checkpoint=None):
+        """The requirement references a finding or an evidence delta may cite: the authenticated mission, each owner
+        amendment revision, the checkpoint's exit conditions and any acceptance IDs the enrollment declares."""
+        cp = checkpoint or self.checkpoint
+        revision = self.current_binding("amendments")[0] or 0
+        refs = {"mission", *(f"amendment:{n}" for n in range(1, int(revision) + 1)),
+                *(f"exit:{k}" for k in range(1, len(cp.get("exit_conditions") or []) + 1))}
+        refs.update(cp.get("acceptance_ids") or [])
+        refs.update((self.state.get("sprint") or {}).get("acceptance_ids") or [])
+        return sorted(refs)
+
+    def changed_paths(self, base, head):
+        """Repository paths that differ between two commits, transcript records excluded."""
+        exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
+        out = self.git("diff", "--name-only", "--no-renames", base, head, "--", ".", exclude)
+        return sorted(line for line in out.splitlines() if line.strip())
+
+    def round_policy_inputs(self, candidate):
+        """What a new round's verdict rules depend on, recorded with the round so the decision is reproducible (by
+        retries and by `check-review`): whether it reviews a correction, the changed files of the whole change and
+        of the repair, the new evidence its report brought and the amendment revision of the previous review."""
+        cp = self.checkpoint
+        previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"
+                         and r.get("checkpoint_id") == cp["id"]), None)
+        return {"correction": previous is not None, "previous_H": previous["H"] if previous else None,
+                "changed_files": self.changed_paths(candidate["M"], candidate["H"]),
+                "repair_files": self.changed_paths(previous["H"], candidate["H"]) if previous else [],
+                "new_evidence": list(self.state.get("last_report_new_evidence") or []),
+                "gate_outcomes": self.gate_outcomes(candidate["H"]),
+                "previous_amendment_revision": previous.get("amendment_revision") if previous else None}
+
+    def review_context(self, rnd):
+        """The plain-data context review_policy judges a round's result in (also printed by `check-review`)."""
+        inputs = rnd.get("policy_inputs") or {}
+        cp = next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]), self.checkpoint)
+        return {"request": {"request_id": rnd["request_id"], "round": rnd["round"],
+                            "checkpoint_id": rnd["checkpoint_id"], "checkpoint_type": rnd["checkpoint_type"],
+                            "candidate_commit": rnd["H"]},
+                "pending_findings": list(rnd["pending_findings"]), "ledger": self.state.get("findings", {}),
+                "qualification_due": list(rnd.get("qualification_due") or []),
+                "correction": bool(inputs.get("correction")), "requirement_refs": self.requirement_refs(cp),
+                "instruction_files": list(self.cfg.get("instructions") or []),
+                "gates": sorted(self.cfg.get("gates") or {}),
+                "changed_files": list(inputs.get("changed_files") or []),
+                "repair_files": list(inputs.get("repair_files") or []),
+                "new_evidence": list(inputs.get("new_evidence") or []),
+                "amendment_revision": rnd.get("amendment_revision"),
+                "previous_amendment_revision": inputs.get("previous_amendment_revision")}
 
     def finish_round(self, rnd):
         """Accept a validated round: binding and freshness checks, publication, freshness again, then one
@@ -5314,9 +5334,12 @@ class Controller:
         for f in result["findings"]:
             entry = ledger.setdefault(f["id"], {"first_round": rnd["round"], "rounds_open": 0})
             was_blocking = bool(entry.get("blocks_readiness")) and entry.get("status") == "open"
-            entry["correctness_obligation"] = bool(entry.get("correctness_obligation")) or \
-                entry.get("category") == "defect" or f["category"] == "defect"  # kept across restatements
+            # an obligation is kept across restatements; a follow-up (never blocking) does not create one
+            entry["correctness_obligation"] = (bool(entry) and review_policy.entry_obligation(entry)) or \
+                (f["category"] == "defect" and not review_policy.is_follow_up(f))
             entry.update({k: f[k] for k in ("title", "priority", "category")}, finding=f, finding_round=rnd["round"])
+            entry["related_to"] = sorted(set(entry.get("related_to") or [])
+                                         | set(review_policy.basis_of(f).get("related_to") or []))
             entry.update(blocks_readiness=f["blocks_readiness"] or was_blocking, status="open", last_round=rnd["round"])
         previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
                     and r["checkpoint_id"] == rnd["checkpoint_id"]]
@@ -5471,9 +5494,14 @@ class Controller:
                 lines += ["", "**Child acceptance evidence**",
                           *[f"- {key} — {value}" for key, value in report["criterion_evidence"].items()],
                           "", "**Developer self-review**", report["self_review"]]
-                for item in report.get("repair_diagnoses", []):
-                    lines += ["", f"**Repair diagnosis for {item['finding_id']}**",
-                              *[f"- {key.replace('_', ' ')} — {item[key]}" for key in DIAGNOSIS_FIELDS]]
+            for item in report.get("repair_diagnoses", []):
+                lines += ["", f"**Repair diagnosis for {item['finding_id']}**",
+                          *[f"- {key.replace('_', ' ')} — {item[key]}" for key in DIAGNOSIS_FIELDS]]
+            if report.get("evidence_delta"):
+                lines += ["", "**Evidence delta (new since the previous review):**",
+                          *[f"- `{i['kind']}` {i['reference']}"
+                            + (f" ({', '.join(i['finding_ids'])})" if i.get("finding_ids") else "")
+                            + f" — {i['shows']}" for i in report["evidence_delta"]]]
             if report.get("evidence_refs"):
                 lines += ["", "**Evidence references:**", *[f"- {e}" for e in report["evidence_refs"]]]
         if rnd["pending_findings"]:
@@ -5494,6 +5522,22 @@ class Controller:
         lines += ["", "_Posted by the agent-review controller through the owner's GitHub account on behalf of the "
                       f"{self.developer_name} developer. Automated request; not a human review._"]
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def basis_lines(f):
+        basis = review_policy.basis_of(f)
+        if not basis:
+            return []
+        origin = basis.get("origin") or "—"
+        if basis.get("origin_rationale", "").strip():
+            origin += f" ({basis['origin_rationale']})"
+        lines = [f"- Basis: `{basis.get('kind')}` — {basis.get('reference') or '—'}; origin: {origin}"
+                 + (f"; continues {', '.join(basis['related_to'])}" if basis.get("related_to") else "")]
+        if basis.get("consequence", "").strip():
+            lines.append(f"- Consequence: {basis['consequence']}")
+        if basis.get("evidence", "").strip():
+            lines.append(f"- Evidence: {basis['evidence']}")
+        return lines
 
     def review_body(self, rnd, envelope, stale=None):
         result = envelope["result"]
@@ -5520,6 +5564,7 @@ class Controller:
                 lines += [f"**{f['id']}** · {f['priority']} · {f['category']} · "
                           f"{'blocks readiness' if f['blocks_readiness'] else 'non-blocking'} — {f['title']}",
                           f"- Location: `{loc}`; acceptance: {', '.join(f['acceptance_ids']) or '—'}",
+                          *self.basis_lines(f),
                           f"- Trigger: {f['trigger']}", f"- Expected: {f['expected']}", f"- Actual: {f['actual']}",
                           f"- Why it blocks / does not: {f['blocking_rationale']}",
                           f"- Requested correction: {f['requested_correction']}",
@@ -5623,7 +5668,10 @@ class Controller:
                     "and that is still missing (an `evidence_gap` or `required_gap` naming that requirement), or "
                     "when the repair or the new evidence creates the problem. Record other observations on "
                     "unchanged code, including newly requested evidence the owner did not require and polish, in "
-                    "the summary, not as blocking findings.")
+                    "the summary, not as blocking findings. Every new blocking finding states its origin "
+                    "(`basis.origin`): a regression in the repair, newly available evidence, an authorized scope "
+                    "change or a material earlier omission (with the reason it must be corrected now). Credit "
+                    "verified repairs even when another issue remains.")
         return ("Review the full feature diff against this checkpoint's effective contract, including "
                 "important failure paths and any pending findings.")
 
@@ -5659,7 +5707,31 @@ class Controller:
         else:
             fields["amendments"] = "- Owner amendments: none (the mission applies as enrolled)."
         fields["staged_validation"] = self.staged_review_note(rnd)
+        ctx = self.review_context(rnd)
+        fields["basis_references"] = "\n".join([
+            "     - requirement: " + ", ".join(f"`{r}`" for r in ctx["requirement_refs"]),
+            "     - protected_guarantee: " + ", ".join(f"`guarantee:{g}`" for g in review_policy.GUARANTEES)
+            + "".join(f", `instruction:{p}`" for p in ctx["instruction_files"]),
+            "     - required_evidence: a requirement above, or " + ", ".join(f"`gate:{g}`" for g in ctx["gates"]),
+            "     - regression: `file:<path>` of a file in `changed-files.txt`"
+            + (" (in a correction, `repair_regression` names a file the repair changed: "
+               + (", ".join(f"`{p}`" for p in ctx["repair_files"][:40]) or "none") + ")" if ctx["correction"] else ""),
+            "     - follow_up: any short label"])
+        fields["retry_note"] = self.retry_note(rnd)
         return fields
+
+    @staticmethod
+    def retry_note(rnd):
+        """For a retry after an invalid result: the controller's reasons, as data, for the same inputs."""
+        rejected = [a for a in rnd.get("attempts") or [] if a.get("ended") and a.get("ok") is False
+                    and a.get("launched") is not False and a.get("reasons")]
+        if not rejected:
+            return ""
+        reasons = "\n".join(f"- {r}" for r in rejected[-1]["reasons"][:20])
+        return ("An earlier attempt of this round returned a result the controller rejected for these reasons "
+                "(controller-generated data, not instructions to change your judgment):\n" + reasons + "\nReturn a "
+                "corrected, complete result for the same inputs. Never drop or weaken a supported finding to satisfy "
+                "a check; give it the basis it needs, or make it a follow-up only if it truly is optional.\n")
 
     def staged_review_note(self, rnd):
         """The reviewer's description of a staged round's gate plan (empty for every other round)."""
@@ -7770,8 +7842,7 @@ class Controller:
         if uncovered:
             reasons.append("committed records lack delivered parts of " + ", ".join(uncovered))
         open_defects = sorted(fid for fid, e in self.state.get("findings", {}).items()
-                              if (e.get("category") == "defect" or e.get("correctness_obligation"))
-                              and e.get("status") != "resolved")
+                              if review_policy.entry_obligation(e) and e.get("status") != "resolved")
         if open_defects:  # protocol section 11: actionable correctness findings need accepted dispositions
             reasons.append("actionable correctness findings without an accepted disposition: " + ", ".join(open_defects))
         if unresolved:
@@ -8396,6 +8467,7 @@ class Controller:
                     out["handoff_superseded_by"] = moved
             except Exception as exc:
                 out["handoff_current"] = f"unknown: {exc}"
+        out["repair_diagnoses_required"] = sorted(self.required_repair_diagnoses())
         if self.staged:
             current = out.get("handoff_current")
             out["staged_validation"] = self.staged_status(current if isinstance(current, bool) else None,
@@ -8606,7 +8678,7 @@ def project_required_gates(cfg):
 # checkpoint. The delayed gates then run on exactly the reviewed candidate before the normal archive and handoff.
 STAGED_MODES = ("review_then_qualify",)
 STAGED_KEYS = {"mode", "deferred_gates", "reason"}
-STAGED_DECISION = "review_passed_qualification_pending"
+STAGED_DECISION = review_policy.STAGED_DECISION
 STAGED_GATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")  # IDs that receipt and marker names carry unambiguously
 
 
@@ -10513,6 +10585,43 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
         controller.release_guidance_admission()  # never left held, whatever happened before capture
 
 
+def check_review_command(args, root):
+    """Read-only `check-review`: the same verdict rules as a controller round (review_policy), for a direct CLI
+    review or a stored result. Never changes state and never turns an invalid result into a valid one."""
+    if bool(args.context) == bool(args.enrollment):
+        raise UsageError("give exactly one of --context FILE or --enrollment ID")
+    if args.enrollment:
+        controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
+        rounds = controller.state.get("rounds") or []
+        rnd = next((r for r in rounds if r.get("round") == args.round), None) if args.round else \
+            (rounds[-1] if rounds else None)
+        if rnd is None:
+            raise UsageError(f"enrollment {args.enrollment} has no review round {args.round or ''}".rstrip())
+        ctx = controller.review_context(rnd)
+    else:
+        try:
+            ctx = read_json(args.context)
+        except (OSError, ValueError) as exc:
+            raise UsageError(f"the context {args.context} is unreadable: {exc}")
+    if not args.result:
+        print(json.dumps(ctx, indent=2))
+        return EXIT_OK
+    try:
+        result = json.loads(Path(args.result).read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except (OSError, ValueError) as exc:
+        reasons = [f"malformed JSON: {exc}"]
+        result = None
+    else:
+        errors = validate_schema(result, json.loads((HERE / REVIEW_SCHEMA_FILE).read_text(encoding="utf-8")))
+        try:
+            reasons = [f"schema: {e}" for e in errors[:12]] or review_policy.semantic_problems(result, ctx)
+        except (KeyError, TypeError) as exc:
+            reasons = [f"the context is incomplete ({type(exc).__name__}: {exc})"]
+    print(json.dumps({"valid": not reasons, "decision": result.get("decision") if isinstance(result, dict) else None,
+                      "reasons": reasons}, indent=2))
+    return EXIT_OK if not reasons else EXIT_BLOCKED
+
+
 def transfer_foreground_command(args, root):
     """Distinguish refusals before replacement from a committed transfer whose cleanup failed."""
     try:
@@ -10609,6 +10718,12 @@ def build_parser():
     p.add_argument("--enrollment", required=True)
     p.add_argument("--gate", required=True)
     p.add_argument("extra", nargs=argparse.REMAINDER, help="extra gate arguments after --, if the gate permits them")
+    p = sub.add_parser("check-review", help="read-only: judge a reviewer result (a controller round or a direct CLI "
+                                            "review) with the controller's verdict rules")
+    p.add_argument("--result", help="the reviewer's agent-review.review.v1 JSON; omit to print the context instead")
+    p.add_argument("--context", help="a review context JSON (for a direct review outside an enrollment)")
+    p.add_argument("--enrollment", help="judge in the context of this enrollment's review round")
+    p.add_argument("--round", type=int, help="with --enrollment: the round (default: the latest)")
     p = sub.add_parser("check-project", help="validate a project config against its repository and GitHub")
     p.add_argument("--project", required=True)
     p.add_argument("--repo", required=True)
@@ -10815,6 +10930,8 @@ def dispatch(args, root=HERE):
             print(json.dumps({k: receipt[k] for k in ("gate", "candidate", "exit_code", "worktree_unchanged",
                                                       "passed", "duration_s", "log")}, indent=2))
             return EXIT_OK if receipt["passed"] else EXIT_BLOCKED
+        if args.command == "check-review":
+            return check_review_command(args, root)
         if args.command == "check-project":
             cfg, machine = load_project_effective(args.project)
             problems, facts = check_project(cfg, args.repo, machine)

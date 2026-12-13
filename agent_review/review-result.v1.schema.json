@@ -17,7 +17,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "priority", "category", "blocks_readiness", "blocking_rationale", "title", "trigger", "expected", "actual", "location", "acceptance_ids", "requested_correction", "requested_evidence"],
+        "required": ["id", "priority", "category", "blocks_readiness", "blocking_rationale", "title", "trigger", "expected", "actual", "location", "acceptance_ids", "basis", "requested_correction", "requested_evidence"],
         "properties": {
           "id": {"type": "string"},
           "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
@@ -38,6 +38,21 @@
             }
           },
           "acceptance_ids": {"type": "array", "items": {"type": "string"}},
+          "basis": {
+            "$comment": "Why the finding may block (protocol section 6): kind requirement (reference mission, amendment:<n>, exit:<k> or a declared acceptance ID), protected_guarantee (guarantee:<name> or instruction:<file>), required_evidence (a requirement or gate:<id>), regression (file:<changed path>; the location may be an unchanged caller) or follow_up (never blocks). consequence: the practical harm; evidence: what supports it; origin: how a new blocker of a correction review arose; origin_rationale: for an earlier omission, why it is material now; related_to: findings it continues.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "reference", "consequence", "evidence", "origin", "origin_rationale", "related_to"],
+            "properties": {
+              "kind": {"type": "string", "enum": ["requirement", "protected_guarantee", "required_evidence", "regression", "follow_up"]},
+              "reference": {"type": "string"},
+              "consequence": {"type": "string"},
+              "evidence": {"type": "string"},
+              "origin": {"type": "string", "enum": ["first_review", "repair_regression", "new_evidence", "scope_change", "earlier_omission"]},
+              "origin_rationale": {"type": "string"},
+              "related_to": {"type": "array", "items": {"type": "string"}}
+            }
+          },
           "requested_correction": {"type": "string"},
           "requested_evidence": {"type": "string"}
         }

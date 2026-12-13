@@ -203,6 +203,70 @@ rewrite the mission, or weaken validation to obtain a clean review. A necessary
 material adaptation is recorded with its evidence and left open for owner
 judgment when the original task does not authorize it.
 
+### 6.1 Materiality, origins, obligations and dispatch
+
+One validator applies these rules to controller rounds and to direct CLI
+reviews: `agent_review/review_policy.py`, used by the controller and by the
+read-only `check-review` command. It decides from structured fields, the
+findings ledger, changed-file lists, receipts and configured references. It
+never parses or judges finding prose. An invalid result is never rewritten.
+The bounded attempts retry with the controller's reasons, and unresolved
+findings are kept.
+
+- **Materiality.** A clean review is valid. Every finding has a `basis`. A
+  blocking finding, and any `defect` that is not a follow-up, establishes:
+  - the governing requirement or protected guarantee:
+    - `requirement`: `mission`, `amendment:<n>`, `exit:<k>` or a declared
+      acceptance ID;
+    - `protected_guarantee`: `guarantee:data_loss`, `false_readiness`,
+      `unsafe_restoration`, `untruthful_evidence`, `security` or `safety`, or
+      `instruction:<configured instruction file>`;
+    - `required_evidence`: a requirement or `gate:<id>`;
+    - `regression`: `file:<changed path>`, and the affected location may be an
+      unchanged caller of that dependency;
+  - a credible trigger;
+  - the practical consequence;
+  - supporting evidence;
+  - the observation that resolves it.
+
+  Priority labels never decide materiality, and a rare but credible failure of a
+  protected guarantee can block. Preferences, optional refactoring, unsupported
+  constructed cases and unrelated pre-existing issues are `follow_up`. They
+  never block, never become obligations and may be deferred. An existing
+  correctness obligation cannot be relabelled as a follow-up.
+- **First review.** It examines the complete relevant implementation, affected
+  callers, adjacent paths, failure handling and acceptance evidence. It reports
+  related defects together. No finding count is expected.
+- **Correction review.** It starts from the repair diff, previous findings,
+  affected guarantees and new evidence, and credits verified repairs. A new
+  blocker states a checkable `origin`:
+  - `repair_regression`: its `file:` is in the repair diff;
+  - `new_evidence`: the round brought new evidence;
+  - `scope_change`: a newer amendment revision;
+  - `earlier_omission`: a material defect or gap, with the reason it must be
+    corrected now.
+- **Stable obligations.** Reuse the ID for the same unresolved defect.
+  `related_to` links findings that continue one behavioral obligation. A repair
+  of the obligation counts as unsuccessful when it is rejected, or when a
+  verified repair is followed by a continuing finding. After two unsuccessful
+  repairs of one obligation, the next report needs a `repair_diagnoses` entry,
+  or it is refused before any review. The entry gives why the approaches
+  failed, the property that must hold, what is materially different, and the
+  observation that distinguishes success: preferably a failing-then-passing test
+  for a defect, or decisive source or contract evidence for a rebuttal.
+- **Dispatch.** After a rejected review of the same substantive candidate (same
+  commit, or only transcript records changed) under the same amendments, a
+  report must bring evidence that is new by deterministic comparison:
+  - a gate whose controller-recorded outcome changed;
+  - a source, contract or observation item whose reference and stated finding
+    were not cited before.
+
+  Rewording, a repeated assertion or rebuttal, regenerated identical evidence,
+  and a new line number, timestamp or receipt ID alone are refused, with zero
+  reviewer calls. A changed candidate, an amended task and a first review are
+  always admissible. Hard limits are unchanged: the round cap and the
+  no-progress stop remain backstops.
+
 ## 7. GitHub conversation and account identity
 
 Post new messages for requests, reviews, developer dispositions, and final

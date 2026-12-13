@@ -50,7 +50,8 @@ For every pending finding, decide on the evidence:
   when a specific owner amendment withdrew its requirement: cite the
   amendment's label and explain which requirement changed. That is not a fix
   and not a false positive.
-- `deferred_optional`: only for genuinely optional polish, with rationale.
+- `deferred_optional`: only for genuinely optional work (a follow-up or
+  optional polish), with rationale. A correctness obligation cannot be deferred.
 - `unresolved_blocker`: you cannot resolve it; explain precisely.
 Do not silently drop a finding or mark your own rebuttal accepted.
 
@@ -64,6 +65,17 @@ neighbors. A test that supplies the answer, bypasses the real orchestration, or
 only tests a neighboring condition does not establish the fix. Optional polish
 remains optional; do not grow generic recovery or compatibility infrastructure
 to satisfy speculative findings.
+
+Resubmitting the same candidate (no new commit) needs an `evidence_delta`
+item not cited before that shows something new: a changed gate outcome, a
+source location, a contract reference or an observation. Rewording, a repeated
+rebuttal or regenerated identical evidence earns no review. After two rejected
+repairs of one obligation (the controller names it in `status`
+`repair_diagnoses_required`), include a `repair_diagnoses` entry: why the
+approaches failed, the property that must hold, what is materially different
+and the observation that distinguishes success (for a defect, preferably a test
+that fails before and passes after; for a rebuttal, decisive source or contract
+evidence).
 
 When done, return the structured report (`agent-review.developer.v1`) with
 `status` `checkpoint_ready`, `candidate_commit` equal to the pushed clean HEAD,

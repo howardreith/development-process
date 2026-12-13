@@ -39,6 +39,38 @@
       }
     },
     "evidence_refs": {"type": "array", "items": {"type": "string"}},
+    "evidence_delta": {
+      "$comment": "Optional. What is new since the previous review of the same candidate: kind gate (a declared gate whose controller-recorded outcome changed), source (path or path:line of a tracked file), contract (a requirement reference) or observation; reference; finding_ids it bears on; shows (what it establishes). Rewording, repetition or regenerated identical evidence earns no new review.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "reference", "finding_ids", "shows"],
+        "properties": {
+          "kind": {"type": "string", "enum": ["gate", "source", "contract", "observation"]},
+          "reference": {"type": "string"},
+          "finding_ids": {"type": "array", "items": {"type": "string"}},
+          "shows": {"type": "string"}
+        }
+      }
+    },
+    "repair_diagnoses": {
+      "$comment": "Required for each obligation group after two rejected repairs: why the earlier approaches failed, the property that must hold, what is materially different now, and the observation that distinguishes success (for a defect, preferably a test that fails before and passes after; for a rebuttal, decisive source or contract evidence).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding_id", "underlying_blocker", "why_repairs_failed", "required_property", "changed_approach", "new_evidence"],
+        "properties": {
+          "finding_id": {"type": "string"},
+          "underlying_blocker": {"type": "string"},
+          "why_repairs_failed": {"type": "string"},
+          "required_property": {"type": "string"},
+          "changed_approach": {"type": "string"},
+          "new_evidence": {"type": "string"}
+        }
+      }
+    },
     "runtime_restoration": {"type": "string", "enum": ["not_applicable", "restored_confirmed", "pending"]},
     "blocker": {"type": ["string", "null"]},
     "owner_decision_needed": {"type": ["string", "null"]}
