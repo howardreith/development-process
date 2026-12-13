@@ -4874,6 +4874,11 @@ class RecoveryPathTests(unittest.TestCase):
         t.git(env.work, "commit", "--quiet", "-m", "a tools directory")
         t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
         t.git(env.work, "update-index", "--assume-unchanged", "tools/check.py")
+        exclude = Path(t.git(env.work, "rev-parse", "--git-path", "info/exclude"))
+        exclude = exclude if exclude.is_absolute() else env.work / exclude
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as handle:  # SIMULATED: a local exclude keeps status clean
+            handle.write("tools\n")
         elsewhere = env.root / "other-checkout-tools"
         shutil.copytree(env.work / "tools", elsewhere)  # identical runner bytes in another checkout
         shutil.rmtree(env.work / "tools")
