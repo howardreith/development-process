@@ -4693,11 +4693,13 @@ class Controller:
                         if self.request_held(key):  # last, local check before every new POST (retries, later parts)
                             return record  # never posted; the review path withdraws it (scenario_stop)
                         part["posting_since"] = now_iso()
+                        part.pop("not_stored_at", None)
                         self.save()  # an interrupted or lost POST leaves this record of uncertain delivery
                         try:
                             tentative = self.gh.post_comment(number, part["body_file"])
                         except NotDelivered:
                             part.pop("posting_since", None)  # definitely not stored: a later POST is safe
+                            part["not_stored_at"] = now_iso()  # recorded, so damage is never read as absence
                             self.save()
                             raise
                         if tentative.get("user") not in (None, self.cfg["expected_actor"]):
@@ -6400,6 +6402,7 @@ class Controller:
         identity is unknowable (an earlier naming scheme) fails the gate for this commit."""
         gates = self.cfg.get("gates") or {}
         latest, damage, status = {}, [], {}
+        self._gate_failures = getattr(self, "_gate_failures", [])
         listed = self.gate_receipts(commit)
         attested = attested_settings(listed)  # from the run markers, before settling drops them
         receipts = settle_markers(listed)  # a marker answered by its own receipt is that receipt
@@ -6418,9 +6421,12 @@ class Controller:
                 damage.append((ident["gate"], ident["argv"], ident["stamp"]))
                 continue
             latest[(ident["gate"], ident["argv"])] = (path, data, ident["stamp"])
-        for (gate, _), (path, data, _) in latest.items():
+        for (gate, argv), (path, data, _) in latest.items():
             ok, paths = status.get(gate, (True, []))
-            status[gate] = (ok and not self.receipt_problems(path, data, commit), paths + [path])
+            problems = self.receipt_problems(path, data, commit)
+            if problems:  # the first observation of this receipt's failure, kept with its invocation identity
+                self._gate_failures.append((gate, argv, path.name, problems))
+            status[gate] = (ok and not problems, paths + [path])
         for gate, argv, when in damage:
             newer = latest.get((gate, argv))
             if argv is None or not newer or newer[2] <= when:
@@ -6431,6 +6437,7 @@ class Controller:
         """Required gates and required scenarios not satisfied by controller-run receipts on commit; with a review
         round, also the evidence that round was bound to (the receipt the reviewer received, still intact)."""
         cp = checkpoint or self.checkpoint
+        self._gate_failures = []  # filled by this scan's own receipt reads
         status = self.gate_status(commit, self.scenario_invocations(cp))
         gates = [g for g in self.required_gates(cp) if not status.get(g, (False, []))[0]]
         gates += [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(commit, cp)[1]]
@@ -6950,7 +6957,10 @@ class Controller:
         exec_root, checkout = self.state["repo_root"], None
         run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
         if gate.get("checkout") == "isolated":
-            self.retry_gate_checkouts()
+            for leftover in self.leftover_gate_checkouts():
+                self.live.line(f"leftover controller gate checkout {leftover}: never removed automatically; once its "
+                               "run is known to be over, remove it with `git worktree remove --force` (after "
+                               "`git worktree unlock`)")
             # discoverable from creation onward: its path names its run, under this enrollment's own directory
             checkout = self.dir / "checkouts" / run_id
             checkout.parent.mkdir(parents=True, exist_ok=True)
@@ -7009,7 +7019,7 @@ class Controller:
             clean_after = self.git.head() == head and self.git.clean() and not self.tested_source_problem() and (
                 checkout is None or not self.tested_source_problem(checkout, head))
         finally:
-            if checkout is not None and finished:  # an unfinished run's checkout stays for retry_gate_checkouts
+            if checkout is not None and finished:  # an unfinished run's checkout stays, listed for removal by hand
                 self.remove_gate_checkout(checkout, run_id)
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
@@ -7051,79 +7061,31 @@ class Controller:
                 locks[current] = field[7:] if field.startswith("locked ") else ""
         return locks
 
-    def remove_gate_checkout(self, checkout, run_id=None):
-        """Remove one controller-owned gate checkout: a direct child of this enrollment's `checkouts` directory, named
-        by its run, registered and locked with this enrollment's own reason for that run. Only the run that just
-        finished in this process (run_id given) may remove its own checkout after a foreign lock was dropped. Never
-        anything else, never a double-forced removal, never a repository-wide prune; a failure leaves it in place."""
+    def remove_gate_checkout(self, checkout, run_id):
+        """Remove the controller-owned checkout of the run that has just finished in this process: a direct child of
+        this enrollment's `checkouts` directory named by that run and still locked with this enrollment's reason for
+        it. Nothing else is ever removed (no double-forced removal, no repository-wide prune); a checkout that
+        cannot be removed stays and is listed by leftover_gate_checkouts for removal by hand."""
         owned = self.dir / "checkouts"
         checkout = Path(checkout)
-        name = run_id or checkout.name
-        if checkout.parent.resolve() != owned.resolve() or checkout.name != name or \
-                not re.fullmatch(r"[0-9a-f]{32}", name):
+        if checkout.parent.resolve() != owned.resolve() or checkout.name != run_id or \
+                not re.fullmatch(r"[0-9a-f]{32}", run_id):
             return False
         try:
-            reason = self.worktree_locks().get(str(checkout.resolve()), "unregistered")
+            if self.worktree_locks().get(str(checkout.resolve()), "unregistered") != self.gate_checkout_reason(run_id):
+                return False
         except (CommandError, OSError, subprocess.TimeoutExpired):
             return False
-        if reason == self.gate_checkout_reason(name):
-            run(["git", "-C", self.state["repo_root"], "worktree", "unlock", str(checkout)], check=False)
-        elif not (reason is None and run_id):  # unlocked: only the run that created it, right after it finished
-            return False
+        run(["git", "-C", self.state["repo_root"], "worktree", "unlock", str(checkout)], check=False)
         proc = run(["git", "-C", self.state["repo_root"], "worktree", "remove", "--force", str(checkout)], check=False)
         return proc.returncode == 0 and not checkout.exists()
 
-    def retry_gate_checkouts(self):
-        """Remove leftover controller-owned gate checkouts whose run is established as over. Ownership: the child is
-        locked with this enrollment's reason for the run its name gives. Completion, reconciled across every start
-        marker and receipt that names the checkout (by run ID or by executed directory): every such record agrees
-        on the run; no recorded process may still live; and either no record exists (the run never started) or a
-        single receipt records that the process ended. Anything else (an unreadable or contradictory record, a
-        timeout, a lost capture, a missing completion) keeps the checkout; it is reported by its path and can be
-        removed by hand once its run is known to be over. Nothing is written to enrollment state."""
+    def leftover_gate_checkouts(self):
+        """Checkouts left in this enrollment's `checkouts` directory (a run that was interrupted, timed out, lost its
+        capture or could not be cleaned). They are never removed automatically: whether their run is over cannot be
+        established from records alone. Each is listed with the safe next step."""
         owned = self.dir / "checkouts"
-        if not owned.is_dir():
-            return
-        records = []
-        for path in list((self.dir / "evidence").glob("gate-*.pending")) + list((self.dir / "evidence").glob("gate-*.json")):
-            try:
-                data = read_json(path)
-                if not isinstance(data, dict):
-                    raise ValueError("not an object")
-            except (OSError, ValueError):
-                return  # an unreadable record could name any checkout: nothing is reclaimed
-            records.append((path.suffix == ".pending", data))
-        try:
-            locks = self.worktree_locks()
-        except (CommandError, OSError, subprocess.TimeoutExpired):
-            return
-        def names_directory(data, here):
-            executed = data.get("executed")
-            return isinstance(executed, dict) and isinstance(executed.get("cwd"), str) and \
-                str(Path(executed["cwd"]).resolve()) == here
-        for checkout in sorted(owned.iterdir()):
-            run_id, here = checkout.name, str(checkout.resolve())
-            if not re.fullmatch(r"[0-9a-f]{32}", run_id) or here not in locks:
-                continue  # not a registered worktree named by a run: preserved
-            naming = [(pending, data) for pending, data in records
-                      if data.get("run_id") == run_id or names_directory(data, here)]
-            lock = locks[here]
-            if lock == self.gate_checkout_reason(run_id):
-                identified_by_lock = True
-            elif lock is None and any(data.get("run_id") == run_id and names_directory(data, here)
-                                      for _, data in naming):
-                identified_by_lock = False  # unlocked (a foreign lock was dropped): its own run's records name it
-            else:
-                continue  # not provably ours: preserved
-            if any(data.get("run_id") != run_id for _, data in naming):
-                continue  # contradictory attribution: held
-            if any(pid_alive(data.get("gate_pid")) or (data.get("pid") != os.getpid() and pid_alive(data.get("pid")))
-                   for pending, data in naming if pending):
-                continue  # a recorded process may still run
-            receipts = [data for pending, data in naming if not pending]
-            if naming and not (len(receipts) == 1 and receipts[0].get("process_ended") is True):
-                continue  # started, but its end is not established
-            self.remove_gate_checkout(checkout, None if identified_by_lock else run_id)
+        return sorted(str(p) for p in owned.iterdir()) if owned.is_dir() else []
 
     def runtime_active(self, cfg=None):
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
@@ -8049,15 +8011,17 @@ class Controller:
             if not (key.startswith("final-status-") and VERDICT_KEY_RE.match(key)) or parts_of(pub) is None or \
                     pub["state"] in ("superseded", "withdrawn"):
                 continue
-            pending = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
-            if pending:
+            duty = bool(pub.get("retire_when_delivered"))
+            pending = any(not part.get("comment_id") and (part.get("posting_since") or (
+                duty and not part.get("not_stored_at"))) for part in pub["parts"])
+            if pending:  # an ambiguous POST, or a recorded duty whose delivery is not known: the PR is read
                 self.visible_parts(key, pub)
                 for part in pub["parts"]:
                     if part.get("comment_id"):
                         part.pop("posting_since", None)
             if any(part.get("comment_id") for part in pub["parts"]):
                 confirmed.append(key)
-            elif any(part.get("posting_since") for part in pub["parts"]):
+            elif any(part.get("posting_since") or (duty and not part.get("not_stored_at")) for part in pub["parts"]):
                 uncertain.append(key)
         return confirmed, uncertain
 
@@ -8083,8 +8047,9 @@ class Controller:
             number = self.state["pr"]["number"]
             for key, pub in sorted(self.state.get("publications", {}).items()):
                 for index, part in enumerate(pub.get("parts", [])):
-                    if not (part.get("posting_since") and not part.get("comment_id")):
-                        continue
+                    if part.get("comment_id") or not (part.get("posting_since") or (
+                            pub.get("retire_when_delivered") and not part.get("not_stored_at"))):
+                        continue  # delivered, or neither ambiguous nor owed a decision
                     try:
                         found = self.reconcile(number, part["marker"], self.outbox_body(key, part))
                     except RECOVERY_FAILURES as exc:  # unknown, not absent: never cleared on a failed lookup
@@ -8097,6 +8062,7 @@ class Controller:
                         recorded.append(f"{key} part {index + 1}")
                     elif confirm_absent:
                         part.pop("posting_since", None)
+                        part["not_stored_at"] = now_iso()  # the owner's confirmation
                         self.state.setdefault("notes", []).append(
                             f"{now_iso()} owner confirmed {key} part {index + 1} absent from the PR")
                         cleared.append(f"{key} part {index + 1}")
@@ -8222,7 +8188,7 @@ class Controller:
         self.reconcile_archives()  # under the writer lock, before the handoff or a successor is judged
         if self.state["status"] == "AWAITING_OWNER_REVIEW" or self.state["phase"] == "done":
             try:
-                moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
+                moved = self.handoff_superseded(on_loss=self.persist_loss)  # completed: recognized by phase too
             except LandingUnknown as unknown:  # retryable: the handoff and its accepted review are kept unchanged
                 raise RefusedUnchanged(f"resume refused; the handoff is unchanged: {unknown.reason}") from unknown
             except (CommandError, OSError, subprocess.TimeoutExpired) as exc:  # likewise an operational failure
@@ -8860,38 +8826,56 @@ class Controller:
             return None
         return "mismatch" if problems else "landed"
 
-    def checkout_form_problems(self, root, commit, regular):
-        """Paths among `regular` [(oid, path)] whose bytes at `root` differ from what a checkout of `commit` writes.
-        The reference is written by Git's own checkout in a temporary linked worktree of the same repository (no
-        hooks run: `worktree add --no-checkout`, then `checkout-index`), so filters see a worktree context like the
-        enrolled one, with the repository's line-ending rules and the commit's attributes; it is compared file by
-        file in fixed-size chunks and then removed (targeted). Paths that differ only by letter case cannot be told
-        apart on a case-insensitive scratch volume: that ambiguity refuses."""
+    def checkout_form_problems(self, root, commit, regular, entries):
+        """Paths among `regular` [(oid, path)] whose bytes at `root` differ from what a checkout of `commit` writes,
+        or a hold when that reference cannot be established. Only context-free conversions are reproduced: line
+        endings (the repository's configuration and the commit's attributes). A tracked path with a configured
+        checkout filter, `ident` or `working-tree-encoding` can depend on its checkout context (worktree, branch,
+        time), so it holds instead. The reference is written into a scratch index and directory with every Git
+        location set explicitly (never the enrolled files or index), with no hooks, then compared file by file in
+        fixed-size chunks. Entries whose names alias on a case-insensitive scratch volume hold."""
         problems = []
         folded = {}
-        for _, rel in regular:
+        for _, _, rel in entries:  # every entry the checkout materializes (files, links written as files, gitlinks)
             folded.setdefault(rel.casefold(), []).append(rel)
         collisions = [names for names in folded.values() if len(names) > 1]
+        git_dir = run(["git", "-C", root, "rev-parse", "--absolute-git-dir"]).stdout.strip()
         with tempfile.TemporaryDirectory(prefix="agent-review-checkout-") as scratch:
-            probe = Path(scratch) / "case-probe"
-            probe.write_text("", encoding="utf-8")
+            (Path(scratch) / "case-probe").write_text("", encoding="utf-8")
             if collisions and (Path(scratch) / "CASE-PROBE").exists():
                 return [f"{' / '.join(names)} (differ only by letter case, which this system's scratch volume cannot "
-                        "distinguish)" for names in collisions[:5]]
+                        "distinguish; verification holds)" for names in collisions[:5]]
             tree = Path(scratch) / "tree"
-            run(["git", "--no-replace-objects", "-C", root, "-c", "core.longpaths=true", "worktree", "add", "--detach",
-                 "--no-checkout", str(tree), commit], timeout=1800)
-            try:
-                run(["git", "--no-replace-objects", "-C", str(tree), "read-tree", commit], timeout=1800)
-                run(["git", "--no-replace-objects", "-C", str(tree), "-c", "core.longpaths=true", "checkout-index",
-                     "--all", "--force"], timeout=1800)
-                for _, rel in regular:
-                    expected = tree / rel
-                    if not expected.is_file() or link_like(expected) or \
-                            not filecmp.cmp(expected, Path(root) / rel, shallow=False):
-                        problems.append(f"{rel} (contents differ from what a checkout supplies)")
-            finally:
-                run(["git", "-C", root, "worktree", "remove", "--force", str(tree)], check=False)
+            tree.mkdir()
+            env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                                                                     "GIT_COMMON_DIR")}
+            env.update(GIT_DIR=git_dir, GIT_WORK_TREE=str(tree), GIT_INDEX_FILE=str(Path(scratch) / "index"),
+                       GIT_NO_REPLACE_OBJECTS="1")
+            run(["git", "read-tree", commit], env=env, timeout=1800)
+            listed = subprocess.run(["git", "check-attr", "-z", "--cached", "--stdin", "filter", "ident",
+                                     "working-tree-encoding"], env=env, capture_output=True, timeout=600,
+                                    input=b"".join(rel.encode("utf-8") + b"\0" for _, rel in regular))
+            if listed.returncode != 0:
+                raise CommandError(["git", "check-attr"], listed)
+            fields = listed.stdout.split(b"\0")
+            drivers = run(["git", "config", "--get-regexp", r"^filter\..*\.(smudge|process)$"], env=env,
+                          check=False).stdout
+            configured = {line.split()[0].split(".")[1] for line in drivers.splitlines() if line.strip()}
+            contextual = []
+            for name, attribute, value in zip(fields[0::3], fields[1::3], fields[2::3]):
+                value = value.decode("utf-8", "replace")
+                if attribute == b"filter" and value not in ("unspecified", "unset") and value in configured or \
+                        attribute in (b"ident", b"working-tree-encoding") and value not in ("unspecified", "unset"):
+                    contextual.append(name.decode("utf-8", "replace") + f" ({attribute.decode()}: {value})")
+            if contextual:
+                return ["checkout conversions that can depend on their context apply to "
+                        + ", ".join(contextual[:5]) + "; the controller cannot reproduce them, so verification holds"]
+            run(["git", "-c", "core.longpaths=true", "checkout-index", "--all", "--force"], env=env, timeout=1800)
+            for _, rel in regular:
+                expected = tree / rel
+                if not expected.is_file() or link_like(expected) or \
+                        not filecmp.cmp(expected, Path(root) / rel, shallow=False):
+                    problems.append(f"{rel} (contents differ from what a checkout supplies)")
         return problems
 
     def merge_base_uncertified(self, strict, merge_base):
@@ -9047,6 +9031,10 @@ class Controller:
         independently of cached status. The controller never changes the index, the files or the hooks; the refusal
         names the paths and the safe next step."""
         root = str(root or self.state["repo_root"])
+        redirected = sorted(k for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR") if os.environ.get(k))
+        if redirected:  # every Git read (and the reference checkout) would follow them instead of this checkout
+            return ("the environment redirects Git (" + ", ".join(redirected) + "), so the checkout cannot be "
+                    "verified; run the controller without those variables")
         try:
             git = Git(root)
             grafts = git.history_overrides()
@@ -9149,7 +9137,7 @@ class Controller:
                     elif path.is_dir() and any(path.iterdir()):
                         problems.append(f"{rel} (populated but not an initialized submodule)")
             if regular:  # every file against exactly what a checkout of the commit writes (bounded memory)
-                problems += self.checkout_form_problems(root, commit, regular)
+                problems += self.checkout_form_problems(root, commit, regular, entries)
         except (CommandError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
             return ("the tracked source" + where + " could not be compared with the recorded objects ("
                     + observation_failure(exc) + ")")
@@ -9335,8 +9323,12 @@ class Controller:
         rounds = self.state["rounds"]
         reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
         gates = self.missing_gates(ready["H"], final_cp, reviewed)
-        if gates and on_loss:  # a mutating caller saves the evidence loss exactly as observed, before anything else
-            on_loss(["required gates without a passing controller receipt on the reviewed source: " + g for g in gates])
+        if gates and on_loss:  # a mutating caller saves a scenario-evidence loss exactly as observed, at once
+            bound = self.scenario_invocations(final_cp)
+            on_loss([g for g in gates if g.startswith(("scenario ", "reviewed "))]
+                    + [f"the bound scenario receipt {name} of gate {gate} no longer verifies ({'; '.join(problems)})"
+                       for gate, argv, name, problems in getattr(self, "_gate_failures", []) if (gate, argv) in bound])
+            # an independently failing gate is not scenario evidence: it stays the existing not-ready hold
         if gates:
             reasons.append("required gates without a passing controller receipt on the reviewed source: " + ", ".join(gates))
         problem = self.mission_problem()
@@ -9441,7 +9433,9 @@ class Controller:
             if not why or parts_of(pub) is None:  # a malformed record keeps its obligation until repaired
                 continue
             delivered = pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"])
-            uncertain = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
+            # unresolved unless every undelivered part is recorded as not stored (a definitive rejection or the
+            # owner's confirmation): lost metadata never reads as absence
+            uncertain = any(not part.get("comment_id") and not part.get("not_stored_at") for part in pub["parts"])
             if pub["state"] == "withdrawn" or (pub["state"] == "superseded" and not delivered and not uncertain):
                 pub.pop("retire_when_delivered", None)  # known never delivered: nothing to retract
             elif delivered:  # established delivered (also after an earlier supersession): exactly one correction
@@ -9865,8 +9859,9 @@ class Controller:
         cp = next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd.get("checkpoint_id")), None)
         return cp is not None and bool(self.launch_scenario_problems(rnd, cp))
 
-    def handoff_superseded(self):
-        """None if the handoff is still current; otherwise what changed. Observation failures propagate."""
+    def handoff_superseded(self, on_loss=None):
+        """None if the handoff is still current; otherwise what changed. Observation failures propagate. A mutating
+        caller passes on_loss so that an observed scenario-evidence loss is saved at once (status stays read-only)."""
         handoff = self.state.get("handoff") or {}
         if not handoff.get("A"):
             return "no current handoff is recorded"
@@ -9875,7 +9870,7 @@ class Controller:
             return f"PR head {short(pr['headRefOid'])} (handoff archive {short(handoff.get('A'))}), state {pr['state']}"
         try:
             reasons, _ = self.readiness(handoff["A"], receipt=f"final-status-{short(handoff['A'])}",
-                                        status_section=handoff.get("status_section"))
+                                        status_section=handoff.get("status_section"), on_loss=on_loss)
         except (LandingUnknown, CommandError, OSError, subprocess.TimeoutExpired, ValueError):
             ready = self.state.get("ready_review")
             lost = self.ready_scenario_problems(ready) if ready else []

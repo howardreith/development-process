@@ -543,15 +543,17 @@ How the controller checks a scenario:
   files. It then compares every entry of the commit's recorded tree with
   what is actually present, never trusting Git's stat cache or index marks:
   - regular files byte for byte against exactly what a checkout of the
-    commit writes. Git's own checkout produces those bytes in a temporary
-    linked worktree of the same repository (`worktree add --no-checkout`,
-    so no hooks run, then `checkout-index`). Filters therefore see a
-    worktree context like the enrolled one, with the repository's
-    line-ending rules and the commit's attributes, never archive
-    attributes such as `export-subst`. The comparison runs file by file
-    in fixed-size chunks (bounded memory), and the temporary worktree is
-    removed by path. Names differing only by letter case refuse when the
-    scratch volume cannot tell them apart;
+    commit writes. Only context-free conversions are reproduced: line
+    endings, from the repository's configuration and the commit's
+    attributes. A tracked file with a configured checkout filter, `ident`
+    or `working-tree-encoding` may depend on its context (worktree,
+    branch, time), so verification holds and names it. The reference is
+    written with Git's own `checkout-index` into a scratch index and
+    directory with every Git location set explicitly, so it never touches
+    the enrolled files or index. It is compared file by file in fixed-size
+    chunks (bounded memory). Entries whose names alias on a
+    case-insensitive scratch volume, links written as files included,
+    hold;
   - no tracked path reached through a redirected directory (a link or
     Windows junction anywhere in its ancestry);
   - the POSIX owner execute bit against the recorded mode;
@@ -562,7 +564,9 @@ How the controller checks a scenario:
     history, untracked or staged files, and contents. A populated gitlink
     that is not an initialized submodule, or nesting deeper than eight
     levels, refuses.
-  Path names are read losslessly, and a name Git output cannot carry
+  Verification also holds while `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE` or `GIT_COMMON_DIR` redirect Git. Path names are read
+  losslessly, and a name Git output cannot carry
   exactly (not UTF-8, or containing a line break) is refused. The refusal
   names the paths and the safe next step; the controller never changes
   the index, the files or the hooks.
@@ -573,21 +577,17 @@ How the controller checks a scenario:
     invocation identity and records `"checkout": "isolated"` together with
     the command and directory it actually executed. That record must agree
     between the receipt and its own start marker for the receipt to count.
-  - The isolated checkout lives at `<enrollment>/checkouts/<run id>`,
+  - The isolated checkout lives at `<enrollment>/checkouts/<run id>`. It is
     created with a worktree lock whose reason names this enrollment and
-    run (its proof of ownership). The directory and lock are the record,
-    and nothing is written to enrollment state. Only such a checkout is
-    ever removed, never a double-forced foreign lock or a repository-wide
-    prune.
-  - It is removed once its run is over. Every start marker and receipt
-    naming it (by run ID or executed directory) must agree on the run and
-    show no live process. Then either no such record exists (never
-    started) or a single receipt records that the process ended. It is
-    held otherwise: after a timeout or lost capture, while a process may
-    live, or while any record is unreadable or contradictory. An unlocked
-    checkout (a foreign lock was dropped) is reclaimed only when its own
-    run's records name both its run ID and its directory. Root-bound gates stay in place, verified; no project is
-    migrated.
+    run, so `git worktree prune` never takes it.
+  - Only the run that just finished in the same process removes its own
+    checkout, and only while that lock is still this enrollment's: never
+    a double-forced removal or a repository-wide prune. Anything left
+    there (an interrupted, timed-out or uncleanable run) is never removed
+    automatically, because records alone cannot establish that its run is
+    over. Each leftover is listed with the safe next step, and nothing is
+    written to enrollment state. Root-bound gates stay in place, verified;
+    no project is migrated.
   - The reviewer's detached checkout is verified after checkout hooks and
     input preparation, before launch. An altered snapshot launches no
     reviewer.
@@ -694,8 +694,10 @@ How the controller checks a scenario:
   description names only the failed operation.
   - Finalization records, in its own save before any later fallible step,
     that the ready verdict is retired once its bound scenario evidence is
-    confirmed lost (wherever first observed, including inside a readiness
-    check, from the observation itself) or a readable tree change
+    confirmed lost (wherever first observed on a mutating path, finalize
+    or resume, including inside a readiness check, from the observation
+    itself: a failed bound scenario receipt keeps its invocation identity)
+    or a readable tree change
     separates the candidate from the reviewed H. From then on the verdict
     counts as lost everywhere, so restored evidence or a later failure
     cannot make it current. The public side (receipt duties, PR status,
@@ -706,7 +708,11 @@ How the controller checks a scenario:
     recorded posted state counts as delivery, and a superseded completed
     handoff's PR description is corrected. A superseded receipt whose
     delivery is still uncertain keeps its duty until reconciliation
-    decides it (one correction if it was delivered).
+    decides it (one correction if it was delivered). Absence is recorded
+    only from a definitive rejection or the owner's confirmation; lost
+    metadata never reads as absence, and a recorded duty makes the PR be
+    read by marker. An independently failing gate stays the ordinary
+    not-ready hold and never retires a review.
   A malformed preserved
   publication record (no part inventory, or part metadata missing) is a
   named readiness cause, kept unchanged, and finalization still makes its

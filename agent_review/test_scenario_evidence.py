@@ -4445,17 +4445,16 @@ class RecoveryPathTests(unittest.TestCase):
         self.addCleanup(lambda: away.rename(other) if away.exists() else None)
         self.install_hook(env, "post-checkout", 'case "$PWD" in *checkouts*) git worktree unlock "$PWD" && '
                                                 'git worktree lock --reason "held by someone else" "$PWD";; esac\n')
-        env.controller().run_gate("smoke", ["--scenario", "save_load"])  # its removal fails: the checkout is locked
-        listed = t.git(env.work, "worktree", "list", "--porcelain")
-        self.assertIn("other-worktree", listed)  # never pruned
-        owned = env.controller().dir / "checkouts"
-        left = list(owned.iterdir())
-        self.assertEqual(1, len(left))  # kept, where the next run finds it (the directory is the record)
+        ctl = env.controller()
+        ctl.run_gate("smoke", ["--scenario", "save_load"])  # its removal is refused: the lock is not ours
+        self.assertIn("other-worktree", t.git(env.work, "worktree", "list", "--porcelain"))  # never pruned
+        left = ctl.leftover_gate_checkouts()
+        self.assertEqual(1, len(left))  # kept and listed (the directory is the record)
         self.assertNotIn("gate_checkouts", env.controller().state)  # nothing written to enrollment state
-        t.git(env.work, "worktree", "unlock", str(left[0]))
+        t.git(env.work, "worktree", "unlock", left[0])
         (env.work / ".git" / "hooks" / "post-checkout").unlink()
-        env.controller().run_gate("smoke", ["--scenario", "save_load"])  # retries the targeted cleanup first
-        self.assertEqual([], list(owned.iterdir()))
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertEqual(left, env.controller().leftover_gate_checkouts())  # never removed automatically
         self.assertIn("other-worktree", t.git(env.work, "worktree", "list", "--porcelain"))
 
     def test_a_loss_first_observed_during_finalization_stays_retired(self):  # R36-F2
@@ -4606,57 +4605,35 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertNotEqual(0, code, out)
         self.assertEqual(0, len(env.reviewer.calls))  # the receipt no longer counts
 
-    def test_leftover_isolated_checkouts_are_reclaimed_only_when_their_run_is_over(self):  # R44-F5, R45-F1
+    def test_leftover_isolated_checkouts_are_never_removed_automatically(self):  # R44-F5, R45-F1
         env = self.isolated_env()
         ctl = env.controller()
         owned = ctl.dir / "checkouts"
         owned.mkdir(parents=True, exist_ok=True)
         head = t.git(env.work, "rev-parse", "HEAD")
-
-        def ours(run_id):  # SIMULATED: a checkout left by a helper that ended abruptly, created as run_gate creates it
+        leftovers = []
+        for run_id in ("a" * 32, "b" * 32):  # SIMULATED: checkouts left by runs that ended abruptly, as created
             path = owned / run_id
             t.git(env.work, "worktree", "add", "--quiet", "--lock", "--reason", ctl.gate_checkout_reason(run_id),
                   "--detach", str(path), head)
-            return path
-        crashed, live, timed_out = ours("a" * 32), ours("b" * 32), ours("d" * 32)
-        manual = owned / "manual-review"  # someone's own worktree placed here while investigating
-        t.git(env.work, "worktree", "add", "--quiet", "--detach", str(manual), head)
+            leftovers.append(path)
         evidence = ctl.dir / "evidence"
         evidence.mkdir(parents=True, exist_ok=True)
-        ar.atomic_write_json(evidence / "gate-smoke-x-live.pending",  # its runner may still be active
-                             {"run_id": "b" * 32, "pid": os.getpid(), "gate_pid": os.getpid(),
-                              "executed": {"argv": [], "cwd": str(live)}})
-        ar.atomic_write_json(evidence / "gate-smoke-x-timeout.pending", {"run_id": "d" * 32, "pid": 999999999})
-        ar.atomic_write_json(evidence / "gate-smoke-x-timeout.json",  # a timed-out run: a descendant may survive
-                             {"run_id": "d" * 32, "process_ended": False})
+        ar.atomic_write_json(evidence / "gate-smoke-x-done.json",  # even a receipt that says the process ended
+                             {"run_id": "b" * 32, "process_ended": True, "executed": {"argv": [], "cwd": str(leftovers[1])}})
+        reused = owned / ("c" * 32)  # a diagnostic worktree at a path a completed run once used
+        t.git(env.work, "worktree", "add", "--quiet", "--detach", str(reused), head)
+        ar.atomic_write_json(evidence / "gate-smoke-y-done.json",
+                             {"run_id": "c" * 32, "process_ended": True, "executed": {"argv": [], "cwd": str(reused)}})
         other = env.root / "unrelated"
         t.git(env.work, "worktree", "add", "--quiet", "--detach", str(other), head)
-        self.assertFalse(ctl.remove_gate_checkout(other))  # never outside this enrollment's checkouts
-        self.assertFalse(ctl.remove_gate_checkout(manual))  # never a child that is not provably ours
-        ctl.run_gate("smoke", ["--scenario", "save_load"])
-        self.assertFalse(crashed.exists())  # ours, never started: reclaimed (targeted)
-        self.assertTrue(live.exists())  # possibly still running: held
-        self.assertTrue(timed_out.exists())  # its process was not confirmed ended: held
-        self.assertTrue(manual.exists() and other.exists())
-        again = ours("c" * 32)
-        ar.atomic_write_json(evidence / "gate-smoke-y-damaged.pending",  # a contradictory record naming it
-                             {"run_id": "", "gate_pid": os.getpid(), "executed": {"argv": [], "cwd": str(again)}})
-        orphan = ours("e" * 32)
-        ar.atomic_write_json(evidence / "gate-smoke-z-timeout.json",  # a receipt without its marker: not ended
-                             {"run_id": "e" * 32, "process_ended": False, "executed": {"argv": [], "cwd": str(orphan)}})
-        diagnostic = owned / ("f" * 32)  # someone's unlocked worktree with a run-shaped name and no records
-        t.git(env.work, "worktree", "add", "--quiet", "--detach", str(diagnostic), head)
-        ctl.run_gate("smoke", ["--scenario", "save_load"])
-        self.assertTrue(again.exists())  # a contradictory run record names it: held
-        self.assertTrue(orphan.exists())  # its process was not confirmed ended: held
-        self.assertTrue(diagnostic.exists())  # no ownership evidence: never removed
-        (evidence / "gate-smoke-y-damaged.pending").unlink()
-        (evidence / "gate-smoke-x-live.pending").unlink()
-        ctl.run_gate("smoke", ["--scenario", "save_load"])  # the obstruction has cleared
-        self.assertFalse(live.exists())
-        self.assertFalse(again.exists())
-        self.assertTrue(timed_out.exists() and orphan.exists() and diagnostic.exists())
-        self.assertTrue(manual.exists() and other.exists())
+        self.assertFalse(ctl.remove_gate_checkout(other, "d" * 32))  # never outside this enrollment's checkouts
+        self.assertFalse(ctl.remove_gate_checkout(reused, "c" * 32))  # never without this enrollment's lock
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])  # its own checkout is removed after the run
+        self.assertFalse((owned / receipt["run_id"]).exists())
+        for path in leftovers + [reused, other]:
+            self.assertTrue(path.exists(), path)  # leftovers are only listed, never removed automatically
+        self.assertEqual(sorted(str(p) for p in leftovers + [reused]), ctl.leftover_gate_checkouts())
 
     def test_activation_keeps_an_inconclusive_receipt_and_a_pending_duty(self):  # R44-F4
         env = self.ready_fixture()
@@ -4835,30 +4812,121 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertNotEqual("AWAITING_OWNER_REVIEW", out.get("result"), out)
         self.assertIsNone(env.controller().state.get("handoff"))
 
-    def test_a_worktree_aware_filter_is_judged_in_a_worktree_context(self):  # R47-F1
+    def test_a_context_dependent_checkout_filter_holds_verification(self):  # R47-F1
         env = self.fixed()
         script = env.root / "stamp.py"
-        script.write_text("import os, sys\nsys.stdin.buffer.read()\n"
-                          "sys.stdout.write('stamped\\n' if os.path.exists('.git') else 'export fallback\\n')\n",
-                          encoding="utf-8")
+        script.write_text("import os, subprocess, sys\nsys.stdin.buffer.read()\nbranch = subprocess.run("
+                          "['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'], capture_output=True, text=True)"
+                          ".stdout.strip()\nsys.stdout.write((branch or 'detached') + '\\n')\n", encoding="utf-8")
         py = Path(sys.executable).as_posix()
         t.git(env.work, "config", "filter.stamp.smudge", f'"{py}" "{script.as_posix()}"')  # SIMULATED: stable
         t.git(env.work, "config", "filter.stamp.clean", f'"{py}" -c "import sys; sys.stdout.write(\'$Stamp$\\n\')"')
         (env.work / ".gitattributes").write_bytes(b"version.txt filter=stamp\n")
         (env.work / "version.txt").write_bytes(b"$Stamp$\n")
         t.git(env.work, "add", ".gitattributes", "version.txt")
-        t.git(env.work, "commit", "--quiet", "-m", "a version stamp produced by a checkout filter")
+        t.git(env.work, "commit", "--quiet", "-m", "a branch stamp produced by a checkout filter")
         t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
-        version = env.work / "version.txt"
-        version.unlink()
-        t.git(env.work, "checkout", "--", "version.txt")
-        self.assertEqual(b"stamped\n", version.read_bytes().replace(b"\r\n", b"\n"))  # the enrolled checkout
-        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
-        version.write_bytes(b"export fallback\n")  # SIMULATED: a packaging step left the fallback
+        (env.work / "version.txt").write_bytes(b"detached\n")  # what a detached reference would supply
         t.git(env.work, "update-index", "--assume-unchanged", "version.txt")
+        with self.assertRaises(ar.UsageError) as refused:  # the reference cannot be established: a named hold
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("checkout conversions that can depend on their context", str(refused.exception))
+        self.assertIn("version.txt (filter: stamp)", str(refused.exception))
+        t.git(env.work, "update-index", "--no-assume-unchanged", "version.txt")
+        t.git(env.work, "config", "--unset", "filter.stamp.smudge")  # without the context-dependent driver
+        t.git(env.work, "config", "--unset", "filter.stamp.clean")
+        (env.work / "version.txt").unlink()
+        t.git(env.work, "checkout", "--", "version.txt")  # a plain checkout again
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+
+    def test_a_redirected_environment_never_reaches_the_enrolled_files(self):  # R48-F1
+        env = self.fixed()
+        feature = env.work / "feature.txt"
+        feature.write_text("fixed, and a local note\n", encoding="utf-8")
+        t.git(env.work, "update-index", "--assume-unchanged", "feature.txt")
+        with mock.patch.dict(os.environ, {"GIT_WORK_TREE": str(env.work)}):  # SIMULATED: a wrapper exports it
+            with self.assertRaises(ar.UsageError) as refused:
+                env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("GIT_WORK_TREE", str(refused.exception))
+        self.assertEqual("fixed, and a local note\n", feature.read_text(encoding="utf-8"))  # never overwritten
+
+    def test_an_independent_gate_failure_keeps_a_scenario_free_review(self):  # R48-F2
+        env = t.Env(plan=plan(), cfg_overrides={"gates": {"smoke": SMOKE}, "required_gates": ["smoke"]},
+                    extra_files={"runner.py": RUNNER})  # no scenarios: the gate is an ordinary required gate
+        self.addCleanup(env.cleanup)
+        enrollment = env.controller().state["enrollment_id"]
+        env.controller().run_gate("smoke")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        logs = {log: log.read_bytes() for log in (env.controller().dir / "evidence").glob("gate-smoke-*.log")}
+        for log in logs:
+            log.unlink()  # the independent gate's log is temporarily unavailable
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertTrue(state.get("ready_review") and not state["ready_review"].get("retired"))  # held, not retired
+        for log, data in logs.items():
+            log.write_bytes(data)
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "gate evidence restored"])
+        if env.controller().state["status"] != "AWAITING_OWNER_REVIEW":  # resume may leave finalization to finalize
+            code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"], out)
+        self.assertEqual(1, len(env.reviewer.calls))  # no second review of the same source
+
+    def test_a_loss_seen_by_a_mutating_resume_survives_an_interruption(self):  # R36-F2
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        logs = {log: log.read_bytes() for log in (env.controller().dir / "evidence").glob("gate-smoke-*.log")}
+        for log in logs:
+            log.unlink()
+        real_checks = env.gh.commit_checks
+
+        def interrupted(sha):  # SIMULATED GitHub boundary: the controller is interrupted after the loss was seen
+            raise KeyboardInterrupt("simulated interruption during the hosted-check lookup")
+        env.gh.commit_checks = interrupted
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check the handoff"])
+        finally:
+            env.gh.commit_checks = real_checks
+        for log, data in logs.items():
+            log.write_bytes(data)  # the evidence returns
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "check again"])
+        code, out = t.run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
+        self.assertIsNot(True, out.get("handoff_current"), out)  # the observed loss was saved: never current again
+
+    def test_a_lost_post_marker_never_discards_a_receipt_duty(self):  # R47-F3
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = receipts[-1]
+        raw["publications"][receipt]["retire_when_delivered"] = "an earlier stop retired this handoff"
+        for part in raw["publications"][receipt]["parts"]:
+            part.pop("posting_since", None)  # SIMULATED: only the POST timestamp is lost
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        (env.wf / "prompts" / "reviewer.md").write_text("new rules\n", encoding="utf-8")
+        env.controller().activate()  # the duty makes the PR be read by marker: the stored receipt is found
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertNotEqual("withdrawn", state["publications"][receipt]["state"])
+        self.assertEqual(1, self.corrections(env))  # the delivered receipt is corrected exactly once
+
+    @unittest.skipUnless(os.name == "nt", "needs a case-insensitive scratch volume")
+    def test_case_aliased_entries_hold_verification(self):  # R47-F4
+        env = self.fixed()
+        blob = subprocess.run(["git", "-C", str(env.work), "hash-object", "-w", "--stdin"], input=b"1.0\n",
+                              capture_output=True, check=True).stdout.decode().strip()
+        link = subprocess.run(["git", "-C", str(env.work), "hash-object", "-w", "--stdin"], input=b"1.1",
+                              capture_output=True, check=True).stdout.decode().strip()
+        t.git(env.work, "update-index", "--add", "--cacheinfo", f"100644,{blob},VERSION")
+        t.git(env.work, "update-index", "--add", "--cacheinfo", f"120000,{link},version")  # a case-variant link
+        t.git(env.work, "commit", "--quiet", "-m", "two entries a case-insensitive volume aliases")
+        (env.work / "VERSION").write_bytes(b"1.0\n")
+        t.git(env.work, "update-index", "--assume-unchanged", "VERSION", "version")
         with self.assertRaises(ar.UsageError) as refused:
             env.controller().run_gate("smoke", ["--scenario", "save_load"])
-        self.assertIn("version.txt (contents differ", str(refused.exception))
+        self.assertIn("differ only by letter case", str(refused.exception))
 
     def redirect(self, link, target):
         if os.name == "nt":
