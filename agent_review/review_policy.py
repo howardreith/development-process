@@ -27,6 +27,7 @@ continues, so repeated failed repairs of one obligation stay visible under chang
 Dispatch. A report on the same substantive candidate as a rejected one needs a specific evidence delta that is new
 by deterministic comparison; reworded, repeated or regenerated evidence earns no review.
 """
+import json
 import re
 
 DECISIONS_BY_TYPE = {
@@ -76,36 +77,86 @@ def entry_obligation(entry):
 
 
 def tokens(reference):
-    return [t.strip() for t in re.split(r"[,\s]+", reference or "") if t.strip()]
+    """The references a basis cites, separated by commas or line breaks (a path may contain spaces)."""
+    return [t.strip() for t in re.split(r"[,\n]+", reference or "") if t.strip()]
 
 
 def _changed(token, files):
     return token.startswith("file:") and token[5:] in set(files)
 
 
+CONTEXT_KEYS = ("request", "pending_findings", "ledger", "qualification_due", "correction", "requirement_refs",
+                "owned_ids", "instruction_files", "required_gates", "changed_files", "repair_files", "new_evidence",
+                "amendment_revision", "previous_amendment_revision", "deferral_authority")
+REQUEST_KEYS = ("request_id", "round", "checkpoint_id", "checkpoint_type", "candidate_commit")
+
+
+def context_problems(ctx):
+    """Why a review context cannot be used to judge a verdict (empty: usable). Every key is required, so an omitted
+    ledger, pending list or delayed-gate list is never mistaken for an empty one."""
+    if not isinstance(ctx, dict):
+        return ["the context must be a JSON object"]
+    problems = [f"the context lacks {k}" for k in CONTEXT_KEYS if k not in ctx]
+    request = ctx.get("request")
+    if not isinstance(request, dict) or any(k not in request for k in REQUEST_KEYS):
+        problems.append("the context's request needs " + ", ".join(REQUEST_KEYS))
+    elif request.get("checkpoint_type") not in DECISIONS_BY_TYPE:
+        problems.append("the context's checkpoint_type must be intermediate or final")
+    for key in ("pending_findings", "qualification_due", "requirement_refs", "owned_ids", "instruction_files",
+                "required_gates", "changed_files", "repair_files", "new_evidence"):
+        if key in ctx and not (isinstance(ctx[key], list) and all(isinstance(x, str) for x in ctx[key])):
+            problems.append(f"the context's {key} must be a list of strings")
+    for key in ("ledger", "deferral_authority"):
+        if key in ctx and not isinstance(ctx[key], dict):
+            problems.append(f"the context's {key} must be an object")
+    return problems
+
+
+def parse_review_result(raw, object_pairs_hook=None):
+    """(result or None, reasons) for a reviewer's raw output bytes: both review routes report an empty or malformed
+    result the same way."""
+    if not (raw or b"").strip():
+        return None, ["no final structured message"]
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=object_pairs_hook), []
+    except ValueError as exc:
+        return None, [f"malformed JSON: {exc}"]
+
+
 def basis_problems(f, ctx, new_blocker):
-    """Why one finding's basis is not acceptable (empty: acceptable)."""
+    """Why one finding's basis is not acceptable in its round's context (empty: acceptable)."""
     fid, basis, problems = f["id"], basis_of(f), []
+    ledger = ctx.get("ledger") or {}
     if f["category"] in ("optional_polish", "question") and f["blocks_readiness"]:
         problems.append(f"{fid}: {f['category']} cannot block readiness")
     if basis.get("kind") not in BASIS_KINDS:
         return problems + [f"{fid}: basis.kind must be one of {', '.join(BASIS_KINDS)}"]
+    if f["category"] == "optional_polish" and basis["kind"] != "follow_up":
+        problems.append(f"{fid}: optional_polish is follow-up work: its basis.kind must be follow_up")
     if basis.get("origin") not in ORIGINS:
         problems.append(f"{fid}: basis.origin must be one of {', '.join(ORIGINS)}")
+    elif not ctx.get("correction") and basis["origin"] != "first_review":
+        problems.append(f"{fid}: a first review's findings use origin first_review")
     related = basis.get("related_to")
     if not isinstance(related, list) or not all(isinstance(r, str) for r in related):
         problems.append(f"{fid}: basis.related_to must be a list of finding IDs")
-    else:
-        known = set(ctx.get("ledger") or {}) | set(ctx.get("result_ids") or ())
-        for rid in related:
-            if rid == fid or rid not in known:
-                problems.append(f"{fid}: related_to names {rid!r}, which is not another finding of this review "
-                                "or its ledger")
+        related = []
+    for rid in related:
+        if rid == fid or rid not in ledger:
+            problems.append(f"{fid}: related_to names {rid!r}, which is not an earlier finding in the ledger")
+    owned = set(ctx.get("owned_ids") or ())
+    if owned and any(a not in owned for a in f.get("acceptance_ids") or []):
+        problems.append(f"{fid}: acceptance_ids {sorted(set(f['acceptance_ids']) - owned)} are not owned by this "
+                        f"checkpoint (owned: {sorted(owned)})")
     if is_follow_up(f):
         if f["blocks_readiness"]:
             problems.append(f"{fid}: a follow_up never blocks readiness")
-        if entry_obligation((ctx.get("ledger") or {}).get(fid) or {}):
+        if entry_obligation(ledger.get(fid) or {}):
             problems.append(f"{fid}: a correctness obligation cannot be relabelled as a follow_up")
+        for rid in related:
+            if rid in ledger and (entry_obligation(ledger[rid]) or ledger[rid].get("blocks_readiness")):
+                problems.append(f"{fid}: a follow_up cannot continue {rid}, a correctness obligation; the continuing "
+                                "failure keeps its obligation")
         return problems
     if not imposes_obligation(f):
         return problems
@@ -115,7 +166,13 @@ def basis_problems(f, ctx, new_blocker):
         if not isinstance(value, str) or not value.strip():
             problems.append(f"{fid}: a blocking finding needs {field} (requirement, trigger, consequence, evidence "
                             "and the observation that resolves it)")
-    refs = tokens(basis.get("reference"))
+    every = tokens(basis.get("reference"))
+    cited = [t for t in every if t.startswith("evidence:")]
+    refs = [t for t in every if not t.startswith("evidence:")]
+    fresh = {f"evidence:{e}" for e in ctx.get("new_evidence") or ()}
+    for t in cited:
+        if t not in fresh:
+            problems.append(f"{fid}: {t} is not new evidence of this round (new: {sorted(fresh) or 'none'})")
     requirements = set(ctx.get("requirement_refs") or ())
     kind = basis["kind"]
     if kind == "requirement":
@@ -131,9 +188,10 @@ def basis_problems(f, ctx, new_blocker):
     elif kind == "required_evidence":
         if f["category"] not in ("evidence_gap", "required_gap"):
             problems.append(f"{fid}: a required_evidence basis belongs to an evidence_gap or required_gap")
-        gates = set(ctx.get("gates") or ())
+        gates = set(ctx.get("required_gates") or ())
         if not refs or any(t not in requirements and not (t.startswith("gate:") and t[5:] in gates) for t in refs):
-            problems.append(f"{fid}: a required_evidence basis must reference a requirement or gate:<declared gate>")
+            problems.append(f"{fid}: a required_evidence basis must reference a requirement or gate:<gate this "
+                            f"checkpoint requires> (required: {sorted(gates) or 'none'})")
     elif kind == "regression":
         changed = list(ctx.get("changed_files") or ()) + list(ctx.get("repair_files") or ())
         if not f["location"].get("file"):
@@ -147,26 +205,34 @@ def basis_problems(f, ctx, new_blocker):
 
 
 def origin_problems(f, ctx):
-    """A new blocker in a correction review: its origin must be one the controller can check."""
+    """A new blocker in a correction review: its origin must be one the controller can check, bound to what
+    supports it."""
     fid, basis = f["id"], basis_of(f)
-    origin = basis.get("origin")
+    origin, refs = basis.get("origin"), tokens(basis.get("reference"))
     if origin == "first_review":
         return [f"{fid}: a new blocker in a correction review must state its origin (repair_regression, "
                 "new_evidence, scope_change or earlier_omission)"]
     if origin == "repair_regression":
-        if basis.get("kind") != "regression" or not any(_changed(t, ctx.get("repair_files") or ())
-                                                        for t in tokens(basis.get("reference"))):
+        if basis.get("kind") != "regression" or not any(_changed(t, ctx.get("repair_files") or ()) for t in refs):
             return [f"{fid}: a repair_regression is a regression basis naming a file of the repair diff"]
     elif origin == "new_evidence":
-        if not ctx.get("new_evidence"):
-            return [f"{fid}: new_evidence origin, but this round brought no new evidence"]
+        fresh = {f"evidence:{e}" for e in ctx.get("new_evidence") or ()}
+        if not fresh & set(refs):
+            return [f"{fid}: a new_evidence origin cites the new evidence it rests on as evidence:<kind:reference> "
+                    f"(new in this round: {sorted(fresh) or 'none'})"]
     elif origin == "scope_change":
-        if (ctx.get("amendment_revision") or 0) <= (ctx.get("previous_amendment_revision") or 0):
-            return [f"{fid}: scope_change origin, but the owner amendments did not change since the previous review"]
+        previous = int(ctx.get("previous_amendment_revision") or 0)
+        newer = [t for t in refs if re.fullmatch(r"amendment:\d+", t) and previous < int(t[10:])
+                 <= int(ctx.get("amendment_revision") or 0)]
+        if not newer:
+            return [f"{fid}: a scope_change origin cites an owner amendment newer than the previous review "
+                    f"(amendment:<n>, n > {previous})"]
     elif origin == "earlier_omission":
         problems = []
-        if f["category"] not in MATERIAL_CATEGORIES:
-            problems.append(f"{fid}: an earlier omission can block only as a defect, required_gap or evidence_gap")
+        if f["category"] not in MATERIAL_CATEGORIES or basis.get("kind") == "regression":
+            problems.append(f"{fid}: an earlier omission can block only as a defect, required_gap or evidence_gap "
+                            "against a requirement, protected guarantee or required evidence (a regression of the "
+                            "repair is a repair_regression)")
         if not (basis.get("origin_rationale") or "").strip():
             problems.append(f"{fid}: an earlier omission must explain why it is material and must be corrected now")
         return problems
@@ -175,9 +241,10 @@ def origin_problems(f, ctx):
 
 def semantic_problems(result, ctx):
     """Every reason the schema-valid `result` is not a valid verdict in context `ctx` (empty: valid). ctx keys:
-    request (request_id, round, checkpoint_id, checkpoint_type, candidate_commit), pending_findings, ledger,
-    qualification_due, correction, requirement_refs, instruction_files, gates, changed_files, repair_files,
-    new_evidence, amendment_revision and previous_amendment_revision."""
+    CONTEXT_KEYS (see context_problems): the round's request identity and its frozen pre-verdict inputs."""
+    problems = context_problems(ctx)
+    if problems:
+        return problems
     reasons, req = [], ctx["request"]
     ledger = ctx.get("ledger") or {}
     for key in ("request_id", "round", "checkpoint_id", "checkpoint_type", "candidate_commit"):
@@ -250,9 +317,12 @@ def semantic_problems(result, ctx):
         last = (entry.get("dispositions") or [{}])[-1].get("disposition")
         if a["assessment"] not in COMPATIBLE_ASSESSMENTS[last]:
             reasons.append(f"{a['finding_id']}: assessment {a['assessment']} does not answer disposition {last}")
-        if a["assessment"] == "deferral_accepted" and (entry["blocks_readiness"] or entry_obligation(entry)):
+        if a["assessment"] == "deferral_accepted" and (
+                entry_obligation(entry) or (entry["blocks_readiness"]
+                                            and a["finding_id"] not in (ctx.get("deferral_authority") or {}))):
             reasons.append(f"{a['finding_id']}: a blocking or actionable correctness finding cannot be resolved "
-                           "by deferral")
+                           "by deferral (a blocking finding that is not a correctness obligation only under a cited "
+                           "owner amendment)")
         if a["assessment"] in REJECTING_ASSESSMENTS and a["finding_id"] not in ids:
             reasons.append(f"{a['finding_id']}: rejected/open prior finding must be restated in findings")
         if a["assessment"] in POSITIVE_ASSESSMENTS and a["finding_id"] not in ids:
@@ -274,22 +344,34 @@ def semantic_problems(result, ctx):
 
 # -- obligation groups and diagnosis --------------------------------------------------------------------------
 
-def obligation_groups(ledger):
-    """{finding ID: group representative}: findings linked through `related_to` share one behavioral obligation
-    (the representative is the group's earliest ID by first round, then ID)."""
+def obligation_groups(ledger, owned_ids=()):
+    """{finding ID: group representative}: findings linked through `related_to`, or citing the same owned acceptance
+    ID in their basis, share one behavioral obligation (the representative is the group's earliest ID by first round,
+    then ID). Generic references (the mission, an exit condition, an amendment, a guarantee, a file) group nothing by
+    themselves."""
     parent = {fid: fid for fid in ledger}
+    owned = set(owned_ids)
 
     def root(fid):
         while parent[fid] != fid:
             parent[fid] = parent[parent[fid]]
             fid = parent[fid]
         return fid
+
+    def join(x, y):
+        a, b = root(x), root(y)
+        if a != b:
+            parent[max(a, b, key=lambda z: _order(ledger, z))] = min(a, b, key=lambda z: _order(ledger, z))
+    by_id = {}
     for fid, entry in ledger.items():
         for other in entry.get("related_to") or []:
             if other in parent:
-                a, b = root(fid), root(other)
-                if a != b:
-                    parent[max(a, b, key=lambda x: _order(ledger, x))] = min(a, b, key=lambda x: _order(ledger, x))
+                join(fid, other)
+        for ref in tokens(basis_of(entry.get("finding") or {}).get("reference")):
+            if ref in owned:
+                if ref in by_id:
+                    join(fid, by_id[ref])
+                by_id.setdefault(ref, fid)
     return {fid: root(fid) for fid in ledger}
 
 
@@ -309,9 +391,11 @@ def delta_key(item):
 
 
 def evidence_delta_problems(delta, ctx):
-    """Why a report's `evidence_delta` items are malformed (empty: well formed). ctx: tracked_paths (a callable that
-    says whether a repository path is tracked at the candidate), requirement_refs, gates."""
+    """Why a report's `evidence_delta` items are malformed (empty: well formed). ctx: source_lines (a callable giving a
+    tracked file's line count at the candidate, or None when the path is not a tracked file), requirement_refs, gates
+    and finding_ids (the ledger's IDs)."""
     problems = []
+    known = set(ctx.get("finding_ids") or ())
     for n, item in enumerate(delta or [], 1):
         kind, ref = item.get("kind"), (item.get("reference") or "").strip()
         if kind not in EVIDENCE_KINDS:
@@ -320,33 +404,53 @@ def evidence_delta_problems(delta, ctx):
         if not ref or not (item.get("shows") or "").strip():
             problems.append(f"evidence_delta {n}: reference and shows (what it establishes) are required")
             continue
+        unknown = [f for f in item.get("finding_ids") or [] if f not in known]
+        if unknown:
+            problems.append(f"evidence_delta {n}: finding_ids {unknown} are not findings of this enrollment")
         if kind == "gate" and ref not in set(ctx.get("gates") or ()):
             problems.append(f"evidence_delta {n}: gate {ref!r} is not a declared gate")
         elif kind == "contract" and ref not in set(ctx.get("requirement_refs") or ()):
             problems.append(f"evidence_delta {n}: contract reference {ref!r} is not one of "
                             f"{sorted(ctx.get('requirement_refs') or ())}")
         elif kind == "source":
-            path = ref.rsplit(":", 1)[0] if re.search(r":\d+(-\d+)?$", ref) else ref
-            if not ctx["tracked_paths"](path):
+            m = re.fullmatch(r"(.*?):(\d+)(?:-(\d+))?", ref)
+            path = m.group(1) if m else ref
+            lines = ctx["source_lines"](path)
+            if lines is None:
                 problems.append(f"evidence_delta {n}: source {path!r} is not a tracked file of the candidate")
+            elif m and not (1 <= int(m.group(2)) <= int(m.group(3) or m.group(2)) <= lines):
+                problems.append(f"evidence_delta {n}: source {ref!r} cites lines outside {path} (1-{lines})")
     return problems
 
 
-def novel_evidence(delta, earlier_items, gate_outcomes, earlier_gate_outcomes):
-    """The items of `delta` that are materially new on the same candidate, by deterministic comparison:
-    - a gate item is new only when the gate's controller-recorded outcome on the candidate differs from every outcome
-      an earlier review saw (a regenerated receipt with the same outcome is not new);
-    - any other item is new only when neither its reference nor what it says it shows was cited before (a new line
-      number, timestamp or wording for the same claim is not new)."""
+def novel_evidence(delta, earlier_items, earlier_texts, gate_runs, earlier_gate_runs):
+    """The items of `delta` that are materially new, by deterministic comparison with everything submitted before:
+    - a gate item is new only when the controller recorded a completed run of that gate (by its argument list) whose
+      outcome no earlier review saw: a regenerated receipt with the same outcome, or a missing run, is not new;
+    - any other item is new only when neither its reference nor what it says it shows was cited before, in an
+      earlier evidence item or as earlier disposition evidence (a new line number, timestamp or wording for the same
+      claim is not new)."""
     seen_keys = {delta_key(i) for i in earlier_items}
-    seen_shows = {_norm(i.get("shows")) for i in earlier_items}
+    seen_shows = {_norm(i.get("shows")) for i in earlier_items} | {_norm(t) for t in earlier_texts}
+    seen_runs = {(k, v) for runs in earlier_gate_runs for k, v in (runs or {}).items()}
     new = []
     for item in delta or []:
         if item.get("kind") == "gate":
             ref = (item.get("reference") or "").strip()
-            if ref in gate_outcomes and all(earlier.get(ref) != gate_outcomes[ref] for earlier in earlier_gate_outcomes):
+            if any(k.split("#", 1)[0] == ref and (k, v) not in seen_runs for k, v in (gate_runs or {}).items()):
                 new.append(item)
             continue
         if delta_key(item) not in seen_keys and _norm(item.get("shows")) not in seen_shows:
             new.append(item)
     return new
+
+
+def evidence_label(item):
+    return f"{item.get('kind')}:{(item.get('reference') or '').strip()}"
+
+
+def uncovered_dispositions(dispositions, new_items):
+    """Finding IDs whose fixed, rebutted or deferred disposition no new evidence item addresses."""
+    covered = {fid for item in new_items for fid in item.get("finding_ids") or []}
+    return sorted({d["finding_id"] for d in dispositions
+                   if d.get("disposition") in ("fixed", "rebutted", "deferred_optional")} - covered)

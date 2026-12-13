@@ -187,7 +187,11 @@ class FakeReviewer:
         if "raw" in item:
             Path(result_path).write_text(item["raw"], encoding="utf-8")
         else:
-            result = review_result(request, item["decision"], item.get("findings", []), item.get("assessments", []))
+            findings = json.loads(json.dumps(item.get("findings", [])))  # never mutate a shared scripted item
+            for f in findings:  # the simulated reviewer states the origin its round calls for
+                if (f.get("basis") or {}).get("origin") == "auto":
+                    f["basis"]["origin"] = "earlier_omission" if request.get("correction") else "first_review"
+            result = review_result(request, item["decision"], findings, item.get("assessments", []))
             for key, value in item.get("override", {}).items():
                 result[key] = value
             for key in item.get("drop", []):
@@ -201,17 +205,22 @@ class FakeReviewer:
 
 
 SIMULATED_BASIS = {"kind": "requirement", "reference": "mission", "consequence": "simulated consequence",
-                   "evidence": "simulated evidence", "origin": "earlier_omission",
+                   "evidence": "simulated evidence", "origin": "auto",
                    "origin_rationale": "simulated: material and needed now", "related_to": []}
 
 
-def finding(fid, blocks=True, category="defect", **basis):
-    """A simulated reviewer finding. Its default basis (a requirement of the authenticated mission, raised as a material
-    earlier omission) is acceptable in any round; tests of the basis rules override fields through **basis."""
+def finding(fid, blocks=True, category="defect", acceptance_ids=(), **basis):
+    """A simulated reviewer finding with an acceptable default basis: a requirement of the authenticated mission,
+    raised in a first review, or as a material earlier omission in a correction review (FakeReviewer resolves origin
+    "auto" from the request's correction flag); optional polish is a follow-up. Tests of the basis rules override
+    fields through **basis."""
+    default = dict(SIMULATED_BASIS)  # origin "auto": the simulated reviewer states first_review or earlier_omission
+    if category == "optional_polish":
+        default.update(kind="follow_up", reference="optional polish")
     return {"id": fid, "priority": "P1", "category": category, "blocks_readiness": blocks,
             "blocking_rationale": "simulated", "title": f"simulated finding {fid}", "trigger": "t", "expected": "e",
-            "actual": "a", "location": {"file": "feature.txt", "line": 1}, "acceptance_ids": ["X1"],
-            "basis": {**SIMULATED_BASIS, **basis}, "requested_correction": "c", "requested_evidence": "v"}
+            "actual": "a", "location": {"file": "feature.txt", "line": 1}, "acceptance_ids": list(acceptance_ids),
+            "basis": {**default, **basis}, "requested_correction": "c", "requested_evidence": "v"}
 
 
 def review_result(request, decision, findings=(), assessments=()):
@@ -289,9 +298,10 @@ def report(env, checkpoint, dispositions=(), status="checkpoint_ready", restorat
            evidence_delta=None):
     """A simulated developer report. Unless a test supplies evidence_delta, it carries one unique simulated
     observation, so a resubmission of an unchanged candidate is admissible; the dispatch tests pass their own."""
-    if evidence_delta is None:
+    if evidence_delta is None:  # simulated, deliberately always new: the dispatch tests supply their own items
         token = uuid.uuid4().hex[:8]
-        evidence_delta = [{"kind": "observation", "reference": f"simulated-observation-{token}", "finding_ids": [],
+        evidence_delta = [{"kind": "observation", "reference": f"simulated-observation-{token}",
+                           "finding_ids": sorted({d["finding_id"] for d in dispositions}),
                            "shows": f"simulated new observation {token}"}]
     return {"schema_version": "agent-review.developer.v1", "status": status, "checkpoint_id": checkpoint,
             "candidate_commit": git(env.work, "rev-parse", "HEAD"), "summary": "simulated developer report",
@@ -7541,11 +7551,7 @@ class ResumeGuidanceTests(Base):
                          ar.read_json(env.dir / "state.json")["last_report_guidance"])
         self.assert_needs_report(env)  # the revision number alone makes it stale
 
-        def rebut_diagnosed(e):  # two rebuttals of R1-F1 were rejected: the next submission carries a diagnosis
-            data = rebut_again(e)
-            data["repair_diagnoses"] = [diagnosis("R1-F1", "revision 3 approach")]
-            return data
-        env.developer.script += [rebut_diagnosed]  # a fresh revision-3 report on that same commit is reviewed
+        env.developer.script += [rebut_again]  # a fresh revision-3 report on that same commit is reviewed
         env.reviewer.script += [self.NO_PROGRESS]
         code, out = self.resume(env.controller(), "continue under revision 3")
         self.assertEqual(ar.EXIT_BLOCKED, code)
@@ -15888,11 +15894,10 @@ class ForegroundSprintTests(unittest.TestCase):
             # an explicitly empty diagnosis list means the same as an omitted one
             self.assertIn("unchanged", incoming.admit_report({**same, "repair_diagnoses": []}, "other template"))
             self.assertEqual(2, len(env.reviewer.calls))  # no review was spent on it
-            # materially new evidence on the same commit: a specific new item (reworded disposition prose alone is
-            # a redundant resubmission under the dispatch rules and earns no review)
-            changed = {**same, "dispositions": [{**fixed("R1-F1", head), "evidence": "fixture covers the boundary"}],
-                       "evidence_delta": [{"kind": "source", "reference": "feature.txt", "finding_ids": ["R1-F1"],
-                                           "shows": "the fixture covers the failed boundary"}]}
+            # materially new evidence on the same commit, with every other field unchanged: only a new, bound
+            # evidence item (reworded disposition prose alone would be a redundant resubmission)
+            changed = {**same, "evidence_delta": [{"kind": "source", "reference": "feature.txt", "finding_ids": ["R1-F1"],
+                                                   "shows": "the fixture covers the failed boundary"}]}
             env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
             self.assertIsNone(incoming.admit_report(changed, "materially new evidence"))
             self.assertEqual("ready_for_owner_review", incoming.review_round())

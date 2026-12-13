@@ -209,19 +209,25 @@ One validator applies these rules to controller rounds and to direct CLI
 reviews: `agent_review/review_policy.py`, used by the controller and by the
 read-only `check-review` command. It decides from structured fields, the
 findings ledger, changed-file lists, receipts and configured references. It
-never parses or judges finding prose. An invalid result is never rewritten.
-The bounded attempts retry with the controller's reasons, and unresolved
-findings are kept.
+never parses or judges finding prose. Each round freezes its inputs (ledger,
+references, required gates, changed files, new evidence, deferral authority)
+when it is created, so live validation, retries and a later `check-review`
+replay judge it alike. An invalid result is never rewritten. The bounded
+attempts retry with the controller's reasons, and unresolved findings are
+kept.
 
 - **Materiality.** A clean review is valid. Every finding has a `basis`. A
   blocking finding, and any `defect` that is not a follow-up, establishes:
   - the governing requirement or protected guarantee:
-    - `requirement`: `mission`, `amendment:<n>`, `exit:<k>` or a declared
-      acceptance ID;
+    - `requirement`: `mission`, `amendment:<n>`, `exit:<k>` or an
+      acceptance ID the checkpoint owns (a sprint child's IDs, the
+      checkpoint's, and at the final checkpoint every plan ID). A finding's
+      `acceptance_ids` must be owned when the enrollment declares IDs;
     - `protected_guarantee`: `guarantee:data_loss`, `false_readiness`,
       `unsafe_restoration`, `untruthful_evidence`, `security` or `safety`, or
       `instruction:<configured instruction file>`;
-    - `required_evidence`: a requirement or `gate:<id>`;
+    - `required_evidence`: a requirement or `gate:<id>` of a gate this
+      checkpoint requires (not merely a declared optional gate);
     - `regression`: `file:<changed path>`, and the affected location may be an
       unchanged caller of that dependency;
   - a credible trigger;
@@ -232,34 +238,56 @@ findings are kept.
   Priority labels never decide materiality, and a rare but credible failure of a
   protected guarantee can block. Preferences, optional refactoring, unsupported
   constructed cases and unrelated pre-existing issues are `follow_up`. They
-  never block, never become obligations and may be deferred. An existing
-  correctness obligation cannot be relabelled as a follow-up.
+  never block, never become obligations and may be deferred.
+  `optional_polish` is always a follow-up. An existing correctness obligation
+  cannot be relabelled as a follow-up, and a follow-up cannot continue one
+  through `related_to`. Deferring a blocking finding that is not a correctness
+  obligation needs a contract evidence item `amendment:<n>` bound to it.
+  Correctness obligations are never deferrable.
 - **First review.** It examines the complete relevant implementation, affected
   callers, adjacent paths, failure handling and acceptance evidence. It reports
   related defects together. No finding count is expected.
-- **Correction review.** It starts from the repair diff, previous findings,
-  affected guarantees and new evidence, and credits verified repairs. A new
-  blocker states a checkable `origin`:
+- **Correction review.** In a first review every finding's origin is
+  `first_review`. A correction review starts from the repair diff, previous
+  findings, affected guarantees and new evidence, and credits verified repairs.
+  A new blocker states a checkable `origin`:
   - `repair_regression`: its `file:` is in the repair diff;
-  - `new_evidence`: the round brought new evidence;
-  - `scope_change`: a newer amendment revision;
-  - `earlier_omission`: a material defect or gap, with the reason it must be
-    corrected now.
+  - `new_evidence`: it cites `evidence:<kind:reference>` of an item new in this
+    round, compared with everything submitted before;
+  - `scope_change`: it cites `amendment:<n>`, newer than the previous review;
+  - `earlier_omission`: a material defect or gap against a requirement,
+    guarantee or required evidence (not a regression), with the reason it must
+    be corrected now.
 - **Stable obligations.** Reuse the ID for the same unresolved defect.
-  `related_to` links findings that continue one behavioral obligation. A repair
+  `related_to` links findings that continue one behavioral obligation; it may
+  name only earlier ledger findings. Findings that cite the same owned
+  acceptance ID share an obligation too; generic references group nothing. A
+  repair
   of the obligation counts as unsuccessful when it is rejected, or when a
   verified repair is followed by a continuing finding. After two unsuccessful
-  repairs of one obligation, the next report needs a `repair_diagnoses` entry,
-  or it is refused before any review. The entry gives why the approaches
-  failed, the property that must hold, what is materially different, and the
-  observation that distinguishes success: preferably a failing-then-passing test
-  for a defect, or decisive source or contract evidence for a rebuttal.
-- **Dispatch.** After a rejected review of the same substantive candidate (same
-  commit, or only transcript records changed) under the same amendments, a
-  report must bring evidence that is new by deterministic comparison:
-  - a gate whose controller-recorded outcome changed;
-  - a source, contract or observation item whose reference and stated finding
-    were not cited before.
+  repairs of an outstanding correctness obligation, the next report needs a
+  `repair_diagnoses` entry, or it is refused before any review. The entry gives
+  why the approaches failed, the property that must hold, and what is
+  materially different. A discriminating observation must come with it: a new
+  `evidence_delta` item bound to the obligation. That is preferably the test or
+  gate run that distinguishes success for a defect, or decisive source or
+  contract evidence for a rebuttal.
+- **Dispatch.** Every `evidence_delta` item is checked: known findings, a
+  tracked file and in-range lines for a source, a declared gate, and a
+  requirement reference. After a rejected review of the same substantive
+  candidate (same commit, or only transcript records changed) under the same
+  amendments, each fixed, rebutted or deferred disposition of a foreground
+  report needs its own item, bound to its finding, that is new by deterministic
+  comparison with everything submitted before:
+  - a gate run (by its argument list) with a controller-recorded completed
+    outcome not seen before;
+  - a source, contract or observation item whose reference and claim were not
+    cited before.
+
+  A free-form observation is judged by the reviewer. The controller only
+  establishes that it is specific, bound and new. A report recording an
+  unresolved blocker stops on its own path. Headless enrollments keep their
+  previous admission rules.
 
   Rewording, a repeated assertion or rebuttal, regenerated identical evidence,
   and a new line number, timestamp or receipt ID alone are refused, with zero

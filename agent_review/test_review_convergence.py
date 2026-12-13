@@ -1,10 +1,10 @@
 """Behavior tests for review convergence: materiality, correction origins, stable obligations, diagnosis, refused
 redundant dispatches and one validator for the controller and direct CLI reviews (mission 2, A1-A15).
 
-Real cooperating components: temporary Git repositories with a bare origin, the controller's state, locks, review
-rounds, publication ledger and readiness, driven through the CLI dispatch (`run_cli`). The Codex reviewer, Claude
-session provenance and GitHub are the labeled simulations from test_agent_review: each scripted reviewer item is a
-simulated response, not a model exchange.
+Real cooperating components: temporary Git repositories with a bare origin, the controller's state, locks, gate
+receipts, review rounds, publication ledger and readiness, driven through the CLI dispatch (`run_cli`). The Codex
+reviewer, Claude session provenance and GitHub are the labeled simulations from test_agent_review: each scripted
+reviewer item is a simulated response, not a model exchange.
 
 Run: python -m unittest agent_review/test_review_convergence.py -v
 """
@@ -23,38 +23,64 @@ import agent_review as ar  # noqa: E402
 from test_agent_review import Env, finding, fixed, git, report, review_result, run_cli  # noqa: E402
 
 RP = ar.review_policy
+GATE = [sys.executable, "-c", "print('ok')"]
 
 
 def rebutted(fid, evidence="simulated rebuttal"):
     return {"finding_id": fid, "disposition": "rebutted", "commits": [], "evidence": evidence}
 
 
-def deferred(fid):
-    return {"finding_id": fid, "disposition": "deferred_optional", "commits": [], "evidence": "optional follow-up"}
+def deferred(fid, evidence="optional follow-up"):
+    return {"finding_id": fid, "disposition": "deferred_optional", "commits": [], "evidence": evidence}
 
 
-def source(reference, shows, ids=()):
-    return {"kind": "source", "reference": reference, "finding_ids": list(ids), "shows": shows}
+def unresolved(fid):
+    return {"finding_id": fid, "disposition": "unresolved_blocker", "commits": [], "evidence": "cannot resolve it"}
 
 
-def follow_up(fid, category="optional_polish"):
-    return finding(fid, blocks=False, category=category, kind="follow_up", reference="preference",
-                   origin="first_review", origin_rationale="")
+def item(kind, reference, shows, ids=()):
+    return {"kind": kind, "reference": reference, "finding_ids": list(ids), "shows": shows}
+
+
+def follow_up(fid, category="optional_polish", **basis):
+    return finding(fid, blocks=False, category=category, **{"kind": "follow_up", "reference": "preference",
+                                                            "origin": "first_review", "origin_rationale": "", **basis})
+
+
+def concrete(f, trigger, actual, consequence, evidence, resolve):
+    """Give a simulated finding concrete materiality fields."""
+    f.update(trigger=trigger, actual=actual, requested_evidence=resolve)
+    f["basis"].update(consequence=consequence, evidence=evidence)
+    return f
+
+
+def full_context(**overrides):
+    ctx = {"request": {"request_id": "q", "round": 2, "checkpoint_id": "final", "checkpoint_type": "final",
+                       "candidate_commit": "h"}, "pending_findings": [], "ledger": {}, "qualification_due": [],
+           "correction": True, "requirement_refs": ["mission"], "owned_ids": [], "instruction_files": [],
+           "required_gates": [], "changed_files": [], "repair_files": [], "new_evidence": [],
+           "amendment_revision": None, "previous_amendment_revision": None, "deferral_authority": {}}
+    ctx.update(overrides)
+    return ctx
+
+
+REQUEST = {"request_id": "q", "round": 2, "checkpoint_id": "final", "checkpoint_type": "final", "H": "h"}
 
 
 class ConvergenceFixture:
     """A foreground enrollment with one final checkpoint, driven through the real CLI command paths."""
 
-    def make_env(self, max_rounds=8, gates=None, extra_files=None):
+    def make_env(self, max_rounds=8, gates=None, required=None, plan_extra=None, extra_files=None):
+        final = {"id": "final", "type": "final", "scope": "s",
+                 "exit_conditions": ["the feature works", "its evidence is real"]}
         plan = {"schema_version": "agent-review.plan.v1", "mission_id": "fixture", "title": "Fixture mission",
-                "checkpoints": [{"id": "final", "type": "final", "scope": "s",
-                                 "exit_conditions": ["the feature works", "its evidence is real"]}]}
+                "checkpoints": [final], **(plan_extra or {})}
         cfg = {"runtime_lock_paths": []}
         if gates:
-            cfg.update(gates={g: {"argv": [sys.executable, "-c", "print('ok')"]} for g in gates},
-                       required_gates=list(gates))
+            cfg.update(gates=gates, required_gates=list(required if required is not None else gates))
+        files = {"caller.py": "from lib import VALUE\nprint(VALUE + 1)\n", "lib.py": "VALUE = 1\n"}
         env = Env("foreground", plan=plan, max_rounds=max_rounds, cfg_overrides=cfg,
-                  extra_files={"caller.py": "import lib\n", "lib.py": "VALUE = 1\n", **(extra_files or {})})
+                  extra_files={**files, **(extra_files or {})})
         self.addCleanup(env.cleanup)
         return env
 
@@ -71,10 +97,12 @@ class ConvergenceFixture:
         env.push()
         return sha
 
-    def review(self, env, dispositions=(), evidence_delta=None, diagnoses=None):
+    def review(self, env, dispositions=(), evidence_delta=None, diagnoses=None, cite=None):
         data = report(env, "final", dispositions, evidence_delta=evidence_delta)
         if diagnoses is not None:
             data["repair_diagnoses"] = diagnoses
+        if cite:
+            data["evidence_refs"] = [cite]
         path = env.root / f"report-{uuid.uuid4().hex[:6]}.json"
         path.write_text(json.dumps(data), encoding="utf-8")
         return self.cli(env, "review", "--report", str(path))
@@ -83,77 +111,153 @@ class ConvergenceFixture:
     def state(env):
         return ar.read_json(env.dir / "state.json")
 
-    @staticmethod
-    def attempts(env):
-        return ar.read_json(env.dir / "state.json")["rounds"][-1]["attempts"]
+    def attempts(self, env):
+        rnd = self.state(env)["rounds"][-1]
+        return (rnd.get("earlier_attempts") or []) + rnd["attempts"]
 
-    def first_round(self, env, *findings):
+    def reasons(self, env):
+        return [r for a in self.attempts(env) for r in a.get("reasons") or []]
+
+    def first_round(self, env, *findings, evidence_delta=None):
         """Round 1 requires changes with the given findings (default: one material defect R1-F1)."""
-        env.reviewer.script.append({"decision": "changes_required",
-                                    "findings": list(findings) or [finding("R1-F1", origin="first_review")]})
-        code, out = self.review(env)
+        env.reviewer.script.append({"decision": "changes_required", "findings": list(findings) or [finding("R1-F1")]})
+        code, out = self.review(env, evidence_delta=evidence_delta if evidence_delta is not None else [])
         self.assertEqual(ar.EXIT_OK, code, out)
         return out
 
+    def check(self, env, result, *extra):
+        path = env.root / f"result-{uuid.uuid4().hex[:6]}.json"
+        path.write_text(result if isinstance(result, str) else json.dumps(result), encoding="utf-8")
+        return self.cli(env, "check-review", "--result", str(path), *extra)
+
 
 class MaterialityTests(ConvergenceFixture, unittest.TestCase):
-    """A1, A2, A5, A12, A13: what may block, what may not, and that invalid output never becomes approval."""
+    """A1, A2, A5, A12, A13 and checkpoint ownership: what may block, and invalid output never approves."""
 
     def test_a1_a_preference_produces_no_correction_round(self):
         env = self.make_env()
-        preference = finding("R1-F1", category="optional_polish", origin="first_review")  # blocking preference
+        preference = finding("R1-F1", category="optional_polish")  # a preference raised as a blocker
         env.reviewer.script = [{"decision": "changes_required", "findings": [preference]},
                                {"decision": "ready_for_owner_review", "findings": [follow_up("R1-F1")]}]
         code, out = self.review(env)
         self.assertEqual(ar.EXIT_OK, code, out)
         state = self.state(env)
         self.assertEqual(("finalize", {"final": 1}), (state["phase"], state["rounds_completed"]))
-        attempts = self.attempts(env)
-        self.assertEqual([False, True], [a["ok"] for a in attempts])
-        self.assertIn("R1-F1: optional_polish cannot block readiness", attempts[0]["reasons"])
-        self.assertIn("rejected for these reasons", env.reviewer.calls[1]["prompt"])  # A13: reasons reach the retry
+        self.assertEqual([False, True], [a["ok"] for a in self.attempts(env)])
+        self.assertIn("R1-F1: optional_polish cannot block readiness", self.attempts(env)[0]["reasons"])
+        self.assertIn("rejected for these reasons", env.reviewer.calls[1]["prompt"])
         entry = state["findings"]["R1-F1"]
         self.assertEqual((False, False), (entry["blocks_readiness"], entry["correctness_obligation"]))
-        self.assertEqual(2, len(env.reviewer.calls))
 
     def test_a2_a5_material_rare_and_evidence_blockers_still_block(self):
         env = self.make_env()
-        rare = finding("R1-F1", origin="first_review", kind="protected_guarantee", reference="guarantee:data_loss")
+        rare = concrete(finding("R1-F1", kind="protected_guarantee", reference="guarantee:data_loss"),
+                        "interrupt the save between writing lib.py and committing it",
+                        "the half-written record is adopted on restart",
+                        "the owner's saved state is silently lost",
+                        "caller.py reads VALUE without checking the commit marker",
+                        "a restart test after an interrupted save keeps the previous value")
         rare["priority"] = "P3"  # priority labels never decide materiality
-        defect = finding("R1-F2", origin="first_review")
-        gap = finding("R1-F3", category="evidence_gap", origin="first_review", kind="required_evidence",
-                      reference="exit:2")
+        defect = concrete(finding("R1-F2"), "run caller.py", "it prints 2 for VALUE 1", "every caller is off by one",
+                          "caller.py line 2 adds 1", "caller.py prints VALUE unchanged")
+        gap = concrete(finding("R1-F3", category="evidence_gap", kind="required_evidence", reference="exit:2"),
+                       "read the report's restart claim", "the trigger log shows the restart branch never fired",
+                       "the claimed scenario was never exercised", "the report cites only a smoke run",
+                       "a trace that reaches the restart branch")
         self.first_round(env, rare, defect, gap)
         state = self.state(env)
         self.assertEqual(("develop", ["R1-F1", "R1-F2", "R1-F3"]), (state["phase"], state["pending_findings"]))
         self.assertTrue(all(state["findings"][f]["blocks_readiness"] for f in ("R1-F1", "R1-F2", "R1-F3")))
         review = next(c["body"] for c in env.gh.comments_list if "Astra — review" in c["body"])
         self.assertIn("Basis: `protected_guarantee` — guarantee:data_loss", review)
+        self.assertIn("Consequence: the owner's saved state is silently lost", review)
 
     def test_a_blocker_without_its_materiality_fields_is_invalid(self):
         env = self.make_env()
-        bare = finding("R1-F1", origin="first_review", consequence=" ", evidence="")
-        unknown = finding("R1-F2", origin="first_review", reference="X1")  # not a requirement of this enrollment
-        env.reviewer.script = [{"decision": "changes_required", "findings": [bare, unknown]}] * 3
+        bare = finding("R1-F1", consequence=" ", evidence="")
+        unknown = finding("R1-F2", reference="X1")  # not a requirement of this enrollment
+        discovered = finding("R1-F3", origin="repair_regression", kind="regression", reference="file:feature.txt")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [bare, unknown, discovered]}] * 3
         code, out = self.review(env)
         self.assertEqual(ar.EXIT_BLOCKED, code, out)
         reasons = self.attempts(env)[0]["reasons"]
         self.assertTrue(any("R1-F1: a blocking finding needs basis.consequence" in r for r in reasons), reasons)
         self.assertTrue(any("R1-F2: a requirement basis must reference" in r for r in reasons), reasons)
+        self.assertIn("R1-F3: a first review's findings use origin first_review", reasons)
 
-    def test_a12_a13_relabelling_an_obligation_or_invalid_output_never_approves(self):
+    def test_ownership_plan_ids_and_required_gates(self):
+        gates = {"unit": {"argv": GATE}, "smoke": {"argv": GATE}}
+        env = self.make_env(gates=gates, required=["unit"], plan_extra={"acceptance_ids": ["A1"]})
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "unit")[0])
+        owned = finding("R1-F1", reference="A1", acceptance_ids=["A1"])  # a plan-level ID, owned at the final
+        sibling = finding("R1-F2", reference="A1", acceptance_ids=["B9"])  # an ID this checkpoint does not own
+        optional = finding("R1-F3", category="evidence_gap", kind="required_evidence", reference="gate:smoke")
+        required = finding("R1-F4", category="evidence_gap", kind="required_evidence", reference="gate:unit")
+        prose = finding("R1-F5", reference="mission")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [owned, sibling, optional]},
+                               {"decision": "changes_required", "findings": [owned, required, prose]}]
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        reasons = self.attempts(env)[0]["reasons"]
+        self.assertTrue(any("R1-F2: acceptance_ids ['B9'] are not owned" in r for r in reasons), reasons)
+        self.assertTrue(any("R1-F3: a required_evidence basis must reference a requirement or gate:" in r
+                            for r in reasons), reasons)
+        self.assertFalse([r for r in reasons if r.startswith("R1-F1")], reasons)
+        self.assertEqual(["R1-F1", "R1-F4", "R1-F5"], self.state(env)["pending_findings"])
+
+    def test_a12_relabelling_or_continuing_an_obligation_as_a_follow_up_never_approves(self):
         env = self.make_env()
         self.first_round(env)
+        fix = self.change(env)
         relabel = {"decision": "ready_for_owner_review", "findings": [follow_up("R1-F1", category="defect")],
-                   "assessments": [("R1-F1", "rebuttal_rejected")]}
-        env.reviewer.script = [relabel] * 3
-        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[source("feature.txt:1", "the cited line")])
+                   "assessments": [("R1-F1", "fix_rejected")]}
+        continuing = {"decision": "ready_for_owner_review",
+                      "findings": [follow_up("R2-F1", category="defect", related_to=["R1-F1"])],
+                      "assessments": [("R1-F1", "fix_verified")]}
+        independent = {"decision": "ready_for_owner_review", "findings": [follow_up("R2-F1")],
+                       "assessments": [("R1-F1", "fix_verified")]}
+        env.reviewer.script = [relabel, continuing, independent]
+        code, out = self.review(env, [fixed("R1-F1", fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        reasons = self.reasons(env)
+        self.assertTrue(any("cannot be relabelled as a follow_up" in r for r in reasons), reasons)
+        self.assertTrue(any("R2-F1: a follow_up cannot continue R1-F1" in r for r in reasons), reasons)
+        self.assertEqual("finalize", self.state(env)["phase"])  # the independent optional follow-up permits a pass
+        rnd = self.state(env)["rounds"][-1]
+        request = {"request_id": rnd["request_id"], "round": rnd["round"], "checkpoint_id": "final",
+                   "checkpoint_type": "final", "H": rnd["H"]}
+        staged = review_result(request, RP.STAGED_DECISION, continuing["findings"], continuing["assessments"])
+        ctx = env.controller().review_context(rnd)
+        ctx.update(qualification_due=["full"])  # a provisional pass is judged by the same rule
+        self.assertTrue(any("cannot continue R1-F1" in r for r in RP.semantic_problems(staged, ctx)))
+
+    def test_a13_malformed_output_then_a_valid_retry_keeps_findings_and_evidence(self):
+        env = self.make_env(gates={"unit": {"argv": GATE}})
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "unit")[0])
+        self.first_round(env)
+        fix = self.change(env)
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "unit")[0])
+        receipts = sorted((env.dir / "evidence").glob("gate-unit-*.json"))
+        env.reviewer.script = [{"raw": "{not json"},
+                               {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertTrue(self.attempts(env)[0]["reasons"][0].startswith("malformed JSON"))
+        self.assertIn("malformed JSON", env.reviewer.calls[2]["prompt"])
+        self.assertEqual(receipts, sorted((env.dir / "evidence").glob("gate-unit-*.json")), "no new gate run")
+        self.assertEqual("resolved", self.state(env)["findings"]["R1-F1"]["status"])
+
+    def test_invalid_output_on_every_attempt_never_becomes_approval(self):
+        env = self.make_env()
+        self.first_round(env)
+        fix = self.change(env)
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "findings": [finding("R2-F1")],
+                                "assessments": [("R1-F1", "fix_verified")]}] * 3
+        code, out = self.review(env, [fixed("R1-F1", fix)])
         self.assertEqual(ar.EXIT_BLOCKED, code, out)
-        self.assertTrue(any("cannot be relabelled as a follow_up" in r for r in self.attempts(env)[0]["reasons"]))
         state = self.state(env)
-        self.assertIsNone(state.get("ready_review"))
-        self.assertEqual("open", state["findings"]["R1-F1"]["status"])
-        self.assertEqual({"final": 1}, state["rounds_completed"])
+        self.assertEqual((None, "open", {"final": 1}),
+                         (state.get("ready_review"), state["findings"]["R1-F1"]["status"], state["rounds_completed"]))
         self.assertFalse([c for c in env.gh.comments_list if "awaiting owner review" in c["body"]])
 
 
@@ -161,13 +265,17 @@ class CorrectionTests(ConvergenceFixture, unittest.TestCase):
     """A3, A4, A9, A10, A11: correction reviews credit repairs, admit legitimate late blockers and refuse the rest."""
 
     def test_a3_a_repair_regression_in_an_unchanged_caller_is_admissible(self):
-        env = self.make_env()
+        env = self.make_env(extra_files={"util dir/my lib.py": "def scale(x):\n    return x\n"})
         self.first_round(env)
-        fix = self.change(env, "lib.py", "VALUE = 2\n")  # the repair changes a dependency of the unchanged caller.py
-        regression = finding("R2-F1", kind="regression", reference="file:lib.py", origin="repair_regression",
-                             origin_rationale="")
-        regression["location"] = {"file": "caller.py", "line": 1}
-        unrelated = dict(regression, basis={**regression["basis"], "reference": "file:caller.py"})
+        fix = self.change(env, "lib.py", "VALUE = '2'\n")  # the repair breaks the unchanged caller.py
+        regression = concrete(finding("R2-F1", kind="regression", reference="file:lib.py", origin="repair_regression",
+                                      origin_rationale=""),
+                              "run caller.py after the repair", "TypeError: can only concatenate str",
+                              "every caller of VALUE now crashes", "lib.py now defines VALUE as a string",
+                              "caller.py runs and prints 3")
+        regression["location"] = {"file": "caller.py", "line": 2}
+        unrelated = json.loads(json.dumps(regression))
+        unrelated["basis"]["reference"] = "file:caller.py"  # an unchanged file is not the regression's source
         env.reviewer.script = [
             {"decision": "changes_required", "findings": [unrelated], "assessments": [("R1-F1", "fix_verified")]},
             {"decision": "changes_required", "findings": [regression], "assessments": [("R1-F1", "fix_verified")]}]
@@ -177,20 +285,48 @@ class CorrectionTests(ConvergenceFixture, unittest.TestCase):
         state = self.state(env)
         self.assertEqual("resolved", state["findings"]["R1-F1"]["status"])  # the verified repair is credited
         self.assertEqual(["R2-F1"], state["pending_findings"])
-
-    def test_a4_an_unsupported_constructed_case_is_deferred_not_blocking(self):
-        env = self.make_env()
-        constructed = follow_up("R1-F2", category="defect")
-        self.first_round(env, finding("R1-F1", origin="first_review"), constructed)
-        self.assertFalse(self.state(env)["findings"]["R1-F2"]["correctness_obligation"])
-        fix = self.change(env)
-        code, out = self.review(env, [deferred("R1-F1"), deferred("R1-F2")])  # an obligation cannot be deferred
-        self.assertEqual(ar.EXIT_USAGE, code)
-        self.assertIn("R1-F1 blocks readiness", out["refused"])
-        env.reviewer.script = [{"decision": "ready_for_owner_review",
-                                "assessments": [("R1-F1", "fix_verified"), ("R1-F2", "deferral_accepted")]}]
-        code, out = self.review(env, [fixed("R1-F1", fix), deferred("R1-F2")])
+        spaced = self.change(env, "util dir/my lib.py", "def scale(x):\n    return 2 * x\n")
+        through_space = json.loads(json.dumps(regression))
+        through_space["id"] = "R3-F1"
+        through_space["basis"]["reference"] = "file:util dir/my lib.py"  # a changed dependency with a space
+        env.reviewer.script = [{"decision": "changes_required", "findings": [through_space],
+                                "assessments": [("R2-F1", "fix_verified")]}]
+        code, out = self.review(env, [fixed("R2-F1", spaced)])
         self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(["R3-F1"], self.state(env)["pending_findings"])
+
+    def test_a4_follow_ups_and_amendment_backed_deferrals(self):
+        env = self.make_env()
+        constructed = follow_up("R1-F3", category="defect")  # an unsupported constructed case: optional advice
+        gap = concrete(finding("R1-F2", category="required_gap"), "connect two controllers to one worktree",
+                       "the second one is not refused", "simultaneous edits could interleave",
+                       "no lock covers that interaction", "a refusal test for the second controller")
+        self.first_round(env, finding("R1-F1"), gap, constructed)
+        self.assertFalse(self.state(env)["findings"]["R1-F3"]["correctness_obligation"])
+        amendment = env.root / "amendment.md"
+        amendment.write_text("Owner amendment (simulated): two controllers on one worktree are unsupported; the "
+                             "documented fallback (one controller per worktree) covers it.\n", encoding="utf-8")
+        code, out = self.cli(env, "resume", "--reason", "owner amends the task", "--amend-mission", str(amendment))
+        self.assertEqual(ar.EXIT_OK, code, out)
+        env.developer.show(json.dumps(out))  # SIMULATED: the amended task reached the session's transcript
+        cite = out["effective_task"]["amendments"]["report_citation"]
+        fix = self.change(env)
+        authority = item("contract", "amendment:1", "the owner's fallback covers this interaction", ["R1-F2"])
+        attempts = (([deferred("R1-F1"), deferred("R1-F2"), deferred("R1-F3")], [authority], "R1-F1 blocks"),
+                    ([fixed("R1-F1", fix), deferred("R1-F2"), deferred("R1-F3")], [], "needs the owner amendment"),
+                    ([fixed("R1-F1", fix), deferred("R1-F2"), deferred("R1-F3")],
+                     [dict(authority, reference="amendment:4")], "contract reference 'amendment:4'"))
+        for dispositions, delta, fragment in attempts:
+            code, out = self.review(env, dispositions, evidence_delta=delta, cite=cite)
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn(fragment, out["refused"])
+        self.assertEqual(1, len(env.reviewer.calls))
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [
+            ("R1-F1", "fix_verified"), ("R1-F2", "deferral_accepted"), ("R1-F3", "deferral_accepted")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix), deferred("R1-F2"), deferred("R1-F3")],
+                                evidence_delta=[authority], cite=cite)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual({"R1-F2": "amendment:1"}, self.state(env)["rounds"][-1]["policy_inputs"]["deferral_authority"])
         self.assertEqual("finalize", self.state(env)["phase"])
 
     def test_a9_a_sixth_review_of_a_material_new_repair_is_admitted(self):
@@ -199,57 +335,96 @@ class CorrectionTests(ConvergenceFixture, unittest.TestCase):
         for n in range(2, 7):
             fix = self.change(env)
             decision = "changes_required" if n < 6 else "ready_for_owner_review"
-            item = {"decision": decision, "assessments": [(f"R{n - 1}-F1", "fix_verified")]}
+            scripted = {"decision": decision, "assessments": [(f"R{n - 1}-F1", "fix_verified")]}
             if n < 6:
-                item["findings"] = [finding(f"R{n}-F1")]  # a distinct material omission each time
-            env.reviewer.script.append(item)
+                scripted["findings"] = [finding(f"R{n}-F1")]  # a distinct material omission each time
+            env.reviewer.script.append(scripted)
             code, out = self.review(env, [fixed(f"R{n - 1}-F1", fix)])
             self.assertEqual(ar.EXIT_OK, code, out)
         self.assertEqual(6, len(env.reviewer.calls))
         self.assertEqual(("finalize", {"final": 6}), (self.state(env)["phase"], self.state(env)["rounds_completed"]))
 
-    def test_a10_a11_late_blockers_need_a_checkable_material_origin(self):
+    def test_a10_a_late_non_material_blocker_leads_to_no_correction_round(self):
         env = self.make_env()
         self.first_round(env)
         fix = self.change(env)
-        polish = finding("R2-F1", category="optional_polish")  # a non-material late blocker on unchanged code
+        polish = finding("R2-F1", category="optional_polish", blocks=True)
         unstated = finding("R2-F1", origin="first_review")
-        unfounded = finding("R2-F1", origin="new_evidence")  # this round brought no new evidence
         verified = [("R1-F1", "fix_verified")]
-        env.reviewer.script = [{"decision": "changes_required", "findings": [f], "assessments": verified}
-                               for f in (polish, unstated, unfounded)]
-        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
-        self.assertEqual(ar.EXIT_BLOCKED, code, out)
-        reasons = [r for a in self.attempts(env) for r in a["reasons"]]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [polish], "assessments": verified},
+                               {"decision": "changes_required", "findings": [unstated], "assessments": verified},
+                               {"decision": "ready_for_owner_review", "findings": [follow_up("R2-F1")],
+                                "assessments": verified}]
+        code, out = self.review(env, [fixed("R1-F1", fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        reasons = self.reasons(env)
         self.assertIn("R2-F1: optional_polish cannot block readiness", reasons)
         self.assertTrue(any("must state its origin" in r for r in reasons), reasons)
-        self.assertTrue(any("this round brought no new evidence" in r for r in reasons), reasons)
-        self.assertIsNone(self.state(env).get("ready_review"))
+        state = self.state(env)
+        self.assertEqual(("finalize", {"final": 2}), (state["phase"], state["rounds_completed"]))
+        self.assertEqual(4, len(env.reviewer.calls))
+        code, out = self.review(env, [fixed("R1-F1", fix)])  # nothing further to review
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(4, len(env.reviewer.calls))
+
+    def test_a11_a_new_evidence_origin_must_cite_evidence_new_in_its_round(self):
+        env = self.make_env()
+        old = item("observation", "trace-001", "the restart branch is reached on a clean exit")
+        self.first_round(env, evidence_delta=[old])
+        fix = self.change(env)
+        new = item("observation", "trace-002", "the restart branch is skipped after a crash", ["R1-F1"])
+        stale = finding("R2-F1", origin="new_evidence", origin_rationale="",
+                        reference="mission, evidence:observation:trace-001")
+        bound = finding("R2-F1", origin="new_evidence", origin_rationale="",
+                        reference="mission, evidence:observation:trace-002")
+        verified = [("R1-F1", "fix_verified")]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [stale], "assessments": verified},
+                               {"decision": "changes_required", "findings": [bound], "assessments": verified}]
+        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[dict(old, finding_ids=["R1-F1"]), new])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        reasons = self.attempts(env)[0]["reasons"]
+        self.assertTrue(any("evidence:observation:trace-001 is not new evidence of this round" in r for r in reasons))
+        self.assertEqual(["observation:trace-002"], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+        self.assertEqual(["R2-F1"], self.state(env)["pending_findings"])
+        request = [c["body"] for c in env.gh.comments_list if "review request" in c["body"]][-1]
+        self.assertIn("**Evidence delta (cited before (not new)):**", request)
+        self.assertIn("**Evidence delta (new since the previous review):**", request)
 
     def test_an_earlier_omission_must_say_why_it_matters_now(self):
         env = self.make_env()
         self.first_round(env)
         fix = self.change(env)
         silent = finding("R2-F1", origin_rationale="")
+        regression_only = finding("R2-F1", kind="regression", reference="file:feature.txt")
         explained = finding("R2-F1")
         env.reviewer.script = [{"decision": "changes_required", "findings": [f],
-                                "assessments": [("R1-F1", "fix_verified")]} for f in (silent, explained)]
+                                "assessments": [("R1-F1", "fix_verified")]}
+                               for f in (silent, regression_only, explained)]
         code, out = self.review(env, [fixed("R1-F1", fix)])
         self.assertEqual(ar.EXIT_OK, code, out)
-        self.assertTrue(any("must explain why it is material" in r for r in self.attempts(env)[0]["reasons"]))
+        reasons = self.reasons(env)
+        self.assertTrue(any("must explain why it is material" in r for r in reasons), reasons)
+        self.assertTrue(any("(a regression of the repair is a repair_regression)" in r for r in reasons), reasons)
         self.assertEqual(["R2-F1"], self.state(env)["pending_findings"])
+
+    def test_scope_change_cites_the_newer_amendment(self):
+        ctx = full_context(requirement_refs=["mission", "amendment:1", "amendment:2"], amendment_revision=2,
+                           previous_amendment_revision=1)
+        old = review_result(REQUEST, "changes_required", [finding("R2-F1", origin="scope_change",
+                                                                  reference="amendment:1")])
+        new = review_result(REQUEST, "changes_required", [finding("R2-F1", origin="scope_change",
+                                                                  reference="amendment:2")])
+        self.assertTrue(any("cites an owner amendment newer" in r for r in RP.semantic_problems(old, ctx)))
+        self.assertEqual([], RP.semantic_problems(new, ctx))
 
 
 class DispatchTests(ConvergenceFixture, unittest.TestCase):
-    """A6, A7 and regenerated evidence: a resubmission of the same candidate needs evidence that is new."""
+    """A6, A7 and their neighbors: a resubmission of the same candidate needs evidence that is new, per finding."""
 
-    CLAIM = source("feature.txt:1", "the input is validated on line 1")
+    CLAIM = item("source", "feature.txt:1", "the input is validated on line 1")
 
-    def reviewed_with_claim(self, env):
-        """Round 1 reviewed the candidate, whose report already cited CLAIM, and required changes."""
-        env.reviewer.script.append({"decision": "changes_required", "findings": [finding("R1-F1", origin="first_review")]})
-        code, out = self.review(env, evidence_delta=[self.CLAIM])
-        self.assertEqual(ar.EXIT_OK, code, out)
+    def reviewed_with_claim(self, env, *findings):
+        self.first_round(env, *(findings or [finding("R1-F1")]), evidence_delta=[self.CLAIM])
         self.assertEqual(1, len(env.reviewer.calls))
 
     def test_a6_rewording_repetition_or_a_new_line_number_earns_no_review(self):
@@ -257,14 +432,14 @@ class DispatchTests(ConvergenceFixture, unittest.TestCase):
         self.reviewed_with_claim(env)
         attempts = (
             ([rebutted("R1-F1", "As stated, validation happens in feature.txt.")], []),  # reworded, no evidence
-            ([rebutted("R1-F1")], [source("feature.txt:1", "The input is validated on line 1.")]),  # same claim
-            ([rebutted("R1-F1")], [source("feature.txt:2", "the input is validated on line 1")]),  # new line only
+            ([rebutted("R1-F1")], [item("source", "feature.txt:1", "The input is validated on line 1.", ["R1-F1"])]),
+            ([rebutted("R1-F1")], [item("source", "README.md:1", "the input is validated on line 1", ["R1-F1"])]),
+            ([rebutted("R1-F1", "the input is validated on line 1")], []),  # the old claim as disposition text
         )
         for dispositions, delta in attempts:
             code, out = self.review(env, dispositions, evidence_delta=delta)
             self.assertEqual(ar.EXIT_USAGE, code, out)
-            self.assertIn("adds no new evidence", out["refused"])
-            self.assertIn("R1-F1: raised in round 1", out["refused"])
+            self.assertIn("adds no new evidence for: R1-F1 (raised in round 1; needed: v)", out["refused"])
         self.assertEqual(1, len(env.reviewer.calls), "no reviewer call for any redundant resubmission")
         state = self.state(env)
         self.assertEqual(({"final": 1}, "ACTIVE"), (state["rounds_completed"], state["status"]))
@@ -274,35 +449,66 @@ class DispatchTests(ConvergenceFixture, unittest.TestCase):
         self.reviewed_with_claim(env)
         env.reviewer.script.append({"decision": "ready_for_owner_review",
                                     "assessments": [("R1-F1", "rebuttal_accepted")]})
-        new = source("caller.py:1", "the only caller passes an already validated value", ["R1-F1"])
+        new = item("source", "caller.py:1", "the only caller imports an already validated value", ["R1-F1"])
         code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[new])
         self.assertEqual(ar.EXIT_OK, code, out)
         self.assertEqual(2, len(env.reviewer.calls))
         self.assertEqual("finalize", self.state(env)["phase"])
         self.assertEqual(["source:caller.py:1"], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
-        request = [c["body"] for c in env.gh.comments_list if "review request" in c["body"]][-1]
-        self.assertIn("**Evidence delta (new since the previous review):**", request)
 
-    def test_regenerated_identical_gate_evidence_earns_no_review(self):
-        env = self.make_env(gates=["unit", "extra"])
-        for gate in ("unit", "extra"):
-            self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", gate)[0])
-        self.first_round(env)
-        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "unit")[0])  # regenerated: same outcome
-        code, out = self.review(env, [rebutted("R1-F1")],
-                                evidence_delta=[{"kind": "gate", "reference": "unit", "finding_ids": ["R1-F1"],
-                                                 "shows": "the suite passes"}])
+    def test_each_resubmitted_disposition_needs_its_own_new_evidence(self):
+        env = self.make_env()
+        self.reviewed_with_claim(env, finding("R1-F1"), finding("R1-F2"))
+        one = item("source", "caller.py:1", "the caller imports VALUE directly", ["R1-F1"])
+        code, out = self.review(env, [rebutted("R1-F1"), rebutted("R1-F2")], evidence_delta=[one])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("adds no new evidence for: R1-F2 (raised in round 1; needed: v)", out["refused"])
+        code, out = self.review(env, [rebutted("R1-F1"), rebutted("R1-F2")],
+                                evidence_delta=[dict(one, finding_ids=["R9-F9"])])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("finding_ids ['R9-F9'] are not findings", out["refused"])
+        self.assertEqual(1, len(env.reviewer.calls))
+        env.reviewer.script.append({"decision": "changes_required", "findings": [finding("R1-F2")],
+                                    "assessments": [("R1-F1", "rebuttal_accepted"), ("R1-F2", "rebuttal_rejected")]})
+        both = [one, item("source", "lib.py:1", "VALUE is a constant, so nothing mutates it", ["R1-F2"])]
+        code, out = self.review(env, [rebutted("R1-F1"), rebutted("R1-F2")], evidence_delta=both)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
+
+    def test_an_unresolved_blocker_stops_without_new_evidence(self):
+        env = self.make_env()
+        self.reviewed_with_claim(env)
+        code, out = self.review(env, [unresolved("R1-F1")], evidence_delta=[])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertIn("unresolved blocker", out["reason"])
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertTrue(any("`unresolved_blocker`" in c["body"] for c in env.gh.comments_list))
+
+    def test_gate_evidence_is_new_only_for_a_run_not_seen_before(self):
+        gates = {"unit": {"argv": GATE}, "focused": {"argv": GATE, "extra_args_pattern": "case[AB]"}}
+        env = self.make_env(gates=gates, required=["unit"])
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "unit")[0])
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "focused", "--", "caseA")[0])
+        self.reviewed_with_claim(env)
+        gate = item("gate", "focused", "the requested case passes", ["R1-F1"])
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "focused", "--", "caseA")[0])  # regenerated
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[gate])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertIn("adds no new evidence", out["refused"])
-        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "focused", "--", "caseB")[0])  # a new case
+        env.reviewer.script.append({"decision": "ready_for_owner_review",
+                                    "assessments": [("R1-F1", "rebuttal_accepted")]})
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[gate])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
 
     def test_a_malformed_evidence_delta_is_refused_before_any_review(self):
-        env = self.make_env()
-        for delta, fragment in (([source("missing.py:3", "an untracked file")], "not a tracked file"),
-                                ([{"kind": "contract", "reference": "amendment:7", "finding_ids": [],
-                                   "shows": "an amendment that does not exist"}], "contract reference"),
-                                ([{"kind": "gate", "reference": "nightly", "finding_ids": [], "shows": "x"}],
-                                 "not a declared gate")):
+        env = self.make_env(extra_files={"docs/notes.md": "one line\n"})
+        for delta, fragment in (([item("source", "missing.py:3", "an untracked file")], "not a tracked file"),
+                                ([item("source", "docs", "a directory")], "not a tracked file"),
+                                ([item("source", "lib.py:20", "beyond the end")], "cites lines outside lib.py"),
+                                ([item("contract", "amendment:7", "no such amendment")], "contract reference"),
+                                ([item("gate", "nightly", "x")], "not a declared gate")):
             code, out = self.review(env, evidence_delta=delta)
             self.assertEqual(ar.EXIT_USAGE, code, out)
             self.assertIn(fragment, out["refused"])
@@ -312,115 +518,180 @@ class DispatchTests(ConvergenceFixture, unittest.TestCase):
 class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     """A8: repeated unsuccessful repairs of one obligation, under changing IDs, require a diagnosis."""
 
-    def test_a8_changing_ids_cannot_hide_repeated_failed_repairs(self):
-        env = self.make_env()
-        self.first_round(env)
-        for n in (2, 3):  # each repair is verified, but the same obligation fails again through another example
+    DIAGNOSIS = {"underlying_blocker": "one obligation reached through three examples",
+                 "why_repairs_failed": "each repair patched the reported example only",
+                 "required_property": "every caller validates before use",
+                 "changed_approach": "validate once at the shared entry point",
+                 "new_evidence": "test_every_caller_rejects_invalid_input fails before and passes after"}
+
+    def repeat(self, env, link):
+        """Rounds 2 and 3: each repair is verified, but the same obligation fails again through another example."""
+        self.first_round(env, link("R1-F1", None))
+        for n in (2, 3):
             fix = self.change(env)
             env.reviewer.script.append({"decision": "changes_required",
-                                        "findings": [finding(f"R{n}-F1", related_to=[f"R{n - 1}-F1"])],
+                                        "findings": [link(f"R{n}-F1", f"R{n - 1}-F1")],
                                         "assessments": [(f"R{n - 1}-F1", "fix_verified")]})
             code, out = self.review(env, [fixed(f"R{n - 1}-F1", fix)])
             self.assertEqual(ar.EXIT_OK, code, out)
+
+    def diagnosed(self, env, fid):
         fix = self.change(env)
-        code, out = self.review(env, [fixed("R3-F1", fix)])
+        code, out = self.review(env, [fixed(fid, fix)])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertIn("repair_diagnoses must contain one entry for each required finding: R1-F1", out["refused"])
-        self.assertEqual(3, len(env.reviewer.calls))
-        self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
-        diagnosis = {"finding_id": "R3-F1", "underlying_blocker": "one obligation reached through three examples",
-                     "why_repairs_failed": "each repair patched the reported example only",
-                     "required_property": "every caller validates before use",
-                     "changed_approach": "validate once at the shared entry point",
-                     "new_evidence": "test_every_caller_rejects_invalid_input fails before and passes after"}
-        env.reviewer.script.append({"decision": "ready_for_owner_review", "assessments": [("R3-F1", "fix_verified")]})
-        code, out = self.review(env, [fixed("R3-F1", fix)], diagnoses=[diagnosis])
+        calls = len(env.reviewer.calls)
+        diagnosis = {"finding_id": fid, **self.DIAGNOSIS}
+        code, out = self.review(env, [fixed(fid, fix)], evidence_delta=[], diagnoses=[diagnosis])  # assertion only
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("needs a discriminating observation", out["refused"])
+        self.assertEqual(calls, len(env.reviewer.calls), "no review is spent before the diagnosis")
+        env.reviewer.script.append({"decision": "ready_for_owner_review", "assessments": [(fid, "fix_verified")]})
+        test = item("source", "caller.py:2", "the shared entry point rejects invalid input for every caller", [fid])
+        code, out = self.review(env, [fixed(fid, fix)], evidence_delta=[test], diagnoses=[diagnosis])
         self.assertEqual(ar.EXIT_OK, code, out)
-        self.assertEqual(4, len(env.reviewer.calls))
+        self.assertEqual(calls + 1, len(env.reviewer.calls))
+
+    def test_a8_changing_ids_cannot_hide_repeated_failed_repairs(self):
+        env = self.make_env()
+        self.repeat(env, lambda fid, prev: finding(fid, related_to=[prev] if prev else []))
+        self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        self.diagnosed(env, "R3-F1")
         request = [c["body"] for c in env.gh.comments_list if "review request" in c["body"]][-1]
         self.assertIn("**Repair diagnosis for R3-F1**", request)
 
-    def test_unrelated_findings_are_separate_obligations(self):
-        ledger = {"R1-F1": {"first_round": 1}, "R2-F1": {"first_round": 2, "related_to": ["R1-F1"]},
-                  "R2-F2": {"first_round": 2}, "R3-F1": {"first_round": 3, "related_to": ["R2-F1"]}}
-        self.assertEqual({"R1-F1": "R1-F1", "R2-F1": "R1-F1", "R2-F2": "R2-F2", "R3-F1": "R1-F1"},
-                         RP.obligation_groups(ledger))
+    def test_findings_citing_the_same_owned_requirement_share_an_obligation(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1", "A2"]})
+        self.repeat(env, lambda fid, prev: finding(fid, reference="A1", acceptance_ids=["A1"]))
+        self.diagnosed(env, "R3-F1")
+
+    def test_unrelated_obligations_stay_independent(self):
+        ledger = {"R1-F1": {"first_round": 1, "finding": finding("R1-F1", reference="A1")},
+                  "R2-F1": {"first_round": 2, "related_to": ["R1-F1"], "finding": finding("R2-F1")},
+                  "R2-F2": {"first_round": 2, "finding": finding("R2-F2", reference="A2")},
+                  "R3-F1": {"first_round": 3, "finding": finding("R3-F1", reference="A1")},
+                  "R3-F2": {"first_round": 3, "finding": finding("R3-F2", reference="mission")}}
+        self.assertEqual({"R1-F1": "R1-F1", "R2-F1": "R1-F1", "R2-F2": "R2-F2", "R3-F1": "R1-F1", "R3-F2": "R3-F2"},
+                         RP.obligation_groups(ledger, ["A1", "A2"]))
+
+    def test_a_rebuttal_diagnosis_can_rest_on_decisive_source_evidence(self):
+        env = self.make_env()
+        self.first_round(env)
+        for n in (2, 3):  # each rejected rebuttal on the unchanged candidate meets the existing no-progress stop
+            env.reviewer.script.append({"decision": "changes_required", "findings": [finding("R1-F1")],
+                                        "assessments": [("R1-F1", "rebuttal_rejected")]})
+            code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[
+                item("observation", f"note-{n}", f"rebuttal attempt {n}", ["R1-F1"])])
+            self.assertEqual(ar.EXIT_BLOCKED, code, out)
+            self.assertIn("no progress", out["reason"])
+            self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner reviewed the stop")[0])
+        env.reviewer.script.append({"decision": "ready_for_owner_review",
+                                    "assessments": [("R1-F1", "rebuttal_accepted")]})
+        decisive = item("source", "caller.py:1", "the only import site already validates VALUE", ["R1-F1"])
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[decisive])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("repair_diagnoses must contain one entry for each required finding: R1-F1", out["refused"])
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[decisive],
+                                diagnoses=[{"finding_id": "R1-F1", **self.DIAGNOSIS,
+                                            "new_evidence": "caller.py line 1 is the only import site"}])
+        self.assertEqual(ar.EXIT_OK, code, out)  # no code change or manufactured failing test was required
+        self.assertEqual("finalize", self.state(env)["phase"])
 
 
 class SharedValidatorTests(ConvergenceFixture, unittest.TestCase):
     """A14, A15: one validator for controller rounds and direct CLI reviews; preserved obligations."""
 
-    def write(self, env, result):
-        path = env.root / f"result-{uuid.uuid4().hex[:6]}.json"
-        path.write_text(json.dumps(result), encoding="utf-8")
-        return str(path)
-
-    def test_a15_check_review_agrees_with_the_controller(self):
+    def test_a15_both_routes_judge_the_same_files_alike(self):
         env = self.make_env()
         self.first_round(env)
-        fix = self.change(env)
-        cases = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]},
-                 {"decision": "changes_required", "findings": [finding("R2-F1", category="optional_polish")],
-                  "assessments": [("R1-F1", "fix_verified")]},
-                 {"decision": "changes_required", "findings": [finding("R2-F1", origin="new_evidence")],
-                  "assessments": [("R1-F1", "fix_verified")]}]
-        env.reviewer.script = [cases[1], cases[2], cases[1]]  # three invalid attempts: the round stays unaccepted
-        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+        fix = self.change(env, "lib.py", "VALUE = 2\n")
+        v = [("R1-F1", "fix_verified")]
+        regression = finding("R2-F1", kind="regression", reference="file:lib.py", origin="repair_regression")
+        misattributed = json.loads(json.dumps(regression))
+        misattributed["basis"]["reference"] = "file:caller.py"
+        variants = [("changes_required", [finding("R2-F1", category="optional_polish", blocks=True)], v),
+                    ("changes_required", [finding("R2-F1", origin="new_evidence")], v),
+                    ("changes_required", [], v),
+                    ("ready_for_owner_review", [], []),
+                    ("ready_for_owner_review", [finding("R2-F1")], v),
+                    ("ready_for_owner_review", [follow_up("R1-F1", category="defect")], [("R1-F1", "fix_rejected")]),
+                    ("changes_required", [finding("R2-F1", related_to=["R9-F9"])], v),
+                    ("changes_required", [misattributed], v),
+                    ("changes_required", [finding("R2-F1", origin="first_review")], v),
+                    ("changes_required", [finding("R1-F1")], [("R1-F1", "fix_rejected")]),
+                    ("changes_required", [regression], v),
+                    ("ready_for_owner_review", [follow_up("R2-F1")], v)]
+        # the controller route: the first ten files are real reviewer attempts of round 2 (three per command; the
+        # owner's resume grants a new attempt budget); the tenth is a valid verdict and ends the round
+        env.reviewer.script = [{"decision": d, "findings": f, "assessments": a} for d, f, a in variants[:10]]
+        code, out = self.review(env, [fixed("R1-F1", fix)])
         self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        for _ in range(3):
+            self.cli(env, "resume", "--reason", "owner grants another attempt budget")
         rnd = self.state(env)["rounds"][-1]
-        rnd_dir = env.dir / "rounds" / f"r{rnd['round']:02d}"
-        for attempt in rnd["attempts"]:  # the stored reviewer output, judged again by the read-only command
-            code, out = self.cli(env, "check-review", "--result", str(rnd_dir / f"result-{attempt['n']}.json"))
-            self.assertEqual((ar.EXIT_BLOCKED, False, attempt["reasons"]), (code, out["valid"], out["reasons"]))
-        code, ctx = self.cli(env, "check-review")  # the round's context, for a direct review
-        self.assertEqual(ar.EXIT_OK, code)
+        attempts = (rnd.get("earlier_attempts") or []) + rnd["attempts"]
+        self.assertEqual(("accepted", 10), (rnd["status"], len(attempts)))
+        rnd_dir = env.dir / "rounds" / "r02"
+        files = [rnd_dir / f"result-{a['n']}.json" for a in attempts]
+        request = {"request_id": rnd["request_id"], "round": 2, "checkpoint_id": "final", "checkpoint_type": "final",
+                   "H": rnd["H"]}
+        for n, (d, f, a) in enumerate(variants[10:], 10):
+            path = env.root / f"variant-{n}.json"
+            path.write_text(json.dumps(review_result(request, d, f, a)), encoding="utf-8")
+            files.append(path)
+        code, ctx = self.cli(env, "check-review", "--round", "2")  # the round's frozen context, for a direct review
+        self.assertEqual(ar.EXIT_OK, code, ctx)
         context = env.root / "context.json"
         context.write_text(json.dumps(ctx), encoding="utf-8")
-        ctl = env.controller()
-        request = {"request_id": rnd["request_id"], "round": rnd["round"], "checkpoint_id": "final",
-                   "checkpoint_type": "final", "H": rnd["H"]}
-        variants = cases + [
-            {"decision": "changes_required", "findings": [], "assessments": [("R1-F1", "fix_verified")]},
-            {"decision": "ready_for_owner_review", "assessments": []},
-            {"decision": "ready_for_owner_review", "findings": [finding("R2-F1")],
-             "assessments": [("R1-F1", "fix_verified")]},
-            {"decision": "changes_required", "findings": [finding("R1-F1")], "assessments": [("R1-F1", "fix_rejected")]},
-            {"decision": "ready_for_owner_review", "findings": [follow_up("R1-F1", category="defect")],
-             "assessments": [("R1-F1", "fix_rejected")]},
-            {"decision": "changes_required", "findings": [finding("R2-F1", related_to=["R9-F9"])],
-             "assessments": [("R1-F1", "fix_verified")]},
-            {"decision": "changes_required",
-             "findings": [finding("R2-F1", kind="regression", reference="file:lib.py", origin="repair_regression")],
-             "assessments": [("R1-F1", "fix_verified")]},
-            {"decision": "changes_required",
-             "findings": [finding("R2-F1", kind="regression", reference="file:feature.txt",
-                                  origin="repair_regression")], "assessments": [("R1-F1", "fix_verified")]},
-            {"decision": "ready_for_owner_review", "findings": [follow_up("R2-F1")],
-             "assessments": [("R1-F1", "fix_verified")]}]
         verdicts = []
-        for item in variants:
-            result = review_result(request, item["decision"], item.get("findings", []), item.get("assessments", []))
-            path = self.write(env, result)
-            by_enrollment = self.cli(env, "check-review", "--result", path)[1]
-            by_context = run_cli(env, ["check-review", "--context", str(context), "--result", path])[1]
-            controller = ctl.semantic_problems(rnd, result)
-            self.assertEqual(by_enrollment, by_context)
-            self.assertEqual((not controller, controller), (by_enrollment["valid"], by_enrollment["reasons"]))
-            verdicts.append(by_enrollment["valid"])
-        self.assertEqual([True, False, False, False, False, False, True, False, False, False, True, True], verdicts)
-        malformed = env.root / "malformed.json"
-        malformed.write_text("{not json", encoding="utf-8")
-        code, out = self.cli(env, "check-review", "--result", str(malformed))
-        self.assertEqual((ar.EXIT_BLOCKED, False), (code, out["valid"]))
+        for n, path in enumerate(files):
+            by_round = self.cli(env, "check-review", "--round", "2", "--result", str(path))[1]
+            by_context = run_cli(env, ["check-review", "--context", str(context), "--result", str(path)])[1]
+            self.assertEqual(by_round, by_context)
+            if n < 10:
+                self.assertEqual([] if attempts[n]["ok"] else attempts[n]["reasons"], by_round["reasons"], n)
+            verdicts.append(by_round["valid"])
+        self.assertEqual([False] * 9 + [True] * 3, verdicts)
+        empty = self.check(env, "", "--round", "2")[1]
+        self.assertEqual(["no final structured message"], empty["reasons"])  # as the controller words it
+
+    def test_a15_a_direct_review_outside_any_enrollment(self):
+        env = self.make_env()
+        base = git(env.work, "rev-parse", "master")
+        head = git(env.work, "rev-parse", "HEAD")
+        ledger = env.root / "ledger.json"
+        ledger.write_text(json.dumps({"R1-F1": {
+            "status": "open", "blocks_readiness": True, "category": "defect", "first_round": 1,
+            "correctness_obligation": True, "finding": finding("R1-F1"),
+            "dispositions": [{"round": 1, "disposition": "fixed", "finding_id": "R1-F1", "commits": [head],
+                              "evidence": "repair"}]}}), encoding="utf-8")
+        common = ["check-review", "--build-context", "--repo", str(env.work), "--base", base, "--head", head,
+                  "--previous-head", base, "--ledger", str(ledger), "--exit-conditions", "2"]
+        code, ctx = run_cli(env, common)
+        self.assertEqual(ar.EXIT_OK, code, ctx)
+        self.assertEqual((["feature.txt"], ["R1-F1"], 2),
+                         (ctx["changed_files"], ctx["pending_findings"], ctx["request"]["round"]))
+        request = {"request_id": "direct-review", "round": 2, "checkpoint_id": "final", "checkpoint_type": "final",
+                   "H": head}
+        path = env.root / "direct.json"
+        path.write_text(json.dumps(review_result(request, "ready_for_owner_review", [], [("R1-F1", "fix_verified")])),
+                        encoding="utf-8")
+        code, out = run_cli(env, common + ["--result", str(path)])
+        self.assertEqual((ar.EXIT_OK, True), (code, out["valid"]), out)
+        code, out = run_cli(env, common + ["--qualification-due", "full", "--result", str(path)])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertTrue(any("must be review_passed_qualification_pending" in r for r in out["reasons"]))
+        partial = env.root / "partial.json"
+        partial.write_text(json.dumps({"request": ctx["request"]}), encoding="utf-8")
+        code, out = run_cli(env, ["check-review", "--context", str(partial), "--result", str(path)])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("the context lacks ledger", out["refused"])
 
     def test_a14_a_legacy_obligation_without_a_basis_still_blocks_readiness(self):
         legacy = {"R1-F1": {"status": "open", "category": "defect", "blocks_readiness": False, "first_round": 1}}
-        ctx = {"request": {"request_id": "q", "round": 2, "checkpoint_id": "final", "checkpoint_type": "final",
-                           "candidate_commit": "h"}, "pending_findings": [], "ledger": legacy}
-        result = review_result({"request_id": "q", "round": 2, "checkpoint_id": "final", "checkpoint_type": "final",
-                                "H": "h"}, "ready_for_owner_review")
+        result = review_result(REQUEST, "ready_for_owner_review")
         self.assertIn("ready_for_owner_review with actionable correctness findings lacking an accepted "
-                      "disposition: R1-F1", RP.semantic_problems(result, ctx))
+                      "disposition: R1-F1", RP.semantic_problems(result, full_context(ledger=legacy)))
 
     def test_a14_a_pending_restoration_still_stops_before_review(self):
         env = self.make_env()
@@ -430,6 +701,14 @@ class SharedValidatorTests(ConvergenceFixture, unittest.TestCase):
         code, out = self.cli(env, "review", "--report", str(path))
         self.assertEqual(ar.EXIT_PAUSED, code, out)
         self.assertEqual([], env.reviewer.calls)
+
+    def test_the_first_review_brief_asks_for_the_scope_record(self):
+        env = self.make_env()
+        self.first_round(env)
+        prompt = env.reviewer.calls[0]["prompt"]
+        self.assertIn("Name the adjacent paths you inspected in `summary.scope_reviewed`", prompt)
+        self.assertIn("`evidence_assessment.limitations`", prompt)
+        self.assertIn("always `first_review` in a first review", prompt)
 
 
 if __name__ == "__main__":

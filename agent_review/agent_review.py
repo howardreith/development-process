@@ -3170,23 +3170,29 @@ class Controller:
             raise Stop("BLOCKED", f"foreground sprint {sprint['id']} exhausted its shared work allowance")
 
     def required_repair_diagnoses(self):
-        """{group representative: rejected correction rounds} for every open blocking obligation whose repairs were
-        rejected at least twice. Findings linked by related_to share one obligation, so changing IDs cannot hide
-        repeated failed repairs. Discovery and unchanged open blockers are not repairs."""
+        """{obligation representative: unsuccessful repair rounds} for every outstanding correctness obligation (a
+        blocking finding, or a defect that is not a follow-up) of a foreground enrollment whose repairs failed at
+        least twice. Findings linked by related_to, or citing the same owned acceptance ID, share one obligation, so
+        changing IDs cannot hide repeated failed repairs. A repair fails when it is rejected, or when a verified repair
+        is followed by a finding that continues the same obligation. Discovery and untouched open findings are not
+        repairs. Headless enrollments keep their earlier behavior."""
+        if self.state.get("mode") != "foreground":
+            return {}
         ledger = self.state.get("findings", {})
-        groups = review_policy.obligation_groups(ledger)
+        groups = review_policy.obligation_groups(ledger, self.owned_ids())
         members = collections.defaultdict(list)
         for fid, root in groups.items():
             members[root].append(fid)
         required = {}
         for root, fids in members.items():
-            if not any(ledger[f]["status"] == "open" and ledger[f].get("blocks_readiness") for f in fids):
+            if not any(ledger[f]["status"] == "open" and (ledger[f].get("blocks_readiness")
+                                                          or review_policy.entry_obligation(ledger[f])) for f in fids):
                 continue
-            # an unsuccessful repair of the obligation: a member's repair was rejected, or a verified repair was
-            # followed by a new finding that continues the same obligation (the same failure, another example)
             rounds = {a["round"] for f in fids for a in ledger[f].get("assessments", [])
                       if a["assessment"] in REJECTING_ASSESSMENTS}
             rounds |= {ledger[f].get("first_round") for f in fids if ledger[f].get("related_to")}
+            rounds |= {ledger[f].get("first_round") for f in fids if root != f and ledger[f].get("first_round")
+                       and not ledger[f].get("related_to")}  # a later finding grouped by a shared acceptance ID
             corrections = [r for r in self.state["rounds"] if r["round"] in rounds and r["status"] == "accepted"
                            and any(d["finding_id"] in fids and d["disposition"] in ("fixed", "rebutted")
                                    for d in (r.get("report") or {}).get("dispositions", []))]
@@ -3194,9 +3200,13 @@ class Controller:
                 required[root] = corrections
         return required
 
-    def repair_diagnosis_problem(self, report):
+    def repair_diagnosis_problem(self, report, new_items=None):
+        """Why the report's diagnoses do not satisfy the obligations that need one (None: they do). Each diagnosis
+        answers the five questions and comes with a discriminating observation: a new evidence_delta item bound to
+        the obligation (for a repair, typically the test or gate run that fails before and passes after; for a
+        rebuttal, decisive source or contract evidence)."""
         supplied = report.get("repair_diagnoses", [])
-        groups = review_policy.obligation_groups(self.state.get("findings", {}))
+        groups = review_policy.obligation_groups(self.state.get("findings", {}), self.owned_ids())
         diagnoses = {groups.get(d["finding_id"], d["finding_id"]): d for d in supplied}
         required = self.required_repair_diagnoses()
         if len(supplied) != len(diagnoses) or diagnoses.keys() != required.keys():
@@ -3214,49 +3224,101 @@ class Controller:
                             if groups.get(d["finding_id"], d["finding_id"]) == root)
             if evidence in previous:
                 return f"{root}: a rejected correction's evidence cannot be resubmitted as new evidence"
+            if new_items is not None and not any(set(i.get("finding_ids") or []) & fids for i in new_items):
+                return (f"{root}: the diagnosis needs a discriminating observation: a new evidence_delta item bound to "
+                        f"a finding of the obligation ({', '.join(sorted(fids))}): for a repair, the test or gate run "
+                        "that distinguishes success; for a rebuttal, decisive source or contract evidence")
         return None
 
-    def gate_outcomes(self, commit):
-        """{declared gate: passed, failed or absent} on commit, from controller receipts."""
-        status = self.gate_status(commit)
-        return {g: ("passed" if status[g][0] else "failed") if g in status else "absent"
-                for g in sorted(self.cfg.get("gates") or {})}
+    def gate_runs(self, commit):
+        """{"<gate>#<argument list id>": passed|failed} for each completed run of the current gate definitions on
+        commit (the newest run per argument list). Missing, inconclusive and damaged runs are not observations."""
+        runs = {}
+        for gate in sorted(self.cfg.get("gates") or {}):
+            newest = {}
+            for path, data, ident in self.current_runs(commit, gate):
+                if path.suffix == ".json" and ident.get("argv") and \
+                        (ident["argv"] not in newest or ident["stamp"] > newest[ident["argv"]][2]["stamp"]):
+                    newest[ident["argv"]] = (path, data, ident)
+            for argv, (path, data, _) in newest.items():
+                kind = self.receipt_kind(path, data, commit)
+                if kind in ("passed", "failed"):
+                    runs[f"{gate}#{argv}"] = kind
+        return runs
+
+    def source_lines(self, head, path):
+        """The line count of a tracked file at head, or None when the path is not a file there."""
+        if not path or not self.git.ok("cat-file", "-e", f"{head}:{path}") or \
+                self.git("cat-file", "-t", f"{head}:{path}").strip() != "blob":
+            return None
+        return len(self.git("show", f"{head}:{path}").splitlines())
+
+    def deferral_authority(self, report, delta):
+        """(refusal or None, {finding: amendment reference}). Deferring a blocking finding that is not a correctness
+        obligation requires an owner amendment: a contract evidence_delta item `amendment:<n>` bound to the finding.
+        A correctness obligation is never deferrable (checked with the dispositions)."""
+        ledger = self.state.get("findings", {})
+        authority = {}
+        for item in report["dispositions"]:
+            entry = ledger.get(item["finding_id"]) or {}
+            if item["disposition"] != "deferred_optional" or not entry.get("blocks_readiness") \
+                    or review_policy.entry_obligation(entry):
+                continue
+            cited = [d["reference"].strip() for d in delta if d.get("kind") == "contract"
+                     and item["finding_id"] in (d.get("finding_ids") or [])
+                     and re.fullmatch(r"amendment:\d+", d["reference"].strip())]
+            if not cited:
+                return (f"{item['finding_id']} blocks readiness: deferring it needs the owner amendment that "
+                        "authorizes it (a contract evidence_delta item amendment:<n> bound to the finding)"), {}
+            authority[item["finding_id"]] = cited[0]
+        return None, authority
 
     def dispatch_problem(self, report, head):
-        """(refusal or None, new evidence references) for a checkpoint_ready report on head. After a rejected review
-        of the same substantive candidate (the same commit, or one whose only differences are transcript records)
-        under the same owner amendments, the report must bring evidence that is new by deterministic comparison
-        (review_policy.novel_evidence). Rewording, a repeated assertion or rebuttal, and regenerated identical
-        evidence earn no review."""
+        """(refusal or None, new evidence labels) for a checkpoint_ready report on head, after its dispositions were
+        validated.
+        - Every evidence_delta item is well formed (known findings, tracked source files and lines, declared gates,
+          requirement references).
+        - New evidence is computed against everything submitted before on this checkpoint (review_policy).
+        - Foreground, after a rejected review of the same substantive candidate (the same commit, or one whose only
+          differences are transcript records) under the same owner amendments: each fixed, rebutted or deferred
+          disposition needs a new item bound to its finding; otherwise no reviewer is launched. A report recording
+          an unresolved blocker is never held back here: it stops on its own path."""
         delta = report.get("evidence_delta") or []
+        ledger = self.state.get("findings", {})
         problems = review_policy.evidence_delta_problems(delta, {
-            "tracked_paths": lambda path: bool(path) and self.git.ok("cat-file", "-e", f"{head}:{path}"),
-            "requirement_refs": self.requirement_refs(), "gates": sorted(self.cfg.get("gates") or {})})
+            "source_lines": lambda path: self.source_lines(head, path), "requirement_refs": self.requirement_refs(),
+            "gates": sorted(self.cfg.get("gates") or {}), "finding_ids": sorted(ledger)})
         if problems:
             return "; ".join(problems), []
-        refs = [f"{i['kind']}:{i['reference']}" for i in delta]
         rounds = [r for r in self.state["rounds"] if r.get("status") == "accepted"
                   and r.get("checkpoint_id") == self.checkpoint["id"]]
+        earlier = [r.get("report") or {} for r in rounds]
+        new = review_policy.novel_evidence(
+            delta, [i for rep in earlier for i in rep.get("evidence_delta") or []],
+            [d.get("evidence") or "" for rep in earlier for d in rep.get("dispositions") or []]
+            + [str(e) for rep in earlier for e in rep.get("evidence_refs") or []],
+            self.gate_runs(head), [(r.get("policy_inputs") or {}).get("gate_runs") or {} for r in rounds])
+        labels = [review_policy.evidence_label(i) for i in new]
         previous = rounds[-1] if rounds else None
-        if not previous or previous.get("decision") != "changes_required" \
+        if self.state.get("mode") != "foreground" or not previous or previous.get("decision") != "changes_required" \
+                or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
                 or self.binding_of(previous, "amendments") != self.current_binding("amendments") \
                 or (previous["H"] != head and self.changed_paths(previous["H"], head)):
-            return None, refs  # a changed candidate, an amended task or a first review: every item is available
-        same = [r for r in rounds if r["H"] == head or not self.changed_paths(r["H"], head)]
-        earlier_items = [i for r in same for i in (r.get("report") or {}).get("evidence_delta") or []]
-        earlier_gates = [(r.get("policy_inputs") or {}).get("gate_outcomes") or {} for r in same]
-        new = review_policy.novel_evidence(delta, earlier_items, self.gate_outcomes(head), earlier_gates)
-        if new:
-            return None, [f"{i['kind']}:{i['reference']}" for i in new]
-        ledger = self.state.get("findings", {})
-        prior = "; ".join(f"{fid}: " + (((ledger.get(fid) or {}).get("assessments") or [{}])[-1].get("assessment")
-                                        or f"raised in round {(ledger.get(fid) or {}).get('first_round')}")
-                          for fid in self.state.get("pending_findings", [])) or "no open findings"
+            return None, labels
+        missing = review_policy.uncovered_dispositions(report["dispositions"], new)
+        disposed = {d["finding_id"] for d in report["dispositions"]}
+        if new and not missing and disposed:
+            return None, labels
+        outstanding = missing or sorted(set(self.state.get("pending_findings", [])) | disposed)
+        needed = "; ".join(
+            f"{fid} ({((ledger.get(fid) or {}).get('assessments') or [{}])[-1].get('assessment') or 'raised in round ' + str((ledger.get(fid) or {}).get('first_round'))}"
+            f"; needed: {((ledger.get(fid) or {}).get('finding') or {}).get('requested_evidence') or 'see the finding'})"
+            for fid in outstanding) or "no open findings"
         return (f"round {previous['round']} already reviewed this candidate ({short(previous['H'])}) and required "
-                f"changes ({prior}). This report adds no new evidence: rewording, a repeated assertion or rebuttal, "
-                "and regenerated identical evidence earn no new review. Commit a correction, or add an evidence_delta "
-                "item not cited before that shows something new (a changed gate outcome, a source location, a "
-                "contract reference or an observation)"), []
+                f"changes. This report adds no new evidence for: {needed}. Rewording, a repeated assertion or rebuttal, "
+                "and regenerated identical evidence earn no new review. Commit a correction, or add for each finding an "
+                "evidence_delta item bound to it that was not cited before (a changed gate outcome, a source location, "
+                "a contract reference or an observation)"), []
 
     def worktree_missing(self):
         """The enrolled worktree folder no longer exists (for example removed after the PR merged)."""
@@ -4585,23 +4647,19 @@ class Controller:
                 return problem
             previous = next((r for r in reversed(self.state["rounds"])
                              if r["status"] == "accepted" and r["decision"] == "changes_required"), None)
-            evidence_keys = ("criterion_evidence", "dispositions", "evidence_refs", "repair_diagnoses", "validation")
+            evidence_keys = ("criterion_evidence", "dispositions", "evidence_refs", "evidence_delta",
+                             "repair_diagnoses", "validation")
 
             def substance(rep_, key):  # the controller-required transfer acknowledgement is provenance, not evidence
                 value = rep_.get(key)
                 if key == "evidence_refs" and isinstance(value, list):
                     return [ref for ref in value if not str(ref).startswith(TRANSFER_CITATION_PREFIX)]
-                if key == "repair_diagnoses":
-                    return value or []  # omitted and empty both mean no diagnoses (as diagnosis admission reads them)
+                if key in ("repair_diagnoses", "evidence_delta"):
+                    return value or []  # omitted and empty both mean none (as admission reads them)
                 return value
             if previous and previous["H"] == report["candidate_commit"] and all(
                     substance(previous["report"], k) == substance(report, k) for k in evidence_keys):
                 return "the candidate and its submitted evidence are unchanged; investigate before asking for another review"
-        if "sprint" not in self.state and report["status"] == "checkpoint_ready" \
-                and report["runtime_restoration"] != "pending":
-            problem = self.repair_diagnosis_problem(report)  # every enrollment (sprint children above)
-            if problem:
-                return problem
         # headless: the guidance included in the input of the invocation that returned this report (foreground
         # enrollments never carry guidance)
         report_binding = self.binding_of(self.state["developer"].get("launch")) \
@@ -4657,9 +4715,7 @@ class Controller:
         if earlier:  # a later green run of the same candidate does not erase a known product failure
             return (f"candidate {short(head)} failed qualification (gate {earlier[-1]['gate']} after round "
                     f"{earlier[-1]['round']}); commit a correction and submit it for a new review")
-        problem, new_evidence = self.dispatch_problem(report, head)
-        if problem:  # nothing a review could decide differently: no reviewer is launched
-            return problem
+        problem, deferral_authority = self.deferral_authority(report, report.get("evidence_delta") or [])
         pending = set(self.state.get("pending_findings", []))
         ledger = self.state.get("findings", {})
         disposed = [d["finding_id"] for d in report["dispositions"]]
@@ -4672,8 +4728,9 @@ class Controller:
             return "dispositions reference unknown findings: " + ", ".join(sorted(unknown))
         for item in report["dispositions"]:
             entry = ledger[item["finding_id"]]
-            if item["disposition"] == "deferred_optional" and (entry["blocks_readiness"] or
-                                                               review_policy.entry_obligation(entry)):
+            # a correctness obligation is never deferrable; another blocking finding only under a cited owner
+            # amendment (deferral_authority refuses it otherwise, with its own reason)
+            if item["disposition"] == "deferred_optional" and review_policy.entry_obligation(entry):
                 return (f"{item['finding_id']} blocks readiness or is an actionable correctness finding and cannot "
                         "be deferred as optional")
             if item["disposition"] == "fixed":
@@ -4682,6 +4739,17 @@ class Controller:
                 for commit in item["commits"]:
                     if not self.git.ok("cat-file", "-e", f"{commit}^{{commit}}") or not self.git.is_ancestor(commit, head):
                         return f"{item['finding_id']} cites {commit}, which is not in the candidate history"
+        if problem:
+            return problem
+        problem, new_evidence = self.dispatch_problem(report, head)
+        if problem:  # nothing a review could decide differently: no reviewer is launched
+            return problem
+        if "sprint" not in self.state:  # sprint children check their diagnoses above
+            delta = report.get("evidence_delta") or []
+            problem = self.repair_diagnosis_problem(
+                report, [i for i in delta if review_policy.evidence_label(i) in set(new_evidence)])
+            if problem:
+                return problem
         # each cited fix as the full commit ID it names now, while HEAD and abbreviations still identify this candidate:
         # repair attempts are compared by commit, never by how the developer spelled the revision
         fix_commits = {item["finding_id"]: sorted({self.git("rev-parse", "--verify", f"{c}^{{commit}}")
@@ -4692,6 +4760,7 @@ class Controller:
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
                           last_report_fix_commits=fix_commits, last_report_new_evidence=new_evidence,
+                          last_report_deferral_authority=deferral_authority,
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
                                                 "guidance_sha256": report_binding[1]},
@@ -5074,7 +5143,8 @@ class Controller:
             "pr_url": self.state["pr"]["url"],
             "guidance_revision": rnd.get("guidance_revision"), "guidance_sha256": rnd.get("guidance_sha256") or "none",
             "amendment_revision": rnd.get("amendment_revision"),
-            "amendment_sha256": rnd.get("amendment_sha256") or "none"})
+            "amendment_sha256": rnd.get("amendment_sha256") or "none",
+            "correction": bool((rnd.get("policy_inputs") or {}).get("correction"))})
         names = ["feature.diff", "changed-files.txt", "prior-findings.json", "developer-report.json", "request.json",
                  "developer-tool-transcript.md"]
         if guidance_rec:  # the round's guidance: a byte-exact copy of the verified snapshot
@@ -5169,13 +5239,9 @@ class Controller:
             fatal = True
         if Path(result_path).exists():
             raw = Path(result_path).read_bytes()
-        if not raw.strip():
-            reasons.append("no final structured message")
-        else:
-            try:
-                result, parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys), True
-            except ValueError as exc:
-                reasons.append(f"malformed JSON: {exc}")
+        result, problems = review_policy.parse_review_result(raw, _no_duplicate_keys)  # shared with check-review
+        reasons += problems
+        parsed = not problems
         if parsed:
             errors = validate_schema(result, json.loads(self.files[REVIEW_SCHEMA_FILE]))
             reasons += [f"schema: {e}" for e in errors[:12]]
@@ -5202,27 +5268,42 @@ class Controller:
         """The verdict rules (review_policy), in this round's context."""
         return review_policy.semantic_problems(result, self.review_context(rnd))
 
+    def owned_ids(self, checkpoint=None):
+        """The structured acceptance IDs the checkpoint owns: a sprint child's assigned IDs; otherwise the
+        checkpoint's own `acceptance_ids`, and at the final checkpoint every ID the plan declares (plan-level and
+        per checkpoint). Empty for a prose mission, which is cited as `mission`."""
+        cp = checkpoint or self.checkpoint
+        if "sprint" in self.state:
+            return sorted(self.state["sprint"].get("acceptance_ids") or [])
+        ids = set(cp.get("acceptance_ids") or [])
+        if cp.get("type") == "final":
+            ids.update(self.state["plan"].get("acceptance_ids") or [])
+            for other in self.state["plan"]["checkpoints"]:
+                ids.update(other.get("acceptance_ids") or [])
+        return sorted(ids)
+
     def requirement_refs(self, checkpoint=None):
         """The requirement references a finding or an evidence delta may cite: the authenticated mission, each owner
-        amendment revision, the checkpoint's exit conditions and any acceptance IDs the enrollment declares."""
+        amendment revision, the checkpoint's exit conditions and the acceptance IDs it owns."""
         cp = checkpoint or self.checkpoint
         revision = self.current_binding("amendments")[0] or 0
         refs = {"mission", *(f"amendment:{n}" for n in range(1, int(revision) + 1)),
                 *(f"exit:{k}" for k in range(1, len(cp.get("exit_conditions") or []) + 1))}
-        refs.update(cp.get("acceptance_ids") or [])
-        refs.update((self.state.get("sprint") or {}).get("acceptance_ids") or [])
+        refs.update(self.owned_ids(cp))
         return sorted(refs)
 
     def changed_paths(self, base, head):
-        """Repository paths that differ between two commits, transcript records excluded."""
+        """Repository paths that differ between two commits, exactly as stored (NUL-separated, never quoted),
+        transcript records excluded."""
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
-        out = self.git("diff", "--name-only", "--no-renames", base, head, "--", ".", exclude)
-        return sorted(line for line in out.splitlines() if line.strip())
+        out = self.git("diff", "--name-only", "-z", "--no-renames", base, head, "--", ".", exclude)
+        return sorted(p for p in out.split("\0") if p)
 
     def round_policy_inputs(self, candidate):
-        """What a new round's verdict rules depend on, recorded with the round so the decision is reproducible (by
-        retries and by `check-review`): whether it reviews a correction, the changed files of the whole change and
-        of the repair, the new evidence its report brought and the amendment revision of the previous review."""
+        """What a new round's verdict rules depend on, frozen with the round before any verdict, so that live
+        validation, retries and a later `check-review` replay judge it in the same context: whether it reviews a
+        correction, the changed files of the whole change and of the repair, the evidence its report brought, the
+        ledger, references, required gates and deferral authority, and the amendment revision of the previous review."""
         cp = self.checkpoint
         previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"
                          and r.get("checkpoint_id") == cp["id"]), None)
@@ -5230,26 +5311,37 @@ class Controller:
                 "changed_files": self.changed_paths(candidate["M"], candidate["H"]),
                 "repair_files": self.changed_paths(previous["H"], candidate["H"]) if previous else [],
                 "new_evidence": list(self.state.get("last_report_new_evidence") or []),
-                "gate_outcomes": self.gate_outcomes(candidate["H"]),
-                "previous_amendment_revision": previous.get("amendment_revision") if previous else None}
+                "gate_runs": self.gate_runs(candidate["H"]),
+                "previous_amendment_revision": previous.get("amendment_revision") if previous else None,
+                "ledger": json.loads(json.dumps(self.state.get("findings", {}))),
+                "requirement_refs": self.requirement_refs(cp), "owned_ids": self.owned_ids(cp),
+                "instruction_files": list(self.cfg.get("instructions") or []),
+                "required_gates": self.required_gates(cp),
+                "deferral_authority": dict(self.state.get("last_report_deferral_authority") or {})}
 
     def review_context(self, rnd):
-        """The plain-data context review_policy judges a round's result in (also printed by `check-review`)."""
+        """The plain-data context review_policy judges a round's result in (also printed by `check-review`): the
+        round's identity and the inputs frozen when it was created."""
         inputs = rnd.get("policy_inputs") or {}
         cp = next((c for c in self.state["plan"]["checkpoints"] if c["id"] == rnd["checkpoint_id"]), self.checkpoint)
+        frozen = lambda key, live: inputs[key] if key in inputs else live()  # noqa: E731 (older rounds: live)
         return {"request": {"request_id": rnd["request_id"], "round": rnd["round"],
                             "checkpoint_id": rnd["checkpoint_id"], "checkpoint_type": rnd["checkpoint_type"],
                             "candidate_commit": rnd["H"]},
-                "pending_findings": list(rnd["pending_findings"]), "ledger": self.state.get("findings", {}),
+                "pending_findings": list(rnd["pending_findings"]),
+                "ledger": frozen("ledger", lambda: self.state.get("findings", {})),
                 "qualification_due": list(rnd.get("qualification_due") or []),
-                "correction": bool(inputs.get("correction")), "requirement_refs": self.requirement_refs(cp),
-                "instruction_files": list(self.cfg.get("instructions") or []),
-                "gates": sorted(self.cfg.get("gates") or {}),
+                "correction": bool(inputs.get("correction")),
+                "requirement_refs": frozen("requirement_refs", lambda: self.requirement_refs(cp)),
+                "owned_ids": frozen("owned_ids", lambda: self.owned_ids(cp)),
+                "instruction_files": frozen("instruction_files", lambda: list(self.cfg.get("instructions") or [])),
+                "required_gates": frozen("required_gates", lambda: self.required_gates(cp)),
                 "changed_files": list(inputs.get("changed_files") or []),
                 "repair_files": list(inputs.get("repair_files") or []),
                 "new_evidence": list(inputs.get("new_evidence") or []),
                 "amendment_revision": rnd.get("amendment_revision"),
-                "previous_amendment_revision": inputs.get("previous_amendment_revision")}
+                "previous_amendment_revision": inputs.get("previous_amendment_revision"),
+                "deferral_authority": dict(inputs.get("deferral_authority") or {})}
 
     def finish_round(self, rnd):
         """Accept a validated round: binding and freshness checks, publication, freshness again, then one
@@ -5498,10 +5590,17 @@ class Controller:
                 lines += ["", f"**Repair diagnosis for {item['finding_id']}**",
                           *[f"- {key.replace('_', ' ')} — {item[key]}" for key in DIAGNOSIS_FIELDS]]
             if report.get("evidence_delta"):
-                lines += ["", "**Evidence delta (new since the previous review):**",
-                          *[f"- `{i['kind']}` {i['reference']}"
-                            + (f" ({', '.join(i['finding_ids'])})" if i.get("finding_ids") else "")
-                            + f" — {i['shows']}" for i in report["evidence_delta"]]]
+                fresh = set((rnd.get("policy_inputs") or {}).get("new_evidence") or [])
+                for label, items in (("new since the previous review",
+                                      [i for i in report["evidence_delta"] if review_policy.evidence_label(i) in fresh]),
+                                     ("cited before (not new)",
+                                      [i for i in report["evidence_delta"]
+                                       if review_policy.evidence_label(i) not in fresh])):
+                    if items:
+                        lines += ["", f"**Evidence delta ({label}):**",
+                                  *[f"- `{i['kind']}` {i['reference']}"
+                                    + (f" ({', '.join(i['finding_ids'])})" if i.get("finding_ids") else "")
+                                    + f" — {i['shows']}" for i in items]]
             if report.get("evidence_refs"):
                 lines += ["", "**Evidence references:**", *[f"- {e}" for e in report["evidence_refs"]]]
         if rnd["pending_findings"]:
@@ -5712,18 +5811,22 @@ class Controller:
             "     - requirement: " + ", ".join(f"`{r}`" for r in ctx["requirement_refs"]),
             "     - protected_guarantee: " + ", ".join(f"`guarantee:{g}`" for g in review_policy.GUARANTEES)
             + "".join(f", `instruction:{p}`" for p in ctx["instruction_files"]),
-            "     - required_evidence: a requirement above, or " + ", ".join(f"`gate:{g}`" for g in ctx["gates"]),
+            "     - required_evidence: a requirement above, or "
+            + (", ".join(f"`gate:{g}`" for g in ctx["required_gates"]) or "no required gate"),
             "     - regression: `file:<path>` of a file in `changed-files.txt`"
             + (" (in a correction, `repair_regression` names a file the repair changed: "
                + (", ".join(f"`{p}`" for p in ctx["repair_files"][:40]) or "none") + ")" if ctx["correction"] else ""),
-            "     - follow_up: any short label"])
+            "     - follow_up: any short label",
+            "     - new evidence of this round (for `evidence:`): "
+            + (", ".join(f"`evidence:{e}`" for e in ctx["new_evidence"]) or "none")])
         fields["retry_note"] = self.retry_note(rnd)
         return fields
 
     @staticmethod
     def retry_note(rnd):
         """For a retry after an invalid result: the controller's reasons, as data, for the same inputs."""
-        rejected = [a for a in rnd.get("attempts") or [] if a.get("ended") and a.get("ok") is False
+        rejected = [a for a in (rnd.get("earlier_attempts") or []) + (rnd.get("attempts") or [])
+                    if a.get("ended") and a.get("ok") is False
                     and a.get("launched") is not False and a.get("reasons")]
         if not rejected:
             return ""
@@ -10585,11 +10688,44 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
         controller.release_guidance_admission()  # never left held, whatever happened before capture
 
 
+def build_review_context(args):
+    """A review context for a direct review outside any enrollment, from a Git range and an optional prior ledger
+    (`check-review --build-context`). Read-only."""
+    repo = Git(args.repo)
+    try:
+        ledger = read_json(args.ledger) if args.ledger else {}
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"the ledger {args.ledger} is unreadable: {exc}")
+    if not isinstance(ledger, dict):
+        raise UsageError("the ledger must be a JSON object of finding entries (as in an enrollment's state)")
+
+    def changed(base, head):
+        out = repo("diff", "--name-only", "-z", "--no-renames", base, head)
+        return sorted(p for p in out.split("\0") if p)
+    head = repo("rev-parse", "--verify", f"{args.head}^{{commit}}")
+    base = repo("merge-base", repo("rev-parse", "--verify", f"{args.base}^{{commit}}"), head)
+    previous = repo("rev-parse", "--verify", f"{args.previous_head}^{{commit}}") if args.previous_head else None
+    revision = args.amendment_revision or 0
+    refs = sorted({"mission", *(f"amendment:{n}" for n in range(1, revision + 1)),
+                   *(f"exit:{k}" for k in range(1, (args.exit_conditions or 0) + 1)), *(args.acceptance_id or [])})
+    return {"request": {"request_id": args.request_id, "round": args.round or (2 if previous else 1),
+                        "checkpoint_id": args.checkpoint_id, "checkpoint_type": args.checkpoint_type,
+                        "candidate_commit": head},
+            "pending_findings": sorted(f for f, e in ledger.items() if e.get("status") == "open"),
+            "ledger": ledger, "qualification_due": list(args.qualification_due or []), "correction": bool(previous),
+            "requirement_refs": refs, "owned_ids": sorted(args.acceptance_id or []),
+            "instruction_files": list(args.instruction or []), "required_gates": list(args.required_gate or []),
+            "changed_files": changed(base, head), "repair_files": changed(previous, head) if previous else [],
+            "new_evidence": list(args.new_evidence or []), "amendment_revision": revision or None,
+            "previous_amendment_revision": args.previous_amendment_revision, "deferral_authority": {}}
+
+
 def check_review_command(args, root):
     """Read-only `check-review`: the same verdict rules as a controller round (review_policy), for a direct CLI
     review or a stored result. Never changes state and never turns an invalid result into a valid one."""
-    if bool(args.context) == bool(args.enrollment):
-        raise UsageError("give exactly one of --context FILE or --enrollment ID")
+    sources = [bool(args.context), bool(args.enrollment), bool(args.build_context)]
+    if sum(sources) != 1:
+        raise UsageError("give exactly one of --context FILE, --enrollment ID or --build-context")
     if args.enrollment:
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
         rounds = controller.state.get("rounds") or []
@@ -10598,25 +10734,29 @@ def check_review_command(args, root):
         if rnd is None:
             raise UsageError(f"enrollment {args.enrollment} has no review round {args.round or ''}".rstrip())
         ctx = controller.review_context(rnd)
+    elif args.build_context:
+        if not (args.repo and args.base and args.head):
+            raise UsageError("--build-context needs --repo, --base and --head")
+        ctx = build_review_context(args)
     else:
         try:
             ctx = read_json(args.context)
         except (OSError, ValueError) as exc:
             raise UsageError(f"the context {args.context} is unreadable: {exc}")
+    problems = review_policy.context_problems(ctx)
+    if problems:
+        raise UsageError("the review context is incomplete: " + "; ".join(problems))
     if not args.result:
         print(json.dumps(ctx, indent=2))
         return EXIT_OK
     try:
-        result = json.loads(Path(args.result).read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
-    except (OSError, ValueError) as exc:
-        reasons = [f"malformed JSON: {exc}"]
-        result = None
-    else:
+        raw = Path(args.result).read_bytes()
+    except OSError as exc:
+        raise UsageError(f"the result {args.result} is unreadable: {exc}")
+    result, reasons = review_policy.parse_review_result(raw, _no_duplicate_keys)  # as the controller parses it
+    if not reasons:
         errors = validate_schema(result, json.loads((HERE / REVIEW_SCHEMA_FILE).read_text(encoding="utf-8")))
-        try:
-            reasons = [f"schema: {e}" for e in errors[:12]] or review_policy.semantic_problems(result, ctx)
-        except (KeyError, TypeError) as exc:
-            reasons = [f"the context is incomplete ({type(exc).__name__}: {exc})"]
+        reasons = [f"schema: {e}" for e in errors[:12]] or review_policy.semantic_problems(result, ctx)
     print(json.dumps({"valid": not reasons, "decision": result.get("decision") if isinstance(result, dict) else None,
                       "reasons": reasons}, indent=2))
     return EXIT_OK if not reasons else EXIT_BLOCKED
@@ -10723,7 +10863,26 @@ def build_parser():
     p.add_argument("--result", help="the reviewer's agent-review.review.v1 JSON; omit to print the context instead")
     p.add_argument("--context", help="a review context JSON (for a direct review outside an enrollment)")
     p.add_argument("--enrollment", help="judge in the context of this enrollment's review round")
-    p.add_argument("--round", type=int, help="with --enrollment: the round (default: the latest)")
+    p.add_argument("--round", type=int, help="with --enrollment: the round (default: the latest); with "
+                   "--build-context: the request's round (default 1, or 2 with --previous-head)")
+    p.add_argument("--build-context", action="store_true",
+                   help="build the context of a direct review outside an enrollment from --repo, --base and --head")
+    p.add_argument("--repo", help="--build-context: the repository")
+    p.add_argument("--base", help="--build-context: the target revision (the merge base is derived)")
+    p.add_argument("--head", help="--build-context: the reviewed candidate")
+    p.add_argument("--previous-head", help="--build-context: the previously reviewed candidate (a correction)")
+    p.add_argument("--ledger", help="--build-context: the prior findings ledger JSON (finding ID -> entry)")
+    p.add_argument("--request-id", default="direct-review", help="--build-context: the request ID to echo")
+    p.add_argument("--checkpoint-id", default="final")
+    p.add_argument("--checkpoint-type", choices=("final", "intermediate"), default="final")
+    p.add_argument("--exit-conditions", type=int, help="--build-context: how many exit conditions (exit:1..N)")
+    p.add_argument("--acceptance-id", action="append", help="--build-context: an owned acceptance ID; repeatable")
+    p.add_argument("--amendment-revision", type=int, help="--build-context: the current owner amendment revision")
+    p.add_argument("--previous-amendment-revision", type=int)
+    p.add_argument("--required-gate", action="append", help="--build-context: a gate the checkpoint requires")
+    p.add_argument("--instruction", action="append", help="--build-context: a configured instruction file")
+    p.add_argument("--qualification-due", action="append", help="--build-context: a delayed gate still due")
+    p.add_argument("--new-evidence", action="append", help="--build-context: kind:reference of new evidence")
     p = sub.add_parser("check-project", help="validate a project config against its repository and GitHub")
     p.add_argument("--project", required=True)
     p.add_argument("--repo", required=True)

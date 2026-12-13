@@ -74,7 +74,10 @@ Those choices are outside the review criteria.
    first name the few ways the decision could be wrong in either direction
    (including a test that passes misleadingly), then report related defects
    together with their common cause, so that later rounds only check repairs.
-   No finding count is expected and no unlimited audit is asked for.
+   Name the adjacent paths you inspected in `summary.scope_reviewed`, and put
+   any relevant input you could not inspect in
+   `evidence_assessment.limitations`. No finding count is expected and no
+   unlimited audit is asked for.
    Every finding has a `basis` (the controller rejects the whole result when a
    blocking finding lacks one):
    - `kind`: `requirement`, `protected_guarantee`, `required_evidence`,
@@ -82,8 +85,9 @@ Those choices are outside the review criteria.
      comma-separated, from those accepted for this round:
 $basis_references
      A `regression` names the changed file it comes from (`file:<path>` of
-     the reviewed change); its `location` may be an unchanged caller of that
-     changed dependency.
+     the reviewed change, exactly as in `changed-files.txt`); its `location`
+     may be an unchanged caller of that changed dependency. A
+     `required_evidence` gate must be one this checkpoint requires.
    - A blocking finding (and any `defect` that is not a follow-up) also needs
      `trigger` (a credible trigger or supported failure path),
      `basis.consequence` (the practical consequence), `basis.evidence` (what
@@ -94,20 +98,24 @@ $basis_references
      never decide materiality.
    - Personal preferences, optional refactoring, hypothetical or unsupported
      constructed interactions and unrelated pre-existing issues are
-     `follow_up` with `blocks_readiness: false`: recorded, never blocking. An
-     existing correctness obligation cannot be relabelled a follow-up.
-   - `origin`: `first_review` in a first review. In a correction review a
-     new blocking finding states how it arose: `repair_regression` (a
-     regression whose `file:` is in the repair diff), `new_evidence` (only
-     when this round brought new evidence), `scope_change` (only after a
-     newer owner amendment) or `earlier_omission` (a material defect,
-     required gap or evidence gap; `origin_rationale` explains why it is
-     material and why it must be corrected now).
-   - `related_to`: the IDs of earlier findings this one continues (the same
-     behavioral obligation reached through another example or after a
-     rejected repair), so repeated failed repairs stay visible. Use `[]`
-     otherwise. Prefer reusing the existing ID for the same unresolved
-     defect. In a
+     `follow_up` with `blocks_readiness: false`: recorded, never blocking
+     (`optional_polish` is always a follow-up). An existing correctness
+     obligation cannot be relabelled a follow-up, and a follow-up cannot
+     continue one.
+   - `origin`: always `first_review` in a first review. In a correction
+     review a new blocking finding states how it arose: `repair_regression`
+     (a regression whose `file:` is in the repair diff), `new_evidence` (add
+     the new item it rests on to `reference` as `evidence:<kind:reference>`,
+     from this round's new evidence listed above), `scope_change` (add the
+     newer `amendment:<n>` to `reference`) or `earlier_omission` (a material
+     defect, required gap or evidence gap against a requirement, guarantee
+     or required evidence; `origin_rationale` explains why it is material and
+     why it must be corrected now).
+   - `related_to`: the IDs of earlier findings (from the prior findings
+     ledger) this one continues: the same behavioral obligation reached
+     through another example or after a rejected repair, so repeated failed
+     repairs stay visible. Use `[]` otherwise. Prefer reusing the existing ID
+     for the same unresolved defect. In a
    correction round, follow the scope in step 1: a new blocking finding on
    code an earlier round already reviewed and the repair left unchanged must
    be a material defect in required behavior, or evidence the owner's
