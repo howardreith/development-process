@@ -309,12 +309,21 @@ def link_like(path):
     return False
 
 
-def part_uncertain(part):
+def part_uncertain(part, duty=False):
     """Whether a part's delivery is unknown: not recorded on the PR and not recorded as not stored (a definitive
-    rejection or the owner's confirmation), while a POST was, or may have been, attempted. Lost metadata never
-    reads as absence; a part never attempted is known not delivered."""
-    return not part.get("comment_id") and not part.get("not_stored_at") and bool(
-        part.get("posting_since") or part.get("post_attempted"))
+    rejection or the owner's confirmation), while a POST was, or may have been, attempted. Lost metadata never reads
+    as absence. A part created with an explicit `post_attempted: False` and never posted is known not delivered; a
+    part written before that field existed cannot exclude an attempt, so where a retirement duty is recorded it stays
+    uncertain until delivery or absence is established."""
+    if part.get("comment_id"):
+        return False
+    if part.get("posting_since"):  # an in-flight POST outranks an older recorded absence
+        return True
+    if part.get("not_stored_at"):
+        return False
+    if part.get("post_attempted") is True:
+        return True
+    return bool(duty) and "post_attempted" not in part
 
 
 def parts_of(pub):
@@ -4663,6 +4672,7 @@ class Controller:
                 path = self.dir / "outbox" / f"{key}-part{index}.md"
                 self.local_write_bytes(path, f"{marker}\n{chunk}".encode("utf-8"))
                 parts.append({"marker": marker, "body_file": str(path), "sha256": digest, "comment_id": None,
+                              "post_attempted": False,
                               "url": None})
             record = {"key": key, "parts": parts, "state": "pending", "redactions": redactions,
                       "created_at": now_iso(), "seq": len(pubs) + 1}
@@ -4685,6 +4695,11 @@ class Controller:
                 attempts += 1
                 try:
                     found = self.reconcile(number, part["marker"], body)
+                    if not found and part_uncertain(part, record.get("retire_when_delivered")) \
+                            and not part.get("posting_since"):  # an attempt is recorded but its time is lost
+                        raise Stop("PAUSED", f"delivery of {key} part {part['marker'][-40:]} is ambiguous: an earlier "
+                                             "POST was recorded but has not appeared. Check the PR; if it is absent, "
+                                             "resume with --resend-undelivered (nothing is re-posted blindly)")
                     if not found and part.get("posting_since"):
                         waited = (dt.datetime.now(dt.timezone.utc) - dt.datetime.strptime(
                             part["posting_since"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)).total_seconds()
@@ -5849,7 +5864,7 @@ class Controller:
                        and self.gh.comment(part["comment_id"]) is None]  # authoritative per-comment lookup
             if deleted and record["state"] == "posted":
                 for part in deleted:  # only a confirmed deletion authorizes a replacement POST
-                    part.update(comment_id=None, url=None)
+                    part.update(comment_id=None, url=None, post_attempted=False)  # confirmed absent: a fresh part
                 record["state"] = "pending"
                 self.save()
             raise Stop("PAUSED", f"round {rnd['round']} verdict is not completely published on the PR: {problem}"
@@ -6443,6 +6458,8 @@ class Controller:
             newer = latest.get((gate, argv))
             if argv is None or not newer or newer[2] <= when:
                 status[gate] = (False, status.get(gate, (False, []))[1])
+                if on_bound_failure and argv is not None and (gate, argv) in strict:  # a damaged bound receipt
+                    on_bound_failure([f"the bound scenario receipt of gate {gate} (recorded {when}) is damaged"])
         return status
 
     def missing_gates(self, commit, checkpoint=None, rnd=None, on_loss=None):
@@ -6932,17 +6949,32 @@ class Controller:
             with self.txn():
                 self.state["ready_review"]["retired"] = {"causes": list(causes), "at": now_iso()}
 
-    def ready_scenario_problems(self, ready):
+    def saved_retirement(self, ready):
+        """The retirement saved for this ready verdict, read from current state (never from a stale copy)."""
+        saved = self.state.get("ready_review")
+        for record in (ready, saved):
+            if isinstance(record, dict) and record.get("retired") and record.get("H") == ready.get("H") \
+                    and record.get("round") == ready.get("round"):
+                return list(record["retired"]["causes"])
+        return None
+
+    def ready_scenario_problems(self, ready, on_loss=None):
         """The ready review's scenario conditions, checked directly: the scenarios are satisfied now on its candidate,
         and the receipts it was bound to still verify. A verdict already retired stays lost, whatever is readable
-        now (retire_on_established_loss)."""
-        if ready.get("retired"):
-            return list(ready["retired"]["causes"])
+        now (retire_on_established_loss). A mutating caller's on_loss saves each scan's loss before the next read."""
+        retired = self.saved_retirement(ready)
+        if retired:
+            return retired
         final_cp = self.state["plan"]["checkpoints"][-1]
         rounds = self.state["rounds"]
         reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
         current = [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(ready["H"], final_cp)[1]]
-        return current + [f"reviewed {p}" for p in self.round_scenario_problems(reviewed, final_cp)]
+        if current and on_loss:
+            on_loss(current)
+        bound = [f"reviewed {p}" for p in self.round_scenario_problems(reviewed, final_cp)]
+        if bound and on_loss:
+            on_loss(bound)
+        return current + bound
 
     def required_gates(self, checkpoint=None):
         """The gates required at a checkpoint: the project's required gates (its own validation policy; by default
@@ -7368,10 +7400,18 @@ class Controller:
             return None
 
     def pending_publications(self):
-        return sorted(key for key, publication in self.state.get("publications", {}).items()
-                      if publication["state"] not in ("posted", "superseded", "withdrawn")
-                      or any(part.get("posting_since") and not part.get("comment_id")
-                             for part in publication.get("parts", [])))
+        """Records still owed to the PR: unsent, uncertain, or damaged (never indexed)."""
+        pending = []
+        for key, publication in self.state.get("publications", {}).items():
+            parts = parts_of(publication)
+            state = publication.get("state") if isinstance(publication, dict) else None
+            if parts is None:
+                if state not in ("superseded", "withdrawn") or publication.get("retire_when_delivered"):
+                    pending.append(key)
+            elif state not in ("posted", "superseded", "withdrawn") or any(
+                    part_uncertain(part, publication.get("retire_when_delivered")) for part in parts):
+                pending.append(key)
+        return sorted(pending)
 
     @contextlib.contextmanager
     def transfer_state_directory(self):
@@ -8038,8 +8078,8 @@ class Controller:
                     pub["state"] in ("superseded", "withdrawn"):
                 continue
             duty = bool(pub.get("retire_when_delivered"))
-            pending = any(part_uncertain(part) or (duty and not part.get("comment_id") and not part.get("not_stored_at"))
-                          for part in pub["parts"])
+            pending = any(part_uncertain(part, duty) or (duty and not part.get("comment_id")
+                                                         and not part.get("not_stored_at")) for part in pub["parts"])
             if pending:  # an ambiguous POST, or a recorded duty whose delivery is not known: the PR is read
                 self.visible_parts(key, pub)
                 for part in pub["parts"]:
@@ -8047,7 +8087,7 @@ class Controller:
                         part.pop("posting_since", None)
             if any(part.get("comment_id") for part in pub["parts"]):
                 confirmed.append(key)
-            elif any(part.get("posting_since") or (duty and not part.get("not_stored_at")) for part in pub["parts"]):
+            elif any(part_uncertain(part, duty) or (duty and not part.get("not_stored_at")) for part in pub["parts"]):
                 uncertain.append(key)
         return confirmed, uncertain
 
@@ -8075,7 +8115,7 @@ class Controller:
                 if parts_of(pub) is None:  # damaged inventory: never indexed; kept with its duty and reported below
                     continue
                 for index, part in enumerate(pub["parts"]):
-                    if part.get("comment_id") or not (part_uncertain(part) or (
+                    if part.get("comment_id") or not (part_uncertain(part, pub.get("retire_when_delivered")) or (
                             pub.get("retire_when_delivered") and not part.get("not_stored_at"))):
                         continue  # delivered, or neither ambiguous nor owed a decision
                     try:
@@ -8105,14 +8145,14 @@ class Controller:
             unresolved += [f"{key} (its part inventory is missing, so its delivery and retirement cannot be "
                            "reconciled until the record is repaired)"
                            for key, pub in self.state.get("publications", {}).items()
-                           if parts_of(pub) is None and isinstance(pub, dict)
-                           and (pub.get("retire_when_delivered") or pub.get("state") == "posted")]
+                           if parts_of(pub) is None and (not isinstance(pub, dict) or pub.get("retire_when_delivered")
+                                                          or pub.get("state") not in ("superseded", "withdrawn"))]
             self.save()
             sent = []
             for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
                 if (parts_of(pub) is None or pub["state"] != "pending" or VERDICT_KEY_RE.match(key)
                         or re.fullmatch(r"r\d+-request", key)
-                        or any(q.get("posting_since") and not q.get("comment_id") for q in pub["parts"])):
+                        or any(part_uncertain(q, pub.get("retire_when_delivered")) for q in pub["parts"])):
                     continue  # owned by another step, or still uncertain (listed as unresolved above)
                 try:
                     self.send(key, pub)
@@ -8205,12 +8245,14 @@ class Controller:
             return self._resume_with_guidance(reason, max_rounds, resend_undelivered, guidance)
         if resend_undelivered:  # the owner checked the PR: parts still absent may be sent again
             for key, pub in self.state.get("publications", {}).items():
-                for part in pub["parts"]:
-                    if part.get("posting_since") and not part.get("comment_id"):
+                for part in parts_of(pub) or []:  # a damaged record is never indexed; settlement reports it
+                    if part_uncertain(part, pub.get("retire_when_delivered")):
                         found = self.reconcile(self.state["pr"]["number"], part["marker"], self.outbox_body(key, part))
                         if found:
                             part["comment_id"], part["url"] = found["id"], found["url"]
-                        part.pop("posting_since")
+                        else:
+                            part["not_stored_at"] = now_iso()  # the owner checked the PR: recorded absent
+                        part.pop("posting_since", None)
                         self.state.setdefault("notes", []).append(f"{now_iso()} owner cleared uncertain delivery of {key}")
             self.save()
         self.reconcile_archives()  # under the writer lock, before the handoff or a successor is judged
@@ -8879,12 +8921,14 @@ class Controller:
             tree.mkdir()
             no_hooks.mkdir()
             env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-                                                                     "GIT_COMMON_DIR")}
+                                                                     "GIT_COMMON_DIR", "GIT_CONFIG")}
+            # GIT_CONFIG redirects only `git config` itself: without it, the driver query and checkout-index read the
+            # same effective configuration
             env.update(GIT_DIR=git_dir, GIT_WORK_TREE=str(tree), GIT_INDEX_FILE=str(Path(scratch) / "index"),
                        GIT_NO_REPLACE_OBJECTS="1")
             scratch_only = ["-c", f"core.hooksPath={no_hooks.as_posix()}", "-c", "core.longpaths=true"]
             run(["git", *scratch_only, "read-tree", commit], env=env, timeout=1800)
-            listed = subprocess.run(["git", "check-attr", "-z", "--cached", "--stdin", "filter"], env=env,
+            listed = subprocess.run(["git", "check-attr", "-z", "--cached", "--stdin", "--all"], env=env,
                                     capture_output=True, timeout=600,
                                     input=b"".join(rel.encode("utf-8") + b"\0" for _, rel in regular))
             config = subprocess.run(["git", "config", "--null", "--get-regexp", r"^filter\."], env=env,
@@ -8898,6 +8942,8 @@ class Controller:
                 if key.startswith("filter.") and key.rsplit(".", 1)[-1] in ("smudge", "process"):
                     drivers.add(key[len("filter."):key.rindex(".")])  # the exact name, dots included
             fields = listed.stdout.split(b"\0")
+            # --all reports only attributes a path actually has, so an absent filter never reads as a driver named
+            # "unspecified"; "set" and "unset" are also Git's boolean states and hold if a driver bears that name
             contextual = [name.decode("utf-8", "replace") + f" (filter: {value.decode('utf-8', 'replace')})"
                           for name, attribute, value in zip(fields[0::3], fields[1::3], fields[2::3])
                           if attribute == b"filter" and value.decode("utf-8", "replace") in drivers]
@@ -9140,9 +9186,9 @@ class Controller:
             if redirected:
                 return ("tracked directories are redirected (a link or junction)" + where + ": "
                         + ", ".join(redirected[:5]) + "; restore them as real directories and retry")
-            listings, misspelled = {}, []
-            for _, _, rel in entries:  # on a case-insensitive volume a lookup also opens a differently cased entry
-                parts = rel.split("/")
+            listings, misspelled, unlisted = {}, [], []
+            for _, _, rel in entries:  # a lookup can open another entry (letter case, a short alias): the recorded
+                parts = rel.split("/")  # spelling must itself be listed in its directory
                 for depth_index in range(len(parts)):
                     parent = Path(root, *parts[:depth_index])
                     if parent not in listings:
@@ -9151,12 +9197,17 @@ class Controller:
                         except OSError:
                             listings[parent] = None
                     names = listings[parent]
-                    if names is not None and parts[depth_index] not in names and \
-                            any(n.casefold() == parts[depth_index].casefold() for n in names):
+                    if names is None:
+                        unlisted.append("/".join(parts[:depth_index]) or ".")
+                        break
+                    if parts[depth_index] not in names:
                         misspelled.append("/".join(parts[:depth_index + 1]))
                         break
+            if unlisted:
+                return ("tracked directories cannot be listed" + where + " (" + ", ".join(sorted(set(unlisted))[:5])
+                        + "), so the recorded file names cannot be confirmed; restore read access and retry")
             if misspelled:
-                return ("tracked paths are spelled differently on disk" + where + " (" + ", ".join(misspelled[:5])
+                return ("tracked paths are missing or spelled differently on disk" + where + " (" + ", ".join(misspelled[:5])
                         + "); restore the recorded spelling and retry")
             symlinks = run(["git", "-C", root, "config", "--bool", "core.symlinks"], check=False).stdout.strip() != "false"
             for mode, oid, rel in entries:
@@ -9462,7 +9513,7 @@ class Controller:
             if pub["state"] == "superseded":
                 continue
             delivered = pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"])
-            if not delivered and any(part_uncertain(part) for part in pub["parts"]):
+            if not delivered and any(part_uncertain(part, duty=True) for part in pub["parts"]):
                 pub["retire_when_delivered"] = why  # an ambiguous POST, on every route: settled before any correction
                 continue
             if confirmed_only and not delivered:  # known never delivered (for example a definitively rejected
@@ -9487,7 +9538,7 @@ class Controller:
             delivered = pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"])
             # unresolved unless every undelivered part is recorded as not stored (a definitive rejection or the
             # owner's confirmation): lost metadata never reads as absence
-            uncertain = any(part_uncertain(part) for part in pub["parts"])
+            uncertain = any(part_uncertain(part, duty=True) for part in pub["parts"])
             if pub["state"] == "withdrawn" or (pub["state"] == "superseded" and not delivered and not uncertain):
                 pub.pop("retire_when_delivered", None)  # known never delivered: nothing to retract
             elif delivered:  # established delivered (also after an earlier supersession): exactly one correction
@@ -9731,13 +9782,14 @@ class Controller:
                 raise Stop("PAUSED", "older handoff receipts could not be retired and archived; retry finalize")
         except Stop as stop:
             self.archive_stop(stop)
-        lost = self.ready_scenario_problems(ready)
-        self.persist_loss(lost)  # first observed here: saved before readiness can fail or evidence return
+        lost = self.ready_scenario_problems(ready, on_loss=self.persist_loss)  # saved inside each scan
         try:
             reasons, notes = self.readiness(archive_head, on_loss=self.persist_loss)  # independent blockers carried
         except LandingUnknown as unknown:  # inconclusive alone holds; independently lost evidence still reopens
             return self.hold_or_reopen(ready, unknown.reason)
-        lost = lost or (self.ready_scenario_problems(ready) if reasons else None)  # or lost while readiness ran
+        # a retirement saved while readiness ran is decisive, even when its evidence has since returned
+        lost = lost or self.saved_retirement(ready) or (
+            self.ready_scenario_problems(ready, on_loss=self.persist_loss) if reasons else None)
         if lost:  # scenario evidence is gone or no longer satisfied: no retry makes this verdict current; a new review
             self.persist_loss(lost)
             return self.scenario_reopen(lost, self.independent_blockers(reasons))
@@ -9778,9 +9830,12 @@ class Controller:
                     part.get("comment_id") or part.get("posting_since") for part in current["parts"]):
                 current["state"] = "pending"  # closed while known never delivered: nothing public to contradict
         self.save()
+        lost = self.saved_retirement(ready)  # checked once more at the publication boundary itself
+        if lost:
+            return self.scenario_reopen(lost, [])
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head, on_loss=self.persist_loss)  # publication may take minutes
-        lost = self.ready_scenario_problems(ready)
+        lost = self.ready_scenario_problems(ready, on_loss=self.persist_loss)
         if lost:  # lost during the receipt POST: the receipt is retired (corrected) and development reopens
             self.persist_loss(lost)
             return self.scenario_reopen(lost, self.independent_blockers(after))

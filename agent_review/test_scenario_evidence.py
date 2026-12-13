@@ -13,6 +13,7 @@ import time
 import os
 import re
 import shutil
+import tempfile
 import subprocess
 import sys
 import unittest
@@ -5170,6 +5171,215 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertIn("keep any local changes", live)
         self.assertNotIn("git worktree remove --force", live)
         self.assertTrue(diagnostic.exists())
+
+    def lose_during(self, env, inside, damage=False):
+        """SIMULATED filesystem fault window: the bound smoke evidence is missing (or its receipt damaged) only while
+        `inside` runs during a post-archive finalization, and restored the moment it returns."""
+        evidence = env.controller().dir / "evidence"
+        files = {f: f.read_bytes() for f in evidence.glob("gate-smoke-*.json" if damage else "gate-smoke-*.log")}
+        self.assertTrue(files)
+        real, seen = getattr(ar.Controller, inside), {"lost": 0}
+
+        def wrapped(ctl, *args, **kwargs):
+            if not seen["lost"] and ctl.state.get("archive_commits"):
+                seen["lost"] += 1
+                for f in files:
+                    if damage:
+                        f.write_bytes(b"{ damaged")
+                    else:
+                        f.unlink()
+                try:
+                    return real(ctl, *args, **kwargs)
+                finally:
+                    for f, data in files.items():
+                        f.write_bytes(data)
+            return real(ctl, *args, **kwargs)
+        return mock.patch.object(ar.Controller, inside, wrapped), seen
+
+    def no_handoff_published(self, env):
+        state = env.controller().state
+        self.assertEqual(0, len([c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]))
+        self.assertIsNone(state.get("handoff"))
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", state["status"])
+        self.assertTrue(state.get("ready_review") is None or state["ready_review"].get("retired"))
+
+    def test_a_retired_verdict_never_publishes_a_handoff(self):  # R50-F1
+        env = self.ready_fixture()  # supplemental scenario gate: the project requires no gate of its own
+        enrollment = env.controller().state["enrollment_id"]
+        patch, seen = self.lose_during(env, "gate_status")  # lost for the post-archive gate scan only
+        with patch:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertTrue(seen["lost"])
+        self.no_handoff_published(env)
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])  # the evidence is back: still no handoff
+        self.no_handoff_published(env)
+
+    def test_a_loss_in_the_initial_scan_survives_an_interrupted_binding_read(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        patch, seen = self.lose_during(env, "scenario_evidence")
+        real_round = ar.Controller.round_scenario_problems
+
+        def round_scenario_problems(ctl, *args, **kwargs):  # interrupted while reading the round's bindings
+            if seen["lost"] and not seen.get("interrupted"):
+                seen["interrupted"] = True
+                raise KeyboardInterrupt("simulated interruption during the binding read")
+            return real_round(ctl, *args, **kwargs)
+        with patch, mock.patch.object(ar.Controller, "round_scenario_problems", round_scenario_problems):
+            with self.assertRaises(KeyboardInterrupt):
+                t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertTrue(seen.get("interrupted"))
+        self.assertTrue(env.controller().state["ready_review"].get("retired"))  # reloaded: saved before the read
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.no_handoff_published(env)
+
+    def test_a_bound_receipt_damaged_only_during_the_gate_scan_retires(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        patch, seen = self.lose_during(env, "gate_status", damage=True)
+        with patch:
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertTrue(seen["lost"])
+        self.no_handoff_published(env)
+
+    def test_a_legacy_part_keeps_its_duty_through_a_lagging_listing(self):  # R47-F3
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = receipts[-1]
+        raw["publications"][receipt]["retire_when_delivered"] = "an earlier stop retired this handoff"
+        for part in raw["publications"][receipt]["parts"]:  # SIMULATED: a part written before post_attempted existed,
+            part.pop("posting_since", None)  # whose timestamp is also lost
+            part.pop("post_attempted", None)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        stored = [c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c not in stored]  # the listing lags
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)
+        state = env.controller().state
+        self.assertNotEqual("withdrawn", state["publications"][receipt]["state"])
+        self.assertTrue(state["publications"][receipt].get("retire_when_delivered"))
+        env.gh.comments_list.extend(stored)
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.corrections(env))
+
+    def test_a_surviving_attempt_record_is_never_reposted(self):  # R50-F2
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = receipts[-1]
+        for part in raw["publications"][receipt]["parts"]:
+            self.assertIs(True, part.get("post_attempted"))
+            part.pop("posting_since", None)  # SIMULATED: only the timestamp is lost; no duty is recorded
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        stored = [c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c not in stored]  # the listing lags
+        posts = []
+        env.gh.on_post = lambda record: posts.append(record["body"])
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)
+        self.assertFalse([body for body in posts if "awaiting owner review" in body])  # never POSTed again
+        self.assertIn(receipt, out.get("pending_publications", []))
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "checked the PR: absent",
+                                    "--resend-undelivered"])
+        part = env.controller().state["publications"][receipt]["parts"][0]
+        self.assertTrue(part.get("not_stored_at") or part.get("comment_id"))  # the owner's decision is recorded
+
+    def test_send_never_repeats_a_post_whose_attempt_is_recorded(self):  # R50-F2
+        env = self.fixed()
+        ctl = env.controller()
+        with ctl.txn():
+            record = ctl.queue("probe-note", "### Workflow — probe\n\nA status note.\n")
+            record["parts"][0]["post_attempted"] = True  # SIMULATED: attempted; timestamp and response lost
+        posts = []
+        env.gh.on_post = lambda rec: posts.append(rec["body"])
+        ctl = env.controller()
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.send("probe-note", ctl.state["publications"]["probe-note"])
+        self.assertIn("ambiguous", stop.exception.reason)
+        self.assertEqual([], posts)  # nothing is re-posted blindly
+
+    @unittest.skipUnless(os.name == "nt", "needs DOS short names")
+    def test_a_short_name_alias_never_stands_in_for_a_tracked_file(self):  # R49-F2
+        import ctypes
+        env = self.fixed()
+        long_path = env.work / "a-long-ignored-file-name.txt"
+        long_path.write_bytes(b"same bytes\n")
+        buffer = ctypes.create_unicode_buffer(1024)
+        ctypes.windll.kernel32.GetShortPathNameW(str(long_path), buffer, 1024)
+        alias = Path(buffer.value).name
+        if not alias or alias == long_path.name:
+            self.skipTest("short names are disabled on this volume")
+        (env.work / ".git" / "info" / "exclude").write_text(long_path.name + "\n", encoding="utf-8")
+        blob = subprocess.run(["git", "-C", str(env.work), "hash-object", "-w", "--stdin"], input=b"same bytes\n",
+                              capture_output=True, check=True).stdout.decode().strip()
+        t.git(env.work, "update-index", "--add", "--cacheinfo", f"100644,{blob},{alias}")
+        t.git(env.work, "commit", "--quiet", "-m", "a tracked name that is another file's short alias")
+        t.git(env.work, "update-index", "--assume-unchanged", alias)
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn(f"spelled differently on disk ({alias})", str(refused.exception))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions enforced for this user")
+    def test_an_unlistable_tracked_directory_holds(self):  # R49-F2
+        env = self.fixed()
+        (env.work / "data").mkdir()
+        (env.work / "data" / "Save.json").write_text("{}\n", encoding="utf-8")
+        t.git(env.work, "add", "data/Save.json")
+        t.git(env.work, "commit", "--quiet", "-m", "a nested fixture")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        os.chmod(env.work / "data", 0o311)  # traversable, not listable
+        self.addCleanup(os.chmod, env.work / "data", 0o755)
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("cannot be listed", str(refused.exception))
+        self.assertIn("data", str(refused.exception))
+        os.chmod(env.work / "data", 0o755)
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+
+    def test_a_redirected_config_query_still_sees_the_checkout_filter(self):  # R50-F3
+        env = self.fixed()
+        py = Path(sys.executable).as_posix()
+        t.git(env.work, "config", "filter.stamp.smudge", f'"{py}" -c "import sys; sys.stdin.read(); print(\'x\')"')
+        t.git(env.work, "config", "filter.stamp.clean", "cat")
+        separate = Path(tempfile.mkdtemp()) / "wrapper.config"
+        self.addCleanup(shutil.rmtree, separate.parent, True)
+        config = (env.work / ".git" / "config").read_text(encoding="utf-8")
+        separate.write_text(config.split('[filter "stamp"]')[0], encoding="utf-8")  # everything but the driver
+        (env.work / ".gitattributes").write_bytes(b"version.txt filter=stamp\n")
+        (env.work / "version.txt").write_bytes(b"plain\n")
+        t.git(env.work, "add", ".gitattributes", "version.txt")
+        t.git(env.work, "commit", "--quiet", "-m", "a fixture behind a checkout filter")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG": str(separate)}):
+            with self.assertRaises(ar.UsageError) as refused:
+                env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("version.txt (filter: stamp)", str(refused.exception))
+
+    def test_a_driver_named_unspecified_never_blocks_unfiltered_files(self):  # R50-F4
+        env = self.fixed()
+        t.git(env.work, "config", "filter.unspecified.smudge", "cat")
+        t.git(env.work, "config", "filter.unspecified.clean", "cat")
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+
+    def test_a_damaged_pending_correction_keeps_settlement_incomplete(self):  # R50-F5
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"][receipts[-1] + "-retired"] = {"key": receipts[-1] + "-retired", "state": "pending",
+                                                         "seq": 10 ** 6, "parts": [{"marker": None}]}  # SIMULATED
+        raw["publications"]["terminal-damaged"] = {"key": "terminal-damaged", "state": "superseded", "parts": None}
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)
+        self.assertIn(receipts[-1] + "-retired", json.dumps(out.get("unresolved", out)))
+        self.assertIn(receipts[-1] + "-retired", out.get("pending_publications", []))
+        self.assertNotIn("terminal-damaged", out.get("pending_publications", []))
 
     def test_a_gate_reading_through_git_sees_the_recorded_objects(self):  # R40-F1
         env = self.make(GIT_SAVE_LOAD)  # recorded H's feature.txt fails save/load

@@ -548,8 +548,12 @@ How the controller checks a scenario:
     built-in `ident`, `working-tree-encoding`) are reproduced. A tracked
     file whose `filter` attribute names a configured driver runs an
     external program that may read any context, so verification holds
-    and names it (exact driver names, dots included). An unreadable
-    configuration also holds.
+    and names it (exact driver names, dots included; only filters a path
+    actually has, so a driver named like Git's "unspecified" state never
+    matches an unfiltered file). The driver query and the checkout read
+    the same effective configuration (`GIT_CONFIG`, which redirects only
+    `git config`, is not passed to them). An unreadable configuration
+    also holds.
   - The reference is written with Git's own `read-tree` and
     `checkout-index` into a scratch index and directory. Every Git
     location is set explicitly, and hooks are disabled for those two
@@ -559,8 +563,10 @@ How the controller checks a scenario:
     file in fixed-size chunks (bounded memory).
   - Entries whose names alias on a case-insensitive scratch volume, links
     written as files included, hold. Every tracked path must also be
-    spelled exactly so on disk (a case-only rename on a case-insensitive
-    worktree refuses);
+    listed under its exact recorded spelling in its directory, since a
+    lookup can open another entry (a case-only rename, or a Windows short
+    alias). A directory that cannot be listed holds with a named,
+    retryable reason;
   - no tracked path reached through a redirected directory (a link or
     Windows junction anywhere in its ancestry);
   - the POSIX owner execute bit against the recorded mode;
@@ -705,8 +711,11 @@ How the controller checks a scenario:
     that the ready verdict is retired once its bound scenario evidence is
     confirmed lost (wherever first observed on a mutating path, finalize
     or resume: inside the gate scan at the receipt read that establishes
-    it, with its invocation identity, classified by kind, never by display
-    text)
+    it, with its invocation identity, or a damaged bound receipt;
+    classified by kind, never by display text; each scan's loss saved
+    before the next read). The saved retirement is decisive: no handoff
+    receipt is created or published for a retired verdict, even once its
+    evidence returns
     or a readable tree change
     separates the candidate from the reviewed H. From then on the verdict
     counts as lost everywhere, so restored evidence or a later failure
@@ -719,11 +728,17 @@ How the controller checks a scenario:
     handoff's PR description is corrected. A superseded receipt whose
     delivery is still uncertain keeps its duty until reconciliation
     decides it (one correction if it was delivered). Absence is recorded
-    only from a definitive rejection or the owner's confirmation; a POST
-    attempt is recorded permanently, so lost metadata never reads as
-    absence. A recorded duty makes the PR be read by marker, and an
-    inconclusive lookup never clears it. Settlement never indexes a
-    damaged part inventory. An independently failing gate stays the ordinary
+    only from a definitive rejection or the owner's confirmation
+    (`--resend-undelivered` records that confirmation). A POST attempt is
+    recorded permanently, so lost metadata never reads as absence; a part
+    written before that record existed counts as possibly delivered when a
+    duty is recorded. One delivery decision governs classification,
+    settlement, pending lists and every send: a recorded attempt that has
+    not appeared pauses, never a blind repeat. A recorded duty makes the PR
+    be read by marker, and an inconclusive lookup never clears it.
+    Settlement never indexes a damaged part inventory, and reports a
+    damaged record that is still owed (a pending correction included) as
+    unresolved. An independently failing gate stays the ordinary
     not-ready hold and never retires a review.
   A malformed preserved
   publication record (no part inventory, or part metadata missing) is a
