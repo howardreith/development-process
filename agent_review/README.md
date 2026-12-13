@@ -543,17 +543,24 @@ How the controller checks a scenario:
   files. It then compares every entry of the commit's recorded tree with
   what is actually present, never trusting Git's stat cache or index marks:
   - regular files byte for byte against exactly what a checkout of the
-    commit writes. Only context-free conversions are reproduced: line
-    endings, from the repository's configuration and the commit's
-    attributes. A tracked file with a configured checkout filter, `ident`
-    or `working-tree-encoding` may depend on its context (worktree,
-    branch, time), so verification holds and names it. The reference is
-    written with Git's own `checkout-index` into a scratch index and
-    directory with every Git location set explicitly, so it never touches
-    the enrolled files or index. It is compared file by file in fixed-size
-    chunks (bounded memory). Entries whose names alias on a
-    case-insensitive scratch volume, links written as files included,
-    hold;
+    commit writes. Conversions Git computes from the blob, the
+    configuration and the commit's attributes alone (line endings,
+    built-in `ident`, `working-tree-encoding`) are reproduced. A tracked
+    file whose `filter` attribute names a configured driver runs an
+    external program that may read any context, so verification holds
+    and names it (exact driver names, dots included). An unreadable
+    configuration also holds.
+  - The reference is written with Git's own `read-tree` and
+    `checkout-index` into a scratch index and directory. Every Git
+    location is set explicitly, and hooks are disabled for those two
+    scratch commands only (the repository's installed hooks are untouched;
+    the scratch index must still hold exactly the commit's entries). It
+    never touches the enrolled files or index, and is compared file by
+    file in fixed-size chunks (bounded memory).
+  - Entries whose names alias on a case-insensitive scratch volume, links
+    written as files included, hold. Every tracked path must also be
+    spelled exactly so on disk (a case-only rename on a case-insensitive
+    worktree refuses);
   - no tracked path reached through a redirected directory (a link or
     Windows junction anywhere in its ancestry);
   - the POSIX owner execute bit against the recorded mode;
@@ -585,8 +592,10 @@ How the controller checks a scenario:
     a double-forced removal or a repository-wide prune. Anything left
     there (an interrupted, timed-out or uncleanable run) is never removed
     automatically, because records alone cannot establish that its run is
-    over. Each leftover is listed with the safe next step, and nothing is
-    written to enrollment state. Root-bound gates stay in place, verified;
+    over. Each leftover is listed neutrally: it is described as this
+    enrollment's checkout only when it is locked as one, and the guidance
+    is to inspect it and keep any local changes before removing it by
+    hand. Nothing is written to enrollment state. Root-bound gates stay in place, verified;
     no project is migrated.
   - The reviewer's detached checkout is verified after checkout hooks and
     input preparation, before launch. An altered snapshot launches no
@@ -695,8 +704,9 @@ How the controller checks a scenario:
   - Finalization records, in its own save before any later fallible step,
     that the ready verdict is retired once its bound scenario evidence is
     confirmed lost (wherever first observed on a mutating path, finalize
-    or resume, including inside a readiness check, from the observation
-    itself: a failed bound scenario receipt keeps its invocation identity)
+    or resume: inside the gate scan at the receipt read that establishes
+    it, with its invocation identity, classified by kind, never by display
+    text)
     or a readable tree change
     separates the candidate from the reviewed H. From then on the verdict
     counts as lost everywhere, so restored evidence or a later failure
@@ -709,9 +719,11 @@ How the controller checks a scenario:
     handoff's PR description is corrected. A superseded receipt whose
     delivery is still uncertain keeps its duty until reconciliation
     decides it (one correction if it was delivered). Absence is recorded
-    only from a definitive rejection or the owner's confirmation; lost
-    metadata never reads as absence, and a recorded duty makes the PR be
-    read by marker. An independently failing gate stays the ordinary
+    only from a definitive rejection or the owner's confirmation; a POST
+    attempt is recorded permanently, so lost metadata never reads as
+    absence. A recorded duty makes the PR be read by marker, and an
+    inconclusive lookup never clears it. Settlement never indexes a
+    damaged part inventory. An independently failing gate stays the ordinary
     not-ready hold and never retires a review.
   A malformed preserved
   publication record (no part inventory, or part metadata missing) is a
