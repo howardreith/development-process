@@ -565,13 +565,17 @@ How the controller checks a scenario:
     written as files included, hold. Every tracked path must also be
     listed under its exact recorded spelling in its directory, since a
     lookup can open another entry (a case-only rename, or a Windows short
-    alias). A directory that cannot be listed holds with a named,
-    retryable reason;
+    alias). Listings are kept per recorded directory spelling, so sibling
+    directories that differ only by case in a case-sensitive Windows
+    directory stay distinct. A directory that cannot be listed holds with
+    a named, retryable reason;
   - no tracked path reached through a redirected directory (a link or
     Windows junction anywhere in its ancestry);
   - the POSIX owner execute bit against the recorded mode;
   - symbolic links in the representation a checkout writes: a real link,
-    or with `core.symlinks=false` a plain file holding the link text;
+    or with `core.symlinks=false` a plain file holding the link text. The
+    setting is read as checkout reads it (never through `GIT_CONFIG`),
+    and an unreadable value holds;
   - gitlinks as real directories (never a link or Windows junction). Each
     initialized submodule is verified recursively in the same way: commit,
     history, untracked or staged files, and contents. A populated gitlink
@@ -713,9 +717,11 @@ How the controller checks a scenario:
     or resume: inside the gate scan at the receipt read that establishes
     it, with its invocation identity, or a damaged bound receipt;
     classified by kind, never by display text; each scan's loss saved
-    before the next read). The saved retirement is decisive: no handoff
-    receipt is created or published for a retired verdict, even once its
-    evidence returns
+    before the next read, from the first pre-archive scan through every
+    mutating recovery path; status stays read-only). The saved
+    retirement is decisive, even if its recorded causes are lost: no
+    handoff receipt is created or published for a retired verdict, even
+    once its evidence returns
     or a readable tree change
     separates the candidate from the reviewed H. From then on the verdict
     counts as lost everywhere, so restored evidence or a later failure
@@ -732,9 +738,14 @@ How the controller checks a scenario:
     (`--resend-undelivered` records that confirmation). A POST attempt is
     recorded permanently, so lost metadata never reads as absence; a part
     written before that record existed counts as possibly delivered when a
-    duty is recorded. One delivery decision governs classification,
+    duty is recorded, and an attempt flag that is not a Boolean counts as
+    possibly delivered. One delivery decision governs classification,
     settlement, pending lists and every send: a recorded attempt that has
-    not appeared pauses, never a blind repeat. A recorded duty makes the PR
+    not appeared pauses, never a blind repeat. Review-request withdrawal
+    uses it too, and at activation a receipt recorded as posted is
+    retracted even while its comment ID is being recovered. A part
+    inventory must be complete and consistently numbered (part i of n)
+    before it is promoted, sent or settled. A recorded duty makes the PR
     be read by marker, and an inconclusive lookup never clears it.
     Settlement never indexes a damaged part inventory, and reports a
     damaged record that is still owed (a pending correction included) as

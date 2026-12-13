@@ -3578,11 +3578,11 @@ class RecoveryPathTests(unittest.TestCase):
         self.push_wrapper(env, f"import sys; sys.stderr.write('{marker}'); sys.exit(1)")
         real, reads = ar.Controller.ready_scenario_problems, {"n": 0}
 
-        def flapping(ctl, ready):  # SIMULATED: unreadable on the recovery decision's read, readable afterwards
+        def flapping(ctl, ready, **kwargs):  # SIMULATED: unreadable on the recovery decision's read, readable after
             if any(f.function == "finalize" for f in __import__("inspect").stack()[1:3]) and not reads["n"]:
                 reads["n"] += 1
                 return ["the bound log cannot be read (simulated)"]
-            return real(ctl, ready)
+            return real(ctl, ready, **kwargs)
         with mock.patch.object(ar.Controller, "ready_scenario_problems", flapping):
             t.run_cli(env, ["finalize", "--enrollment", enrollment])
         state = env.controller().state
@@ -5172,7 +5172,7 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertNotIn("git worktree remove --force", live)
         self.assertTrue(diagnostic.exists())
 
-    def lose_during(self, env, inside, damage=False):
+    def lose_during(self, env, inside, damage=False, archived=True):
         """SIMULATED filesystem fault window: the bound smoke evidence is missing (or its receipt damaged) only while
         `inside` runs during a post-archive finalization, and restored the moment it returns."""
         evidence = env.controller().dir / "evidence"
@@ -5181,7 +5181,7 @@ class RecoveryPathTests(unittest.TestCase):
         real, seen = getattr(ar.Controller, inside), {"lost": 0}
 
         def wrapped(ctl, *args, **kwargs):
-            if not seen["lost"] and ctl.state.get("archive_commits"):
+            if not seen["lost"] and bool(ctl.state.get("archive_commits")) == archived:
                 seen["lost"] += 1
                 for f in files:
                     if damage:
@@ -5380,6 +5380,160 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertIn(receipts[-1] + "-retired", json.dumps(out.get("unresolved", out)))
         self.assertIn(receipts[-1] + "-retired", out.get("pending_publications", []))
         self.assertNotIn("terminal-damaged", out.get("pending_publications", []))
+
+    def test_a_pre_archive_loss_survives_an_interrupted_binding_read(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        patch, seen = self.lose_during(env, "scenario_evidence", archived=False)  # the first finalize scan
+        real_round = ar.Controller.round_scenario_problems
+
+        def round_scenario_problems(ctl, *args, **kwargs):
+            if seen["lost"] and not seen.get("interrupted"):
+                seen["interrupted"] = True
+                raise KeyboardInterrupt("simulated interruption during the binding read")
+            return real_round(ctl, *args, **kwargs)
+        with patch, mock.patch.object(ar.Controller, "round_scenario_problems", round_scenario_problems):
+            with self.assertRaises(KeyboardInterrupt):
+                t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertTrue(seen.get("interrupted"))
+        self.assertTrue(env.controller().state["ready_review"].get("retired"))
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])  # the log is back
+        self.no_handoff_published(env)
+
+    def test_a_retirement_without_readable_causes_still_retires(self):  # R51-F3
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["ready_review"]["retired"] = {"causes": [], "at": ar.now_iso()}  # SIMULATED: the causes were lost
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.no_handoff_published(env)
+        self.assertIn("causes are unreadable", json.dumps(out) + json.dumps(env.controller().state))
+
+    def test_activation_retracts_a_posted_receipt_whose_id_is_lost_while_the_listing_lags(self):  # R51-F2
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = f"final-status-{ar.short(handoff['A'])}"
+        for part in raw["publications"][receipt]["parts"]:
+            part["comment_id"] = None  # SIMULATED: the part lost its recorded comment ID
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        stored = [c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c not in stored]  # the listing lags
+        (env.wf / "prompts" / "reviewer.md").write_text("new rules\n", encoding="utf-8")
+        ctl = env.controller()
+        ctl.activate()
+        with contextlib.suppress(*ar.RECOVERY_FAILURES):
+            ctl.settle_after_activation()
+        env.gh.comments_list.extend(stored)  # the listing catches up
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.count(env, "the owner-review handoff above is not current"))  # the receipt's own
+
+    def test_an_unusable_attempt_flag_keeps_the_receipt_duty(self):  # R47-F3
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = receipts[-1]
+        raw["publications"][receipt]["retire_when_delivered"] = "an earlier stop retired this handoff"
+        for part in raw["publications"][receipt]["parts"]:
+            part.pop("posting_since", None)
+            part["post_attempted"] = None  # SIMULATED: a damaged attempt flag
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        stored = [c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c not in stored]
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertNotEqual("withdrawn", state["publications"][receipt]["state"])
+        self.assertTrue(state["publications"][receipt].get("retire_when_delivered"))
+        env.gh.comments_list.extend(stored)
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.corrections(env))
+
+    def test_a_withdrawn_request_with_a_recorded_attempt_is_corrected(self):  # R51-F5
+        env = self.fixed()
+        receipt = self.interrupted(env, stored=True)  # stored on GitHub, never acknowledged locally
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        for part in raw["publications"]["r01-request"]["parts"]:
+            self.assertIs(True, part.get("post_attempted"))
+            part.pop("posting_since", None)  # SIMULATED: only the timestamp is lost
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        stored = [c for c in env.gh.comments_list if "review request — round 1" in c["body"]]
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c not in stored]  # the listing lags
+        (env.controller().dir / "evidence" / receipt["log"]).unlink()  # the scenario becomes ineligible
+        env.commit("feature.txt", "fixed, moved\n", "the candidate moves before recovery")
+        env.push()
+        enrollment = env.controller().state["enrollment_id"]
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "recover"])
+        env.gh.comments_list.extend(stored)  # the listing catches up
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.count(env, "round 1 review request is withdrawn"))
+        self.assertEqual(0, len(env.reviewer.calls))
+
+    def test_a_truncated_correction_inventory_never_settles(self):  # R50-F5
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        template = raw["publications"][receipts[-1]]["parts"][0]
+        key = receipts[-1] + "-retired"
+        marker = f"<!-- agent-review:v1 enrollment={enrollment} key={key} part=1/2 sha256={'0' * 64} -->"
+        raw["publications"][key] = {"key": key, "state": "pending", "seq": 10 ** 6, "parts": [  # SIMULATED: part 2/2
+            {**template, "marker": marker, "comment_id": 424242, "post_attempted": True}]}  # was lost from the record
+        raw["publications"]["null-record"] = None  # SIMULATED: a publication value lost entirely
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)
+        self.assertIn(key, json.dumps(out.get("unresolved")))
+        self.assertIn("null-record", json.dumps(out.get("unresolved")))
+        self.assertNotEqual("posted", env.controller().state["publications"][key]["state"])
+
+    def test_a_redirected_symlink_setting_never_accepts_a_real_link(self):  # R51-F1
+        env = self.fixed()
+        try:
+            os.symlink("feature.txt", env.work / "probe-link")
+            (env.work / "probe-link").unlink()
+        except (OSError, NotImplementedError):
+            self.skipTest("symbolic links cannot be created here")
+        os.symlink("feature.txt", env.work / "alias")
+        t.git(env.work, "add", "alias")
+        t.git(env.work, "commit", "--quiet", "-m", "a tracked link")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        t.git(env.work, "update-index", "--assume-unchanged", "alias")
+        t.git(env.work, "config", "core.symlinks", "false")  # a checkout writes the link as a plain file
+        separate = Path(tempfile.mkdtemp()) / "wrapper.config"
+        self.addCleanup(shutil.rmtree, separate.parent, True)
+        separate.write_text((env.work / ".git" / "config").read_text(encoding="utf-8")
+                            .replace("symlinks = false", "symlinks = true"), encoding="utf-8")
+        self.assertIn("symlinks = true", separate.read_text(encoding="utf-8"))
+        with mock.patch.dict(os.environ, {"GIT_CONFIG": str(separate)}):
+            with self.assertRaises(ar.UsageError) as refused:
+                env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("alias", str(refused.exception))
+
+    @unittest.skipUnless(os.name == "nt", "Windows per-directory case sensitivity")
+    def test_case_distinct_windows_directories_are_listed_separately(self):  # R51-F4
+        env = self.fixed()
+        made = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(env.work), "enable"],
+                              capture_output=True, text=True)
+        if made.returncode != 0:
+            self.skipTest("per-directory case sensitivity is unavailable: " + (made.stdout + made.stderr).strip())
+        (env.work / "Data").mkdir()
+        (env.work / "data").mkdir()
+        if len({p.name for p in env.work.iterdir()} & {"Data", "data"}) != 2:
+            self.skipTest("the directory did not become case-sensitive")
+        t.git(env.work, "config", "core.ignorecase", "false")
+        (env.work / "Data" / "menu.txt").write_text("menu\n", encoding="utf-8")
+        (env.work / "data" / "save.txt").write_text("save\n", encoding="utf-8")
+        t.git(env.work, "add", "Data/menu.txt", "data/save.txt")
+        t.git(env.work, "commit", "--quiet", "-m", "sibling directories differing by case")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
 
     def test_a_gate_reading_through_git_sees_the_recorded_objects(self):  # R40-F1
         env = self.make(GIT_SAVE_LOAD)  # recorded H's feature.txt fails save/load

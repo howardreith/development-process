@@ -321,7 +321,8 @@ def part_uncertain(part, duty=False):
         return True
     if part.get("not_stored_at"):
         return False
-    if part.get("post_attempted") is True:
+    attempted = part.get("post_attempted")
+    if attempted is True or ("post_attempted" in part and attempted is not False):  # True, or unusable: unknown
         return True
     return bool(duty) and "post_attempted" not in part
 
@@ -330,9 +331,15 @@ def parts_of(pub):
     """A publication's part list, or None for a malformed record (named by readiness; never indexed, never changed:
     its delivery decision waits for a repaired record)."""
     parts = pub.get("parts") if isinstance(pub, dict) else None  # every record has at least one part: an empty
-    return parts if isinstance(parts, list) and parts and all(  # list, or a part missing its identifying fields,
-        isinstance(part, dict) and all(isinstance(part.get(k), str) for k in ("marker", "sha256", "body_file"))
-        for part in parts) else None  # cannot classify delivery
+    if not (isinstance(parts, list) and parts and all(  # list, or a part missing its identifying fields,
+            isinstance(part, dict) and all(isinstance(part.get(k), str) for k in ("marker", "sha256", "body_file"))
+            for part in parts)):  # cannot classify delivery
+        return None
+    for index, part in enumerate(parts, 1):  # each marker names its place: part=i/n, numbered 1..n with n parts
+        numbered = re.search(r" part=(\d+)/(\d+) ", part["marker"])
+        if numbered and (int(numbered.group(1)), int(numbered.group(2))) != (index, len(parts)):
+            return None  # a truncated or reordered inventory: never promoted, sent or settled
+    return parts
 
 
 MALFORMED_BINDING = ("malformed", "malformed")  # hashable: a damaged binding field is never a usable set member
@@ -6829,7 +6836,7 @@ class Controller:
         if not request or request["state"] in ("superseded", "withdrawn"):
             return
         self.visible_parts(key, request)
-        uncertain = any(q.get("posting_since") and not q.get("comment_id") for q in request["parts"])
+        uncertain = any(part_uncertain(q) for q in request["parts"])
         self.retire_request(rnd, reason)
         if request["state"] == "pending" and all(q.get("comment_id") for q in request["parts"]):
             request["state"] = "posted"  # delivered in full (found on the PR): settled, corrected by retire_request
@@ -6929,7 +6936,7 @@ class Controller:
             return
         causes = []
         try:
-            causes += self.ready_scenario_problems(ready)
+            causes += self.ready_scenario_problems(ready, on_loss=self.persist_loss)  # saved inside each scan
         except (RECOVERY_FAILURES + (KeyError, TypeError, AttributeError)):
             pass  # unreadable now: decided by the normal path, never assumed either way
         self.persist_loss(causes)  # saved before the comparison below can fail or be interrupted
@@ -6955,7 +6962,10 @@ class Controller:
         for record in (ready, saved):
             if isinstance(record, dict) and record.get("retired") and record.get("H") == ready.get("H") \
                     and record.get("round") == ready.get("round"):
-                return list(record["retired"]["causes"])
+                causes = record["retired"].get("causes") if isinstance(record["retired"], dict) else None
+                if isinstance(causes, list) and causes and all(isinstance(c, str) for c in causes):
+                    return list(causes)
+                return ["the ready verdict was retired (its recorded causes are unreadable); a new review is needed"]
         return None
 
     def ready_scenario_problems(self, ready, on_loss=None):
@@ -7828,13 +7838,13 @@ class Controller:
         rnd = self.active()
         request = (self.state.get("publications") or {}).get(f"r{rnd['round']:02d}-request") if rnd else None
         if request and request.get("state") not in ("superseded", "withdrawn") and any(
-                part.get("posting_since") and not part.get("comment_id") for part in request.get("parts", [])):
+                part_uncertain(part) for part in request.get("parts", [])):
             key = f"r{rnd['round']:02d}-request"
             self.visible_parts(key, request)  # an authenticated read: a part that has appeared is recorded as delivered
             for part in request["parts"]:
                 if part.get("comment_id"):
                     part.pop("posting_since", None)
-            if any(part.get("posting_since") and not part.get("comment_id") for part in request["parts"]):
+            if any(part_uncertain(part) for part in request["parts"]):
                 return (f"delivery of round {rnd['round']}'s review request is uncertain; check the PR and retry once "
                         "the comment is listed (or reconcile it with `settle-publications`) before activating")
         return None
@@ -8018,7 +8028,8 @@ class Controller:
         if changed:  # the recorded posted state is itself a delivery record, whatever a part's ID says now
             confirmed += [k for k, pub in self.state.get("publications", {}).items()
                           if k.startswith("final-status-") and VERDICT_KEY_RE.match(k) and isinstance(pub, dict)
-                          and pub.get("state") == "posted" and k not in confirmed and k not in uncertain]
+                          and pub.get("state") == "posted" and k not in confirmed]
+            uncertain = [k for k in uncertain if k not in confirmed]  # posted is a delivery record: retracted now
         if self.state.get("ready_review") and changed:
             ready = self.state["ready_review"]
             self.state.setdefault("superseded_ready", []).append({**ready, "why": "workflow activation"})
@@ -8149,7 +8160,8 @@ class Controller:
                                                           or pub.get("state") not in ("superseded", "withdrawn"))]
             self.save()
             sent = []
-            for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
+            for key, pub in sorted(self.state.get("publications", {}).items(),
+                                   key=lambda item: item[1].get("seq", 0) if isinstance(item[1], dict) else 0):
                 if (parts_of(pub) is None or pub["state"] != "pending" or VERDICT_KEY_RE.match(key)
                         or re.fullmatch(r"r\d+-request", key)
                         or any(part_uncertain(q, pub.get("retire_when_delivered")) for q in pub["parts"])):
@@ -8197,7 +8209,8 @@ class Controller:
         except (CommandError, OSError, subprocess.TimeoutExpired) as exc:
             unavailable = f"the enrolled branch could not be read ({type(exc).__name__})"
         ready = self.state.get("ready_review")
-        lost = self.ready_scenario_problems(ready) if ready else ["no ready review is recorded"]
+        lost = self.ready_scenario_problems(ready, on_loss=self.persist_loss) if ready else \
+            ["no ready review is recorded"]
         if lost:  # independent of the branch check: lost bound evidence alone makes the receipt obsolete
             why = "; ".join(filter(None, [why, "the ready review's scenario evidence cannot be verified: "
                                          + "; ".join(lost)]))
@@ -9190,13 +9203,13 @@ class Controller:
             for _, _, rel in entries:  # a lookup can open another entry (letter case, a short alias): the recorded
                 parts = rel.split("/")  # spelling must itself be listed in its directory
                 for depth_index in range(len(parts)):
-                    parent = Path(root, *parts[:depth_index])
-                    if parent not in listings:
+                    spelled = "/".join(parts[:depth_index])  # Windows Path objects compare case-insensitively
+                    if spelled not in listings:
                         try:
-                            listings[parent] = set(os.listdir(parent))
+                            listings[spelled] = set(os.listdir(Path(root, *parts[:depth_index])))
                         except OSError:
-                            listings[parent] = None
-                    names = listings[parent]
+                            listings[spelled] = None
+                    names = listings[spelled]
                     if names is None:
                         unlisted.append("/".join(parts[:depth_index]) or ".")
                         break
@@ -9209,7 +9222,14 @@ class Controller:
             if misspelled:
                 return ("tracked paths are missing or spelled differently on disk" + where + " (" + ", ".join(misspelled[:5])
                         + "); restore the recorded spelling and retry")
-            symlinks = run(["git", "-C", root, "config", "--bool", "core.symlinks"], check=False).stdout.strip() != "false"
+            setting = subprocess.run(["git", "-C", root, "config", "--bool", "--get", "core.symlinks"],
+                                     env={k: v for k, v in os.environ.items() if k != "GIT_CONFIG"},  # as checkout
+                                     capture_output=True, text=True, timeout=120)  # reads it: GIT_CONFIG redirects
+            value = setting.stdout.strip()  # only `git config`
+            if setting.returncode not in (0, 1) or (setting.returncode == 0 and value not in ("true", "false")):
+                return ("core.symlinks could not be read" + where + ", so the representation a checkout writes for "
+                        "links is unknown; fix the setting and retry")
+            symlinks = value != "false"
             for mode, oid, rel in entries:
                 path = Path(root) / rel
                 if mode in ("100644", "100755"):
@@ -9712,7 +9732,7 @@ class Controller:
     def hold_or_reopen(self, ready, reason, held=()):
         """An inconclusive check during finalization: the ready verdict is held for retry (PAUSED) unless its bound
         scenario evidence is independently lost, which reopens development for a new review."""
-        lost = self.ready_scenario_problems(ready)
+        lost = self.ready_scenario_problems(ready, on_loss=self.persist_loss)
         if lost:  # independently failing required gates and observed definite causes stay held in the same transition
             self.persist_loss(lost)
             return self.scenario_reopen(lost, self.independent_blockers(list(held), ready))
@@ -9734,7 +9754,7 @@ class Controller:
             current = self.state.get("ready_review")
             if isinstance(exc, RefusedUnchanged) or getattr(exc, "persisted", False) or not current:
                 raise  # a completed transition: it stands
-            lost = self.ready_scenario_problems(current)
+            lost = self.ready_scenario_problems(current, on_loss=self.persist_loss)
             if not lost:
                 raise  # evidence intact: the original stop stands, with its own public and private descriptions
             self.persist_loss(lost)
@@ -9847,7 +9867,7 @@ class Controller:
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section,
                                   on_loss=self.persist_loss)
-        lost = self.ready_scenario_problems(ready)  # the handoff decision itself: whatever the checks above returned
+        lost = self.ready_scenario_problems(ready, on_loss=self.persist_loss)  # the handoff decision itself
         if lost:  # lost during the body edit or the hosted-check lookup: receipt retired, index updated, reopened
             self.persist_loss(lost)
             return self.scenario_reopen(lost, self.independent_blockers(final))
@@ -9980,7 +10000,7 @@ class Controller:
                                         status_section=handoff.get("status_section"), on_loss=on_loss)
         except (LandingUnknown, CommandError, OSError, subprocess.TimeoutExpired, ValueError):
             ready = self.state.get("ready_review")
-            lost = self.ready_scenario_problems(ready) if ready else []
+            lost = self.ready_scenario_problems(ready, on_loss=on_loss) if ready else []
             if lost:  # independent evidence that the handoff is stale still decides, whatever Git could not
                 observed = [r for r in getattr(self, "_observed_reasons", []) if r not in lost]
                 return "; ".join(lost + observed)
@@ -9989,7 +10009,7 @@ class Controller:
             return stop.reason
         ready = self.state.get("ready_review")
         if ready:  # last: the evidence may vanish during the hosted-check lookup readiness just made
-            reasons += [r for r in self.ready_scenario_problems(ready) if r not in reasons]
+            reasons += [r for r in self.ready_scenario_problems(ready, on_loss=on_loss) if r not in reasons]
         return "; ".join(reasons) or None
 
     def reopen(self, moved, limit=None, extend_to=None, held=None, confirmed_only=False):
