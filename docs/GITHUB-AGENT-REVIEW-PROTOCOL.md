@@ -611,14 +611,25 @@ the opt-in still demands every gate.
   delayed gate early. A delayed gate that already passed on the same inputs is
   not due again.
 - Refusals. The controller refuses a malformed opt-in, an unsupported mode,
-  and unknown, duplicate, non-required or variable-command IDs. It also refuses
+  and unknown, duplicate, non-required or variable-command IDs. A delayed gate
+  needs a non-empty fixed command, and gate IDs are limited to letters, digits,
+  `-` and `_`. It also refuses
   a project with runtime lock paths, an empty review set, and any enrollment
   other than an ordinary foreground enrollment with one final checkpoint. With
   no effective delay the enrollment behaves normally. A policy that later
   differs from the pinned one stops the enrollment.
-- Admission. Review gates need valid controller receipts on H. A delayed gate's
-  known failure on H, or an earlier failed qualification of H, refuses the
-  report.
+- Gate results. A receipt is classified by evidence the controller owns:
+  - passed;
+  - failed: a completed run that exited non-zero;
+  - not started: proven by a per-run token that the gate never sees, so a gate
+    printing the launcher's words is still a failure;
+  - inconclusive: a timeout, lost output, or a 0 exit that changed the
+    worktree;
+  - unknown: a damaged or altered receipt or log.
+- Admission. Review gates need valid controller receipts on H. A known failure
+  of a delayed gate on H refuses the report, whether it came from `verify`
+  before review or from qualification. The failure is read from every receipt
+  of H, so a later green run of the same H does not erase it.
 - Provisional decision. While delayed gates are due, a passing final decision
   is `review_passed_qualification_pending`. The same blocker, evidence-gap and
   correctness-obligation rules as `ready_for_owner_review` apply to it, and
@@ -630,8 +641,10 @@ the opt-in still demands every gate.
   provisional review. H, the PR and branch heads, the merge base, the
   instructions, the workflow, the gate plan, the review's preserved result and
   the review evidence must all still match. Any material change or evidence
-  loss retires the decision and returns to development. `qualify` then runs
-  only the delayed gates still outstanding on exactly H and records a
+  loss retires the decision and returns to development. `qualify` then checks
+  the evidence of every delayed gate on H, including gates credited before the
+  review, before it launches anything. It runs only the outstanding gates on
+  exactly H, honoring a stop request before each launch, and records a
   mechanical qualification against that review. This is the controller's
   result, never a second reviewer verdict. The normal archive, readiness,
   hosted-check and handoff rules then apply. The handoff names H, A, the
@@ -639,13 +652,28 @@ the opt-in still demands every gate.
 - Failure. A delayed gate that fails on H is recorded durably and returned for
   repair. A later green run of the same H cannot erase it. A correction needs
   its own checks, an independent review and qualification.
-- Holds. A gate whose process demonstrably never started is retried alone. A
-  run still in progress holds. A run whose outcome cannot be established holds
-  until `qualify --rerun-unknown` records the decision to start one fresh run.
-  The enrollment stays active. Recorded successes are never repeated.
-- Manual `archive` is refused while qualification is pending. Before archiving,
-  `finalize` requires the qualification record and valid receipts for the
-  complete requirement on H.
+- Holds. Recorded successes are never repeated, and holds keep the enrollment
+  active.
+  - A gate proven never started is retried alone.
+  - An inconclusive run holds. It is retried by the next `qualify` once its
+    recorded process has ended. It is never counted as a test failure.
+  - A run still in progress holds.
+  - A run whose outcome cannot be established, including lost evidence for a
+    gate credited before the review, holds until `qualify --rerun-unknown`
+    records the decision to start one fresh run.
+- Archive. A staged result's first archive is created only by `finalize`, after
+  it rechecks the review binding, the current comparison and the complete valid
+  proof on H. A change retires the result, and lost delayed-gate proof returns
+  it to qualification, before anything is pushed. Manual `archive` is refused
+  until then. An archive already in progress, and the hosted-check wait after
+  it, keep their existing recovery.
+- Status. `staged_validation` reads gate proof on the reviewed H, never on A.
+  It distinguishes "not run" from failed, inconclusive and invalid or unknown
+  evidence. `handoff_recorded` says a handoff exists. `ready_for_owner_review`
+  is `true` only when `status --remote` confirms it is current, `false` when
+  that check says otherwise, and `null` when it was not checked.
+- Transfer. `transfer-foreground` is refused while a provisional review is
+  outstanding (in qualification or finalization before the handoff).
 
 ## 12. Setup acceptance
 

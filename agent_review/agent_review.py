@@ -1009,8 +1009,10 @@ class StreamRedactor:
 # launcher waits for the gate and passes its exit code on, staying alive exactly as long as the gate.
 GATE_LAUNCHER = """
 import os, subprocess, sys
-if sys.stdin.buffer.read(2) != b"go":
+token = sys.stdin.buffer.read(34)
+if len(token) != 34 or token[:2] != b"go":
     sys.exit(125)
+nonce = token[2:].decode("ascii", "replace")
 argv = sys.argv[1:]
 os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
 try:
@@ -1018,12 +1020,15 @@ try:
         sys.exit(subprocess.call(argv, stdin=subprocess.DEVNULL))
     os.execvp(argv[0], argv)
 except OSError as exc:
-    sys.stderr.write("agent-review: the gate could not be started: %s\\n" % exc)
+    sys.stderr.write("agent-review: the gate could not be started [%s]: %s\\n" % (nonce, exc))
     sys.exit(127)
 """
 
 
-GATE_NOT_STARTED = "agent-review: the gate could not be started:"  # GATE_LAUNCHER's own message
+# GATE_LAUNCHER's own message. It carries a per-run token that only the controller and the launcher know: the gate
+# never sees it (it is read from the launcher's standard input before the gate is started), so a gate that prints the
+# same words cannot pass its own failure off as a launch that never started.
+GATE_NOT_STARTED = "agent-review: the gate could not be started"
 
 
 def unanswered_gate_markers(evidence):
@@ -1075,6 +1080,7 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
     result is (None, "", "", "not started: ..."); an interrupt is re-raised after stopping it."""
     deadline = time.monotonic() + timeout_s
     command = [str(a) for a in argv]
+    nonce = uuid.uuid4().hex  # 32 characters: the launcher's proof of a non-start
     if on_start:
         command = [sys.executable, "-I", "-c", GATE_LAUNCHER, *command]
     proc = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1094,7 +1100,7 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
                 raise
             return None, "", "", f"not started: its process could not be recorded: {type(exc).__name__}: {exc}"
         with contextlib.suppress(OSError):  # a launcher that already ended reports its own exit code below
-            proc.stdin.write("go")
+            proc.stdin.write("go" + nonce)
         with contextlib.suppress(OSError):
             proc.stdin.close()
     chunks, eof, failures = {"out": [], "err": []}, {"out": False, "err": False}, []
@@ -1130,6 +1136,8 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
         finished = False
     out, err = "".join(chunks["out"]), "".join(chunks["err"])
     if finished:
+        if on_start and proc.returncode == 127 and err.startswith(f"{GATE_NOT_STARTED} [{nonce}]: "):
+            return proc.returncode, out, err, "not started: " + err.splitlines()[0].split("]: ", 1)[1]
         if all(eof.values()):
             return proc.returncode, out, err, None
         return proc.returncode, out, err, "capture failed: " + ("; ".join(failures) or "a stream ended without EOF")
@@ -4571,10 +4579,11 @@ class Controller:
         if missing_gates:
             return ("the checkpoint requires passing controller-run gates on this candidate: " + ", ".join(missing_gates)
                     + f" (run `verify --enrollment {self.state['enrollment_id']} --gate <id>`)")
-        failed = self.deferred_failures(head, plan["deferred"])
-        if failed:  # a known required failure is never hidden by scheduling the gate after review
-            return ("delayed gate(s) " + ", ".join(failed) + " already failed on this candidate; a known required "
-                    "failure cannot be scheduled for later. Fix it, commit and validate the correction")
+        failed = self.known_failures(head, plan["deferred"])
+        if failed:  # a known required failure is never hidden by scheduling the gate after review, nor by a rerun
+            return ("delayed gate(s) " + ", ".join(g for g, _ in failed) + " already failed on this candidate ("
+                    + ", ".join(n for _, n in failed) + "); a known required failure cannot be scheduled for later "
+                    "and a later passing run does not erase it. Fix it, commit and validate the correction")
         earlier = [f for f in self.state.get("qualification_failures") or [] if f.get("H") == head]
         if earlier:  # a later green run of the same candidate does not erase a known product failure
             return (f"candidate {short(head)} failed qualification (gate {earlier[-1]['gate']} after round "
@@ -5795,27 +5804,55 @@ class Controller:
                                   "nothing is delayed or handed off under a changed policy")
         return plan
 
-    def deferred_failures(self, commit, gates):
-        """Delayed gates whose latest run on commit is a known failure: a valid receipt with an intact log that did not
-        pass (and was not a launch that never started). Scheduling a gate later never hides such a result."""
-        return [gate for gate in gates if self.gate_run_state(commit, gate)[0] == "failed"]
+    def receipt_kind(self, path, data, commit):
+        """What one receipt of the gate's current definition establishes on commit:
+        passed        valid, intact and passing
+        failed        a completed run with an intact log that exited non-zero: a known test result
+        not_started   the controller proved that the gate process never started
+        inconclusive  no test result: cut off (timeout), output not captured, or a 0 exit that changed the worktree
+        unknown       the receipt is damaged, its log is missing or altered, or it names another command"""
+        problems = self.receipt_problems(path, data, commit)
+        if not problems:
+            return "passed"
+        if data.get("damaged") or [p for p in problems if p != "did not pass"]:
+            return "unknown"
+        if data.get("launch_problem"):
+            return "not_started"
+        if data.get("inconclusive") or data.get("exit_code") is None:  # earlier receipts recorded a timeout as None
+            return "inconclusive"
+        return "failed"
+
+    def current_runs(self, commit, gate):
+        decl = (self.cfg.get("gates") or {}).get(gate)
+        return [(p, d, i) for p, d, i in self.gate_receipts(commit, gate)
+                if decl and i["definition"] == gate_definition_id(decl)]
+
+    def known_failures(self, commit, gates):
+        """[(gate, receipt name)] for every gate with a known test failure on commit, at any time: a later passing run
+        of the same commit does not erase it (staged validation; legacy gates keep their newest-run rule)."""
+        out = []
+        for gate in gates:
+            failed = [path.name for path, data, _ in self.current_runs(commit, gate)
+                      if path.suffix == ".json" and self.receipt_kind(path, data, commit) == "failed"]
+            if failed:
+                out.append((gate, sorted(failed)[0]))
+        return out
 
     def gate_run_state(self, commit, gate):
-        """(kind, receipt or marker name) of a gate's latest evidence on commit, under the gate_status rules:
-        passed       a valid passing receipt of the current definition
-        absent       no run of the current definition on this commit
-        failed       a valid receipt with an intact log that did not pass: a known result
-        not_started  a valid receipt recording that the gate process never started
-        running      a run marker without a receipt whose helper or gate process is still alive
-        unstarted    a run marker without a receipt whose gate process was never recorded, with its helper gone
-        unknown      anything else (a damaged or altered receipt, or an unanswered marker whose gate process was
-                     recorded and is gone): the outcome cannot be established"""
+        """(kind, receipt or marker name) of a gate's newest evidence on commit, under the gate_status rules:
+        passed        a valid passing receipt of the current definition
+        absent        no run of the current definition on this commit
+        failed        a completed run that exited non-zero (see known_failures for any earlier one)
+        not_started   the controller proved that the gate process never started
+        inconclusive  no test result, and its recorded gate process has ended: safe to run again
+        running       a run (or the process of an inconclusive run) is still alive
+        unstarted     a run marker without a receipt whose gate process was never recorded, with its helper gone
+        unknown       anything else: a damaged or altered receipt, an unanswered marker whose recorded gate process is
+                      gone, or an inconclusive run whose gate process was never recorded"""
         status = self.gate_status(commit).get(gate)
         if status and status[0]:
             return "passed", None
-        decl = (self.cfg.get("gates") or {}).get(gate)
-        current = [(p, d, i) for p, d, i in self.gate_receipts(commit, gate)
-                   if decl and i["definition"] == gate_definition_id(decl)]
+        current = self.current_runs(commit, gate)
         if not current:
             return "absent", None
         unanswered = {path.name: (marker, live) for path, marker, live in unanswered_gate_markers(self.dir / "evidence")
@@ -5829,12 +5866,13 @@ class Controller:
             if path.name not in unanswered:
                 return "unknown", path.name  # answered by a receipt that is not newer: inconsistent evidence
             return ("unstarted", path.name) if marker and not marker.get("gate_pid") else ("unknown", path.name)
-        problems = self.receipt_problems(path, data, commit)
-        if data.get("damaged") or "log missing or altered" in problems or "receipt is damaged or unreadable" in problems:
-            return "unknown", path.name
-        if data.get("launch_problem"):
-            return "not_started", path.name
-        return "failed", path.name
+        kind = self.receipt_kind(path, data, commit)
+        if kind == "inconclusive":
+            if not data.get("gate_pid"):
+                return "unknown", path.name  # its process was never recorded: cleanup cannot be shown to be settled
+            if pid_alive(data["gate_pid"]):
+                return "running", path.name
+        return kind, path.name
 
     def staged_round_fields(self, head):
         """What a staged round records at request time: its gate plan and the delayed gates still due on its candidate
@@ -5859,9 +5897,10 @@ class Controller:
 
     def qualify(self, rerun_unknown=False):
         """The guarded step from a provisional review (`review_passed_qualification_pending`) to the normal handoff. It
-        runs only the delayed gates still outstanding on exactly the reviewed candidate H, rechecks the review's
-        inputs and evidence, records the mechanical qualification against that review (no second reviewer verdict),
-        then continues into the normal finalization. Restartable: a recorded success is never run again."""
+        first checks the review's inputs and every delayed gate's evidence on exactly the reviewed candidate H
+        (including gates credited before the review), then runs only the outstanding ones, honoring a stop request
+        before each launch. It records the mechanical qualification against that review (no second reviewer verdict)
+        and continues into the normal finalization. Restartable: a recorded success is never run again."""
         s = self.state
         if not self.staged:
             raise UsageError("qualify applies only to an enrollment that pinned a staged validation policy")
@@ -5884,29 +5923,28 @@ class Controller:
         if self.runtime_active():
             return self.qualification_hold("a runtime transaction lock is present; qualification waits for its "
                                            "restoration. Nothing was launched")
-        for gate in prov["due"]:
+        delayed = self.gate_plan()["deferred"]  # every delayed gate: those due at review and those credited early
+        failed = self.known_failures(head, delayed)
+        if failed:
+            return self.qualification_failed(prov, *failed[0])
+        for gate in delayed:  # settle every gate's evidence before spending anything
+            hold = self.qualification_blocker(gate, head, *self.gate_run_state(head, gate), rerun_unknown)
+            if hold:
+                return hold
+        for gate in delayed:
             kind, name = self.gate_run_state(head, gate)
             if kind == "passed":
                 continue  # a durable success is never repeated
-            if kind == "failed":
-                return self.qualification_failed(prov, gate, name)
-            if kind == "running":
-                return self.qualification_hold(f"a run of delayed gate {gate} on {short(head)} is still in progress "
-                                               f"({name}); nothing new was launched. Run `qualify` again once it has "
-                                               "ended")
-            if kind == "unknown":  # its helper and gate process are gone (else it is running) but its result is not
-                if not rerun_unknown:
-                    return self.qualification_hold(
-                        f"the outcome of an earlier run of delayed gate {gate} on {short(head)} cannot be established "
-                        f"({name}): its receipt is damaged or altered, or its process ended without one. Nothing was "
-                        "launched and the evidence is kept. After inspecting it, `qualify --enrollment "
-                        f"{s['enrollment_id']} --rerun-unknown` records that decision and starts one fresh run of this "
-                        "gate only")
+            hold = self.qualification_blocker(gate, head, kind, name, rerun_unknown)
+            if hold:
+                return hold
+            self.check_stop_request()  # an owner stop is honored before every launch; earlier results are kept
+            if kind == "unknown":
                 with self.txn():
                     s.setdefault("qualification_reruns", []).append(
                         {"H": head, "gate": gate, "evidence": name, "at": now_iso(),
                          "by": self.foreground_caller(), "why": "the earlier run's outcome could not be established"})
-            # absent, demonstrably never started, or an acknowledged unknown run: launch the outstanding gate only
+            # absent, proven never started, inconclusive with its process ended, or an acknowledged unknown run
             receipt = self.run_gate(gate)
             kind, name = self.gate_run_state(head, gate)
             if kind == "passed":
@@ -5917,6 +5955,10 @@ class Controller:
                 return self.qualification_hold(f"delayed gate {gate} could not be started "
                                                f"({receipt.get('launch_problem')}); earlier results on {short(head)} "
                                                "are kept. Run `qualify` again to retry the outstanding gate only")
+            if kind in ("inconclusive", "running"):
+                return self.qualification_hold(f"delayed gate {gate} produced no test result on {short(head)} "
+                                               f"({receipt.get('inconclusive')}). The review and earlier results are "
+                                               "kept; once its process has ended, `qualify` runs it again")
             return self.qualification_hold(f"the run of delayed gate {gate} on {short(head)} left no usable evidence "
                                            f"({kind}: {name}); nothing further was launched")
         problems = self.provisional_problems(prov)  # the runs can take minutes: the inputs are checked again
@@ -5927,17 +5969,32 @@ class Controller:
             return self.qualification_hold("qualification is incomplete: " + ", ".join(missing)
                                            + f" lack a valid passing receipt on {short(head)}")
         status = self.gate_status(head)
-        record = {"H": head, "round": prov["round"], "gates": list(prov["due"]), "completed_at": now_iso(),
-                  "receipts": {g: [p.name for p in status[g][1]] for g in prov["due"]},
+        record = {"H": head, "round": prov["round"], "gates": list(delayed), "completed_at": now_iso(),
+                  "receipts": {g: [p.name for p in status[g][1]] for g in delayed},
                   "result": "passed: mechanical qualification by the controller (no reviewer verdict)"}
         with self.txn():
             s["qualification"] = record
             s["ready_review"] = {**{k: prov.get(k) for k in (
                 "round", "H", "B", "B_at_acceptance", "M", "summary", "guidance_revision", "guidance_sha256",
                 "amendment_revision", "amendment_sha256")}, "decision": STAGED_DECISION, "qualification": record}
-            self.transition("finalize", f"qualification of {short(head)} complete: {', '.join(prov['due'])} passed",
+            self.transition("finalize", f"qualification of {short(head)} complete: {', '.join(delayed)} passed",
                             save=False)
         return self.finalize()
+
+    def qualification_blocker(self, gate, head, kind, name, rerun_unknown):
+        """The hold a delayed gate's evidence imposes before anything is launched, or None."""
+        if kind == "running":
+            return self.qualification_hold(f"a run of delayed gate {gate} on {short(head)} is still in progress "
+                                           f"({name}); nothing new was launched. Run `qualify` again once it has "
+                                           "ended")
+        if kind == "unknown" and not rerun_unknown:
+            return self.qualification_hold(
+                f"the outcome of a run of delayed gate {gate} on {short(head)} cannot be established ({name}): its "
+                "receipt is damaged or altered, or its process ended without one or was never recorded. Nothing was "
+                f"launched and the evidence is kept. After inspecting it, `qualify --enrollment "
+                f"{self.state['enrollment_id']} --rerun-unknown` records that decision and starts one fresh run of "
+                "each such gate")
+        return None
 
     def qualification_hold(self, reason):
         """A safe hold inside qualification: nothing (further) is launched, the obligation and every recorded result are
@@ -6038,45 +6095,66 @@ class Controller:
         self.settle_publications()
         return f"QUALIFICATION_FAILED: delayed gate {gate} failed on {short(head)}; commit a correction and submit it"
 
-    def staged_status(self):
-        """Read-only view of the staged gate plan for status: what passed, failed, is unproven or is still due on the
-        candidate, and the next supported step. A delayed gate is never shown as passed or optional because it is
-        scheduled."""
+    def staged_status(self, handoff_current=None, superseded_by=None):
+        """Read-only view of the staged gate plan for status: on the reviewed candidate (or the head before any review)
+        what passed, failed, was not run or has invalid or unknown evidence, what is still due, and whether the
+        recorded handoff is confirmed current. A delayed gate is never shown as passed or optional because it is
+        scheduled. handoff_current is the `status --remote` observation (None: not checked)."""
         s = self.state
         try:
             plan = self.gate_plan()
         except Stop as stop:
             return {"policy": s.get("staged_validation"), "problem": stop.reason}
-        prov, qual = s.get("provisional_review"), s.get("qualification")
-        candidate = (prov or {}).get("H") or self.git.head()
+        prov, qual, ready, handoff = (s.get("provisional_review"), s.get("qualification"), s.get("ready_review"),
+                                      s.get("handoff"))
+        reviewed = next((r.get("H") for r in (prov, ready, handoff) if r and r.get("H")), None)
+        candidate = reviewed or self.git.head()
+        labels = {"passed": "passed", "failed": "failed (a completed run on this candidate)",
+                  "running": "running", "absent": "not run",
+                  "not_started": "not run (its last launch never started)",
+                  "unstarted": "not run (its last launch never started)",
+                  "inconclusive": "inconclusive (no test result; its process has ended)",
+                  "unknown": "evidence invalid or unknown"}
         gates = {}
+        failed = dict(self.known_failures(candidate, plan["deferred"]))
         for gate in plan["required"]:
             kind, name = self.gate_run_state(candidate, gate)
-            label = {"passed": "passed", "failed": "failed", "running": "running",
-                     "not_started": "unproven (its last run never started)"}.get(kind, "unproven")
-            if gate in plan["deferred"] and kind not in ("passed", "failed", "running"):
+            label = labels.get(kind, kind)
+            if gate in failed:  # a known failure of a delayed gate stays visible whatever ran later
+                label, name = labels["failed"], failed[gate]
+            elif gate in plan["deferred"] and kind in ("absent", "not_started", "unstarted"):
                 label = ("due now: qualification has not run it (not evidence)" if prov else
                          "due after a provisional review (not run; not evidence)")
             gates[gate] = {"stage": "after review" if gate in plan["deferred"] else "before review", "result": label,
                            **({"evidence": name} if name else {})}
+        if handoff:  # recorded is not the same as current: only a confirmed check says ready
+            ready_now = True if handoff_current is True else (False if handoff_current is False else None)
+        else:
+            ready_now = False
         if s["phase"] == "qualify":
-            step = (f"Run `qualify --enrollment {s['enrollment_id']}`: it runs the delayed gates still due on "
-                    f"{short(prov['H'])} and continues into the normal finalization." if prov else
+            step = (f"Run `qualify --enrollment {s['enrollment_id']}`: it checks every delayed gate's evidence on "
+                    f"{short(prov['H'])}, runs those still due and continues into the normal finalization." if prov else
                     "Inconsistent: qualification without a provisional review.")
         elif s["phase"] == "finalize":
             step = "Run `finalize` (or `qualify`) to complete the archive and owner-review handoff."
-        elif s["phase"] == "done":
-            step = "Owner review: the handoff is recorded."
+        elif handoff and ready_now is False:
+            step = (f"The recorded handoff is not current ({superseded_by or 'see handoff_superseded_by'}); the owner's "
+                    "`resume --reason ...` reopens it.")
+        elif handoff and ready_now is None:
+            step = "A handoff is recorded; run `status --remote` to confirm that it is still current."
+        elif handoff:
+            step = "Owner review: the handoff is recorded and confirmed current."
         elif s.get("develop_context") == "qualification_failed":
             step = "Qualification failed: commit a correction, run the review gates and submit `review --report`."
         else:
             step = ("Run the review gates (" + ", ".join(plan["review"]) + ") with `verify`, then submit "
                     "`review --report`; the delayed gates run after a provisional review.")
-        return {"policy": s.get("staged_validation"), "candidate": candidate, "gates": gates,
+        return {"policy": s.get("staged_validation"), "candidate": candidate,
+                "candidate_is": "reviewed source H" if reviewed else "worktree HEAD (no review yet)", "gates": gates,
                 "provisional_review": ({k: prov.get(k) for k in ("round", "H", "decision", "due", "accepted_at")}
                                        if prov else None),
                 "qualification": qual, "qualification_failures": s.get("qualification_failures") or [],
-                "ready_for_owner_review": bool(s.get("handoff")), "next_step": step}
+                "handoff_recorded": bool(handoff), "ready_for_owner_review": ready_now, "next_step": step}
 
     def required_gates(self, checkpoint=None):
         """The gates required at a checkpoint: the project's required gates (its own validation policy; by default
@@ -6112,9 +6190,12 @@ class Controller:
         # leaves the previous marker (and its run id, which the receipt answers) intact
         atomic_write_json(pending, marker)
 
+        gate_pids = []
+
         def record_gate_process(pid):  # the gate can outlive this helper: its own PID shows whether it still runs.
             # It starts only after this returns: a failure here (or this helper ending first) means it never runs
             atomic_write_json(pending, {**marker, "gate_pid": pid})
+            gate_pids.append(pid)
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
@@ -6141,10 +6222,15 @@ class Controller:
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
                    "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
-        # established by the controller, never by the gate's own output: the launcher could not start the command
-        # (its own message is the first thing on stderr and the gate never ran), or the gate process was never released
-        if (problem or "").startswith("not started") or (code == 127 and err.startswith(GATE_NOT_STARTED)):
-            receipt["launch_problem"] = (problem or err.splitlines()[0])[:500]
+        receipt["gate_pid"] = gate_pids[-1] if gate_pids else None
+        # established by the controller, never by the gate's own output: the launcher proved (with its per-run token)
+        # that the command never started, or the gate process was never released
+        if (problem or "").startswith("not started"):
+            receipt["launch_problem"] = problem[:500]
+        # no test result: the run was cut off or its output could not be captured, or a run that exited 0 changed the
+        # worktree. A completed run that exited non-zero is a test failure, never inconclusive
+        elif problem or (code == 0 and not clean_after):
+            receipt["inconclusive"] = (problem or "the worktree changed during a run that exited 0")[:500]
         atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
         return receipt
 
@@ -7430,10 +7516,13 @@ class Controller:
 
     def archive(self, reason):
         """Commit unarchived records as a transcript-only commit; restartable at every step."""
-        if reason == "manual" and self.state.get("phase") == "qualify":
-            raise UsageError(f"archive refused: qualification of the reviewed candidate "
-                             f"{short((self.state.get('provisional_review') or {}).get('H'))} is pending; the records "
-                             "are archived by the normal finalization after `qualify`. Nothing was changed")
+        if reason == "manual" and self.staged and (
+                self.state.get("phase") == "qualify" or (self.state.get("phase") == "finalize"
+                                                         and self.first_staged_archive_pending(
+                                                             self.state.get("ready_review")))):
+            raise UsageError("archive refused: the reviewed candidate's first archive is created only by the normal "
+                             "finalization (`qualify`, then `finalize`), after its inputs and complete proof are "
+                             "checked again. Nothing was changed")
         self.assert_no_active_developer()
         if self.state.get("archive_pending"):
             return self.complete_archive(self.state["archive_pending"])
@@ -7823,6 +7912,28 @@ class Controller:
         finally:
             self._settling_ops = False
 
+    def first_staged_archive_pending(self, ready):
+        """True while a staged ready result has no archive yet: the branch is still at the reviewed H and no archive
+        transaction is in progress (an archive already in progress, or already published, keeps its recovery)."""
+        return bool(ready) and not self.state.get("archive_pending") and \
+            self.git.remote_head(self.state["branch"]) == ready.get("H") and self.git.head() == ready.get("H")
+
+    def ready_binding_problems(self, ready):
+        """Why a staged ready result may no longer lead to its first archive: the provisional review it came from
+        (when there is one) must still be usable, and in every case the reviewed comparison, instructions and report
+        binding must be current."""
+        prov = self.state.get("provisional_review")
+        if ready.get("decision") == STAGED_DECISION:
+            if not prov or prov.get("H") != ready.get("H") or prov.get("round") != ready.get("round"):
+                return ["the qualified result no longer matches its provisional review"]
+            return self.provisional_problems(prov)
+        problems = self.freshness(dict(ready))
+        if self.instructions_of(ready) != self.current_instructions():
+            problems.append("the owner guidance or amendments changed after the review")
+        if self.state.get("last_report_for") != ready.get("H"):
+            problems.append("the accepted developer report is not bound to the reviewed candidate")
+        return problems
+
     def requalify(self, ready, gaps):
         """Staged finalization found the qualification proof missing or invalid before archiving: the ready record is
         withdrawn and, while the provisional review is still the one it came from, the enrollment returns to
@@ -7860,6 +7971,10 @@ class Controller:
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
         if self.staged:  # nothing is archived or handed off before the complete requirement is proven on H
+            if self.first_staged_archive_pending(ready):
+                problems = self.ready_binding_problems(ready)
+                if problems:  # the comparison, review binding or review evidence changed: never publish an archive
+                    self.invalidate_ready("; ".join(problems))
             gaps = self.missing_gates(ready["H"], self.state["plan"]["checkpoints"][-1])
             qual = ready.get("qualification")
             if ready.get("decision") == STAGED_DECISION and (
@@ -8235,8 +8350,6 @@ class Controller:
                 out["amendments"]["selected"]["shown_in_foreground_session_at"] = shown
                 if problem:
                     out["amendments"]["selected"]["foreground_delivery_problem"] = problem
-        if self.staged:
-            out["staged_validation"] = self.staged_status()
         if remote and s["status"] == "AWAITING_OWNER_REVIEW":
             try:
                 moved = self.handoff_superseded()
@@ -8245,6 +8358,10 @@ class Controller:
                     out["handoff_superseded_by"] = moved
             except Exception as exc:
                 out["handoff_current"] = f"unknown: {exc}"
+        if self.staged:
+            current = out.get("handoff_current")
+            out["staged_validation"] = self.staged_status(current if isinstance(current, bool) else None,
+                                                          out.get("handoff_superseded_by"))
         if "sprint" in s:
             out["round_limit"] = None
             out["sprint"] = {**s["sprint"], "repair_diagnoses_required": sorted(self.required_repair_diagnoses())}
@@ -8452,6 +8569,7 @@ def project_required_gates(cfg):
 STAGED_MODES = ("review_then_qualify",)
 STAGED_KEYS = {"mode", "deferred_gates", "reason"}
 STAGED_DECISION = "review_passed_qualification_pending"
+STAGED_GATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")  # IDs that receipt and marker names carry unambiguously
 
 
 def staged_policy_problems(cfg):
@@ -8474,6 +8592,10 @@ def staged_policy_problems(cfg):
     if len(ids) != len(set(ids)):
         problems.append("staged_validation.deferred_gates lists a gate more than once")
     declared, required = cfg.get("gates") or {}, set(project_required_gates(cfg))
+    for gate in sorted(required | {g for g in ids if isinstance(g, str)}):
+        if not STAGED_GATE_ID.fullmatch(gate):
+            problems.append(f"gate ID {gate!r} is not supported with staged validation (use letters, digits, '-' "
+                            "and '_')")
     for gate in ids:
         if gate not in declared:
             problems.append(f"staged_validation defers {gate!r}, which the project does not declare")
@@ -8482,6 +8604,10 @@ def staged_policy_problems(cfg):
         elif not isinstance(declared[gate], dict) or declared[gate].get("extra_args_pattern"):
             problems.append(f"staged_validation cannot defer {gate!r}: only a fixed-command gate (no "
                             "extra_args_pattern) is eligible")
+        elif not (isinstance(declared[gate].get("argv"), list) and declared[gate]["argv"]
+                  and all(isinstance(a, str) and a.strip() for a in declared[gate]["argv"])):
+            problems.append(f"staged_validation cannot defer {gate!r}: its command must be a non-empty list of "
+                            "non-empty arguments")
     if cfg.get("runtime_lock_paths"):
         problems.append("staged_validation is not available to a project with runtime lock paths: game, runtime and "
                         "restoration gates are outside this pilot")
