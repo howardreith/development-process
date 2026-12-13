@@ -543,12 +543,17 @@ How the controller checks a scenario:
   files. It then compares every entry of the commit's recorded tree with
   what is actually present, never trusting Git's stat cache or index marks:
   - regular files byte for byte against exactly what a checkout of the
-    commit writes. Git's own checkout produces those bytes (a temporary
-    index read from the commit, checked out into a temporary directory),
-    with the repository's line-ending rules, filters and the commit's
-    attributes, never archive attributes such as `export-subst`. The
-    comparison runs file by file in fixed-size chunks, so memory stays
-    bounded;
+    commit writes. Git's own checkout produces those bytes in a temporary
+    linked worktree of the same repository (`worktree add --no-checkout`,
+    so no hooks run, then `checkout-index`). Filters therefore see a
+    worktree context like the enrolled one, with the repository's
+    line-ending rules and the commit's attributes, never archive
+    attributes such as `export-subst`. The comparison runs file by file
+    in fixed-size chunks (bounded memory), and the temporary worktree is
+    removed by path. Names differing only by letter case refuse when the
+    scratch volume cannot tell them apart;
+  - no tracked path reached through a redirected directory (a link or
+    Windows junction anywhere in its ancestry);
   - the POSIX owner execute bit against the recorded mode;
   - symbolic links in the representation a checkout writes: a real link,
     or with `core.symlinks=false` a plain file holding the link text;
@@ -574,11 +579,14 @@ How the controller checks a scenario:
     and nothing is written to enrollment state. Only such a checkout is
     ever removed, never a double-forced foreign lock or a repository-wide
     prune.
-  - It is removed once its run is over: no start marker exists, or a
-    single receipt records that the process ended and every recorded
-    process is gone. It is held otherwise: after a timeout or lost
-    capture, while a process may live, or while any run record cannot be
-    identified. Root-bound gates stay in place, verified; no project is
+  - It is removed once its run is over. Every start marker and receipt
+    naming it (by run ID or executed directory) must agree on the run and
+    show no live process. Then either no such record exists (never
+    started) or a single receipt records that the process ended. It is
+    held otherwise: after a timeout or lost capture, while a process may
+    live, or while any record is unreadable or contradictory. An unlocked
+    checkout (a foreign lock was dropped) is reclaimed only when its own
+    run's records name both its run ID and its directory. Root-bound gates stay in place, verified; no project is
     migrated.
   - The reviewer's detached checkout is verified after checkout hooks and
     input preparation, before launch. An altered snapshot launches no

@@ -313,7 +313,9 @@ def parts_of(pub):
     """A publication's part list, or None for a malformed record (named by readiness; never indexed, never changed:
     its delivery decision waits for a repaired record)."""
     parts = pub.get("parts") if isinstance(pub, dict) else None  # every record has at least one part: an empty
-    return parts if isinstance(parts, list) and parts and all(isinstance(part, dict) for part in parts) else None
+    return parts if isinstance(parts, list) and parts and all(  # list, or a part missing its identifying fields,
+        isinstance(part, dict) and all(isinstance(part.get(k), str) for k in ("marker", "sha256", "body_file"))
+        for part in parts) else None  # cannot classify delivery
 
 
 MALFORMED_BINDING = ("malformed", "malformed")  # hashable: a damaged binding field is never a usable set member
@@ -7050,67 +7052,78 @@ class Controller:
         return locks
 
     def remove_gate_checkout(self, checkout, run_id=None):
-        """Remove one controller-owned gate checkout: a direct child of this enrollment's `checkouts` directory named
-        by its run and locked with this enrollment's own reason for that run (or, when `run_id` is the run that
-        just finished here, unlocked). Never anything else, never a double-forced removal of a foreign lock, never a
-        repository-wide prune. A failure leaves it in place for retry_gate_checkouts."""
+        """Remove one controller-owned gate checkout: a direct child of this enrollment's `checkouts` directory, named
+        by its run, registered and locked with this enrollment's own reason for that run. Only the run that just
+        finished in this process (run_id given) may remove its own checkout after a foreign lock was dropped. Never
+        anything else, never a double-forced removal, never a repository-wide prune; a failure leaves it in place."""
         owned = self.dir / "checkouts"
         checkout = Path(checkout)
-        run_id = run_id or checkout.name
-        if checkout.parent.resolve() != owned.resolve() or checkout.name != run_id or \
-                not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        name = run_id or checkout.name
+        if checkout.parent.resolve() != owned.resolve() or checkout.name != name or \
+                not re.fullmatch(r"[0-9a-f]{32}", name):
             return False
         try:
             reason = self.worktree_locks().get(str(checkout.resolve()), "unregistered")
         except (CommandError, OSError, subprocess.TimeoutExpired):
             return False
-        if reason == self.gate_checkout_reason(run_id):
+        if reason == self.gate_checkout_reason(name):
             run(["git", "-C", self.state["repo_root"], "worktree", "unlock", str(checkout)], check=False)
-        elif reason is not None:  # another lock, or not a registered worktree: not provably ours
+        elif not (reason is None and run_id):  # unlocked: only the run that created it, right after it finished
             return False
         proc = run(["git", "-C", self.state["repo_root"], "worktree", "remove", "--force", str(checkout)], check=False)
         return proc.returncode == 0 and not checkout.exists()
 
     def retry_gate_checkouts(self):
-        """Remove leftover controller-owned gate checkouts whose run is established as over. Ownership: the child's
-        name is a run ID, its worktree lock carries this enrollment's reason for that run, and no record contradicts
-        it. Completion: no start marker exists for it (the run never started), or its receipt records that the
-        process ended and every recorded process has ended. A damaged or ambiguous record, a possibly live process,
-        a timed-out run or a lost capture keeps the checkout (it is never removed from a guess). Nothing is written
-        to enrollment state: the directory and the worktree lock are the record."""
+        """Remove leftover controller-owned gate checkouts whose run is established as over. Ownership: the child is
+        locked with this enrollment's reason for the run its name gives. Completion, reconciled across every start
+        marker and receipt that names the checkout (by run ID or by executed directory): every such record agrees
+        on the run; no recorded process may still live; and either no record exists (the run never started) or a
+        single receipt records that the process ended. Anything else (an unreadable or contradictory record, a
+        timeout, a lost capture, a missing completion) keeps the checkout; it is reported by its path and can be
+        removed by hand once its run is known to be over. Nothing is written to enrollment state."""
         owned = self.dir / "checkouts"
         if not owned.is_dir():
             return
-        markers, receipts, ambiguous = {}, {}, False
-        for path in (self.dir / "evidence").glob("gate-*.pending"):
+        records = []
+        for path in list((self.dir / "evidence").glob("gate-*.pending")) + list((self.dir / "evidence").glob("gate-*.json")):
             try:
                 data = read_json(path)
-                run_id = data.get("run_id") if isinstance(data, dict) else None
-                if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
-                    raise ValueError("no well-formed run ID")
-                markers.setdefault(run_id, []).append(data)
-            except (OSError, ValueError, TypeError):
-                ambiguous = True  # a run we cannot identify might own any checkout: nothing is reclaimed
-        if ambiguous:
+                if not isinstance(data, dict):
+                    raise ValueError("not an object")
+            except (OSError, ValueError):
+                return  # an unreadable record could name any checkout: nothing is reclaimed
+            records.append((path.suffix == ".pending", data))
+        try:
+            locks = self.worktree_locks()
+        except (CommandError, OSError, subprocess.TimeoutExpired):
             return
-        for path in (self.dir / "evidence").glob("gate-*.json"):
-            with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
-                data = read_json(path)
-                if isinstance(data.get("run_id"), str):
-                    receipts.setdefault(data["run_id"], []).append(data)
+        def names_directory(data, here):
+            executed = data.get("executed")
+            return isinstance(executed, dict) and isinstance(executed.get("cwd"), str) and \
+                str(Path(executed["cwd"]).resolve()) == here
         for checkout in sorted(owned.iterdir()):
-            run_id = checkout.name
-            if not re.fullmatch(r"[0-9a-f]{32}", run_id):
-                continue  # not one of ours by name: preserved
-            started = markers.get(run_id, [])
-            if any(pid_alive(m.get("gate_pid")) or (m.get("pid") != os.getpid() and pid_alive(m.get("pid")))
-                   for m in started):  # this process itself runs gates one at a time, under the helper lock
-                continue  # may still be running (or restoring)
-            if started:
-                ended = receipts.get(run_id, [])
-                if len(ended) != 1 or ended[0].get("process_ended") is not True:
-                    continue  # no single receipt confirming the process ended (timeout, lost capture, damage)
-            self.remove_gate_checkout(checkout, run_id)
+            run_id, here = checkout.name, str(checkout.resolve())
+            if not re.fullmatch(r"[0-9a-f]{32}", run_id) or here not in locks:
+                continue  # not a registered worktree named by a run: preserved
+            naming = [(pending, data) for pending, data in records
+                      if data.get("run_id") == run_id or names_directory(data, here)]
+            lock = locks[here]
+            if lock == self.gate_checkout_reason(run_id):
+                identified_by_lock = True
+            elif lock is None and any(data.get("run_id") == run_id and names_directory(data, here)
+                                      for _, data in naming):
+                identified_by_lock = False  # unlocked (a foreign lock was dropped): its own run's records name it
+            else:
+                continue  # not provably ours: preserved
+            if any(data.get("run_id") != run_id for _, data in naming):
+                continue  # contradictory attribution: held
+            if any(pid_alive(data.get("gate_pid")) or (data.get("pid") != os.getpid() and pid_alive(data.get("pid")))
+                   for pending, data in naming if pending):
+                continue  # a recorded process may still run
+            receipts = [data for pending, data in naming if not pending]
+            if naming and not (len(receipts) == 1 and receipts[0].get("process_ended") is True):
+                continue  # started, but its end is not established
+            self.remove_gate_checkout(checkout, None if identified_by_lock else run_id)
 
     def runtime_active(self, cfg=None):
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
@@ -8849,24 +8862,36 @@ class Controller:
 
     def checkout_form_problems(self, root, commit, regular):
         """Paths among `regular` [(oid, path)] whose bytes at `root` differ from what a checkout of `commit` writes.
-        The checkout form is produced by Git's own checkout (a temporary index read from the commit, checked out
-        into a temporary directory: the repository's line-ending rules, filters and the commit's attributes, never
-        archive attributes such as export-subst), then compared file by file in fixed-size chunks; the enrolled
-        index, files and hooks are untouched."""
+        The reference is written by Git's own checkout in a temporary linked worktree of the same repository (no
+        hooks run: `worktree add --no-checkout`, then `checkout-index`), so filters see a worktree context like the
+        enrolled one, with the repository's line-ending rules and the commit's attributes; it is compared file by
+        file in fixed-size chunks and then removed (targeted). Paths that differ only by letter case cannot be told
+        apart on a case-insensitive scratch volume: that ambiguity refuses."""
         problems = []
+        folded = {}
+        for _, rel in regular:
+            folded.setdefault(rel.casefold(), []).append(rel)
+        collisions = [names for names in folded.values() if len(names) > 1]
         with tempfile.TemporaryDirectory(prefix="agent-review-checkout-") as scratch:
+            probe = Path(scratch) / "case-probe"
+            probe.write_text("", encoding="utf-8")
+            if collisions and (Path(scratch) / "CASE-PROBE").exists():
+                return [f"{' / '.join(names)} (differ only by letter case, which this system's scratch volume cannot "
+                        "distinguish)" for names in collisions[:5]]
             tree = Path(scratch) / "tree"
-            tree.mkdir()
-            env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index"), "GIT_WORK_TREE": str(tree),
-                   "GIT_NO_REPLACE_OBJECTS": "1"}
-            run(["git", "-C", root, "read-tree", commit], env=env, timeout=1800)
-            run(["git", "-C", root, "-c", "core.longpaths=true", "checkout-index", "--all", "--force"], env=env,
-                timeout=1800)
-            for _, rel in regular:
-                expected = tree / rel
-                if not expected.is_file() or expected.is_symlink() or \
-                        not filecmp.cmp(expected, Path(root) / rel, shallow=False):
-                    problems.append(f"{rel} (contents differ from what a checkout supplies)")
+            run(["git", "--no-replace-objects", "-C", root, "-c", "core.longpaths=true", "worktree", "add", "--detach",
+                 "--no-checkout", str(tree), commit], timeout=1800)
+            try:
+                run(["git", "--no-replace-objects", "-C", str(tree), "read-tree", commit], timeout=1800)
+                run(["git", "--no-replace-objects", "-C", str(tree), "-c", "core.longpaths=true", "checkout-index",
+                     "--all", "--force"], timeout=1800)
+                for _, rel in regular:
+                    expected = tree / rel
+                    if not expected.is_file() or link_like(expected) or \
+                            not filecmp.cmp(expected, Path(root) / rel, shallow=False):
+                        problems.append(f"{rel} (contents differ from what a checkout supplies)")
+            finally:
+                run(["git", "-C", root, "worktree", "remove", "--force", str(tree)], check=False)
         return problems
 
     def merge_base_uncertified(self, strict, merge_base):
@@ -9078,6 +9103,17 @@ class Controller:
                             "line break); rename it and retry")
                 entries.append((mode, oid, rel))
             problems, regular = [], []
+            directories = sorted({str(Path(rel).parent.as_posix()) for _, _, rel in entries} - {"."})
+            redirected = []
+            for directory in directories:  # every tracked ancestor, shallowest first
+                parts = directory.split("/")
+                for depth_index in range(1, len(parts) + 1):
+                    ancestor = "/".join(parts[:depth_index])
+                    if ancestor not in redirected and link_like(Path(root) / ancestor):
+                        redirected.append(ancestor)
+            if redirected:
+                return ("tracked directories are redirected (a link or junction)" + where + ": "
+                        + ", ".join(redirected[:5]) + "; restore them as real directories and retry")
             symlinks = run(["git", "-C", root, "config", "--bool", "core.symlinks"], check=False).stdout.strip() != "false"
             for mode, oid, rel in entries:
                 path = Path(root) / rel
@@ -9299,8 +9335,8 @@ class Controller:
         rounds = self.state["rounds"]
         reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
         gates = self.missing_gates(ready["H"], final_cp, reviewed)
-        if gates and on_loss:  # a mutating caller saves the scenario loss exactly as observed, before anything else
-            on_loss([g for g in gates if g.startswith(("scenario ", "reviewed "))])
+        if gates and on_loss:  # a mutating caller saves the evidence loss exactly as observed, before anything else
+            on_loss(["required gates without a passing controller receipt on the reviewed source: " + g for g in gates])
         if gates:
             reasons.append("required gates without a passing controller receipt on the reviewed source: " + ", ".join(gates))
         problem = self.mission_problem()
