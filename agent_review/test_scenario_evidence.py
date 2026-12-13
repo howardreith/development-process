@@ -4170,7 +4170,7 @@ class RecoveryPathTests(unittest.TestCase):
             self.skipTest("this platform's stat data still shows the edit")
         with self.assertRaises(ar.UsageError) as refused:
             env.controller().run_gate("smoke", ["--scenario", "save_load"])
-        self.assertIn("feature.txt (contents differ)", str(refused.exception))
+        self.assertIn("feature.txt (contents differ", str(refused.exception))
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         code, out = self.review(env)
         self.assertNotEqual(0, code, out)
@@ -4359,7 +4359,7 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertEqual("", t.git(env.work, "status", "--porcelain"))
         with self.assertRaises(ar.UsageError) as refused:
             env.controller().run_gate("smoke", ["--scenario", "crlf_save_load"])
-        self.assertIn("feature.txt (contents differ)", str(refused.exception))
+        self.assertIn("feature.txt (contents differ", str(refused.exception))
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         code, out = self.review(env)
         self.assertNotEqual(0, code, out)
@@ -4447,13 +4447,14 @@ class RecoveryPathTests(unittest.TestCase):
         env.controller().run_gate("smoke", ["--scenario", "save_load"])  # its removal fails: the checkout is locked
         listed = t.git(env.work, "worktree", "list", "--porcelain")
         self.assertIn("other-worktree", listed)  # never pruned
-        state = env.controller().state
-        self.assertTrue(state.get("gate_checkouts"))  # kept for a targeted retry
-        for checkout in state["gate_checkouts"]:
-            t.git(env.work, "worktree", "unlock", checkout)
+        owned = env.controller().dir / "checkouts"
+        left = list(owned.iterdir())
+        self.assertEqual(1, len(left))  # kept, where the next run finds it (the directory is the record)
+        self.assertNotIn("gate_checkouts", env.controller().state)  # nothing written to enrollment state
+        t.git(env.work, "worktree", "unlock", str(left[0]))
         (env.work / ".git" / "hooks" / "post-checkout").unlink()
-        env.controller().run_gate("smoke", ["--scenario", "save_load"])  # retries the recorded cleanup first
-        self.assertFalse(env.controller().state.get("gate_checkouts"))
+        env.controller().run_gate("smoke", ["--scenario", "save_load"])  # retries the targeted cleanup first
+        self.assertEqual([], list(owned.iterdir()))
         self.assertIn("other-worktree", t.git(env.work, "worktree", "list", "--porcelain"))
 
     def test_a_loss_first_observed_during_finalization_stays_retired(self):  # R36-F2
@@ -4527,6 +4528,173 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertTrue(state.get("handoff"))
         code, out = t.run_cli(env, ["status", "--enrollment", enrollment, "--remote"])
         self.assertIs(True, out["handoff_current"], out)  # complete history: the handoff verifies
+
+    def test_bytes_a_crlf_checkout_would_not_supply_earn_no_receipt(self):  # R44-F1
+        env = self.make(CRLF_SAVE_LOAD)
+        (env.work / ".gitattributes").write_bytes(b"feature.txt text eol=crlf\n")
+        (env.work / "feature.txt").write_bytes(b"fixed\r\n")
+        t.git(env.work, "add", ".gitattributes", "feature.txt")
+        t.git(env.work, "commit", "--quiet", "-m", "a CRLF-checkout fixture (stored LF)")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        feature = env.work / "feature.txt"
+        feature.write_bytes(b"fixed\n")  # an editor leaves LF: the clean form still matches H
+        t.git(env.work, "update-index", "--assume-unchanged", "feature.txt")
+        self.assertEqual("", t.git(env.work, "status", "--porcelain"))
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "crlf_save_load"])
+        self.assertIn("feature.txt (contents differ", str(refused.exception))
+        t.git(env.work, "update-index", "--no-assume-unchanged", "feature.txt")
+        feature.unlink()
+        t.git(env.work, "checkout", "--", "feature.txt")  # what a checkout supplies (CRLF)
+        self.assertEqual(b"fixed\r\n", feature.read_bytes())
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "crlf_save_load"])["passed"])
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a symlink-capable checkout")
+    def test_a_real_link_never_stands_in_for_core_symlinks_false(self):  # R44-F2
+        env = self.fixed()
+        os.symlink("feature.txt", env.work / "link.txt")
+        t.git(env.work, "add", "link.txt")
+        t.git(env.work, "commit", "--quiet", "-m", "a tracked link")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        t.git(env.work, "config", "core.symlinks", "false")  # a checkout now writes the link text as a plain file
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("link.txt", str(refused.exception))
+
+    @unittest.skipIf(os.name == "nt", "directory symlinks need a symlink-capable checkout")
+    def test_a_link_never_stands_in_for_a_recorded_submodule(self):  # R44-F2
+        env = self.fixed()
+        self.add_library(env)
+        t.git(env.work, "update-index", "--assume-unchanged", "library")
+        sub = env.work / "library"
+        shutil.move(str(sub), str(env.root / "library-moved"))
+        os.symlink(env.root / "library-moved", sub)  # a link to a directory holding the submodule
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("library", str(refused.exception))
+
+    def test_a_staged_file_inside_a_marked_submodule_earns_no_receipt(self):  # R45-F5
+        env = self.fixed()
+        self.add_library(env)
+        sub = env.work / "library"
+        t.git(env.work, "update-index", "--assume-unchanged", "library")  # SIMULATED: the parent skips the gitlink
+        (sub / "extra-fixture.txt").write_text("loaded by the runner\n", encoding="utf-8")
+        t.git(sub, "add", "extra-fixture.txt")  # staged in the submodule, which stays at its pinned commit
+        with self.assertRaises(ar.UsageError) as refused:
+            env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertIn("in submodule library", str(refused.exception))
+        self.assertIn("extra-fixture.txt", str(refused.exception))
+        t.git(sub, "rm", "--quiet", "--cached", "extra-fixture.txt")
+        (sub / "extra-fixture.txt").unlink()
+        self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
+
+    def test_a_marker_disagreeing_on_what_ran_is_not_evidence(self):  # R45-F3
+        env = self.isolated_env()
+        (env.work / "feature.txt").write_text("fixed\n", encoding="utf-8")
+        t.git(env.work, "commit", "--quiet", "-am", "the fix")
+        t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
+        receipt = env.controller().run_gate("smoke", ["--scenario", "save_load"])
+        self.assertTrue(receipt["passed"])
+        marker = next(p for p in (env.controller().dir / "evidence").glob("gate-smoke-*.pending")
+                      if ar.read_json(p)["run_id"] == receipt["run_id"])
+        data = ar.read_json(marker)
+        data["executed"]["cwd"] = str(env.root / "somewhere-else")  # SIMULATED: the marker names another directory
+        ar.atomic_write_json(marker, data)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertNotEqual(0, code, out)
+        self.assertEqual(0, len(env.reviewer.calls))  # the receipt no longer counts
+
+    def test_leftover_isolated_checkouts_are_reclaimed_only_when_their_run_is_over(self):  # R44-F5, R45-F1
+        env = self.isolated_env()
+        ctl = env.controller()
+        owned = ctl.dir / "checkouts"
+        owned.mkdir(parents=True, exist_ok=True)
+        head = t.git(env.work, "rev-parse", "HEAD")
+        crashed, live = owned / ("a" * 32), owned / ("b" * 32)
+        for path in (crashed, live):  # SIMULATED: checkouts left by a helper that ended abruptly
+            t.git(env.work, "worktree", "add", "--quiet", "--detach", str(path), head)
+        evidence = ctl.dir / "evidence"
+        evidence.mkdir(parents=True, exist_ok=True)
+        ar.atomic_write_json(evidence / "gate-smoke-x-live.pending",  # its runner may still be active
+                             {"run_id": "b" * 32, "pid": os.getpid(), "gate_pid": os.getpid(),
+                              "executed": {"argv": [], "cwd": str(live)}})
+        other = env.root / "unrelated"
+        t.git(env.work, "worktree", "add", "--quiet", "--detach", str(other), head)
+        self.assertFalse(ctl.remove_gate_checkout(other))  # never outside this enrollment's checkouts
+        ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.assertFalse(crashed.exists())  # never started: reclaimed (targeted)
+        self.assertTrue(live.exists())  # possibly still running: held
+        self.assertTrue(other.exists())
+        (evidence / "gate-smoke-y-damaged.pending").write_text("{", encoding="utf-8")  # an unreadable marker
+        again = owned / ("c" * 32)
+        t.git(env.work, "worktree", "add", "--quiet", "--detach", str(again), head)
+        ctl.run_gate("smoke", ["--scenario", "save_load"])
+        self.assertTrue(again.exists())  # liveness cannot be ruled out: held
+        (evidence / "gate-smoke-y-damaged.pending").unlink()
+        (evidence / "gate-smoke-x-live.pending").unlink()
+        ctl.run_gate("smoke", ["--scenario", "save_load"])  # the obstruction has cleared
+        self.assertFalse(live.exists())
+        self.assertFalse(again.exists())
+
+    def test_activation_keeps_an_inconclusive_receipt_and_a_pending_duty(self):  # R44-F4
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = receipts[-1]
+        saved_parts = raw["publications"][receipt]["parts"]
+        raw["publications"][receipt]["parts"] = []  # SIMULATED: a posted receipt's inventory damaged to empty
+        state_before = raw["publications"][receipt]["state"]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        (env.wf / "prompts" / "reviewer.md").write_text("new rules\n", encoding="utf-8")
+        env.controller().activate()
+        state = env.controller().state
+        self.assertEqual(state_before, state["publications"][receipt]["state"])  # never classified as never sent
+        self.assertTrue(state["publications"][receipt].get("retire_when_delivered"))  # the duty is kept
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"][receipt]["parts"] = saved_parts  # the record is repaired
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.corrections(env))  # the delivered receipt is corrected exactly once
+
+    def test_a_loss_first_seen_inside_readiness_stays_retired(self):  # R36-F2
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        evidence = env.controller().dir / "evidence"
+        logs = {log: log.read_bytes() for log in evidence.glob("gate-smoke-*.log")}
+        real_checks, seen = env.gh.commit_checks, {"lost": False}
+
+        def checks(sha):  # SIMULATED GitHub boundary: the log returns during the hosted-check lookup
+            if seen["lost"]:
+                for log, data in logs.items():
+                    log.write_bytes(data)
+            return real_checks(sha)
+        real_missing = ar.Controller.missing_gates
+
+        def missing_gates(ctl, *args, **kwargs):  # the first readiness check after archiving sees the loss
+            if not seen["lost"] and ctl.state.get("archive_commits"):
+                for log in logs:
+                    log.unlink()
+                seen["lost"] = True
+            return real_missing(ctl, *args, **kwargs)
+        env.gh.commit_checks = checks
+        try:
+            with mock.patch.object(ar.Controller, "missing_gates", missing_gates):
+                t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        finally:
+            env.gh.commit_checks = real_checks
+            for log, data in logs.items():
+                if not log.exists():
+                    log.write_bytes(data)
+        self.assertTrue(seen["lost"])
+        state = env.controller().state  # reloaded: the evidence is back, the verdict is not
+        self.assertTrue(state.get("ready_review") is None or state["ready_review"].get("retired"))
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "evidence restored"])
+        code, out = t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", out.get("result"), out)
+        self.assertIsNone(env.controller().state.get("handoff"))
 
     def test_a_gate_reading_through_git_sees_the_recorded_objects(self):  # R40-F1
         env = self.make(GIT_SAVE_LOAD)  # recorded H's feature.txt fails save/load

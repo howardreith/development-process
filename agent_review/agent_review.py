@@ -18,6 +18,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -31,6 +32,7 @@ import stat
 import string
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -299,8 +301,8 @@ def exact_head(advertisement, branch):
 def parts_of(pub):
     """A publication's part list, or None for a malformed record (named by readiness; never indexed, never changed:
     its delivery decision waits for a repaired record)."""
-    parts = pub.get("parts") if isinstance(pub, dict) else None
-    return parts if isinstance(parts, list) and all(isinstance(part, dict) for part in parts) else None
+    parts = pub.get("parts") if isinstance(pub, dict) else None  # every record has at least one part: an empty
+    return parts if isinstance(parts, list) and parts and all(isinstance(part, dict) for part in parts) else None
 
 
 MALFORMED_BINDING = ("malformed", "malformed")  # hashable: a damaged binding field is never a usable set member
@@ -4529,6 +4531,10 @@ class Controller:
             reasons.append(f"branch head is {short(remote)}, not {short(rnd['H'])}")
         base = self.git.fetch(self.state["target"])
         strict = StrictGit(self.state["repo_root"])
+        grafts = strict.history_overrides()
+        if grafts:  # legacy grafts change parent lists even in complete history: undecided, retry
+            raise Stop("PAUSED", "the reviewed comparison cannot be revalidated while this worktree's history is "
+                                 "altered (" + ", ".join(grafts) + "); remove the grafts and retry")
         merge_base = strict("merge-base", rnd["H"], base)  # the view M was bound in
         problem = self.merge_base_uncertified(strict, merge_base)
         if problem:  # undecided, never a verdict: retried once history is complete
@@ -6929,9 +6935,11 @@ class Controller:
         # checkout of exactly H, verified after checkout hooks and again after the run
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + extra
         exec_root, checkout = self.state["repo_root"], None
+        run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
         if gate.get("checkout") == "isolated":
             self.retry_gate_checkouts()
-            checkout = self.dir / "checkouts" / f"{gate_id}-{uuid.uuid4().hex[:12]}"
+            # discoverable from creation onward: its path names its run, under this enrollment's own directory
+            checkout = self.dir / "checkouts" / run_id
             checkout.parent.mkdir(parents=True, exist_ok=True)
             try:  # the project's own hooks run, as for any checkout; the verifier then reads what is present
                 run(["git", "--no-replace-objects", "-C", self.state["repo_root"], "-c", "core.longpaths=true",
@@ -6952,7 +6960,6 @@ class Controller:
         pending = self.dir / "evidence" / (f"gate-{gate_id}-{head[:12]}-d{gate_definition_id(gate)}-a{argv_id(argv)}"
                                            f"-{start_stamp}.pending")
         pending.parent.mkdir(parents=True, exist_ok=True)
-        run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
         marker = {"gate": gate_id, "argv": argv, "candidate": head, "started": started, "run_id": run_id,
                   "pid": os.getpid(), "executed": {"argv": exec_argv, "cwd": exec_root},
                   # the settings this invocation runs under, written before it starts: a receipt's own settings field
@@ -6987,8 +6994,8 @@ class Controller:
             clean_after = self.git.head() == head and self.git.clean() and not self.tested_source_problem() and (
                 checkout is None or not self.tested_source_problem(checkout, head))
         finally:
-            if checkout is not None:  # removed only once the run has ended; otherwise kept for later cleanup
-                self.remove_gate_checkout(checkout) if finished else self.defer_gate_checkout(checkout)
+            if checkout is not None and finished:  # an unfinished run's checkout stays for retry_gate_checkouts
+                self.remove_gate_checkout(checkout)
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
         elif problem and problem.startswith("not started"):
@@ -7015,39 +7022,44 @@ class Controller:
         return receipt
 
     def remove_gate_checkout(self, checkout):
-        """Remove exactly one controller-owned gate checkout (never the enrolled worktree, never a repository-wide
-        prune). A failure keeps it recorded for a later retry."""
-        proc = run(["git", "-C", self.state["repo_root"], "worktree", "remove", "--force", str(checkout)], check=False)
-        if proc.returncode != 0 or Path(checkout).exists():
-            self.defer_gate_checkout(checkout)
+        """Remove exactly one controller-owned gate checkout: a direct child of this enrollment's `checkouts`
+        directory (never another worktree, never a repository-wide prune). A failure leaves it in place, where
+        retry_gate_checkouts finds it again."""
+        owned = self.dir / "checkouts"
+        checkout = Path(checkout)
+        if checkout.parent.resolve() != owned.resolve():
             return False
-        with contextlib.suppress(*RECOVERY_FAILURES):
-            pending = [p for p in self.state.get("gate_checkouts") or [] if p != str(checkout)]
-            if pending != (self.state.get("gate_checkouts") or []):
-                with self.txn():
-                    self.state["gate_checkouts"] = pending
-        return True
-
-    def defer_gate_checkout(self, checkout):
-        """Record a controller-owned gate checkout whose removal must wait (its run may still be active, or removal
-        failed); retry_gate_checkouts removes it later, targeted, once no gate run is active."""
-        with contextlib.suppress(*RECOVERY_FAILURES):
-            with self.txn():
-                listed = self.state.setdefault("gate_checkouts", [])
-                if str(checkout) not in listed:
-                    listed.append(str(checkout))
+        proc = run(["git", "-C", self.state["repo_root"], "worktree", "remove", "--force", str(checkout)], check=False)
+        return proc.returncode == 0 and not checkout.exists()
 
     def retry_gate_checkouts(self):
-        """Remove recorded gate checkouts once no gate process recorded for this enrollment is still running."""
-        if not self.state.get("gate_checkouts"):
+        """Remove leftover controller-owned gate checkouts (each named by its run ID) whose run is established as
+        over: it never started (no start marker), its receipt exists, or both recorded processes have ended. An
+        unreadable marker or a process that may still run keeps the checkout. Nothing is written to enrollment state:
+        the directory itself is the record."""
+        owned = self.dir / "checkouts"
+        if not owned.is_dir():
             return
-        for marker in (self.dir / "evidence").glob("gate-*.pending"):
-            with contextlib.suppress(OSError, ValueError):
-                data = read_json(marker)
-                if pid_alive(data.get("gate_pid")) and data.get("executed", {}).get("cwd") in \
-                        self.state["gate_checkouts"]:
-                    return  # still in use: kept
-        for checkout in list(self.state["gate_checkouts"]):
+        markers, finished = {}, set()
+        for path in (self.dir / "evidence").glob("gate-*.pending"):
+            try:
+                data = read_json(path)
+                markers[data["run_id"]] = data
+            except (OSError, ValueError, KeyError, TypeError):
+                markers[None] = "unreadable"  # some marker cannot be read: no liveness can be ruled out
+        for path in (self.dir / "evidence").glob("gate-*.json"):
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                finished.add(read_json(path)["run_id"])
+        for checkout in sorted(owned.iterdir()):
+            run_id = checkout.name
+            marker = markers.get(run_id)
+            if run_id in finished:
+                pass  # its receipt answers the run
+            elif marker is None:
+                if None in markers:
+                    continue  # it might belong to the unreadable marker: held
+            elif not isinstance(marker, dict) or pid_alive(marker.get("gate_pid")) or pid_alive(marker.get("pid")):
+                continue  # may still be running (or restoring): held
             self.remove_gate_checkout(checkout)
 
     def runtime_active(self, cfg=None):
@@ -7938,10 +7950,11 @@ class Controller:
             invalidated.append("ready result")
             self.state["phase"] = "review"  # same candidate and report: a fresh review under the new rules
         for key, pub in self.state.get("publications", {}).items():
-            if changed and key.startswith("final-status-") and VERDICT_KEY_RE.match(key) and parts_of(pub) is None:
-                if isinstance(pub, dict):  # unknown inventory: its recorded state stays; retirement waits as a duty
-                    pub["retire_when_delivered"] = "A new workflow version was activated; the candidate will be " \
-                                                   "reviewed again."
+            inconclusive = parts_of(pub) is None  # damaged or empty inventory: its delivery is unknown
+            if changed and key.startswith("final-status-") and VERDICT_KEY_RE.match(key) and inconclusive:
+                if isinstance(pub, dict):  # unknown inventory, or a duty already recorded: its state stays and the
+                    pub.setdefault("retire_when_delivered", "A new workflow version was activated; the candidate "
+                                                            "will be reviewed again.")  # retirement waits as a duty
                 continue
             if (changed and key.startswith("final-status-") and VERDICT_KEY_RE.match(key)
                     and pub["state"] not in ("superseded", "withdrawn") and key not in confirmed):
@@ -8922,7 +8935,7 @@ class Controller:
         return ("this worktree's Git history is altered (" + ", ".join(found) + "), so parent lists and merge bases "
                 "may not be the recorded ones; remove the grafts (the controller never changes them) and retry")
 
-    def tested_source_problem(self, root=None, commit="HEAD", allow_untracked=()):
+    def tested_source_problem(self, root=None, commit="HEAD", allow_untracked=(), depth=0):
         """Why the checkout at `root` (the enrolled worktree by default) may not present `commit`'s recorded tracked
         source, else None. Shared by gate preflight and postflight (in place or in a controller-owned checkout) and
         by reviewer-snapshot preparation. History first: legacy grafts or a shallow boundary make history-dependent
@@ -8958,7 +8971,7 @@ class Controller:
         if unexpected:
             return ("the checkout does not match its recorded commit (" + ", ".join(e[3:] for e in unexpected[:5])
                     + "); commit, restore or remove those files and retry")
-        return self.source_identity_problem(root, commit)
+        return self.source_identity_problem(root, commit, depth)
 
     def source_identity_problem(self, root, commit, depth=0):
         """Every entry of `commit`'s recorded tree against what is present at `root`, read from the files themselves
@@ -8987,61 +9000,61 @@ class Controller:
                     return (f"the tracked path {name!r}{where} cannot be verified exactly (not UTF-8, or it contains a "
                             "line break); rename it and retry")
                 entries.append((mode, oid, rel))
-            problems = []
-            object_format = run(["git", "-C", root, "rev-parse", "--show-object-format"]).stdout.strip() or "sha1"
+            problems, regular = [], []
             symlinks = run(["git", "-C", root, "config", "--bool", "core.symlinks"], check=False).stdout.strip() != "false"
             for mode, oid, rel in entries:
                 path = Path(root) / rel
                 if mode in ("100644", "100755"):
                     if path.is_symlink() or not path.is_file():
                         problems.append(f"{rel} (missing or not a regular file)")
-                        continue
-                    if os.name != "nt" and bool(path.stat().st_mode & 0o100) != (mode == "100755"):
+                    elif os.name != "nt" and bool(path.stat().st_mode & 0o100) != (mode == "100755"):
                         problems.append(f"{rel} (executable mode differs from {mode})")
-                        continue
-                    data = path.read_bytes()  # the bytes a runner reads, hashed here: no path parsing, no stat cache
-                    if hashlib.new(object_format, b"blob %d\0" % len(data) + data).hexdigest() == oid:
-                        continue
-                    # different bytes: acceptable only if they are exactly what a checkout of the recorded blob
-                    # writes at this path (line endings, filters); a clean conversion never stands in for them
-                    expected = subprocess.run(["git", "--no-replace-objects", "-C", root, "cat-file", "--filters",
-                                               f"--path={rel}", oid], capture_output=True, timeout=600)
-                    if expected.returncode != 0:
-                        problems.append(f"{rel} (its checkout form could not be produced)")
-                    elif expected.stdout != data:
-                        problems.append(f"{rel} (contents differ)")
+                    else:
+                        regular.append((oid, rel))
                 elif mode == "120000":
                     target = subprocess.run(["git", "--no-replace-objects", "-C", root, "cat-file", "blob", oid],
                                             capture_output=True, timeout=300)
                     if target.returncode != 0:
                         problems.append(f"{rel} (its recorded link target could not be read)")
-                    elif path.is_symlink():
-                        if os.fsencode(os.readlink(path)) != target.stdout:
-                            problems.append(f"{rel} (symbolic link differs)")
-                    elif symlinks or not path.is_file() or path.read_bytes() != target.stdout:
-                        problems.append(f"{rel} (not the recorded symbolic link)")  # a plain file only with
-                        # core.symlinks=false, holding exactly the link text
+                    elif symlinks:  # a checkout writes a real link
+                        if not path.is_symlink() or os.fsencode(os.readlink(path)) != target.stdout:
+                            problems.append(f"{rel} (not the recorded symbolic link)")
+                    elif path.is_symlink() or not path.is_file() or path.read_bytes() != target.stdout:
+                        problems.append(f"{rel} (not the plain file holding the link text that core.symlinks=false "
+                                        "writes)")
                 elif mode == "160000":
-                    if path.exists() and not path.is_dir():
-                        problems.append(f"{rel} (a file where the recorded submodule belongs)")
+                    if path.is_symlink() or (os.path.lexists(path) and not path.is_dir()):
+                        problems.append(f"{rel} (not a directory where the recorded submodule belongs)")
                     elif (path / ".git").exists():
                         if depth >= 8:
                             return (f"submodules are nested deeper than the controller verifies{where} ({rel}); "
                                     "flatten or deinitialize them and retry")
-                        sub = Git(str(path))
-                        altered = sub.history_overrides() + (["a shallow boundary"] if sub.shallow() else [])
-                        if altered:  # history-dependent inputs inside the submodule cannot be certified either
-                            return (f"the submodule {rel}{where} has altered or truncated history ("
-                                    + ", ".join(altered) + "); deepen it or remove the grafts and retry")
-                        checked_out = run(["git", "-C", str(path), "rev-parse", "HEAD"]).stdout.strip()
-                        if checked_out != oid:
-                            problems.append(f"{rel} (submodule at another commit)")
-                        else:
-                            nested = self.source_identity_problem(str(path), oid, depth + 1)
-                            if nested:
-                                return nested
+                        # the submodule's own history, commit, inventory (untracked or staged files) and contents
+                        nested = self.tested_source_problem(str(path), oid, depth=depth + 1)
+                        if nested:
+                            return f"in submodule {rel}: {nested}"
                     elif path.is_dir() and any(path.iterdir()):
                         problems.append(f"{rel} (populated but not an initialized submodule)")
+            if regular:  # every file against exactly what a checkout of its blob writes at that literal path
+                archive = subprocess.run(["git", "--no-replace-objects", "-C", root, "archive", "--format=tar", commit],
+                                         capture_output=True, timeout=1800)  # checkout conversions, literal names
+                if archive.returncode != 0:
+                    raise CommandError(["git", "archive", commit], archive)
+                with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+                    members = {m.name: m for m in tar.getmembers() if m.isfile()}
+                    for oid, rel in regular:
+                        data = (Path(root) / rel).read_bytes()
+                        member = members.get(rel)
+                        if member is not None and tar.extractfile(member).read() == data:
+                            continue
+                        # an archive attribute (export-subst, export-ignore) can differ from a checkout: the blob's
+                        # own checkout form at this literal path decides
+                        single = subprocess.run(["git", "--no-replace-objects", "-C", root, "cat-file", "--filters",
+                                                 f"--path={rel}", oid], capture_output=True, timeout=600)
+                        if single.returncode != 0:
+                            problems.append(f"{rel} (its checkout form could not be produced)")
+                        elif single.stdout != data:
+                            problems.append(f"{rel} (contents differ from what a checkout supplies)")
         except (CommandError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
             return ("the tracked source" + where + " could not be compared with the recorded objects ("
                     + observation_failure(exc) + ")")
@@ -9070,7 +9083,7 @@ class Controller:
             return "ok", why
         return "changed", why
 
-    def readiness(self, archive_head, receipt=None, status_section=None):
+    def readiness(self, archive_head, receipt=None, status_section=None, on_loss=None):
         ready = self.state.get("ready_review")
         reasons, notes = [], []
         if not ready:
@@ -9118,8 +9131,7 @@ class Controller:
         if pr["headRefOid"] != archive_head:
             reasons.append(f"PR head {short(pr['headRefOid'])} is not {short(archive_head)}")
         malformed = sorted(k for k, p in self.state.get("publications", {}).items()
-                           if not isinstance(p, dict) or not isinstance(p.get("parts"), list)
-                           or not all(isinstance(part, dict) for part in p["parts"]))
+                           if parts_of(p) is None)
         if malformed:  # named, kept unchanged (delivery obligations included), and left out of the scans below
             reasons.append("preserved publication records are malformed (no part inventory): " + ", ".join(malformed))
         intact = {k: p for k, p in self.state.get("publications", {}).items() if k not in malformed}
@@ -9228,6 +9240,8 @@ class Controller:
         rounds = self.state["rounds"]
         reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
         gates = self.missing_gates(ready["H"], final_cp, reviewed)
+        if gates and on_loss:  # a mutating caller saves a first-observed scenario loss before anything else runs
+            on_loss(self.ready_scenario_problems(ready))
         if gates:
             reasons.append("required gates without a passing controller receipt on the reviewed source: " + ", ".join(gates))
         problem = self.mission_problem()
@@ -9331,13 +9345,18 @@ class Controller:
             why = pub.get("retire_when_delivered") if isinstance(pub, dict) else None
             if not why or parts_of(pub) is None:  # a malformed record keeps its obligation until repaired
                 continue
-            if pub["state"] in ("superseded", "withdrawn"):
-                pub.pop("retire_when_delivered", None)
-            elif pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"]):
-                self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
-                                             f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
+            delivered = pub["state"] == "posted" or any(part.get("comment_id") for part in pub["parts"])
+            uncertain = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
+            if pub["state"] == "withdrawn" or (pub["state"] == "superseded" and not delivered and not uncertain):
+                pub.pop("retire_when_delivered", None)  # known never delivered: nothing to retract
+            elif delivered:  # established delivered (also after an earlier supersession): exactly one correction
+                if f"{key}-retired" not in self.state.get("publications", {}):
+                    self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
+                                                 f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
                 pub["state"] = "superseded"
                 pub.pop("retire_when_delivered", None)
+            elif pub["state"] == "superseded":
+                continue  # still uncertain: the duty stays until reconciliation establishes delivery or absence
             elif not any(part.get("posting_since") for part in pub["parts"]):  # every part known never delivered
                 pub["state"] = "withdrawn"  # (for example confirmed absent): nothing to retract, nothing to send
                 pub.pop("retire_when_delivered", None)
@@ -9574,11 +9593,12 @@ class Controller:
         lost = self.ready_scenario_problems(ready)
         self.persist_loss(lost)  # first observed here: saved before readiness can fail or evidence return
         try:
-            reasons, notes = self.readiness(archive_head)  # also with a loss: independent blockers are carried
+            reasons, notes = self.readiness(archive_head, on_loss=self.persist_loss)  # independent blockers carried
         except LandingUnknown as unknown:  # inconclusive alone holds; independently lost evidence still reopens
             return self.hold_or_reopen(ready, unknown.reason)
         lost = lost or (self.ready_scenario_problems(ready) if reasons else None)  # or lost while readiness ran
         if lost:  # scenario evidence is gone or no longer satisfied: no retry makes this verdict current; a new review
+            self.persist_loss(lost)
             return self.scenario_reopen(lost, self.independent_blockers(reasons))
         if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
                for r in reasons):
@@ -9618,9 +9638,10 @@ class Controller:
                 current["state"] = "pending"  # closed while known never delivered: nothing public to contradict
         self.save()
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
-        after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
+        after, _ = self.readiness(archive_head, on_loss=self.persist_loss)  # publication may take minutes
         lost = self.ready_scenario_problems(ready)
         if lost:  # lost during the receipt POST: the receipt is retired (corrected) and development reopens
+            self.persist_loss(lost)
             return self.scenario_reopen(lost, self.independent_blockers(after))
         if after:  # changed while the receipt was being posted: one durable retraction, then a fresh report
             self.invalidate_ready_durably("; ".join(after))
@@ -9628,9 +9649,11 @@ class Controller:
         self.save()
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
-        final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section)
+        final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section,
+                                  on_loss=self.persist_loss)
         lost = self.ready_scenario_problems(ready)  # the handoff decision itself: whatever the checks above returned
         if lost:  # lost during the body edit or the hosted-check lookup: receipt retired, index updated, reopened
+            self.persist_loss(lost)
             return self.scenario_reopen(lost, self.independent_blockers(final))
         if final:  # changed during the body edit: correct the index and receipt, durably, before any delivery
             self.invalidate_ready_durably("; ".join(final), pr_text=f"handoff for `{short(archive_head)}` superseded "
@@ -10089,9 +10112,16 @@ OTHER_INVOCATION = "other-invocation"  # marker_settings: the start marker recor
 def same_invocation(body, data):
     """Whether a start marker's own body records its receipt's invocation: the same candidate, gate and exact argument
     list (compared as JSON values). A marker without them attests nothing."""
-    return isinstance(body, dict) and isinstance(data, dict) and isinstance(body.get("argv"), list) and \
-        all(json.dumps(body.get(k), sort_keys=True) == json.dumps(data.get(k), sort_keys=True)
-            for k in ("candidate", "gate", "argv"))
+    if not (isinstance(body, dict) and isinstance(data, dict) and isinstance(body.get("argv"), list)):
+        return False
+    keys = ("candidate", "gate", "argv")
+    if "executed" in body or "executed" in data or data.get("checkout") == "isolated":
+        executed = data.get("executed")  # what actually ran must be recorded, and identically, in both
+        if not (isinstance(executed, dict) and isinstance(executed.get("argv"), list)
+                and isinstance(executed.get("cwd"), str)):
+            return False
+        keys += ("executed",)
+    return all(json.dumps(body.get(k), sort_keys=True) == json.dumps(data.get(k), sort_keys=True) for k in keys)
 
 
 def marker_settings(receipts):

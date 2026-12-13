@@ -2439,6 +2439,41 @@ class RecordedCitationGraftTests(Base):
         self.assertEqual({"R1-F1": [repair]}, ctl.state["last_report_fix_commits"])  # the validated SHA
 
 
+class PreservedRoundGraftTests(Base):
+    def test_a_preserved_round_is_never_revalidated_through_a_graft(self):  # R45-F4
+        env = self.env
+        env.reviewer.script = [{"decision": "checkpoint_passed"}]
+        ctl = env.controller()
+        ctl.accept_report(report(env, "phase-1"))
+        ctl.transition("review", "t")
+        real_post, calls = env.gh.post_comment, {"n": 0}
+
+        def post(number, body_file):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise ar.NotDelivered("simulated outage (no connection; nothing stored)")
+            return real_post(number, body_file)
+        env.gh.post_comment = post
+        with self.assertRaises(ar.Stop):
+            ctl.review_round()  # the verdict is validated and preserved, not yet accepted
+        env.gh.post_comment = real_post
+        self.assertEqual("validated", ctl.state["rounds"][-1]["status"])
+        head = ctl.state["rounds"][-1]["H"]
+        grafts = Path(git(env.work, "rev-parse", "--git-path", "info/grafts"))
+        grafts = grafts if grafts.is_absolute() else env.work / grafts
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{head} {env.base_root}\n", encoding="utf-8")  # SIMULATED: a static graft moves M
+        try:
+            with self.assertRaises(ar.Stop) as held:
+                env.controller().review_round()
+            self.assertIn("grafts", held.exception.reason)
+            self.assertEqual("validated", env.controller().state["rounds"][-1]["status"])  # never made historical
+        finally:
+            grafts.unlink()
+        self.assertEqual("checkpoint_passed", env.controller().review_round())  # complete history: accepted
+        self.assertEqual(1, len(env.reviewer.calls))
+
+
 class ControllerCorrectionDiffTests(Base):
     def test_the_correction_comparison_survives_a_desktop_diff_helper(self):  # R43-F4
         env = Env("foreground", extra_files={"other.txt": "base\n"})
