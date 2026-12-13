@@ -655,9 +655,10 @@ How the controller checks a scenario:
   committed pending archive kept as an unresolved intent (registered once
   if that exact commit lands, even by a later push; an observed landing is
   recorded durably and holds every review admission, whatever the
-  candidate contains, until its registration completes; an intent whose
-  file inventory is missing or empty is never registered and, once its
-  landing is observed, holds admission with a named repair; and a candidate
+  candidate contains, until its registration completes. A landing is
+  registered only when the recorded inventory is exactly what the archive
+  commit added, and an unresolved intent whose inventory is missing or
+  empty holds admission with a named repair; and a candidate
   that contains an archive recorded unlanded, or whose containment its
   local history cannot establish (an unreadable archive commit counts as
   absent only when a complete walk of the candidate's history succeeds),
@@ -754,13 +755,22 @@ How the controller checks a scenario:
     A step that would withdraw or retract a record that exists but is
     unreadable (null, not an object, or a damaged part inventory) holds
     with a named, retryable reason and changes nothing (its transaction is
-    discarded); the step proceeds normally once the record is repaired. An
-    existing unreadable record is never recreated, and an unreadable
-    handoff receipt keeps the handoff intent. When the branch advances,
-    the superseded round's withdrawal and its supersession are saved
-    together, and a request that was not completely posted is withdrawn
-    rather than sent. Replay never sends a request whose round is
-    superseded or whose candidate is no longer the branch head.
+    discarded); the step proceeds normally once the record is repaired.
+    Facts established before such a step are saved first, on their own:
+    the decision to withdraw a round's request (replay then never sends
+    it, and the review path completes the withdrawal once possible) and
+    authenticated comment IDs from the PR lookup. An existing unreadable
+    record is never recreated. A retraction owed to an unreadable handoff
+    receipt is kept by key and moves onto the record once it is repaired,
+    so stops, activation and settlement never lose it, and settlement
+    checks the ready review's evidence before anything else. When the
+    branch advances, the superseded round's withdrawal and its
+    supersession are saved together, and a request that was not
+    completely posted is withdrawn rather than sent. Replay never sends a
+    request whose round is superseded or whose candidate is no longer the
+    local or pushed branch head (the PR head read at the publication
+    boundary). An earlier-format request part whose delivery is not
+    established is recorded as unknown when its request is withdrawn.
     At activation a receipt recorded as posted is
     retracted even while its comment ID is being recovered. A part
     inventory must be complete, and every part numbered (part i of n),

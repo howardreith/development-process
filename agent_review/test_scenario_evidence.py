@@ -828,16 +828,16 @@ class RecoveryPathTests(unittest.TestCase):
         real_held = ar.Controller.request_held
         observed = []
 
-        def unavailable_for_the_first_send_check(controller, key):
+        def unavailable_for_the_first_send_check(controller, key, **kwargs):
             if key.endswith("-request") and not observed:
                 receipt.rename(aside)  # the real receipt is unavailable while the production check runs
                 try:
-                    held = real_held(controller, key)
+                    held = real_held(controller, key, **kwargs)
                 finally:
                     aside.rename(receipt)  # and available again afterwards
                 observed.append((held, self.count(env, "review request — round 1")))
                 return held
-            return real_held(controller, key)
+            return real_held(controller, key, **kwargs)
         seen = {}
 
         def at_boundary():
@@ -5675,6 +5675,7 @@ class RecoveryPathTests(unittest.TestCase):
                 t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "recover"])
         state = env.controller().state  # reloaded: never a superseded round with a sendable request
         request = state["publications"]["r01-request"]
+        self.assertTrue(request["parts"][0].get("comment_id"))  # R56-F4: the authenticated lookup is kept
         superseded = state["rounds"][0]["status"] == "superseded"
         self.assertTrue(request["state"] != "pending" or not superseded, (request["state"], superseded))
         log.write_bytes(log_bytes)  # the log returns before the next resume
@@ -5683,6 +5684,170 @@ class RecoveryPathTests(unittest.TestCase):
             t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
         self.assertFalse([c for c in env.gh.comments_list if any(m in c["body"] for m in later)])  # never sent
         self.assertEqual(1, self.count(env, "round 1 review request is withdrawn"))
+
+    def test_an_unreadable_request_keeps_its_established_withdrawal(self):  # R54-F1
+        env = self.fixed()
+        with mock.patch.object(ar, "COMMENT_LIMIT", 400):  # a multipart request: part 1 stored, unacknowledged
+            receipt = self.interrupted(env, stored=True)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        saved = raw["publications"]["r01-request"]
+        later = [p["marker"] for p in saved["parts"][1:]]
+        raw["publications"]["r01-request"] = None  # SIMULATED: the local record's value is lost
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        log = env.controller().dir / "evidence" / receipt["log"]
+        log_bytes = log.read_bytes()
+        log.unlink()  # resume detects the missing bound log
+        enrollment = env.controller().state["enrollment_id"]
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "recover"])
+        self.assertIn("unreadable", json.dumps(out))
+        state = env.controller().state
+        self.assertTrue(state["rounds"][0].get("withdraw_decided"))  # the established failure is kept
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"]["r01-request"] = saved  # the record and the log both return
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        log.write_bytes(log_bytes)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]  # a fresh round may review the candidate
+        for _ in (1, 2):
+            t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "repaired"])
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertFalse([c for c in env.gh.comments_list if any(m in c["body"] for m in later)])  # never sent
+        self.assertEqual(1, self.count(env, "round 1 review request is withdrawn"))
+        state = env.controller().state
+        self.assertEqual("superseded", state["rounds"][0]["status"])
+        self.assertFalse(state["rounds"][0].get("attempts"))  # the original round is never launched
+
+    def test_a_restored_legacy_part_stays_reconcilable_after_withdrawal(self):  # R54-F3
+        env = self.fixed()
+        record = self.two_part_record(env, "r01-request")
+        part2_id = record["parts"][1]["comment_id"]
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        rec = raw["publications"]["r01-request"]
+        rec["state"] = "pending"
+        for part in rec["parts"]:  # SIMULATED: written before the attempt record existed
+            part.pop("post_attempted", None)
+        rec["parts"][1].update(comment_id=None, url=None)  # stored, never acknowledged, timestamp lost
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        listed = ar.Controller.reconcile
+        lagging = {"on": True}
+
+        def reconcile(ctl, number, marker, body):  # the listing omits part 2 for now
+            if lagging["on"] and "part=2/" in marker:
+                return None
+            return listed(ctl, number, marker, body)
+        head = t.git(env.work, "rev-parse", "HEAD").strip()
+        enrollment = env.controller().state["enrollment_id"]
+        with mock.patch.object(ar.Controller, "reconcile", reconcile):
+            ctl = env.controller()
+            with ctl.txn():
+                ctl.withdraw_request({"round": 1, "H": head}, "its scenario evidence no longer verifies")
+            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)  # never reported settled
+        part2 = env.controller().state["publications"]["r01-request"]["parts"][1]
+        self.assertIn("post_attempted", part2)
+        self.assertIsNone(part2["post_attempted"])  # recorded as unknown
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])  # the listing caught up
+        self.assertEqual(part2_id, env.controller().state["publications"]["r01-request"]["parts"][1].get("comment_id"))
+
+    def test_an_unreadable_receipt_never_skips_the_evidence_check(self):  # R55-F3
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        saved = raw["publications"][receipts[-1]]
+        raw["publications"][receipts[-1]] = None  # SIMULATED: the receipt record's value was lost
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        logs = {log: log.read_bytes() for log in (env.controller().dir / "evidence").glob("gate-smoke-*.log")}
+        for log in logs:
+            log.unlink()  # absent throughout the first settlement
+        t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        ready = env.controller().state.get("ready_review")
+        self.assertTrue(ready is None or "retired" in ready)  # the independent loss was saved
+        for log, data in logs.items():
+            log.write_bytes(data)  # the log returns before the retry
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"][receipts[-1]] = saved
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.corrections(env))
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", env.controller().state["status"])
+
+    def test_a_partial_archive_inventory_is_never_registered(self):  # R55-F4
+        env = self.fixed()
+        ctl = env.controller()
+        folder = ctl.transcript_folder()
+        parent = t.git(env.work, "rev-parse", "HEAD").strip()
+        (env.work / folder).mkdir(parents=True, exist_ok=True)
+        rels = [f"{folder}/0001-a.md", f"{folder}/0002-b.md"]
+        for rel in rels:
+            (env.work / rel).write_text(f"record {rel}\n", encoding="utf-8")
+        t.git(env.work, "add", *rels)
+        t.git(env.work, "commit", "--quiet", "-m", "a two-record archive")
+        commit = t.git(env.work, "rev-parse", "HEAD").strip()
+        digest = hashlib.sha256((env.work / rels[0]).read_bytes()).hexdigest()
+        with ctl.txn():  # SIMULATED: the landed intent's inventory lost one of its two entries
+            ctl.state["superseded_archive_intents"] = [{
+                "commit": commit, "parent": parent, "reason": "test", "landing_observed_at": ar.now_iso(),
+                "files": [{"rel": rels[0], "sha256": digest, "key": "k1"}]}]
+        ctl = env.controller()
+        with ctl.lock("test"):
+            ctl.reconcile_archives()
+        intent = env.controller().state["superseded_archive_intents"][0]
+        self.assertTrue(intent.get("landing_observed_at"))  # still an outstanding landing
+        self.assertNotEqual("landed", intent.get("resolution"))
+        self.assertNotIn(rels[0], env.controller().state.get("archived", {}))  # never registered as complete
+        with ctl.txn():  # an unresolved intent that lost its whole inventory before any landing was observed
+            ctl.state["superseded_archive_intents"] = [{"commit": commit, "parent": parent, "reason": "test"}]
+        with self.assertRaises(ar.LandingUnknown) as held:
+            env.controller().verify_transcripts(commit)
+        self.assertIn("inventory is missing or empty", held.exception.reason)
+
+    def test_a_pushed_branch_advance_holds_the_old_request(self):  # R56-F1
+        env = self.fixed()
+        self.interrupted(env, stored=False)  # the request queued, never sent; the worktree stays at its candidate
+        other = t.git(env.work, "rev-parse", "HEAD~1").strip()
+        env.gh.pr_overrides = {"headRefOid": other}  # the pushed branch moved elsewhere (seen at the PR boundary)
+        ctl = env.controller()
+        ctl.send("r01-request", ctl.state["publications"]["r01-request"])
+        self.assertEqual(0, self.count(env, "review request — round 1"))  # never posted for an obsolete candidate
+
+    def test_an_unreadable_receipt_never_rolls_back_a_stop(self):  # R56-F2
+        env = self.ready_fixture()
+        enrollment, receipts = self.interrupt_during_receipt_post(env)
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"][receipts[-1]] = None  # SIMULATED
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        ctl = env.controller()
+        with contextlib.suppress(*ar.RECOVERY_FAILURES, ar.Stop):
+            ctl.retract_handoff("an independent failure", "BLOCKED", "not ready for owner review: an independent failure")
+        state = env.controller().state
+        self.assertEqual("BLOCKED", state["status"])  # the original stop is persisted
+        self.assertIn(receipts[-1], state.get("receipt_duties", {}))  # and the retraction is owed
+
+    def test_activation_keeps_the_retraction_of_an_unreadable_receipt(self):  # R56-F3
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        receipt = f"final-status-{ar.short(handoff['A'])}"
+        saved = raw["publications"][receipt]
+        raw["publications"][receipt] = None  # SIMULATED: the sole receipt is temporarily null
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        (env.wf / "prompts" / "reviewer.md").write_text("new rules\n", encoding="utf-8")
+        ctl = env.controller()
+        ctl.activate()
+        with contextlib.suppress(*ar.RECOVERY_FAILURES):
+            ctl.settle_after_activation()
+        self.assertIn(receipt, env.controller().state.get("receipt_duties", {}))
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"][receipt] = saved  # repaired
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual(1, self.count(env, "the owner-review handoff above is not current"))
 
     def test_an_unreadable_receipt_keeps_the_handoff_intent(self):  # R55-F3
         env = self.ready_fixture()
@@ -5697,7 +5862,7 @@ class RecoveryPathTests(unittest.TestCase):
         code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
         self.assertEqual("incomplete", out.get("result"), out)
         self.assertIn(receipts[-1], json.dumps(out.get("unresolved")))
-        self.assertTrue(env.controller().state.get("handoff_receipt_at"))  # the intent is kept
+        self.assertIn(receipts[-1], env.controller().state.get("receipt_duties", {}))  # the retraction is owed
         raw = json.loads(path.read_text(encoding="utf-8"))
         raw["publications"][receipts[-1]] = saved  # repaired
         path.write_text(json.dumps(raw), encoding="utf-8")
