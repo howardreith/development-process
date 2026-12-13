@@ -1064,7 +1064,7 @@ def unanswered_gate_markers(evidence):
     return sorted(unanswered, key=lambda r: r[0].name)
 
 
-def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None):
+def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on_start=None, observed=None):
     """Run argv with stdout and stderr read concurrently; on_line(text) receives each line as it arrives, redacted per
     stream (StreamRedactor). Returns (exit code, stdout text, stderr text, problem): the same separate, unredacted
     streams `run` captures, so a receipt built from them is unchanged, and problem None, "timeout" or "capture failed:
@@ -1077,7 +1077,13 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
 
     With on_start, argv runs through GATE_LAUNCHER: on_start(pid) records the process first, and only then is it
     acknowledged and allowed to start. If on_start fails, the launcher is stopped before the gate ever ran and the
-    result is (None, "", "", "not started: ..."); an interrupt is re-raised after stopping it."""
+    result is (None, "", "", "not started: ..."); an interrupt is re-raised after stopping it.
+
+    observed, when given, receives what the controller saw before it terminated anything: `exit`, the exit status
+    of a process that ended by itself (None if it had to be terminated or never ran), and `output_open`, whether a
+    stream was still unread to its end when this returned (a descendant may still hold it). The returned tuple keeps
+    its contract: a run whose output did not complete within the deadline is still (None, ..., "timeout")."""
+    observed = {} if observed is None else observed
     deadline = time.monotonic() + timeout_s
     command = [str(a) for a in argv]
     nonce = uuid.uuid4().hex  # 32 characters: the launcher's proof of a non-start
@@ -1136,11 +1142,13 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
         finished = False
     out, err = "".join(chunks["out"]), "".join(chunks["err"])
     if finished:
+        observed.update(exit=proc.returncode, output_open=False)
         if on_start and proc.returncode == 127 and err.startswith(f"{GATE_NOT_STARTED} [{nonce}]: "):
             return proc.returncode, out, err, "not started: " + err.splitlines()[0].split("]: ", 1)[1]
         if all(eof.values()):
             return proc.returncode, out, err, None
         return proc.returncode, out, err, "capture failed: " + ("; ".join(failures) or "a stream ended without EOF")
+    observed["exit"] = proc.poll()  # observed before any termination: a status here is the gate's own result
     while not may_terminate():  # a protected runtime restoration reaches its safe boundary first
         time.sleep(2)
     if proc.poll() is None:
@@ -1149,6 +1157,7 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
             proc.wait(timeout=30)
     for reader in readers:
         reader.join(timeout=5)
+    observed["output_open"] = any(reader.is_alive() for reader in readers)
     return None, "".join(chunks["out"]), "".join(chunks["err"]), "timeout"
 
 
@@ -5808,16 +5817,23 @@ class Controller:
         """What one receipt of the gate's current definition establishes on commit:
         passed        valid, intact and passing
         failed        a completed run with an intact log that exited non-zero: a known test result
+        failed        also when the gate exited non-zero by itself and its output then stayed open, or when the
+                      intact receipt records that exit and only its log is gone
         not_started   the controller proved that the gate process never started
         inconclusive  no test result: cut off (timeout), output not captured, or a 0 exit that changed the worktree
-        unknown       the receipt is damaged, its log is missing or altered, or it names another command"""
+        unknown       the receipt is damaged, it names another command, or its log is gone and it records no failure"""
         problems = self.receipt_problems(path, data, commit)
         if not problems:
             return "passed"
-        if data.get("damaged") or [p for p in problems if p != "did not pass"]:
-            return "unknown"
+        if data.get("damaged") or [p for p in problems if p not in ("did not pass", "log missing or altered")]:
+            return "unknown"  # not an intact receipt of this gate's current command on this commit
         if data.get("launch_problem"):
             return "not_started"
+        natural = data.get("exit_code") if data.get("exit_code") is not None else data.get("observed_exit")
+        if isinstance(natural, int) and not isinstance(natural, bool) and natural != 0:
+            return "failed"  # the intact receipt proves the failure even when its log can no longer prove anything
+        if "log missing or altered" in problems:
+            return "unknown"
         if data.get("inconclusive") or data.get("exit_code") is None:  # earlier receipts recorded a timeout as None
             return "inconclusive"
         return "failed"
@@ -5847,6 +5863,8 @@ class Controller:
         inconclusive  no test result, and its recorded gate process has ended: safe to run again
         running       a run (or the process of an inconclusive run) is still alive
         unstarted     a run marker without a receipt whose gate process was never recorded, with its helper gone
+        unsettled     no test result, and its output was still held open when the controller stopped reading: a
+                      descendant may still be running, so it is never retried without an explicit decision
         unknown       anything else: a damaged or altered receipt, an unanswered marker whose recorded gate process is
                       gone, or an inconclusive run whose gate process was never recorded"""
         status = self.gate_status(commit).get(gate)
@@ -5868,6 +5886,8 @@ class Controller:
             return ("unstarted", path.name) if marker and not marker.get("gate_pid") else ("unknown", path.name)
         kind = self.receipt_kind(path, data, commit)
         if kind == "inconclusive":
+            if data.get("output_unresolved"):
+                return "unsettled", path.name  # its output was still held open: a descendant may still run
             if not data.get("gate_pid"):
                 return "unknown", path.name  # its process was never recorded: cleanup cannot be shown to be settled
             if pid_alive(data["gate_pid"]):
@@ -5939,7 +5959,7 @@ class Controller:
             if hold:
                 return hold
             self.check_stop_request()  # an owner stop is honored before every launch; earlier results are kept
-            if kind == "unknown":
+            if kind in ("unknown", "unsettled"):
                 with self.txn():
                     s.setdefault("qualification_reruns", []).append(
                         {"H": head, "gate": gate, "evidence": name, "at": now_iso(),
@@ -5955,6 +5975,8 @@ class Controller:
                 return self.qualification_hold(f"delayed gate {gate} could not be started "
                                                f"({receipt.get('launch_problem')}); earlier results on {short(head)} "
                                                "are kept. Run `qualify` again to retry the outstanding gate only")
+            if kind == "unsettled":
+                return self.qualification_blocker(gate, head, kind, name, False)
             if kind in ("inconclusive", "running"):
                 return self.qualification_hold(f"delayed gate {gate} produced no test result on {short(head)} "
                                                f"({receipt.get('inconclusive')}). The review and earlier results are "
@@ -5987,6 +6009,13 @@ class Controller:
             return self.qualification_hold(f"a run of delayed gate {gate} on {short(head)} is still in progress "
                                            f"({name}); nothing new was launched. Run `qualify` again once it has "
                                            "ended")
+        if kind == "unsettled" and not rerun_unknown:
+            return self.qualification_hold(
+                f"a run of delayed gate {gate} on {short(head)} produced no complete result ({name}): its output was "
+                "still held open when the controller stopped reading, so a process it started may still be running. "
+                "Nothing was launched and the evidence is kept. Once you have confirmed that no process from that run "
+                f"remains, `qualify --enrollment {self.state['enrollment_id']} --rerun-unknown` records that decision "
+                "and starts one fresh run")
         if kind == "unknown" and not rerun_unknown:
             return self.qualification_hold(
                 f"the outcome of a run of delayed gate {gate} on {short(head)} cannot be established ({name}): its "
@@ -6114,6 +6143,7 @@ class Controller:
                   "not_started": "not run (its last launch never started)",
                   "unstarted": "not run (its last launch never started)",
                   "inconclusive": "inconclusive (no test result; its process has ended)",
+                  "unsettled": "inconclusive (no test result; its output was still held open: rerun only explicitly)",
                   "unknown": "evidence invalid or unknown"}
         gates = {}
         failed = dict(self.known_failures(candidate, plan["deferred"]))
@@ -6200,10 +6230,11 @@ class Controller:
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
+        observed = {}
         code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
                                                  may_terminate=lambda: not self.runtime_active(),
-                                                 on_start=record_gate_process)
+                                                 on_start=record_gate_process, observed=observed)
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
         elif problem and problem.startswith("not started"):
@@ -6223,12 +6254,19 @@ class Controller:
                    "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
         receipt["gate_pid"] = gate_pids[-1] if gate_pids else None
+        if problem == "timeout":  # exit_code stays None (the receipt contract); what was observed is kept beside it
+            receipt.update(observed_exit=observed.get("exit"), output_unresolved=bool(observed.get("output_open")))
+        natural = code if code is not None else observed.get("exit")
         # established by the controller, never by the gate's own output: the launcher proved (with its per-run token)
         # that the command never started, or the gate process was never released
         if (problem or "").startswith("not started"):
             receipt["launch_problem"] = problem[:500]
-        # no test result: the run was cut off or its output could not be captured, or a run that exited 0 changed the
-        # worktree. A completed run that exited non-zero is a test failure, never inconclusive
+        # A gate that ended by itself with a non-zero status failed, whatever happened to its output afterwards.
+        # Otherwise there is no test result when the run was cut off, its output was not captured completely, or a run
+        # that exited 0 changed the worktree
+        elif natural not in (None, 0):
+            if problem:
+                receipt["output_incomplete"] = problem[:500]
         elif problem or (code == 0 and not clean_after):
             receipt["inconclusive"] = (problem or "the worktree changed during a run that exited 0")[:500]
         atomic_write_json(base.with_suffix(".json"), receipt)  # the run marker stays: this newer receipt answers it
@@ -7516,11 +7554,9 @@ class Controller:
 
     def archive(self, reason):
         """Commit unarchived records as a transcript-only commit; restartable at every step."""
-        if reason == "manual" and self.staged and (
-                self.state.get("phase") == "qualify" or (self.state.get("phase") == "finalize"
-                                                         and self.first_staged_archive_pending(
-                                                             self.state.get("ready_review")))):
-            raise UsageError("archive refused: the reviewed candidate's first archive is created only by the normal "
+        if reason == "manual" and self.staged and self.state.get("phase") in ("qualify", "finalize") \
+                and not self.state.get("archive_pending"):  # only recorded archive work is completed here
+            raise UsageError("archive refused: a staged result's first archive is created only by the normal "
                              "finalization (`qualify`, then `finalize`), after its inputs and complete proof are "
                              "checked again. Nothing was changed")
         self.assert_no_active_developer()
@@ -7941,8 +7977,10 @@ class Controller:
         why = ", ".join(gaps)
         prov = self.state.get("provisional_review")
         if not prov or prov.get("H") != ready.get("H") or prov.get("round") != ready.get("round"):
-            raise Stop("PAUSED", f"required gates lack a valid passing receipt on the reviewed source "
-                                 f"{short(ready.get('H'))} ({why}); nothing was archived or handed off")
+            # no provisional review to requalify: the ready decision cannot be used, and the normal route (revalidate
+            # the missing proof, report, fresh review) needs development. Valid receipts on H are kept
+            self.invalidate_ready(f"required gates lack a valid passing receipt on the reviewed source "
+                                  f"{short(ready.get('H'))} ({why}); nothing was archived or handed off")
         with self.txn():
             self.state.setdefault("superseded_ready", []).append({**ready, "why": f"qualification proof invalid: {why}",
                                                                   "at": now_iso()})

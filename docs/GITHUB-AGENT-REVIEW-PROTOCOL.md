@@ -619,12 +619,15 @@ the opt-in still demands every gate.
   no effective delay the enrollment behaves normally. A policy that later
   differs from the pinned one stops the enrollment.
 - Gate results. A receipt is classified by evidence the controller owns:
-  - passed;
-  - failed: a completed run that exited non-zero;
+  - passed: a valid receipt with an intact log;
+  - failed: the gate exited non-zero on its own. This stays true when a
+    descendant then held its output open past the deadline (`observed_exit`),
+    and when only the log is gone and the receipt is still intact;
   - not started: proven by a per-run token that the gate never sees, so a gate
     printing the launcher's words is still a failure;
   - inconclusive: a timeout, lost output, or a 0 exit that changed the
-    worktree;
+    worktree. An inconclusive run whose output was still held open when the
+    controller stopped reading (`output_unresolved`) is unsettled;
   - unknown: a damaged or altered receipt or log.
 - Admission. Review gates need valid controller receipts on H. A known failure
   of a delayed gate on H refuses the report, whether it came from `verify`
@@ -656,16 +659,21 @@ the opt-in still demands every gate.
   active.
   - A gate proven never started is retried alone.
   - An inconclusive run holds. It is retried by the next `qualify` once its
-    recorded process has ended. It is never counted as a test failure.
+    recorded process has ended and its output is closed. It is never counted as
+    a test failure.
+  - An unsettled run holds until `qualify --rerun-unknown`, because the parent
+    process ending does not show that its descendants have ended.
   - A run still in progress holds.
   - A run whose outcome cannot be established, including lost evidence for a
     gate credited before the review, holds until `qualify --rerun-unknown`
     records the decision to start one fresh run.
 - Archive. A staged result's first archive is created only by `finalize`, after
   it rechecks the review binding, the current comparison and the complete valid
-  proof on H. A change retires the result, and lost delayed-gate proof returns
-  it to qualification, before anything is pushed. Manual `archive` is refused
-  until then. An archive already in progress, and the hosted-check wait after
+  proof on H. A change retires the result before anything is pushed. Lost
+  delayed-gate proof returns a provisional result to qualification. Lost proof
+  under an ordinary ready decision returns it to development for revalidation
+  and a fresh review. A fresh manual `archive` is refused throughout staged
+  qualification and finalization, including after the head moved. An archive already in progress, and the hosted-check wait after
   it, keep their existing recovery.
 - Status. `staged_validation` reads gate proof on the reviewed H, never on A.
   It distinguishes "not run" from failed, inconclusive and invalid or unknown

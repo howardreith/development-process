@@ -699,14 +699,17 @@ off by default. No shipped project enables it.
    the reviewed H, then runs only the outstanding gates. It checks for a `stop` before each launch. It records
    the mechanical qualification, then continues into the normal `finalize`: archive, readiness, hosted checks and
    the owner handoff. The first archive is pushed only after the review binding, comparison and proof are checked
-   again. Manual `archive` is refused until then.
+   again. A fresh manual `archive` is refused throughout staged qualification and finalization. If the early
+   proof behind an ordinary ready decision is lost before the archive, the decision is retired to development.
 5. If a delayed gate fails, `qualify` exits 2. The work returns to development with a PR comment and a durable
    failure record, and the same H cannot be submitted again. Commit a correction, run the review gates and
    submit it. The next review is told about the failure. Qualification then runs again on the new H.
 6. Holds exit 3 and keep the enrollment ACTIVE in `qualify`:
    - A gate proven never started is retried alone by the next `qualify`.
    - A run that produced no test result (timeout, lost output) is retried by the next `qualify` once its process
-     has ended.
+     has ended and its output is closed.
+   - A run whose output a descendant still held open waits until `qualify --rerun-unknown`. A gate that exited
+     non-zero by itself has failed, even if its output stayed open or its log was later lost.
    - A run still in progress waits.
    - A run whose outcome cannot be established waits until `qualify --rerun-unknown`. That includes lost evidence
      for a gate that passed before the review. The flag records the decision and starts one fresh run.

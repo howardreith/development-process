@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -986,6 +987,142 @@ class ReadinessReportTests(ProvisionalFixture, unittest.TestCase):
         self.assertEqual((head, "reviewed source H"), (staged["candidate"], staged["candidate_is"]))
         self.assertEqual({"passed"}, {staged["gates"][g]["result"] for g in ("quick", "full")})
         self.assertIs(True, staged["ready_for_owner_review"])
+
+
+# A delayed gate that, while its flag file exists, starts a worker that inherits its output and keeps it open past
+# the capture deadline, then exits with the requested status. Without the flag it passes at once.
+HOLDING_GATE = r'''
+import subprocess, sys
+from pathlib import Path
+flag, status, folder = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+if flag.exists():
+    # inherits stdout and stderr; it outlives the capture deadline and the controller's grace after it
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], cwd=folder)
+    print("parent exits", status, flush=True)
+    sys.exit(status)
+print("passed", flush=True)
+'''
+
+
+class OpenOutputTests(ProvisionalFixture, unittest.TestCase):
+    """PRO-01 (round 2): a gate's own exit status survives an output stream that a descendant keeps open, a run with
+    such a stream is never relaunched without an explicit decision, and an intact receipt proves a failure without
+    its log."""
+
+    def holding_env(self, status):
+        tools = Path(tempfile.gettempdir()) / f"agent-review-holding-{uuid.uuid4().hex[:8]}"
+        tools.mkdir()
+        self.addCleanup(self.remove_later, tools)
+        (tools / "gate.py").write_text(HOLDING_GATE, encoding="utf-8")
+        self.flag = tools / "hold"
+        self.flag.write_text("hold\n", encoding="utf-8")
+        return self.make_env(extra_gates={"full": {
+            "argv": [sys.executable, str(tools / "gate.py"), str(self.flag), str(status), str(tools)],
+            "timeout_minutes": 0.05}})
+
+    @staticmethod
+    def remove_later(folder):
+        for _ in range(60):  # the worker may still hold its folder for a few seconds
+            shutil.rmtree(folder, ignore_errors=True)
+            if not folder.exists():
+                return
+            time.sleep(0.5)
+
+    def receipts(self, env, head):
+        ctl = env.controller()
+        return [data for path, data, _ in ctl.current_runs(head, "full") if path.suffix == ".json"]
+
+    def test_a_failing_exit_survives_an_output_stream_held_open(self):
+        env = self.holding_env(1)
+        head = self.provisional(env)
+        code, out = self.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertIn("QUALIFICATION_FAILED", out["result"])
+        (receipt,) = self.receipts(env, head)
+        self.assertEqual((None, 1, True), (receipt["exit_code"], receipt["observed_exit"], receipt["output_unresolved"]))
+        self.assertEqual([head], [f["H"] for f in self.state(env)["qualification_failures"]])
+        code, out = self.cli(env, "qualify")  # nothing is relaunched: the work is back in development
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(1, len(self.receipts(env, head)))
+        self.assertEqual([], self.handoffs(env))
+
+    def test_an_open_stream_after_a_zero_exit_holds_until_an_explicit_rerun(self):
+        env = self.holding_env(0)
+        head = self.provisional(env)
+        for _ in range(2):  # a plain qualify never relaunches while the worker may still run
+            code, out = self.cli(env, "qualify")
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            self.assertIn("still held open", out["result"])
+            self.assertEqual(1, len(self.receipts(env, head)))
+        self.assertFalse(self.state(env).get("qualification_failures"))
+        self.assertEqual([], self.handoffs(env))
+        self.assertTrue(self.status(env)["staged_validation"]["gates"]["full"]["result"].startswith("inconclusive"))
+        self.flag.unlink()
+        code, out = self.cli(env, "qualify", "--rerun-unknown")  # the recorded explicit decision
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual(["full"], [r["gate"] for r in self.state(env)["qualification_reruns"]])
+        self.assertEqual(2, len(self.receipts(env, head)))
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_a_failure_whose_log_is_gone_still_blocks_the_candidate(self):
+        env = self.make_env()
+        head = self.candidate(env, 1)
+        self.verify(env, "quick")
+        flag = env.launch_log.parent / "fail-full"
+        flag.write_text("present\n", encoding="utf-8")
+        self.verify(env, "full", expect=ar.EXIT_BLOCKED)
+        (failed,) = self.receipts(env, head)
+        (env.dir / "evidence" / failed["log"]).unlink()  # only the text log is removed; the receipt stays intact
+        flag.unlink()
+        self.verify(env, "full")
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("does not erase it", out["refused"])
+        self.assertEqual([], env.reviewer.calls)
+        self.assertEqual([], self.handoffs(env))
+
+
+class StagedArchiveRecoveryTests(ProvisionalFixture, unittest.TestCase):
+    """PRO-03 (round 2): no fresh manual archive in staged qualification or finalization, even on a moved head; an
+    ordinary ready decision whose early proof is lost returns to development instead of looping in finalize."""
+
+    before_archive = FirstArchiveTests.before_archive
+    branch = FirstArchiveTests.branch
+
+    def test_manual_archive_is_refused_on_a_moved_head(self):
+        env, head = self.before_archive()
+        moved = self.candidate(env, 2)
+        code, out = self.cli(env, "archive")
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(moved, self.branch(env), "no transcript was pushed onto the unreviewed head")
+        code, out = self.cli(env, "finalize")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertEqual(moved, self.branch(env))
+        self.assertEqual("develop", self.state(env)["phase"])
+        self.assertEqual([], self.handoffs(env))
+
+    def test_lost_early_proof_under_an_ordinary_ready_decision_returns_to_development(self):
+        env = self.make_env()
+        head = self.candidate(env, 1)
+        self.verify(env, "quick")
+        self.verify(env, "full")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual(ar.EXIT_OK, self.review(env)[0])
+        BoundaryTests.lose_log(env, head, "quick")
+        code, out = self.cli(env, "finalize")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        state = self.state(env)
+        self.assertEqual(("develop", None), (state["phase"], state.get("ready_review")))
+        self.assertEqual(head, self.branch(env), "nothing was archived")
+        self.resume(env)
+        self.verify(env, "quick")  # the missing proof is revalidated; the valid full receipt is kept
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual(ar.EXIT_OK, self.review(env)[0])
+        code, out = self.cli(env, "finalize")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual([head], self.launches(env, "full"))
+        self.assertEqual(2, len(env.reviewer.calls))
+        self.assertEqual(1, len(self.handoffs(env)))
 
 
 if __name__ == "__main__":
