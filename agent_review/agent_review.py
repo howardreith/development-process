@@ -337,8 +337,8 @@ def parts_of(pub):
         return None
     for index, part in enumerate(parts, 1):  # each marker names its place: part=i/n, numbered 1..n with n parts
         numbered = re.search(r" part=(\d+)/(\d+) ", part["marker"])
-        if numbered and (int(numbered.group(1)), int(numbered.group(2))) != (index, len(parts)):
-            return None  # a truncated or reordered inventory: never promoted, sent or settled
+        if not numbered or (int(numbered.group(1)), int(numbered.group(2))) != (index, len(parts)):
+            return None  # unnumbered, truncated or reordered: never promoted, sent or settled
     return parts
 
 
@@ -4116,8 +4116,8 @@ class Controller:
         confirmed, missing = [], []
         number = self.state["pr"]["number"]
         for key, pub in sorted(self.state.get("publications", {}).items()):
-            for index, part in enumerate(pub.get("parts", [])):
-                if part.get("posting_since") and not part.get("comment_id"):
+            for index, part in enumerate(parts_of(pub) or []):  # a damaged record is named by readiness
+                if part_uncertain(part, pub.get("retire_when_delivered")):
                     found = self.reconcile(number, part["marker"], self.outbox_body(key, part))
                     if found:
                         confirmed.append((key, index, found))
@@ -4181,7 +4181,8 @@ class Controller:
                              "guidance is accepted only between rounds. Nothing was captured or changed")
         unsettled = sorted(k for k, p in s.get("publications", {}).items()
                            if p.get("state") not in ("posted", "superseded", "withdrawn")
-                           or any(q.get("posting_since") and not q.get("comment_id") for q in p.get("parts", [])))
+                           or parts_of(p) is None
+                           or any(part_uncertain(q, p.get("retire_when_delivered")) for q in parts_of(p)))
         if unsettled or s.get("public_ops") or s.get("archive_pending"):
             raise UsageError("--guidance refused: publication or public work is pending or of uncertain delivery ("
                              + ", ".join(unsettled + [o.get("op", "?") for o in s.get("public_ops") or []]
@@ -4488,7 +4489,16 @@ class Controller:
         request = self.state.get("publications", {}).get(f"r{rnd['round']:02d}-request")
         if not request or request["state"] in ("superseded", "withdrawn"):
             return
+        if parts_of(request) is None:
+            return  # damaged: kept unchanged and named by readiness; never classified from a guess
         delivered = [q for q in request["parts"] if q.get("comment_id")]
+        if not delivered and any(part_uncertain(q) for q in request["parts"]) \
+                and f"r{rnd['round']:02d}-request-withdrawn" not in self.state.get("publications", {}):
+            self.queue(f"r{rnd['round']:02d}-request-withdrawn",  # every route: an attempted POST may be public
+                       f"### Workflow — correction — round {rnd['round']} review request is withdrawn\n\nThe review "
+                       f"request for `{short(rnd['H'])}` may have been posted (its delivery was not confirmed) and will "
+                       f"not receive a current verdict: {why}. Any part not yet posted will not be sent.\n\n"
+                       "_Automated workflow status; not a human review._\n")
         if delivered:
             self.queue(f"r{rnd['round']:02d}-request-withdrawn",
                        f"### Workflow — correction — round {rnd['round']} review request is withdrawn\n\nThe review "
@@ -4688,6 +4698,12 @@ class Controller:
         return record
 
     def send(self, key, record):
+        if parts_of(record) is None:  # the shared boundary: a damaged inventory is never sent or promoted
+            raise Stop("PAUSED", f"the publication record {key} has a damaged part inventory, so its delivery cannot "
+                                 "be completed or verified; repair the record (settle-publications names it) and retry")
+        return self._send(key, record)
+
+    def _send(self, key, record):
         if record["state"] in ("posted", "superseded", "withdrawn"):
             return record
         if getattr(self, "_txn_depth", 0):
@@ -6476,15 +6492,10 @@ class Controller:
         self._gate_failures = []  # filled by this scan's own receipt reads
         status = self.gate_status(commit, self.scenario_invocations(cp), on_bound_failure=on_loss)
         gates = [g for g in self.required_gates(cp) if not status.get(g, (False, []))[0]]
-        scenario = [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(commit, cp)[1]]
-        if scenario and on_loss:  # scenario evidence, by kind (never by display text), saved as soon as it is known
-            on_loss(scenario)
-        gates += scenario
+        # scenario evidence, by kind (never by display text), each failure saved as soon as it is resolved
+        gates += [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(commit, cp, on_problem=on_loss)[1]]
         if rnd is not None:
-            reviewed = [f"reviewed {p}" for p in self.round_scenario_problems(rnd, cp)]
-            if reviewed and on_loss:
-                on_loss(reviewed)
-            gates += reviewed
+            gates += [f"reviewed {p}" for p in self.round_scenario_problems(rnd, cp, on_problem=on_loss)]
         return gates
 
     def required_scenarios(self, checkpoint=None):
@@ -6569,23 +6580,30 @@ class Controller:
         return ("; required scenarios (one passing run per invocation, on the final committed candidate): "
                 + " | ".join(lines))
 
-    def scenario_evidence(self, commit, checkpoint=None):
-        """([reference], [(scenario id, problem)]) for the required scenarios on commit."""
+    def scenario_evidence(self, commit, checkpoint=None, on_problem=None):
+        """([reference], [(scenario id, problem)]) for the required scenarios on commit. A mutating caller's
+        on_problem receives each failure as soon as it is resolved, before the next scenario is read."""
+        def failed(sid, problem):
+            problems.append((sid, problem))
+            if on_problem:
+                on_problem([f"scenario {sid} ({problem})"])
+        problems = []
         try:
             specs = self.required_scenarios(checkpoint)
         except UsageError as exc:
-            return [], [("*", f"the sprint child's required scenarios cannot be read: {exc}")]
+            failed("*", f"the sprint child's required scenarios cannot be read: {exc}")
+            return [], problems
         if not specs:
             return [], []
         gates, receipts = self.cfg.get("gates") or {}, self.gate_receipts(commit)
         attested = attested_settings(receipts)  # each run's settings as its own start marker records them
         marks = marker_settings(receipts)
         receipts = settle_markers(receipts)  # validated run IDs: damage elsewhere stays local to its own run
-        refs, problems = [], []
+        refs = []
         for spec in specs:
             gate = gates.get(spec["gate"])
             if not gate:
-                problems.append((spec["id"], f"gate {spec['gate']} is no longer declared by the project"))
+                failed(spec["id"], f"gate {spec['gate']} is no longer declared by the project")
                 continue
             want = argv_id([a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + spec["args"])
             runs = [(path, data, ident["stamp"]) for path, data, ident in receipts
@@ -6609,7 +6627,7 @@ class Controller:
             if ref:
                 refs.append(ref)
             else:
-                problems.append((spec["id"], problem))
+                failed(spec["id"], problem)
         return refs, problems
 
     def scenario_reference_problem(self, ref, spec, commit):
@@ -6649,12 +6667,14 @@ class Controller:
             return f"its bound log cannot be read ({type(exc).__name__})"
         return scenario_evidence.observation_problem(ref, log_bytes)
 
-    def round_scenario_problems(self, rnd, checkpoint=None):
+    def round_scenario_problems(self, rnd, checkpoint=None, on_problem=None):
         """Problems with the evidence a round is bound to: every scenario now due must have a bound reference that
-        still verifies (scenario_reference_problem)."""
+        still verifies (scenario_reference_problem). A mutating caller's on_problem receives each as it is found."""
         try:
             specs = self.required_scenarios(checkpoint)
         except UsageError as exc:
+            if on_problem:
+                on_problem([f"reviewed the sprint child's required scenarios cannot be read ({exc})"])
             return [f"the sprint child's required scenarios cannot be read ({exc})"]
         bound = {ref.get("scenario"): ref for ref in rnd.get("scenarios") or []}
         out = []
@@ -6664,6 +6684,8 @@ class Controller:
                 self.scenario_reference_problem(ref, spec, rnd["H"])
             if problem:
                 out.append(f"scenario {spec['id']} ({problem})")
+                if on_problem:
+                    on_problem([f"reviewed scenario {spec['id']} ({problem})"])
         return out
 
     def bound_invocations(self, rnd, checkpoint=None):
@@ -6914,7 +6936,7 @@ class Controller:
         readiness failure found with the loss takes the established not-ready stop instead, naming both: nothing is
         reopened until the owner resolves it, and the next finalization checks again."""
         if confirmed_only is None:  # an ambiguous receipt POST keeps its retirement obligation, whatever the route
-            confirmed_only = any(part.get("posting_since") and not part.get("comment_id")
+            confirmed_only = any(part_uncertain(part, pub.get("retire_when_delivered"))
                                  for key, pub in self.state.get("publications", {}).items()
                                  if key.startswith("final-status-") for part in (parts_of(pub) or []))
         self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost),
@@ -6960,10 +6982,10 @@ class Controller:
         """The retirement saved for this ready verdict, read from current state (never from a stale copy)."""
         saved = self.state.get("ready_review")
         for record in (ready, saved):
-            if isinstance(record, dict) and record.get("retired") and record.get("H") == ready.get("H") \
-                    and record.get("round") == ready.get("round"):
+            if isinstance(record, dict) and record.get("retired") is not None and "retired" in record \
+                    and record.get("H") == ready.get("H") and record.get("round") == ready.get("round"):
                 causes = record["retired"].get("causes") if isinstance(record["retired"], dict) else None
-                if isinstance(causes, list) and causes and all(isinstance(c, str) for c in causes):
+                if isinstance(causes, list) and causes and all(isinstance(c, str) and c.strip() for c in causes):
                     return list(causes)
                 return ["the ready verdict was retired (its recorded causes are unreadable); a new review is needed"]
         return None
@@ -6978,12 +7000,9 @@ class Controller:
         final_cp = self.state["plan"]["checkpoints"][-1]
         rounds = self.state["rounds"]
         reviewed = rounds[ready["round"] - 1] if 0 < ready.get("round", 0) <= len(rounds) else {"H": ready["H"]}
-        current = [f"scenario {sid} ({problem})" for sid, problem in self.scenario_evidence(ready["H"], final_cp)[1]]
-        if current and on_loss:
-            on_loss(current)
-        bound = [f"reviewed {p}" for p in self.round_scenario_problems(reviewed, final_cp)]
-        if bound and on_loss:
-            on_loss(bound)
+        current = [f"scenario {sid} ({problem})"
+                   for sid, problem in self.scenario_evidence(ready["H"], final_cp, on_problem=on_loss)[1]]
+        bound = [f"reviewed {p}" for p in self.round_scenario_problems(reviewed, final_cp, on_problem=on_loss)]
         return current + bound
 
     def required_gates(self, checkpoint=None):
@@ -8551,9 +8570,9 @@ class Controller:
             if pub["key"] in archived_keys or (pub["key"].startswith("final-status-") and VERDICT_KEY_RE.match(pub["key"])):
                 continue  # receipts describe the archive head; their corrections are substantive records
             if pub["state"] in ("superseded", "withdrawn") and \
-                    any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
+                    any(part_uncertain(p, pub.get("retire_when_delivered")) for p in pub["parts"]):
                 self.visible_parts(pub["key"], pub)  # resolve uncertain deliveries before recording what was public
-                if any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
+                if any(part_uncertain(p, pub.get("retire_when_delivered")) for p in pub["parts"]):
                     continue  # still unresolved: archived once resolved; the handoff is blocked meanwhile
             carried = [p for p in pub["parts"] if p.get("comment_id")]  # parts that actually reached GitHub
             if pub["state"] == "posted":
@@ -8593,9 +8612,10 @@ class Controller:
                                   f"{pub['key']}-envelope"))
                     seq += 1
         for pub in sorted(self.state.get("publications", {}).values(), key=lambda p: p["seq"]):
-            if pub["key"] not in archived_keys or pub["state"] not in ("superseded", "withdrawn"):
-                continue  # posted publications are archived only once complete
-            if any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
+            if pub["key"] not in archived_keys or pub["state"] not in ("superseded", "withdrawn") \
+                    or parts_of(pub) is None:
+                continue  # posted publications are archived only once complete; damaged ones are named by readiness
+            if any(part_uncertain(p, pub.get("retire_when_delivered")) for p in pub["parts"]):
                 self.visible_parts(pub["key"], pub)
             late = self.unarchived_parts(pub)
             if late:  # parts confirmed after the key was archived: an append-only supplement with their references
@@ -9346,7 +9366,7 @@ class Controller:
             reasons.append("preserved publication records are malformed (no part inventory): " + ", ".join(malformed))
         intact = {k: p for k, p in self.state.get("publications", {}).items() if k not in malformed}
         unresolved = sorted(k for k, p in intact.items()
-                            if any(part.get("posting_since") and not part.get("comment_id") for part in p["parts"]))
+                            if any(part_uncertain(part, p.get("retire_when_delivered")) for part in p["parts"]))
         try:  # delivered parts must be in the recorded archive itself, read canonically
             uncovered = sorted(k for k, p in intact.items()
                                if k in set(self.state.get("archived_keys", [])) and p.get("state") in ("superseded", "withdrawn")
@@ -9541,7 +9561,7 @@ class Controller:
                 pub.pop("retire_when_delivered", None)
                 continue
             pub.pop("retire_when_delivered", None)
-            attempted = any(part.get("comment_id") or part.get("posting_since") for part in pub["parts"])
+            attempted = any(part.get("comment_id") or part_uncertain(part, True) for part in pub["parts"])
             if pub["state"] == "posted" or attempted:
                 self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
                                              f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
@@ -9618,7 +9638,8 @@ class Controller:
             return
         total = len(normal["parts"]) if normal else 0
         visible = total if normal and normal["state"] == "posted" else (self.visible_parts(key, normal) if normal else 0)
-        uncertain = bool(normal) and any(p.get("posting_since") and not p.get("comment_id") for p in normal["parts"])
+        uncertain = bool(normal) and any(part_uncertain(p, normal.get("retire_when_delivered"))
+                                         for p in (parts_of(normal) or [{"post_attempted": None}]))
         if visible or uncertain:  # an uncertain POST may still appear: it is corrected in advance
             self.queue(f"{key}-superseded", f"### Workflow — correction — round {n} review is not a current verdict"
                                             f"\n\nThe review posted (in whole or in part) for `{short(rnd['H'])}` will "
@@ -9847,7 +9868,7 @@ class Controller:
         if current:  # readiness was just re-established for this receipt: an earlier obligation no longer applies
             current.pop("retire_when_delivered", None)
             if current["state"] in ("superseded", "withdrawn") and not any(
-                    part.get("comment_id") or part.get("posting_since") for part in current["parts"]):
+                    part.get("comment_id") or part_uncertain(part, True) for part in current["parts"]):
                 current["state"] = "pending"  # closed while known never delivered: nothing public to contradict
         self.save()
         lost = self.saved_retirement(ready)  # checked once more at the publication boundary itself

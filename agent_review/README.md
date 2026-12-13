@@ -717,9 +717,12 @@ How the controller checks a scenario:
     or resume: inside the gate scan at the receipt read that establishes
     it, with its invocation identity, or a damaged bound receipt;
     classified by kind, never by display text; each scan's loss saved
-    before the next read, from the first pre-archive scan through every
+    as each individual scenario or bound reference is resolved, before the
+    next one is read, from the first pre-archive scan through every
     mutating recovery path; status stays read-only). The saved
-    retirement is decisive, even if its recorded causes are lost: no
+    retirement is decisive whenever the field is present, even if it is
+    empty or its causes are blank or lost (a nonblank reason is
+    supplied): no
     handoff receipt is created or published for a retired verdict, even
     once its evidence returns
     or a readable tree change
@@ -741,11 +744,16 @@ How the controller checks a scenario:
     duty is recorded, and an attempt flag that is not a Boolean counts as
     possibly delivered. One delivery decision governs classification,
     settlement, pending lists and every send: a recorded attempt that has
-    not appeared pauses, never a blind repeat. Review-request withdrawal
-    uses it too, and at activation a receipt recorded as posted is
+    not appeared pauses, never a blind repeat. The same decision selects
+    the parts the archive records and gates final readiness, and governs
+    amendment reconciliation, review-request withdrawal on every route
+    (an attempted request is corrected in advance) and verdict retirement.
+    At activation a receipt recorded as posted is
     retracted even while its comment ID is being recovered. A part
-    inventory must be complete and consistently numbered (part i of n)
-    before it is promoted, sent or settled. A recorded duty makes the PR
+    inventory must be complete, and every part numbered (part i of n),
+    before it is promoted, sent or settled; the shared send boundary
+    refuses a damaged inventory with a named, retryable hold, ordinary
+    replay included. A recorded duty makes the PR
     be read by marker, and an inconclusive lookup never clears it.
     Settlement never indexes a damaged part inventory, and reports a
     damaged record that is still owed (a pending correction included) as

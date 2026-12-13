@@ -7305,7 +7305,7 @@ class DevProcRoundFiveTests(CrashFixture, Base):
         ctl.queue("r07-review", long_body)
         normal = ctl.state["publications"]["r07-review"]
         ctl.send("r07-review", normal)
-        normal["parts"][-1].update(comment_id=None, url=None)  # the last part never reached GitHub
+        normal["parts"][-1].update(comment_id=None, url=None, not_stored_at=ar.now_iso())  # never reached GitHub
         normal["state"] = "superseded"
         ctl.publish("r07-review-historical", long_body)
         ctl.archive("test")
@@ -7962,12 +7962,13 @@ class DevProcRoundEightTests(CrashFixture, Base):
         ctl.send("r06-review", pub)
         late = pub["parts"][-1]
         saved = (late["comment_id"], late["url"])
-        late.update(comment_id=None, url=None)  # as an earlier version recorded it: not yet confirmed
+        late.update(comment_id=None, url=None, not_stored_at=ar.now_iso())  # recorded as not delivered at the time
         pub["state"] = "superseded"
         ctl.archive("first")
         self.assertIn("r06-review", ctl.state["archived_keys"])
         folder = Path(ctl.state["repo_root"]) / ctl.transcript_folder()
         late["comment_id"], late["url"] = saved  # confirmed later
+        late.pop("not_stored_at")
         self.assertEqual([late], ctl.unarchived_parts(pub))
         ctl.archive("second")
         self.assertEqual([], ctl.unarchived_parts(pub))
@@ -11519,6 +11520,41 @@ class AmendmentBoundaryTests(OwnerFlowFixture, Base):
         self.assertEqual([], env.reviewer.calls)  # no obsolete review
         self.assertIn(self.A1, env.developer.calls[-1]["prompt"])
 
+    def test_an_attempted_request_without_its_timestamp_is_reconciled_before_amendment(self):  # R51-F5
+        env = self.env
+        hidden = {"on": True}
+
+        def comments(number):  # simulated listing lag: the stored request is not yet visible
+            return [c for c in FakeGitHub.comments(env.gh, number)
+                    if not (hidden["on"] and "review request — round 1" in c["body"])]
+        env.gh.comments = comments
+        env.gh.lose_next_response = 1  # simulated: the request POST is stored but its response is lost
+        env.developer.script += [self.work("phase1.txt", "phase-1")]
+        code, out = self.run_command(env.controller())
+        self.assertEqual(ar.EXIT_PAUSED, code)
+        state = self.state(env)
+        part = state["publications"]["r01-request"]["parts"][0]
+        self.assertIs(True, part.get("post_attempted"))
+        part.pop("posting_since")  # SIMULATED: only the POST timestamp is lost
+        ar.atomic_write_json(env.dir / "state.json", state)
+        path = self.doc(env, "a1.md", self.A1)
+        before = self.state_bytes(env)
+        with self.assertRaises(ar.UsageError) as refusal:  # still not visible: ambiguous, refused unchanged
+            self.resume(env.controller(), amendment=path)
+        self.assertIn("uncertain", str(refusal.exception))
+        self.assertEqual(before, self.state_bytes(env))
+        hidden["on"] = False  # the stored comment becomes visible
+        env.developer.script += [self.paused()]
+        try:
+            code, out = self.resume(env.controller(), amendment=path)
+        finally:
+            del env.gh.comments
+        self.assertEqual(ar.EXIT_PAUSED, code)
+        self.assertTrue(self.state(env)["publications"]["r01-request"]["parts"][0]["comment_id"])
+        self.assertEqual(1, len(self.headings_with(env, "review request — round 1")))  # never re-posted
+        self.assertEqual(1, len(self.headings_with(env, "round 1 review request is withdrawn")))
+        self.assertEqual([], env.reviewer.calls)
+
     def test_a_partly_delivered_request_keeps_its_delivered_part_and_never_sends_the_rest(self):
         env = self.env
 
@@ -13671,6 +13707,30 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         bodies = [c["body"] for c in env.gh.comments_list]
         self.assertTrue(any("round 1 review request is withdrawn" in b for b in bodies))
         self.assertFalse(any("finding dispositions" in b or "R1-F1" in b for b in bodies if "withdrawn" not in b))
+
+    def test_activation_corrects_a_verdict_whose_attempt_alone_survives(self):  # R52-F2
+        env = self.env
+        real_run = env.reviewer.run
+
+        def review_then_fail_publication(*args, **kwargs):
+            outcome = real_run(*args, **kwargs)
+            env.gh.fail_next = 99  # SIMULATED: the verdict cannot be posted
+            return outcome
+        env.reviewer.run = review_then_fail_publication
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        code, out, _ = self.review_cmd(env)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        env.gh.fail_next = 0
+        state = self.state(env)
+        self.assertEqual("validated", state["rounds"][0]["status"])
+        for part in state["publications"]["r01-review"]["parts"]:  # SIMULATED: the POST was in fact attempted and
+            part.pop("not_stored_at", None)  # its outcome is unknown; only the attempt flag survives
+            part.pop("posting_since", None)
+            part["post_attempted"] = True
+        ar.atomic_write_json(env.dir / "state.json", state)
+        self.assertEqual(["round 1 result"], self.activate_new_rules(env)["invalidated"])
+        bodies = [c["body"] for c in env.gh.comments_list]
+        self.assertTrue(any("round 1 review is not a current verdict" in b for b in bodies))  # corrected in advance
 
     def test_activation_corrects_a_posted_ready_decision_before_finalization(self):
         env = self.env

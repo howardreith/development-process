@@ -5535,6 +5535,128 @@ class RecoveryPathTests(unittest.TestCase):
         t.git(env.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{env.branch}")
         self.assertTrue(env.controller().run_gate("smoke", ["--scenario", "save_load"])["passed"])
 
+    def test_a_loss_between_two_scenarios_survives_an_interruption(self):  # R36-F2
+        env = self.fixed(SAVE_LOAD, WHERE)
+        ctl = env.controller()
+        receipt = ctl.run_gate("smoke", ["--scenario", "save_load"])
+        ctl.run_gate("smoke", ["--scenario", "where"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.review(env)
+        self.assertEqual(0, code, out)
+        enrollment = env.controller().state["enrollment_id"]
+        log = env.controller().dir / "evidence" / receipt["log"]
+        first = {log: log.read_bytes()}  # the first scenario's log
+        real_resolve, seen = ar.scenario_evidence.resolve, {"n": 0}
+
+        def resolve(spec, *args, **kwargs):  # the first scenario fails; the read of the second is interrupted
+            if seen.get("done"):
+                return real_resolve(spec, *args, **kwargs)
+            seen["n"] += 1
+            if seen["n"] == 2:
+                seen["done"] = True
+                raise KeyboardInterrupt("simulated interruption while resolving the next scenario")
+            return real_resolve(spec, *args, **kwargs)
+        for f in first:
+            f.unlink()
+        with mock.patch.object(ar.scenario_evidence, "resolve", resolve):
+            with self.assertRaises(KeyboardInterrupt):
+                t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        for f, data in first.items():
+            f.write_bytes(data)
+        self.assertTrue(seen.get("done"))
+        self.assertTrue(env.controller().state["ready_review"].get("retired"))  # saved before the second read
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        self.no_handoff_published(env)
+
+    def test_an_empty_or_blank_retirement_still_retires(self):  # R51-F3
+        for retired in ({}, {"causes": [""], "at": "2026-12-13T00:00:00Z"}):
+            with self.subTest(retired=retired):
+                env = self.ready_fixture()
+                enrollment = env.controller().state["enrollment_id"]
+                path = env.controller().dir / "state.json"
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw["ready_review"]["retired"] = retired  # SIMULATED: the record survives, its contents do not
+                path.write_text(json.dumps(raw), encoding="utf-8")
+                t.run_cli(env, ["finalize", "--enrollment", enrollment])
+                self.no_handoff_published(env)
+
+    def test_a_blank_retirement_cause_never_reads_as_a_current_handoff(self):  # R51-F3
+        env, enrollment, handoff, reviews = self.handed_off_scenario()
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["ready_review"]["retired"] = {"causes": [""], "at": ar.now_iso()}  # SIMULATED: a blank surviving cause
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        moved = env.controller().handoff_superseded()
+        self.assertTrue(moved and moved.strip(), moved)  # superseded, with a nonblank reason
+
+    def two_part_record(self, env, key):
+        """A real two-part publication, fully delivered through the controller (COMMENT_LIMIT lowered)."""
+        ctl = env.controller()
+        with mock.patch.object(ar, "COMMENT_LIMIT", 300):
+            with ctl.txn():
+                ctl.queue(key, "### Workflow — probe\n\n" + "a status line for the record\n" * 15)
+            ctl = env.controller()
+            ctl.send(key, ctl.state["publications"][key])
+        record = env.controller().state["publications"][key]
+        self.assertEqual(2, len(record["parts"]))
+        self.assertTrue(all(p.get("comment_id") for p in record["parts"]))
+        return record
+
+    def test_ordinary_replay_never_promotes_a_truncated_inventory(self):  # R50-F5
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        record = self.two_part_record(env, "probe-retired")
+        part2 = record["parts"][1]
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c["id"] != part2["comment_id"]]  # never stored
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"]["probe-retired"].update(state="pending", parts=raw["publications"]["probe-retired"]["parts"][:1])
+        path.write_text(json.dumps(raw), encoding="utf-8")  # SIMULATED: the undelivered part 2/2 was lost
+        code, out = t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "continue"])
+        self.assertNotEqual("posted", env.controller().state["publications"]["probe-retired"]["state"])
+        self.assertIn("damaged part inventory", json.dumps(out))
+
+    def test_settlement_rejects_an_unnumbered_part(self):  # R50-F5
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        self.two_part_record(env, "probe-unnumbered")
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        record = raw["publications"]["probe-unnumbered"]
+        record.update(state="pending", parts=record["parts"][:1])
+        record["parts"][0]["marker"] = re.sub(r" part=\d+/\d+ ", " ", record["parts"][0]["marker"])  # SIMULATED
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)
+        self.assertIn("probe-unnumbered", json.dumps(out.get("unresolved")))
+        self.assertNotEqual("posted", env.controller().state["publications"]["probe-unnumbered"]["state"])
+
+    def test_a_withdrawn_record_with_an_unresolved_part_blocks_the_handoff(self):  # R52-F1
+        env = self.ready_fixture()
+        enrollment = env.controller().state["enrollment_id"]
+        record = self.two_part_record(env, "probe-request")
+        part2_id = record["parts"][1]["comment_id"]
+        hidden = [c for c in env.gh.comments_list if c["id"] == part2_id]
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c["id"] != part2_id]  # the listing lags
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        rec = raw["publications"]["probe-request"]
+        rec["state"] = "withdrawn"
+        rec["parts"][1].update(comment_id=None, url=None, post_attempted=True)  # SIMULATED: stored, unacknowledged,
+        rec["parts"][1].pop("posting_since", None)  # and its timestamp lost
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual(0, len([c for c in env.gh.comments_list if "awaiting owner review" in c["body"]]))
+        self.assertNotEqual("AWAITING_OWNER_REVIEW", state["status"])
+        env.gh.comments_list.extend(hidden)  # the listing catches up: the part is recorded and archived
+        t.run_cli(env, ["resume", "--enrollment", enrollment, "--reason", "the listing caught up"])
+        if env.controller().state["status"] != "AWAITING_OWNER_REVIEW":
+            t.run_cli(env, ["finalize", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertTrue(state["publications"]["probe-request"]["parts"][1].get("comment_id"))
+        self.assertEqual("AWAITING_OWNER_REVIEW", state["status"])
+
     def test_a_gate_reading_through_git_sees_the_recorded_objects(self):  # R40-F1
         env = self.make(GIT_SAVE_LOAD)  # recorded H's feature.txt fails save/load
         recorded = t.git(env.work, "rev-parse", "HEAD:feature.txt")
