@@ -1,0 +1,143 @@
+{
+  "B": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "H": "bbe87c1dc8744a4e44d462fa08d4533ab0298aad",
+  "M": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "amendment_revision": 1,
+  "amendment_sha256": "38f429e3226ccec957d43f6b08fef0d2faecd756e208214c4a717d811e8f3d2f",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 292.7,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.174.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.2-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.2-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 454272,
+        "input_tokens": 533840,
+        "output_tokens": 10173,
+        "reasoning_output_tokens": 6224,
+        "total_tokens": 544013
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.2-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a2543c-81fe-74c3-a2d4-ad9e5d933656",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "verdict-scope",
+    "sha256": "91c402d935a3d2365cd54fccf9c9bdb3fa75b5b7e316e34b64cf5b592a9ce846"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-factory-verdict-scope-20261207100446-d6c0\\rounds\\r15\\envelope-1.json",
+  "pr": 28,
+  "project_sha256": "e553578daa0a64ae5953a7843b628e089ad1afb14d36d5277d079860d8802bdf",
+  "protocol": "agent-review.v1",
+  "publication": "r15-review",
+  "published": [
+    {
+      "comment_id": 7507760934,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/28#issuecomment-7507760934"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-factory-verdict-scope-20261207100446-d6c0-r15-31f682",
+  "response_sha256": "d0034a721aa129701bfb50c85fe38a60938239ce68c8ed1d3a5670eed8022980",
+  "result": {
+    "candidate_commit": "bbe87c1dc8744a4e44d462fa08d4533ab0298aad",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "changes_required",
+    "decision_rationale": "R14-F1 is fixed for new follow-ups. A later ready verdict can still add an undeclared acceptance ID to an open follow-up and publish it in the owner-review record.\n\n## Continuation for Claude\n\nApply the structured-ID check when a reviewer restates an open follow-up with a changed acceptance list. Exercise two rounds through the ordinary A1/A2 verdict path. The malformed restatement should trigger a retry and preserve the prior ledger entry. A corrected restatement with the same finding ID and an empty list should permit readiness. The remaining work concerns ID admission under OWNER AMENDMENT 1.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "The controller\u2019s unit receipt for bbe87c1 and its SHA-256-matched log record 564 tests, 7 skipped, exit code 0 and an unchanged worktree.",
+        "Saved hosted-check record 6c9fc8a6749bc92c2ffc1db1c3867d2c38c52d06 records successful Windows and Ubuntu jobs for push run 47992015868 and pull-request run 47992023595 at the candidate SHA. The developer reports that the pull-request Windows job passed on rerun."
+      ],
+      "inspected": [
+        "The round-14-to-round-15 diff, R14-F1 ledger entry, effective mission, OWNER AMENDMENT 1 and protocol section 6.",
+        "The A1/A2 verdict fixture, scope_problems, prior-finding assessment rules, finish_round and review_body."
+      ],
+      "limitations": [
+        "The verdict fixtures simulate the reviewer and GitHub. This read-only review used the candidate\u2019s recorded gate and hosted results."
+      ],
+      "required_gaps": [],
+      "source_inspection_only": [
+        "R15-F1 follows from the restatement branch and its persistence and publication callers. The revised fixture exercises a follow-up\u2019s first submission."
+      ]
+    },
+    "findings": [
+      {
+        "acceptance_ids": [
+          "R1"
+        ],
+        "actual": "The `not prior` guard skips the ID check for an existing finding. A nonblocking `follow_up` then leaves scope validation. `still_open` is compatible with `deferred_optional`, so the ready verdict can pass. `finish_round` replaces the stored finding at agent_review/agent_review.py line 5027, and `review_body` prints `acceptance: UNASSIGNED-999` at line 5211.",
+        "blocking_rationale": "OWNER AMENDMENT 1 requires acceptance IDs to come from structured contract data. An accepted restatement can attribute a criterion to the owner that the contract never declared.",
+        "blocks_readiness": true,
+        "category": "defect",
+        "expected": "Admission rejects the newly supplied ID before publication and preserves the open follow-up\u2019s recorded acceptance list.",
+        "id": "R15-F1",
+        "location": {
+          "file": "agent_review/verdict_scope.py",
+          "line": 388
+        },
+        "priority": "P2",
+        "requested_correction": "Validate acceptance IDs introduced when an open nonblocking finding is restated. Preserve its stable finding ID and allow a valid empty acceptance list.",
+        "requested_evidence": "In the two-round fixture, observe the retry reason for the undeclared ID and verify that the prior entry still contains `[]`. Then accept a corrected ready verdict and check the stored list and published follow-up.",
+        "title": "An open follow-up can acquire an undeclared acceptance ID on restatement",
+        "trigger": "An A1/A2 child records an A1 blocker and an optional follow-up with `acceptance_ids: []`. The developer fixes A1 and proposes deferring the follow-up. The reviewer verifies the fix, assesses the follow-up as `still_open` and restates it with `UNASSIGNED-999` in a ready verdict."
+      }
+    ],
+    "prior_finding_assessments": [
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R14-F1",
+        "rationale": "The A1/A2 fixture checks the retry diagnostic for the new follow-up\u2019s own undeclared ID. The corrected ready verdict stores an empty acceptance list and publishes the follow-up without the invented label. The malformed attempt in the fixture uses `changes_required`, and source inspection confirms that passing verdicts use the same admission check."
+      }
+    ],
+    "request_id": "devproc-claude-factory-verdict-scope-20261207100446-d6c0-r15-31f682",
+    "round": 15,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "New nonblocking findings with undeclared acceptance IDs trigger a reviewer retry. A corrected optional follow-up can accompany a ready verdict.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "Final acceptance of the R1 child after the restatement defect is corrected."
+      ],
+      "scope_reviewed": "Final R1 correction from 9a0edc9 to bbe87c1, including how the changed admission rule handles existing ledger entries and what the owner sees in the published review.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 15,
+  "validated_at": "2026-12-08T06:04:34Z",
+  "workflow_fingerprint": "8239db9610e6a19406f33b7f477136f710975eadba2272f9946598d6ee9d8fca"
+}

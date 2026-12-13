@@ -17,7 +17,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "priority", "category", "blocks_readiness", "blocking_rationale", "title", "trigger", "expected", "actual", "location", "acceptance_ids", "requested_correction", "requested_evidence"],
+        "required": ["id", "priority", "category", "blocks_readiness", "blocking_rationale", "title", "trigger", "expected", "actual", "location", "acceptance_ids", "scope_basis", "requested_correction", "requested_evidence"],
         "properties": {
           "id": {"type": "string"},
           "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
@@ -38,6 +38,17 @@
             }
           },
           "acceptance_ids": {"type": "array", "items": {"type": "string"}},
+          "scope_basis": {
+            "$comment": "Why this finding may block (protocol section 6): kind acceptance_criterion (an owned acceptance ID), mission_passage (a verbatim passage of the effective task; prose missions), repository_rule (a verbatim passage of a standing instruction file), regression (behavior the change broke, at the named location) or follow_up (never blocks). reference: the ID, quotation or broken caller; evidence: the observation that establishes it.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "reference", "evidence"],
+            "properties": {
+              "kind": {"type": "string", "enum": ["acceptance_criterion", "mission_passage", "repository_rule", "regression", "follow_up"]},
+              "reference": {"type": "string"},
+              "evidence": {"type": "string"}
+            }
+          },
           "requested_correction": {"type": "string"},
           "requested_evidence": {"type": "string"}
         }

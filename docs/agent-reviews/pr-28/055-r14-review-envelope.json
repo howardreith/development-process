@@ -1,0 +1,150 @@
+{
+  "B": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "H": "9a0edc93585d9e7c41f761380a626f9e493efff2",
+  "M": "6cac04ea426bd0e5e7f2ddfe4088a9ef810e369f",
+  "amendment_revision": 1,
+  "amendment_sha256": "38f429e3226ccec957d43f6b08fef0d2faecd756e208214c4a717d811e8f3d2f",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 366.0,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.174.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.2-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.2-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 537216,
+        "input_tokens": 619228,
+        "output_tokens": 13937,
+        "reasoning_output_tokens": 10137,
+        "total_tokens": 633165
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.2-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a253ff-5f33-7112-87fc-e04005d63ab5",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "verdict-scope",
+    "sha256": "91c402d935a3d2365cd54fccf9c9bdb3fa75b5b7e316e34b64cf5b592a9ce846"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-factory-verdict-scope-20261207100446-d6c0\\rounds\\r14\\envelope-1.json",
+  "pr": 28,
+  "project_sha256": "e553578daa0a64ae5953a7843b628e089ad1afb14d36d5277d079860d8802bdf",
+  "protocol": "agent-review.v1",
+  "publication": "r14-review",
+  "published": [
+    {
+      "comment_id": 7506502210,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/28#issuecomment-7506502210"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-factory-verdict-scope-20261207100446-d6c0-r14-23f330",
+  "response_sha256": "2788277b1dd89c2c20197f6cc050a0c12f201eb293e1b76fe5055e9f128535bb",
+  "result": {
+    "candidate_commit": "9a0edc93585d9e7c41f761380a626f9e493efff2",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "changes_required",
+    "decision_rationale": "Both round 13 fixes are verified. One R1 defect remains. The controller accepts a ready verdict whose follow-up carries an acceptance ID absent from the owner\u2019s contract.\n\n## Continuation for Claude\n\nApply OWNER AMENDMENT 1 to the structured `acceptance_ids` field on new nonblocking findings regardless of their basis kind. The existing A1/A2 fixture already supplies the failing input. Show that its `UNASSIGNED-999` label triggers a reviewer retry and that the same optional follow-up with an empty ID list reaches readiness. Check the stored finding and published comment. This correction concerns structured IDs and requires no change to quotation matching.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "The controller ran `python agent_review/run_tests.py` on 9a0edc9. The receipt records exit 0, 564 tests, 7 skips and an unchanged worktree. The supplied log matches the receipt\u2019s SHA-256.",
+        "The hosted record identifies successful Ubuntu and Windows jobs on the candidate in push run 47981400422 and pull-request run 47981409263."
+      ],
+      "inspected": [
+        "The mission, OWNER AMENDMENT 1, developer report, pending findings and cceb690..9a0edc9 repair diff.",
+        "The nonblocking-question and A1/A2 follow-up fixtures, verdict admission, ledger update and PR comment formatter.",
+        "The candidate-bound unit receipt and log, `.github/workflows/unit.yml` and hosted-results Git blob `0d93e5791e7349f2deb0c06e66686dd694a52de8`."
+      ],
+      "limitations": [
+        "The unit log reports aggregate results. The verdict fixtures simulate the reviewer and GitHub.",
+        "The hosted extract identifies the terminal runs and jobs. It omits the numeric attempt counter."
+      ],
+      "required_gaps": [],
+      "source_inspection_only": [
+        "The A1/A2 fixture asserts acceptance of the malformed follow-up. The exact public label follows from tracing its `acceptance_ids` through `review_body`."
+      ]
+    },
+    "findings": [
+      {
+        "acceptance_ids": [
+          "R1"
+        ],
+        "actual": "The nonblocking branch checks only `acceptance_criterion` and `mission_passage` before it skips the ownership check. `test_retry_converges_when_the_polish_becomes_a_follow_up` explicitly expects this input to pass. `finish_round` stores the supplied list, and `review_body` renders `acceptance: UNASSIGNED-999`.",
+        "blocking_rationale": "OWNER AMENDMENT 1 requires acceptance IDs to come from structured contract data. This path attaches an invented criterion to the permanent findings ledger and the published owner-review record.",
+        "blocks_readiness": true,
+        "category": "defect",
+        "expected": "Admission rejects the invented ID. The same optional finding with an empty ID list can accompany a ready verdict.",
+        "id": "R14-F1",
+        "location": {
+          "file": "agent_review/verdict_scope.py",
+          "line": 388
+        },
+        "priority": "P2",
+        "requested_correction": "Validate populated `acceptance_ids` on new nonblocking findings independently of `scope_basis.kind`. Preserve the existing reviewer retry and allow optional follow-ups to carry an empty list.",
+        "requested_evidence": "Submit the malformed ready verdict through the A1/A2 fixture, observe the retry reason, then submit the same follow-up with `[]`. Verify readiness, the empty list in the ledger and the absence of the invented acceptance label in the published finding.",
+        "title": "A follow-up can publish an invented acceptance ID",
+        "trigger": "A child assigned A1 and A2 receives `ready_for_owner_review` with a nonblocking `optional_polish` finding whose basis is `follow_up` and whose `acceptance_ids` contains `UNASSIGNED-999`."
+      }
+    ],
+    "prior_finding_assessments": [
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R13-F1",
+        "rationale": "For the two reported basis kinds, the ordinary verdict fixture rejects `Z9` and the altered checksum quotation. The retry records A1 and the genuine quotation. Passing verdicts use the same admission check. R14-F1 concerns the separate ID field on a finding with a valid follow-up basis."
+      },
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R13-F2",
+        "rationale": "Push run 47981400422 identifies the full candidate SHA and records successful completion for Windows job 147191306647 and Ubuntu job 147191307149. This supplies the terminal push result required for the candidate under review."
+      }
+    ],
+    "request_id": "devproc-claude-factory-verdict-scope-20261207100446-d6c0-r14-23f330",
+    "round": 14,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "The controller rejects blocking polish, admits supported regressions and required evidence gaps, and now validates explicit criterion and mission-passage citations on nonblocking questions.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "Final acceptance and the merge decision for draft PR #28 after R14-F1 is resolved."
+      ],
+      "scope_reviewed": "Final R1 checkpoint under OWNER AMENDMENT 1. The repair selects citation checks by basis kind, so the review also traced how the neighboring follow-up path stores and publishes the same structured ID field.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 14,
+  "validated_at": "2026-12-08T04:59:00Z",
+  "workflow_fingerprint": "8239db9610e6a19406f33b7f477136f710975eadba2272f9946598d6ee9d8fca"
+}
