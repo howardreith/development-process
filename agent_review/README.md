@@ -723,7 +723,7 @@ How the controller checks a scenario:
     retirement is decisive whenever the field is present, even if it is
     null, empty or its causes are blank or lost (a nonblank reason is
     supplied), and every further distinct cause observed for it is
-    added: no
+    added (replacing an unreadable earlier record): no
     handoff receipt is created or published for a retired verdict, even
     once its evidence returns
     or a readable tree change
@@ -750,8 +750,14 @@ How the controller checks a scenario:
     amendment reconciliation, review-request withdrawal on every route
     (an attempted request is corrected in advance) and verdict retirement.
     A request whose inventory is damaged when its round is superseded is
-    never promoted or sent; it records a withdrawal duty that settlement
-    completes once the record is repaired.
+    never promoted or sent; it records a withdrawal duty (beside the
+    record if the record itself is unreadable, which is never recreated).
+    Settlement completes it once the record is repaired: only for the
+    request's own round and candidate (otherwise a named hold); after
+    that record's PR lookup, whose findings are saved even if a later
+    record's lookup fails; and with the correction, the withdrawn state
+    and the end of the duty saved together. Earlier-format parts that
+    the duty made uncertain stay uncertain afterwards.
     At activation a receipt recorded as posted is
     retracted even while its comment ID is being recovered. A part
     inventory must be complete, and every part numbered (part i of n),

@@ -321,10 +321,18 @@ def part_uncertain(part, duty=False):
         return True
     if part.get("not_stored_at"):
         return False
+    if part.get("delivery_unknown"):  # recorded when a duty that made it uncertain was completed
+        return True
     attempted = part.get("post_attempted")
     if attempted is True or ("post_attempted" in part and attempted is not False):  # True, or unusable: unknown
         return True
     return bool(duty) and "post_attempted" not in part
+
+
+def duty_of(pub):
+    """A record's recorded obligation, if any: a receipt's retirement duty or a request's owed withdrawal. Under a
+    duty, a part that predates the attempt record counts as possibly delivered."""
+    return (pub.get("retire_when_delivered") or pub.get("withdrawal_due")) if isinstance(pub, dict) else None
 
 
 def damaged_record_owed(pub):
@@ -4129,7 +4137,7 @@ class Controller:
         number = self.state["pr"]["number"]
         for key, pub in sorted(self.state.get("publications", {}).items()):
             for index, part in enumerate(parts_of(pub) or []):  # a damaged record is named by readiness
-                if part_uncertain(part, pub.get("retire_when_delivered")):
+                if part_uncertain(part, duty_of(pub)):
                     found = self.reconcile(number, part["marker"], self.outbox_body(key, part))
                     if found:
                         confirmed.append((key, index, found))
@@ -4194,7 +4202,7 @@ class Controller:
         unsettled = sorted(k for k, p in s.get("publications", {}).items()
                            if p.get("state") not in ("posted", "superseded", "withdrawn")
                            or parts_of(p) is None
-                           or any(part_uncertain(q, p.get("retire_when_delivered")) for q in parts_of(p)))
+                           or any(part_uncertain(q, duty_of(p)) for q in parts_of(p)))
         if unsettled or s.get("public_ops") or s.get("archive_pending"):
             raise UsageError("--guidance refused: publication or public work is pending or of uncertain delivery ("
                              + ", ".join(unsettled + [o.get("op", "?") for o in s.get("public_ops") or []]
@@ -4493,20 +4501,29 @@ class Controller:
                         save=False)
         return invalidated
 
-    def retire_request(self, rnd, why):
+    def retire_request(self, rnd, why, duty=False):
         """A superseded round's review request (inside the caller's transaction). Any part already on the PR gets a
         queued public correction. A completely delivered request stays `posted` (settled; its comments keep being
         verified). Otherwise it becomes `withdrawn`: settled, its unsent parts are never sent, and its delivered parts
         are still verified on the PR (missing_publications) and archived as the record."""
-        request = self.state.get("publications", {}).get(f"r{rnd['round']:02d}-request")
-        if not request or request["state"] in ("superseded", "withdrawn"):
+        key = f"r{rnd['round']:02d}-request"
+        pubs = self.state.get("publications", {})
+        if key in pubs and not isinstance(pubs[key], dict):  # an existing but unreadable record: the duty is kept
+            self.state.setdefault("withdrawals_due", {}).setdefault(  # beside it until the record is repaired
+                key, {"round": rnd["round"], "H": rnd["H"], "why": why})
+            return
+        request = pubs.get(key)
+        if not request or request.get("state") in ("superseded", "withdrawn"):
             return
         if parts_of(request) is None:  # damaged: never classified from a guess; the withdrawal is owed
-            if isinstance(request, dict) and not request.get("withdrawal_due"):
+            if not request.get("withdrawal_due"):
                 request["withdrawal_due"] = {"round": rnd["round"], "H": rnd["H"], "why": why}
             return
+        for part in request["parts"]:  # completing a duty keeps the uncertainty it implied for earlier-format parts
+            if (duty or duty_of(request)) and part_uncertain(part, True) and "post_attempted" not in part:
+                part["delivery_unknown"] = True
         delivered = [q for q in request["parts"] if q.get("comment_id")]
-        if not delivered and any(part_uncertain(q) for q in request["parts"]) \
+        if not delivered and any(part_uncertain(q, duty_of(request) or duty) for q in request["parts"]) \
                 and f"r{rnd['round']:02d}-request-withdrawn" not in self.state.get("publications", {}):
             self.queue(f"r{rnd['round']:02d}-request-withdrawn",  # every route: an attempted POST may be public
                        f"### Workflow — correction — round {rnd['round']} review request is withdrawn\n\nThe review "
@@ -4688,6 +4705,9 @@ class Controller:
         """Persist an outgoing message (and its marker) before anything else depends on it."""
         pubs = self.state.setdefault("publications", {})
         record = pubs.get(key)
+        if key in pubs and not isinstance(record, dict):  # present but unreadable: it may already be on the PR
+            raise Stop("PAUSED", f"the publication record {key} exists but is unreadable, so it is never recreated "
+                                 "(its earlier POST may be on the PR); repair the record and retry")
         if record is None:
             text, redactions = sanitize(body)
             # one line-ending form for the digest, the outbox file and its re-read (outbox_body reads with universal
@@ -4732,7 +4752,7 @@ class Controller:
                 attempts += 1
                 try:
                     found = self.reconcile(number, part["marker"], body)
-                    if not found and part_uncertain(part, record.get("retire_when_delivered")) \
+                    if not found and part_uncertain(part, duty_of(record)) \
                             and not part.get("posting_since"):  # an attempt is recorded but its time is lost
                         raise Stop("PAUSED", f"delivery of {key} part {part['marker'][-40:]} is ambiguous: an earlier "
                                              "POST was recorded but has not appeared. Check the PR; if it is absent, "
@@ -6875,7 +6895,7 @@ class Controller:
             self.retire_request(rnd, reason)
             return
         self.visible_parts(key, request)
-        uncertain = any(part_uncertain(q) for q in request["parts"])
+        uncertain = any(part_uncertain(q, duty_of(request)) for q in request["parts"])
         self.retire_request(rnd, reason)
         if request["state"] == "pending" and all(q.get("comment_id") for q in request["parts"]):
             request["state"] = "posted"  # delivered in full (found on the PR): settled, corrected by retire_request
@@ -6953,7 +6973,7 @@ class Controller:
         readiness failure found with the loss takes the established not-ready stop instead, naming both: nothing is
         reopened until the owner resolves it, and the next finalization checks again."""
         if confirmed_only is None:  # an ambiguous receipt POST keeps its retirement obligation, whatever the route
-            confirmed_only = any(part_uncertain(part, pub.get("retire_when_delivered"))
+            confirmed_only = any(part_uncertain(part, duty_of(pub))
                                  for key, pub in self.state.get("publications", {}).items()
                                  if key.startswith("final-status-") for part in (parts_of(pub) or []))
         self.reopen("the ready review's scenario evidence cannot be verified: " + "; ".join(lost),
@@ -7000,7 +7020,12 @@ class Controller:
             return
         retired = ready["retired"]
         known = retired.get("causes") if isinstance(retired, dict) and isinstance(retired.get("causes"), list) else None
-        added = [c for c in causes if known is not None and c not in known]
+        if known is None:  # an unreadable earlier retirement: still retired, now with the causes observed
+            with self.txn():
+                self.state["ready_review"]["retired"] = {"causes": list(causes), "at": now_iso(),
+                                                         "earlier_record_unreadable": True}
+            return
+        added = [c for c in causes if c not in known]
         if added:  # the first retirement stays; every further distinct cause observed for it is added
             with self.txn():
                 self.state["ready_review"]["retired"]["causes"] = list(known) + added
@@ -7465,7 +7490,7 @@ class Controller:
                 if damaged_record_owed(publication):
                     pending.append(key)
             elif state not in ("posted", "superseded", "withdrawn") or any(
-                    part_uncertain(part, publication.get("retire_when_delivered")) for part in parts):
+                    part_uncertain(part, duty_of(publication)) for part in parts):
                 pending.append(key)
         return sorted(pending)
 
@@ -7884,13 +7909,13 @@ class Controller:
         rnd = self.active()
         request = (self.state.get("publications") or {}).get(f"r{rnd['round']:02d}-request") if rnd else None
         if request and request.get("state") not in ("superseded", "withdrawn") and any(
-                part_uncertain(part) for part in request.get("parts", [])):
+                part_uncertain(part, duty_of(request)) for part in request.get("parts", [])):
             key = f"r{rnd['round']:02d}-request"
             self.visible_parts(key, request)  # an authenticated read: a part that has appeared is recorded as delivered
             for part in request["parts"]:
                 if part.get("comment_id"):
                     part.pop("posting_since", None)
-            if any(part_uncertain(part) for part in request["parts"]):
+            if any(part_uncertain(part, duty_of(request)) for part in request["parts"]):
                 return (f"delivery of round {rnd['round']}'s review request is uncertain; check the PR and retry once "
                         "the comment is listed (or reconcile it with `settle-publications`) before activating")
         return None
@@ -8172,7 +8197,7 @@ class Controller:
                 if parts_of(pub) is None:  # damaged inventory: never indexed; kept with its duty and reported below
                     continue
                 for index, part in enumerate(pub["parts"]):
-                    if part.get("comment_id") or not (part_uncertain(part, pub.get("retire_when_delivered")) or (
+                    if part.get("comment_id") or not (part_uncertain(part, duty_of(pub)) or (
                             pub.get("retire_when_delivered") and not part.get("not_stored_at"))):
                         continue  # delivered, or neither ambiguous nor owed a decision
                     try:
@@ -8198,7 +8223,7 @@ class Controller:
             unchecked = self.retire_interrupted_handoff_intent()  # an interrupted finalization's receipt, if obsolete
             if unchecked:  # its branch could not be verified: reported as unresolved, never as settled
                 unresolved.append(unchecked)
-            self.finish_due_withdrawals()  # a repaired request owed a withdrawal is withdrawn now
+            unresolved += self.finish_due_withdrawals()  # a repaired request owed a withdrawal is withdrawn now
             self.honor_receipt_obligations()  # recorded as delivered: its retraction is queued and sent below
             unresolved += [f"{key} (its part inventory is missing or damaged: absent, malformed, unnumbered or "
                            "truncated parts; its delivery, retirement or withdrawal cannot be reconciled until the "
@@ -8211,7 +8236,7 @@ class Controller:
                                    key=lambda item: item[1].get("seq", 0) if isinstance(item[1], dict) else 0):
                 if (parts_of(pub) is None or pub["state"] != "pending" or VERDICT_KEY_RE.match(key)
                         or re.fullmatch(r"r\d+-request", key)
-                        or any(part_uncertain(q, pub.get("retire_when_delivered")) for q in pub["parts"])):
+                        or any(part_uncertain(q, duty_of(pub)) for q in pub["parts"])):
                     continue  # owned by another step, or still uncertain (listed as unresolved above)
                 try:
                     self.send(key, pub)
@@ -8306,7 +8331,7 @@ class Controller:
         if resend_undelivered:  # the owner checked the PR: parts still absent may be sent again
             for key, pub in self.state.get("publications", {}).items():
                 for part in parts_of(pub) or []:  # a damaged record is never indexed; settlement reports it
-                    if part_uncertain(part, pub.get("retire_when_delivered")):
+                    if part_uncertain(part, duty_of(pub)):
                         found = self.reconcile(self.state["pr"]["number"], part["marker"], self.outbox_body(key, part))
                         if found:
                             part["comment_id"], part["url"] = found["id"], found["url"]
@@ -8598,9 +8623,9 @@ class Controller:
             if pub["key"] in archived_keys or (pub["key"].startswith("final-status-") and VERDICT_KEY_RE.match(pub["key"])):
                 continue  # receipts describe the archive head; their corrections are substantive records
             if pub["state"] in ("superseded", "withdrawn") and \
-                    any(part_uncertain(p, pub.get("retire_when_delivered")) for p in pub["parts"]):
+                    any(part_uncertain(p, duty_of(pub)) for p in pub["parts"]):
                 self.visible_parts(pub["key"], pub)  # resolve uncertain deliveries before recording what was public
-                if any(part_uncertain(p, pub.get("retire_when_delivered")) for p in pub["parts"]):
+                if any(part_uncertain(p, duty_of(pub)) for p in pub["parts"]):
                     continue  # still unresolved: archived once resolved; the handoff is blocked meanwhile
             carried = [p for p in pub["parts"] if p.get("comment_id")]  # parts that actually reached GitHub
             if pub["state"] == "posted":
@@ -8643,7 +8668,7 @@ class Controller:
             if pub["key"] not in archived_keys or pub["state"] not in ("superseded", "withdrawn") \
                     or parts_of(pub) is None:
                 continue  # posted publications are archived only once complete; damaged ones are named by readiness
-            if any(part_uncertain(p, pub.get("retire_when_delivered")) for p in pub["parts"]):
+            if any(part_uncertain(p, duty_of(pub)) for p in pub["parts"]):
                 self.visible_parts(pub["key"], pub)
             late = self.unarchived_parts(pub)
             if late:  # parts confirmed after the key was archived: an append-only supplement with their references
@@ -9394,7 +9419,7 @@ class Controller:
             reasons.append("preserved publication records are malformed (no part inventory): " + ", ".join(malformed))
         intact = {k: p for k, p in self.state.get("publications", {}).items() if k not in malformed}
         unresolved = sorted(k for k, p in intact.items()
-                            if any(part_uncertain(part, p.get("retire_when_delivered")) for part in p["parts"]))
+                            if any(part_uncertain(part, duty_of(p)) for part in p["parts"]))
         try:  # delivered parts must be in the recorded archive itself, read canonically
             uncovered = sorted(k for k, p in intact.items()
                                if k in set(self.state.get("archived_keys", [])) and p.get("state") in ("superseded", "withdrawn")
@@ -9666,7 +9691,7 @@ class Controller:
             return
         total = len(normal["parts"]) if normal else 0
         visible = total if normal and normal["state"] == "posted" else (self.visible_parts(key, normal) if normal else 0)
-        uncertain = bool(normal) and any(part_uncertain(p, normal.get("retire_when_delivered"))
+        uncertain = bool(normal) and any(part_uncertain(p, duty_of(normal))
                                          for p in (parts_of(normal) or [{"post_attempted": None}]))
         if visible or uncertain:  # an uncertain POST may still appear: it is corrected in advance
             self.queue(f"{key}-superseded", f"### Workflow — correction — round {n} review is not a current verdict"
@@ -10013,10 +10038,14 @@ class Controller:
         and handoff receipts are excluded: finish_round/finalize re-check their prerequisites before sending them."""
         if getattr(self, "_txn_depth", 0):
             return  # deferred to the caller, after the transaction is persisted
-        if any(isinstance(pub, dict) and (pub.get("retire_when_delivered") or pub.get("withdrawal_due"))
+        if self.state.get("withdrawals_due") or any(isinstance(pub, dict) and pub.get("withdrawal_due")
+                                                    for pub in self.state.get("publications", {}).values()):
+            held = self.finish_due_withdrawals()
+            if held:
+                raise Stop("PAUSED", "owed request withdrawals cannot be completed yet: " + "; ".join(held))
+        if any(isinstance(pub, dict) and pub.get("retire_when_delivered")
                for pub in self.state.get("publications", {}).values()):
             with self.txn():
-                self.finish_due_withdrawals()
                 self.honor_receipt_obligations()
         # in the persisted numeric order the messages were queued (never the state file's key order, which is
         # lexical after a reload: status-10 would precede status-7)
@@ -10029,25 +10058,53 @@ class Controller:
             self.settle_public_ops()
 
     def finish_due_withdrawals(self):
-        """Inside a transaction: a request whose withdrawal was owed while its inventory was damaged is withdrawn once
-        the inventory is valid again (retire_request); while still damaged it stays owed (and is never sent)."""
+        """A request whose withdrawal was owed while its record was damaged is withdrawn once the record is valid
+        again. The withdrawal must name this request's own round and a candidate, or it is held with a repair
+        instruction. Each record's PR lookup happens first (authenticated observations are saved even if a later
+        record's lookup fails); the correction, the withdrawn state and the end of the duty are then saved together.
+        Returns the records still held, with their reasons."""
+        held = []
+        owed = self.state.get("withdrawals_due") or {}
+        for key in list(owed):  # a duty kept beside a once-unreadable record moves onto it once it is readable
+            pub = self.state.get("publications", {}).get(key)
+            if isinstance(pub, dict):
+                with self.txn():
+                    pub.setdefault("withdrawal_due", owed.pop(key))
+                    if not owed:
+                        self.state.pop("withdrawals_due", None)
+            else:
+                held.append(f"{key} (its record is unreadable and owes a withdrawal; repair the record and retry)")
         for key, pub in list(self.state.get("publications", {}).items()):
             due = pub.get("withdrawal_due") if isinstance(pub, dict) else None
             if not due or parts_of(pub) is None:
                 continue
-            pub.pop("withdrawal_due")
-            if pub.get("state") not in ("superseded", "withdrawn"):
-                self.visible_parts(key, pub)
-                self.retire_request({"round": due.get("round"), "H": due.get("H") or ""}, due.get("why") or
-                                    "the round was superseded while this record was damaged")
-                if pub["state"] == "pending" and all(q.get("comment_id") for q in pub["parts"]):
-                    pub["state"] = "posted"  # delivered in full: settled, corrected by retire_request
+            m = re.fullmatch(r"r(\d{2,})-request", key)
+            if not isinstance(due, dict) or not m or due.get("round") != int(m.group(1)) \
+                    or not isinstance(due.get("H"), str) or not due.get("H"):
+                held.append(f"{key} (its owed withdrawal does not name this request's round and candidate; repair "
+                            "the record and retry)")
+                continue
+            try:
+                self.visible_parts(key, pub)  # authenticated: the found IDs are kept even if a later step fails
+            except RECOVERY_FAILURES as exc:
+                held.append(f"{key}: {failure_text(exc)}")
+                continue
+            finally:
+                self.save()
+            with self.txn():  # one save: the correction, the withdrawn state and the end of the duty
+                if pub.get("state") not in ("superseded", "withdrawn"):
+                    self.retire_request({"round": due["round"], "H": due["H"]}, due.get("why") or
+                                        "the round was superseded while this record was damaged", duty=True)
+                    if pub["state"] == "pending" and all(q.get("comment_id") for q in pub["parts"]):
+                        pub["state"] = "posted"  # delivered in full: settled, corrected by retire_request
+                pub.pop("withdrawal_due", None)
+        return held
 
     def request_held(self, key):
         """A review request whose round's scenario evidence fails is never sent by any replay path (resume, review,
         run): the review path withdraws it instead (scenario_stop). A request owed a withdrawal is never sent."""
         pub = self.state.get("publications", {}).get(key)
-        if isinstance(pub, dict) and pub.get("withdrawal_due"):
+        if (isinstance(pub, dict) and pub.get("withdrawal_due")) or key in (self.state.get("withdrawals_due") or {}):
             return True
         m = re.fullmatch(r"r(\d{2,})-request", key)
         rounds = self.state.get("rounds") or []

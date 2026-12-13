@@ -5658,6 +5658,119 @@ class RecoveryPathTests(unittest.TestCase):
         self.assertIn("probe-withdrawn", json.dumps(out.get("unresolved")))
         self.assertIn("probe-withdrawn", out.get("pending_publications", []))
 
+    def owed_request(self, env, legacy=False):
+        """r01-request: two real parts, part 1 on the PR; part 2 stored but unacknowledged (legacy: no attempt record)
+        or never stored; and a withdrawal owed while the record was damaged. Returns (path, part 2 comment)."""
+        record = self.two_part_record(env, "r01-request")
+        part2_id = record["parts"][1]["comment_id"]
+        hidden = [c for c in env.gh.comments_list if c["id"] == part2_id]
+        env.gh.comments_list[:] = [c for c in env.gh.comments_list if c["id"] != part2_id]
+        path = env.controller().dir / "state.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        rec = raw["publications"]["r01-request"]
+        rec["state"] = "pending"
+        rec["parts"][1].update(comment_id=None, url=None, post_attempted=False)
+        if legacy:  # SIMULATED: written before the attempt record existed
+            for part in rec["parts"]:
+                part.pop("post_attempted", None)
+        rec["withdrawal_due"] = {"round": 1, "H": t.git(env.work, "rev-parse", "HEAD").strip(),
+                                 "why": "the owner amended the task"}
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return path, hidden
+
+    def test_an_interrupted_withdrawal_completion_keeps_the_request_unsendable(self):  # R50-F5
+        env = self.fixed()
+        enrollment = env.controller().state["enrollment_id"]
+        path, _ = self.owed_request(env)
+        real_queue = ar.Controller.queue
+
+        def queue(ctl, key, body):  # interrupted right after queuing (and any save queue makes) the withdrawal notice
+            record = real_queue(ctl, key, body)
+            if key.endswith("-request-withdrawn"):
+                raise KeyboardInterrupt("simulated interruption after queuing the withdrawal")
+            return record
+        with mock.patch.object(ar.Controller, "queue", queue):
+            with self.assertRaises(KeyboardInterrupt):
+                t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        request = env.controller().state["publications"]["r01-request"]  # reloaded
+        self.assertTrue(request.get("withdrawal_due"))  # nothing half-saved: the duty is intact
+        self.assertTrue(env.controller().request_held("r01-request"))  # never sendable meanwhile
+        for _ in (1, 2):
+            t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        state = env.controller().state
+        self.assertEqual("withdrawn", state["publications"]["r01-request"]["state"])
+        self.assertEqual(1, self.count(env, "round 1 review request is withdrawn"))
+        marker = state["publications"]["r01-request"]["parts"][1]["marker"]
+        self.assertFalse([c for c in env.gh.comments_list if marker in c["body"]])
+
+    def test_a_withdrawal_naming_another_round_is_held(self):  # R54-F2
+        env = self.fixed()
+        enrollment = env.controller().state["enrollment_id"]
+        self.two_part_record(env, "r02-request")
+        path, _ = self.owed_request(env)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["publications"]["r01-request"]["withdrawal_due"]["round"] = 2  # SIMULATED: an inconsistent duty
+        raw["publications"]["r02-request"]["state"] = "pending"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)
+        self.assertIn("does not name this request's round", json.dumps(out))
+        state = env.controller().state
+        self.assertNotIn(state["publications"]["r02-request"]["state"], ("withdrawn", "superseded"))  # never retired
+        self.assertTrue(state["publications"]["r01-request"].get("withdrawal_due"))
+        self.assertEqual(0, self.count(env, "round 2 review request is withdrawn"))
+
+    def test_a_legacy_request_keeps_its_uncertain_part_through_withdrawal(self):  # R54-F3
+        env = self.fixed()
+        enrollment = env.controller().state["enrollment_id"]
+        path, hidden = self.owed_request(env, legacy=True)  # part 2 is stored on GitHub; the listing omits it
+        env.gh.comments_list.extend(hidden)
+        listed = ar.Controller.reconcile
+        lagging = {"on": True}
+
+        def reconcile(ctl, number, marker, body):
+            if lagging["on"] and any(marker in c["body"] for c in hidden):
+                return None
+            return listed(ctl, number, marker, body)
+        with mock.patch.object(ar.Controller, "reconcile", reconcile):
+            code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])
+        self.assertEqual("incomplete", out.get("result"), out)  # never reported settled
+        part2 = env.controller().state["publications"]["r01-request"]["parts"][1]
+        self.assertTrue(part2.get("delivery_unknown"))  # retry information retained
+        self.assertIn("r01-request", out.get("pending_publications", []))
+        code, out = t.run_cli(env, ["settle-publications", "--enrollment", enrollment])  # the listing caught up
+        part2 = env.controller().state["publications"]["r01-request"]["parts"][1]
+        self.assertEqual(hidden[0]["id"], part2.get("comment_id"))
+
+    def test_an_unreadable_existing_request_is_never_recreated(self):  # R54-F1
+        env = self.fixed()
+        ctl = env.controller()
+        with ctl.txn():
+            ctl.state.setdefault("publications", {})["r01-request"] = None  # SIMULATED: the value was lost
+        ctl = env.controller()
+        with self.assertRaises(ar.Stop) as stop:
+            ctl.queue("r01-request", "### Claude — review request — round 1\n\nbody\n")
+        self.assertIn("never recreated", stop.exception.reason)
+        head = t.git(env.work, "rev-parse", "HEAD").strip()
+        with ctl.txn():  # the round is superseded meanwhile: the withdrawal is owed beside the record
+            ctl.retire_request({"round": 1, "H": head}, "the owner amended the task")
+        ctl = env.controller()
+        self.assertIn("r01-request", ctl.state.get("withdrawals_due", {}))
+        self.assertTrue(ctl.request_held("r01-request"))
+        self.assertIsNone(ctl.state["publications"]["r01-request"])  # kept as found, never recreated
+
+    def test_new_causes_survive_an_unreadable_retirement(self):  # R53-F2
+        for retired in ({}, None):
+            with self.subTest(retired=retired):
+                env = self.ready_fixture()
+                path = env.controller().dir / "state.json"
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw["ready_review"]["retired"] = retired  # SIMULATED: an unreadable earlier retirement
+                path.write_text(json.dumps(raw), encoding="utf-8")
+                env.controller().persist_loss(["scenario save-load (its log is missing)"])  # a mutating observation
+                saved = env.controller().state["ready_review"]["retired"]
+                self.assertIn("scenario save-load (its log is missing)", saved["causes"])
+
     def two_part_record(self, env, key):
         """A real two-part publication, fully delivered through the controller (COMMENT_LIMIT lowered)."""
         ctl = env.controller()
