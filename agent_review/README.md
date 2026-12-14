@@ -748,14 +748,16 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   outcome. A citation in a disposition still counts when moved to another report field.
   For an independent trace in a previously cited module, set `support` to a second tracked `path:line-range`
   that corroborates the finding. The controller compares the lines at the cited commits across both citation
-  fields. A previously reviewed range includes its subranges. Familiar support can accompany a new primary file.
+  fields. Either half of a corroborated trace can supply new source lines. Swapping the two ranges,
+  regrouping previously cited lines or padding them with blank lines adds no evidence.
   Give each new observation a distinguishable citation. The reviewer judges what it establishes. A free-form observation used on an
   unchanged candidate or for diagnosis also needs a distinct result in `shows` and a new supporting range.
 - **Diagnose after two unsuccessful repairs of one obligation.** `status` lists them under
   `repair_diagnoses_required`. Add a `repair_diagnoses` entry naming any finding of the obligation before
   resubmitting, and bind a new evidence item to a member of the group. Two findings citing the same specific
   exit condition of one checkpoint share an obligation. A rebuttal can establish a distinct attempt through
-  materially changed cited code. A report that records an unresolved
+  materially changed cited code. An observation counts as a new rebuttal attempt when admission records
+  its citation as new and the report binds it to the rebutted finding. A report that records an unresolved
   blocker publishes the disposition and stops.
 - **Direct CLI review.** Use `prompts/direct-review.md`, then judge the result with the same rules:
 

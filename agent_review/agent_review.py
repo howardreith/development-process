@@ -3221,6 +3221,11 @@ class Controller:
                             bound.add(review_policy.evidence_label(item, self.gate_key, runs))
                     elif item["kind"] == "source":
                         traces.add(self.source_witness(r["H"], item["reference"]))
+                    elif item["kind"] == "observation":
+                        label = review_policy.evidence_label(item)
+                        if label in (r.get("policy_inputs") or {}).get("new_evidence", []):
+                            bound.add(("observation", label))
+                        continue  # admission already assessed this observation together with its support
                     else:
                         bound.add(review_policy.evidence_identity(item))
                     if item.get("support"):
@@ -3330,7 +3335,7 @@ class Controller:
             if not 1 <= start <= end <= len(lines):
                 return None
             lines = lines[start - 1:end]
-        return review_policy.source_path(path), tuple(lines)
+        return review_policy.source_path(path), tuple(line for line in lines if line.strip())
 
     def deferral_authority(self, report, delta):
         """(refusal or None, {finding: amendment reference}). Deferring a blocking finding that is not a correctness
@@ -3382,10 +3387,11 @@ class Controller:
                 key = self.source_witness(head, item["support"], lines)
                 primary = self.source_witness(head, item["reference"], lines) if item["kind"] == "source" else None
                 if (not key or not re.search(r":\d+(?:-\d+)?$", item["support"].strip())
-                        or not any(line.strip() for line in key[1]) or item["kind"] not in ("source", "observation")
-                        or (primary and review_policy.trace_covered(key, [primary]))):
+                        or not key[1] or item["kind"] not in ("source", "observation")
+                        or (primary and (not primary[1] or review_policy.trace_covered(key, [primary])
+                                         or review_policy.trace_covered(primary, [key])))):
                     problems.append("support must cite an independent, nonempty tracked line range for a source or observation")
-                item = dict(item, support_key=key)
+                item = dict(item, support_key=key, primary_trace=primary)
             supported.append(item)
         problems += [f"evidence_delta: gate {i['reference']!r} names a gate argument list the project does not permit"
                      for i in delta if i.get("kind") == "gate" and " -- " in (i.get("reference") or "")
@@ -5542,22 +5548,10 @@ class Controller:
             raise Stop("PAUSED", "required gate evidence became invalid before acceptance (" + ", ".join(missing)
                        + "); re-run the gates and submit a report for review")
         cp = self.checkpoint
-        ledger = self.state.setdefault("findings", {})
+        ledger = review_policy.verdict_ledger(self.state.get("findings", {}), result)
         for a in result["prior_finding_assessments"]:
-            entry = ledger[a["finding_id"]]
-            entry.setdefault("assessments", []).append({"round": rnd["round"], **a})
-            entry["status"] = "resolved" if a["assessment"] in POSITIVE_ASSESSMENTS else "open"
-        for f in result["findings"]:
-            entry = ledger.setdefault(f["id"], {"first_round": rnd["round"], "rounds_open": 0})
-            was_blocking = bool(entry.get("blocks_readiness")) and entry.get("status") == "open"
-            # an obligation is kept across restatements; a follow-up (never blocking) does not create one
-            related = review_policy.basis_of(f).get("related_to") or []
-            entry["correctness_obligation"] = (review_policy.entry_obligation(entry)
-                or (f["category"] == "defect" and not review_policy.is_follow_up(f)))
-            entry.update({k: f[k] for k in ("title", "priority", "category")}, finding=f, finding_round=rnd["round"])
-            entry["related_to"] = sorted(set(entry.get("related_to") or []) | set(related))
-            entry.update(blocks_readiness=f["blocks_readiness"] or was_blocking, status="open", last_round=rnd["round"])
-        review_policy.inherit_obligations(ledger)
+            ledger[a["finding_id"]].setdefault("assessments", []).append({"round": rnd["round"], **a})
+        self.state["findings"] = ledger
         previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
                     and r["checkpoint_id"] == rnd["checkpoint_id"]]
         candidate_changed = bool(previous) and previous[-1]["H"] != rnd["H"]

@@ -179,7 +179,7 @@ def parse_review_result(raw, object_pairs_hook=None):
         return None, [f"malformed JSON: {exc}"]
 
 
-def basis_problems(f, ctx, new_blocker):
+def basis_problems(f, ctx, projected, new_blocker):
     """Check materiality, previously validated citations and the origin of a newly blocking finding."""
     fid, basis, problems = f["id"], basis_of(f), []
     ledger = ctx.get("ledger") or {}
@@ -204,18 +204,17 @@ def basis_problems(f, ctx, new_blocker):
     if (owned or ctx.get("declared_ids")) and any(a not in owned for a in f.get("acceptance_ids") or []):
         problems.append(f"{fid}: acceptance_ids {sorted(set(f['acceptance_ids']) - owned)} are not owned by this "
                         f"checkpoint (owned: {sorted(owned)})")
+    carried = [rid for rid in related if rid in ledger and (
+        entry_obligation(projected[rid]) or ledger[rid]["blocks_readiness"] or projected[rid]["blocks_readiness"])]
     if is_follow_up(f):
         if f["blocks_readiness"]:
             problems.append(f"{fid}: a follow_up never blocks readiness")
-        if entry_obligation(ledger.get(fid) or {}):
+        if entry_obligation(projected[fid]):
             problems.append(f"{fid}: a correctness obligation cannot be relabelled as a follow_up")
-        for rid in related:
-            if rid in ledger and (entry_obligation(ledger[rid]) or ledger[rid].get("blocks_readiness")):
-                problems.append(f"{fid}: a follow_up cannot continue {rid}, a correctness obligation; the continuing "
-                                "failure keeps its obligation")
+        for rid in carried:
+            problems.append(f"{fid}: a follow_up cannot continue {rid}, a correctness obligation; the continuing "
+                            "failure keeps its obligation")
         return problems
-    carried = [rid for rid in related if rid in ledger
-               and (entry_obligation(ledger[rid]) or ledger[rid].get("blocks_readiness"))]
     if carried and not imposes_obligation(f):
         problems.append(f"{fid}: it continues {', '.join(carried)}, a correctness obligation, which it keeps: it must "
                         "block readiness or be a defect")
@@ -347,6 +346,7 @@ def semantic_problems(result, ctx):
         if not a["rationale"].strip():
             reasons.append(f"{a['finding_id']}: assessment rationale is blank")
     ids = [f["id"] for f in result["findings"]]
+    projected = verdict_ledger(ledger, result)
     ctx = {**ctx, "result_ids": ids}
     for f in result["findings"]:
         new = f["id"] not in ledger
@@ -357,7 +357,7 @@ def semantic_problems(result, ctx):
             if not f[field].strip():
                 reasons.append(f"{f['id']}: {field} is blank")
         previously_blocking = (ledger.get(f["id"]) or {}).get("blocks_readiness")
-        reasons += basis_problems(f, ctx, new_blocker=f["blocks_readiness"] and not previously_blocking)
+        reasons += basis_problems(f, ctx, projected, new_blocker=f["blocks_readiness"] and not previously_blocking)
     if len(ids) != len(set(ids)):
         reasons.append("duplicate finding IDs")
     for f in result["findings"]:
@@ -374,7 +374,6 @@ def semantic_problems(result, ctx):
         reasons.append("prior findings not assessed: " + ", ".join(sorted(pending - set(assessed))))
     if set(assessed) - pending:
         reasons.append("assessments for findings that were not pending: " + ", ".join(sorted(set(assessed) - pending)))
-    open_after = {fid for fid, e in ledger.items() if e["status"] == "open"} | set(ids)
     for a in result["prior_finding_assessments"]:
         entry = ledger.get(a["finding_id"])
         if not entry:
@@ -386,22 +385,20 @@ def semantic_problems(result, ctx):
         authorized = isinstance(authority, str) and re.fullmatch(r"amendment:\d+", authority) \
             and 1 <= int(authority[10:]) <= int(ctx.get("amendment_revision") or 0)
         if a["assessment"] == "deferral_accepted" and (
-                entry_obligation(entry) or (entry["blocks_readiness"] and not authorized)):
+                entry_obligation(projected[a["finding_id"]]) or (entry["blocks_readiness"] and not authorized)):
             reasons.append(f"{a['finding_id']}: a blocking or actionable correctness finding cannot be resolved "
                            "by deferral (a blocking finding that is not a correctness obligation only under a cited "
                            "owner amendment)")
         if a["assessment"] in REJECTING_ASSESSMENTS and a["finding_id"] not in ids:
             reasons.append(f"{a['finding_id']}: rejected/open prior finding must be restated in findings")
-        if a["assessment"] in POSITIVE_ASSESSMENTS and a["finding_id"] not in ids:
-            open_after.discard(a["finding_id"])
-    blocking_after = [fid for fid in open_after
-                      if (ledger.get(fid) or {}).get("blocks_readiness") or fid in {f["id"] for f in blocking}]
+    open_after = {fid for fid, entry in projected.items() if entry["status"] == "open"}
+    blocking_after = [fid for fid in open_after if projected[fid]["blocks_readiness"]]
     if passing and blocking_after:
         reasons.append("blocking findings would remain open after this passing decision: "
                        + ", ".join(sorted(blocking_after)))
     if decision in ("ready_for_owner_review", STAGED_DECISION):
-        obligation = {fid for fid, e in ledger.items() if entry_obligation(e)}
-        obligation |= {f["id"] for f in result["findings"] if imposes_obligation(f)}
+        obligation = {fid for fid, e in projected.items() if entry_obligation(e)}
+        obligation.update(f["id"] for f in blocking)
         defects = sorted(fid for fid in open_after if fid in obligation)  # a restated category cannot remove it
         if defects:  # protocol section 11
             reasons.append("ready_for_owner_review with actionable correctness findings lacking an accepted "
@@ -411,17 +408,38 @@ def semantic_problems(result, ctx):
 
 # -- obligation groups and diagnosis --------------------------------------------------------------------------
 
-def inherit_obligations(ledger):
+def verdict_ledger(previous, result):
+    """Project the complete verdict without mutating the prior ledger. Validation and persistence use the same state."""
+    ledger = {fid: dict(entry) for fid, entry in previous.items()}
+    number = result["round"]
+    for a in result["prior_finding_assessments"]:
+        entry = ledger.get(a["finding_id"])
+        if entry is not None:  # semantic validation reports unknown assessments
+            entry["status"] = "resolved" if a["assessment"] in POSITIVE_ASSESSMENTS else "open"
+    for f in result["findings"]:
+        entry = ledger.setdefault(f["id"], {"first_round": number, "rounds_open": 0})
+        was_blocking = entry.get("blocks_readiness") and entry.get("status") == "open"
+        entry["correctness_obligation"] = entry_obligation(entry) or (f["category"] == "defect" and not is_follow_up(f))
+        parents = set(entry.get("related_to") or []) | set(basis_of(entry.get("finding")).get("related_to") or [])
+        parents.update(basis_of(f).get("related_to") or [])
+        entry.update({k: f[k] for k in ("title", "priority", "category")}, finding=f, finding_round=number,
+                     related_to=sorted(parents), status="open", last_round=number,
+                     blocks_readiness=f["blocks_readiness"] or bool(was_blocking))
     children = {}
     frontier = [fid for fid, entry in ledger.items() if entry_obligation(entry)]
     for fid, entry in ledger.items():
-        for parent in entry.get("related_to") or []:
+        for parent in set(entry.get("related_to") or []) | set(basis_of(entry.get("finding")).get("related_to") or []):
             children.setdefault(parent, []).append(fid)
     while frontier:
         for child in children.get(frontier.pop(), ()):
             if not entry_obligation(ledger[child]):
                 ledger[child]["correctness_obligation"] = True
                 frontier.append(child)
+    for entry in ledger.values():
+        last = (entry.get("dispositions") or [{}])[-1]
+        if entry["status"] == "resolved" and entry_obligation(entry) and last.get("disposition") == "deferred_optional":
+            entry["status"] = "open"  # an earlier deferral cannot discharge newly inherited correctness
+    return ledger
 
 
 def obligation_groups(ledger, owned_ids=(), rounds=()):
@@ -551,6 +569,17 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
     - a completed gate outcome differs from the last review of the checkpoint;
     - a new source file or contract reference suffices;
     - a new supporting trace can corroborate an already cited source or a distinct observation on the same head."""
+    reviewed_lines = {}
+    for path, lines in reviewed_traces:
+        reviewed_lines.setdefault(path, set()).update(lines)
+
+    def has_new_lines(trace):
+        if not trace:
+            return False
+        path, lines = trace
+        seen_lines = reviewed_lines.get(path, set())
+        return any(line not in seen_lines for line in lines)
+
     new = []
     for item in delta or []:
         kind, ident = evidence_identity(item, gate_key)
@@ -560,13 +589,13 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
             continue
         primary_new = (kind, ident) not in seen
         support = item.get("support_key")
-        support_new = support is not None and not trace_covered(support, reviewed_traces)
+        support_new = has_new_lines(support)
         if kind == "observation":
             if not primary_new or ("label", evidence_label(item)) in seen:
                 continue
             if (same_candidate or "support" in item) and not support_new:
                 continue
-        if primary_new or support_new:
+        if primary_new or support_new or (support and has_new_lines(item.get("primary_trace"))):
             new.append(item)
     return new
 
