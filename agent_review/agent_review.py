@@ -3170,7 +3170,7 @@ class Controller:
         if sprint_remaining(sprint) <= 0:
             raise Stop("BLOCKED", f"foreground sprint {sprint['id']} exhausted its shared work allowance")
 
-    def required_repair_diagnoses(self):
+    def required_repair_diagnoses(self, history=None):
         """{obligation representative: unsuccessful repair rounds} for every outstanding correctness obligation (a
         blocking finding, or a defect that is not a follow-up) of a foreground enrollment whose repairs failed at
         least twice. Findings linked by related_to, or citing the same owned acceptance ID, share one obligation, so
@@ -3180,8 +3180,7 @@ class Controller:
         if self.state.get("mode") != "foreground":
             return {}
         ledger = self.state.get("findings", {})
-        groups = review_policy.obligation_groups(ledger, self.owned_ids(), self.state["rounds"])
-        failures = review_policy.failed_repair_members(ledger, self.state["rounds"], self.owned_ids())
+        groups, failures = history or review_policy.repair_history(ledger, self.owned_ids(), self.state["rounds"])
         members = collections.defaultdict(list)
         for fid, root in groups.items():
             members[root].append(fid)
@@ -3254,9 +3253,10 @@ class Controller:
         the obligation (for a repair, typically the test or gate run that fails before and passes after; for a
         rebuttal, decisive source or contract evidence)."""
         supplied = report.get("repair_diagnoses", [])
-        groups = review_policy.obligation_groups(self.state.get("findings", {}), self.owned_ids(), self.state["rounds"])
+        history = review_policy.repair_history(self.state.get("findings", {}), self.owned_ids(), self.state["rounds"])
+        groups, _ = history
         diagnoses = {groups.get(d["finding_id"], d["finding_id"]): d for d in supplied}
-        required = self.required_repair_diagnoses()
+        required = self.required_repair_diagnoses(history)
         if len(supplied) != len(diagnoses) or diagnoses.keys() != required.keys():
             return ("repair_diagnoses must contain one entry for each required finding: " + ", ".join(sorted(required))
                     + " (one per obligation; any finding of the obligation may carry it)")

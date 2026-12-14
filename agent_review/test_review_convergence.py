@@ -1326,6 +1326,86 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
         self.diagnosed(env, "R3-F1")
 
+    def test_complete_script_retains_its_boundaries_after_a_guard_is_removed(self):
+        write = "Save-Record $record\n"
+        guard = "if (-not $enabled) { return }\n"
+        for prior in (guard + write, write + "Flush-Record $record\n"):
+            with self.subTest(prior=prior):
+                env = self.make_env(extra_files={"save.ps1": prior})
+                trace = dict(item("source", "caller.py:1", "all operations performed by save"), support="save.ps1:1-2")
+                self.first_round(env, evidence_delta=[trace])
+                surviving = dict(trace, support="save.ps1:2" if prior.startswith(guard) else "save.ps1:1",
+                                 finding_ids=["R1-F1"])
+                self.assertEqual(ar.EXIT_USAGE, self.review(env, [rebutted("R1-F1")], evidence_delta=[surviving])[0])
+                self.assertEqual(1, len(env.reviewer.calls))
+                fix = self.change(env, "save.ps1", write)
+                env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                        "assessments": [("R1-F1", "fix_rejected")]}]
+                code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+                self.assertEqual(ar.EXIT_OK, code, out)
+                self.assert_new_trace_reviewed_once(env, dict(trace, support="save.ps1:1"))
+
+    def test_optional_advice_neither_fails_a_material_repair_nor_supplies_its_diagnosis(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1", "A2"]})
+        advice, other, defect = "R1-F1", "R1-F2", "R2-F1"
+        self.first_round(env, follow_up(advice, reference="A1"), finding(other, reference="A2"))
+        fix = self.change(env)
+        material = finding(defect, reference="A1")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [material],
+                                "assessments": [(advice, "fix_verified"), (other, "fix_verified")]}]
+        code, out = self.review(env, [fixed(advice, fix), fixed(other, fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        for n in (3, 4):
+            fix = self.change(env)
+            env.reviewer.script = [{"decision": "changes_required", "findings": [material],
+                                    "assessments": [(defect, "fix_rejected")]}]
+            code, out = self.review(env, [fixed(defect, fix)])
+            self.assertEqual(ar.EXIT_OK, code, out)
+            self.assertEqual([defect] if n == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        fix = self.change(env)
+        diagnosis = dict(self.DIAGNOSIS, finding_id=defect)
+        evidence = item("source", "lib.py:1", "configured restart limit", [advice])
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [(defect, "fix_verified")]}]
+        code, out = self.review(env, [fixed(defect, fix)], evidence_delta=[evidence], diagnoses=[diagnosis])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("discriminating observation", out["refused"])
+        self.assertEqual(4, len(env.reviewer.calls))
+        code, out = self.review(env, [fixed(defect, fix)], evidence_delta=[dict(evidence, finding_ids=[defect])],
+                                diagnoses=[diagnosis])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(5, len(env.reviewer.calls))
+
+    def test_reopening_a_resolved_material_id_continues_the_obligation(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1"]})
+        first, second = (finding(fid, reference="A1") for fid in ("R1-F1", "R2-F1"))
+        self.first_round(env, first)
+        for prior, next_finding in (("R1-F1", second), ("R2-F1", first)):
+            fix = self.change(env)
+            env.reviewer.script = [{"decision": "changes_required", "findings": [next_finding],
+                                    "assessments": [(prior, "fix_verified")]}]
+            code, out = self.review(env, [fixed(prior, fix)])
+            self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        self.diagnosed(env, "R1-F1")
+
+    def test_restatement_preserves_established_material_group_history(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1"]})
+        first, second = (finding(fid, reference="A1", acceptance_ids=["A1"]) for fid in ("R1-F1", "R2-F1"))
+        self.first_round(env, first)
+        fix = self.change(env)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [second],
+                                "assessments": [("R1-F1", "fix_verified")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        fix = self.change(env)
+        restated = dict(second, basis=dict(second["basis"], kind="protected_guarantee", reference="guarantee:data_loss"))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [restated],
+                                "assessments": [("R2-F1", "fix_rejected")]}]
+        code, out = self.review(env, [fixed("R2-F1", fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        self.diagnosed(env, "R2-F1")
+
     def test_same_checkpoint_exit_condition_groups_changing_ids(self):
         env = self.make_env()
         self.repeat(env, lambda fid, prev: finding(fid, reference="exit:2"))

@@ -458,12 +458,20 @@ def verdict_ledger(previous, result):
     return ledger
 
 
-def obligation_groups(ledger, owned_ids=(), rounds=()):
-    """Group linked findings and findings sharing a specific acceptance ID, gate or authenticated checkpoint exit.
-    Each representative is the group's earliest ID by first round, then ID."""
+def material_member(entry):
+    return bool(entry and (entry.get("blocks_readiness") or entry_obligation(entry)
+                           or imposes_obligation(entry.get("finding") or {})))
+
+
+def repair_history(ledger, owned_ids=(), rounds=()):
+    """Fold accepted verdicts in order. Established material links survive a later restatement of a basis."""
     parent = {fid: fid for fid in ledger}
-    owned = set(owned_ids)
-    accepted = {r["round"]: r for r in rounds if r.get("status") == "accepted"}
+    accepted = [r for r in rounds if r.get("status") == "accepted"]
+    by_number = {r["round"]: r for r in accepted}
+    failures = {}
+
+    def order(fid):
+        return ledger[fid].get("first_round") or 0, fid
 
     def root(fid):
         while parent[fid] != fid:
@@ -472,59 +480,61 @@ def obligation_groups(ledger, owned_ids=(), rounds=()):
         return fid
 
     def join(x, y):
-        a, b = root(x), root(y)
-        if a != b:
-            parent[max(a, b, key=lambda z: _order(ledger, z))] = min(a, b, key=lambda z: _order(ledger, z))
-    by_id = {}
-    for fid, entry in ledger.items():
-        for other in entry.get("related_to") or []:
-            if other in parent:
-                join(fid, other)
-        finding = entry.get("finding") or {}
-        rnd = accepted.get(entry.get("finding_round"), {})
-        for ref in tokens(basis_of(finding).get("reference"), owned):
-            if ref in owned or ref.startswith("gate:"):
-                key = ref
-            elif (ref.startswith("exit:") and imposes_obligation(finding)
-                  and ref in (rnd.get("policy_inputs") or {}).get("requirement_refs", [])):
-                key = (rnd["checkpoint_id"], ref)
-            else:
-                continue
-            if key in by_id:
-                join(fid, by_id[key])
-            by_id.setdefault(key, fid)
-    return {fid: root(fid) for fid in ledger}
+        a, b = sorted((root(x), root(y)), key=order)
+        parent[b] = a
 
+    def record_links(snapshot):
+        by_ref = {}
+        members = {fid for fid, entry in snapshot.items() if fid in parent and material_member(entry)}
+        for fid in members:
+            entry = snapshot[fid]
+            for other in entry.get("related_to") or []:
+                if other in members:
+                    join(fid, other)
+            finding = entry.get("finding") or {}
+            rnd = by_number.get(entry.get("finding_round"), {})
+            inputs = rnd.get("policy_inputs") or {}
+            owned = inputs.get("owned_ids", owned_ids)
+            for ref in tokens(basis_of(finding).get("reference"), owned):
+                if ref in owned or ref.startswith("gate:"):
+                    key = ref
+                elif ref.startswith("exit:") and ref in inputs.get("requirement_refs", []):
+                    key = (rnd["checkpoint_id"], ref)
+                else:
+                    continue
+                join(fid, by_ref.setdefault(key, fid))
+        return members
 
-def _order(ledger, fid):
-    return (ledger[fid].get("first_round") or 0, fid)
-
-
-def failed_repair_members(ledger, rounds, owned_ids):
-    """Recover which assessments counted as failures at each accepted verdict, using the frozen ledger history."""
-    failures = {}
+    # The next accepted round froze the ledger resulting from this verdict, before receiving its own verdict.
+    # For legacy rounds without a frozen ledger, use the retained history available for that round.
     after = ledger
-    for rnd in reversed(rounds):
-        if rnd.get("status") != "accepted":
-            continue
-        number = rnd["round"]
-        inputs = rnd.get("policy_inputs") or {}
-        before = inputs.get("ledger")
-        groups = obligation_groups(after, inputs.get("owned_ids", owned_ids), rounds)
-        continued = set()
-        for fid, entry in after.items():
-            if not (entry.get("blocks_readiness") or entry_obligation(entry)):
-                continue
-            prior = (before or {}).get(fid)
-            if entry.get("first_round") == number or (prior and not (
-                    prior.get("blocks_readiness") or entry_obligation(prior))):
-                continued.add(groups[fid])
-        failures[number] = {fid for fid, entry in after.items() for a in entry.get("assessments", [])
-                            if a["round"] == number and (a["assessment"] in REJECTING_ASSESSMENTS or
-                                (a["assessment"] == "fix_verified" and groups[fid] in continued))}
+    snapshots = []
+    for rnd in reversed(accepted):
+        before = (rnd.get("policy_inputs") or {}).get("ledger")
+        snapshots.append((rnd, before, after))
         if before is not None:
             after = before
-    return failures
+    for rnd, before, after in reversed(snapshots):
+        number = rnd["round"]
+        active = {fid: e for fid, e in after.items() if (e.get("first_round") or 0) <= number}
+        members = record_links(active)
+        continued = {root(fid) for fid in members if active[fid].get("status") == "open" and (
+            active[fid].get("first_round") == number or (before is not None and
+                (not material_member(before.get(fid)) or before[fid].get("status") != "open")))}
+        prior_material = {fid for fid in members if material_member(before.get(fid))} if before is not None else members
+        failures[number] = {fid for fid in prior_material for a in active[fid].get("assessments", [])
+                            if a["round"] == number and (a["assessment"] in REJECTING_ASSESSMENTS or
+                                (a["assessment"] == "fix_verified" and root(fid) in continued))}
+
+    current = record_links(ledger)
+    representatives = {}
+    for fid in sorted(current, key=order):
+        representatives.setdefault(root(fid), fid)
+    return {fid: representatives[root(fid)] for fid in current}, failures
+
+
+def obligation_groups(ledger, owned_ids=(), rounds=()):
+    return repair_history(ledger, owned_ids, rounds)[0]
 
 
 # -- dispatch: does a report justify another review? -------------------------------------------------------------
@@ -627,6 +637,8 @@ def _map_positions(document, positions, old):
         return None
     if old == document:
         return {i: i for i in positions}
+    if len(positions) == len(document):
+        return None  # a complete script also witnesses the absence of a leading guard or a final operation
     mapped = {}
     previous = -1
     for _, group in groupby(enumerate(sorted(positions)), key=lambda pair: pair[1] - pair[0]):

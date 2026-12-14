@@ -260,13 +260,15 @@ kept.
     be corrected now.
 - **Stable obligations.** Reuse the ID for the same unresolved defect.
   `related_to` links findings that continue one behavioral obligation; it may
-  name only earlier ledger findings. Findings that cite the same owned
+  name only earlier ledger findings. Material findings that cite the same owned
   acceptance ID, required `gate:<id>` or specific `exit:<n>` of one checkpoint share an obligation too.
   Validation and persistence use the obligations resulting from the entire verdict. When a parent becomes a
   defect, its linked child inherits correctness in that verdict. An earlier deferral reopens for disposition.
   Correctness closes on the reviewer's accepted fix or rebuttal. A later developer entry alone cannot close it. A repair
   of the obligation counts as unsuccessful when it is rejected, or when a
-  verified repair is followed by a continuing finding. Reusing a fix commit
+  verified material repair is followed by a continuing material finding. Reopening a resolved example
+  under its existing ID can continue the obligation. Accepted verdicts establish the group's history,
+  including links that predate a later restatement of a finding's basis. Reusing a fix commit
   counts once. Repeating a rebuttal with the same bound evidence on a sibling's repair counts once.
   Source evidence follows the tracked contents across disposition, primary and supporting citations.
   After two unsuccessful
@@ -274,7 +276,7 @@ kept.
   `repair_diagnoses` entry, or it is refused before any review. The entry gives
   why the approaches failed, the property that must hold, and what is
   materially different. A discriminating observation must come with it: a new
-  `evidence_delta` item bound to the obligation. That is preferably the test or
+  `evidence_delta` item bound to a material member of the obligation. That is preferably the test or
   gate run that distinguishes success for a defect, or decisive source or
   contract evidence for a rebuttal.
 - **Dispatch.** Every `evidence_delta` item is checked: known findings, a
@@ -297,6 +299,8 @@ kept.
     in source order. The complete trace, including a supporting range in another file, must have existed
     in every revision contributing coverage. Contiguous ranges match contiguous nonblank code. An intact
     block may move past uncited code, including when repeated lines are identifiable by their context.
+    A range covering every nonblank line also establishes the file boundaries. An earlier longer script
+    cannot establish the absence of its leading guard or final operation.
 
   Each observation in a report needs a distinguishable citation. Use separate run sections for different
   measurements or put all affected finding IDs on a single measurement. Free-form observations need a distinct observed result and a new corroborating range
