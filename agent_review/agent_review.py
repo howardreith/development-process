@@ -5470,11 +5470,12 @@ class Controller:
             entry = ledger.setdefault(f["id"], {"first_round": rnd["round"], "rounds_open": 0})
             was_blocking = bool(entry.get("blocks_readiness")) and entry.get("status") == "open"
             # an obligation is kept across restatements; a follow-up (never blocking) does not create one
-            entry["correctness_obligation"] = (bool(entry) and review_policy.entry_obligation(entry)) or \
-                (f["category"] == "defect" and not review_policy.is_follow_up(f))
+            related = review_policy.basis_of(f).get("related_to") or []
+            entry["correctness_obligation"] = (review_policy.entry_obligation(entry)
+                or (f["category"] == "defect" and not review_policy.is_follow_up(f))
+                or any(review_policy.entry_obligation(ledger[parent]) for parent in related))
             entry.update({k: f[k] for k in ("title", "priority", "category")}, finding=f, finding_round=rnd["round"])
-            entry["related_to"] = sorted(set(entry.get("related_to") or [])
-                                         | set(review_policy.basis_of(f).get("related_to") or []))
+            entry["related_to"] = sorted(set(entry.get("related_to") or []) | set(related))
             entry.update(blocks_readiness=f["blocks_readiness"] or was_blocking, status="open", last_round=rnd["round"])
         previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
                     and r["checkpoint_id"] == rnd["checkpoint_id"]]
@@ -10743,8 +10744,9 @@ def build_review_context(args):
         ledger = read_json(args.ledger) if args.ledger else {}
     except (OSError, ValueError) as exc:
         raise UsageError(f"the ledger {args.ledger} is unreadable: {exc}")
-    if not isinstance(ledger, dict):
-        raise UsageError("the ledger must be a JSON object of finding entries (as in an enrollment's state)")
+    problems = review_policy.ledger_problems(ledger)
+    if problems:
+        raise UsageError("; ".join(problems))
 
     exclude = f":(exclude){args.transcript_dir.strip('/')}"  # as the controller: transcript records are not code
 

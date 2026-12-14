@@ -107,6 +107,24 @@ CONTEXT_KEYS = ("request", "pending_findings", "ledger", "qualification_due", "c
 REQUEST_KEYS = ("request_id", "round", "checkpoint_id", "checkpoint_type", "candidate_commit")
 
 
+def ledger_problems(ledger):
+    if not isinstance(ledger, dict):
+        return ["the context's ledger must be an object"]
+    problems = []
+    for fid, entry in ledger.items():
+        if not isinstance(entry, dict) or entry.get("status") not in ("open", "resolved") or not isinstance(
+                entry.get("blocks_readiness"), bool) or entry.get("category") not in (
+                    "defect", "required_gap", "evidence_gap", "optional_polish", "question"):
+            problems.append(f"{fid}: a ledger entry needs its status, category and blocks_readiness")
+            continue
+        history = entry.get("dispositions", [])
+        if not isinstance(history, list) or any(not isinstance(item, dict) or
+                not isinstance(item.get("disposition"), str) or item["disposition"] not in COMPATIBLE_ASSESSMENTS
+                for item in history):
+            problems.append(f"{fid}: malformed disposition history")
+    return problems
+
+
 def context_problems(ctx):
     """Why a review context cannot be used to judge a verdict (empty: usable). Every key is required, so an omitted
     ledger, pending list or delayed-gate list is never mistaken for an empty one."""
@@ -122,13 +140,12 @@ def context_problems(ctx):
                 "instruction_files", "required_gates", "changed_files", "repair_files", "new_evidence"):
         if key in ctx and not (isinstance(ctx[key], list) and all(isinstance(x, str) for x in ctx[key])):
             problems.append(f"the context's {key} must be a list of strings")
-    for key in ("ledger", "deferral_authority"):
-        if key in ctx and not isinstance(ctx[key], dict):
-            problems.append(f"the context's {key} must be an object")
+    if "deferral_authority" in ctx and not isinstance(ctx["deferral_authority"], dict):
+        problems.append("the context's deferral_authority must be an object")
     ledger = ctx.get("ledger")
+    if "ledger" in ctx:
+        problems.extend(ledger_problems(ledger))
     if isinstance(ledger, dict):
-        if any(not isinstance(e, dict) for e in ledger.values()):
-            problems.append("the context's ledger entries must be objects")
         pending = ctx.get("pending_findings")
         missing = [fid for fid in pending if isinstance(fid, str) and fid not in ledger] if isinstance(pending, list) else []
         if missing:

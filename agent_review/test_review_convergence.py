@@ -98,12 +98,14 @@ class ConvergenceFixture:
         env.push()
         return sha
 
-    def review(self, env, dispositions=(), evidence_delta=None, diagnoses=None, cite=None):
+    def review(self, env, dispositions=(), evidence_delta=None, diagnoses=None, cite=None, summary=None):
         data = report(env, env.controller().checkpoint["id"], dispositions, evidence_delta=evidence_delta)
         if diagnoses is not None:
             data["repair_diagnoses"] = diagnoses
         if cite:
             data["evidence_refs"] = [cite]
+        if summary:
+            data["summary"] = summary
         path = env.root / f"report-{uuid.uuid4().hex[:6]}.json"
         path.write_text(json.dumps(data), encoding="utf-8")
         before = len(env.reviewer.calls)
@@ -166,12 +168,18 @@ class MaterialityTests(ConvergenceFixture, unittest.TestCase):
 
     def test_a2_a5_material_rare_and_evidence_blockers_still_block(self):
         save_script = ("from pathlib import Path\nimport sys\n"
+                       "events = []\n"
+                       "if '--restart' in sys.argv:\n"
+                       "    previous = Path('saved.txt').read_text()\n"
+                       "    events.append('restored:' + previous)\n"
                        "with Path('saved.txt').open('w') as saved:\n"
                        "    if '--interrupt' in sys.argv:\n        raise SystemExit('interrupted')\n"
-                       "    saved.write('new value')\nprint('restart trigger count: 0')\n")
+                       "    saved.write('new value')\nprint('restart trigger count:', len(events))\n")
         env = self.make_env(extra_files={"save.py": save_script})
         smoke = subprocess.check_output([sys.executable, "save.py"], cwd=env.work, text=True)
         self.assertEqual("restart trigger count: 0", smoke.strip())
+        control = subprocess.check_output([sys.executable, "save.py", "--restart"], cwd=env.work, text=True)
+        self.assertEqual("restart trigger count: 1", control.strip())
         self.assertNotEqual(0, subprocess.run([sys.executable, "save.py", "--interrupt"], cwd=env.work,
                                                capture_output=True).returncode)
         self.assertEqual("", (env.work / "saved.txt").read_text())
@@ -190,7 +198,10 @@ class MaterialityTests(ConvergenceFixture, unittest.TestCase):
                        "read the report's restart claim", "the trigger log shows the restart branch never fired",
                        "the claimed scenario was never exercised", "the report cites only a smoke run",
                        "a trace that reaches the restart branch")
-        self.first_round(env, rare, defect, gap, evidence_delta=[item("source", "smoke.log:1", smoke.strip())])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [rare, defect, gap]}]
+        code, out = self.review(env, evidence_delta=[item("source", "smoke.log:1", "smoke run trace")],
+                                summary="The smoke run exercised restart recovery; see smoke.log.")
+        self.assertEqual(ar.EXIT_OK, code, out)
         state = self.state(env)
         self.assertEqual(("develop", ["R1-F1", "R1-F2", "R1-F3"]), (state["phase"], state["pending_findings"]))
         self.assertTrue(all(state["findings"][f]["blocks_readiness"] for f in ("R1-F1", "R1-F2", "R1-F3")))
@@ -305,6 +316,20 @@ class MaterialityTests(ConvergenceFixture, unittest.TestCase):
         self.assertIn("malformed JSON", env.reviewer.calls[2]["prompt"])
         self.assertEqual(receipts, sorted((env.dir / "evidence").glob("gate-unit-*.json")), "no new gate run")
         self.assertEqual("resolved", self.state(env)["findings"]["R1-F1"]["status"])
+
+    def test_a_blocking_gap_continuing_a_defect_cannot_be_deferred_later(self):
+        env = self.make_env()
+        self.first_round(env)
+        fix = self.change(env)
+        gap = finding("R2-F1", category="evidence_gap", related_to=["R1-F1"])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [gap],
+                                "assessments": [("R1-F1", "fix_verified")]}]
+        self.assertEqual(ar.EXIT_OK, self.review(env, [fixed("R1-F1", fix)])[0])
+        self.assertTrue(self.state(env)["findings"]["R2-F1"]["correctness_obligation"])
+        code, out = self.review(env, [deferred("R2-F1")])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("cannot be deferred as optional", out["refused"])
+        self.assertEqual(2, len(env.reviewer.calls))
 
     def test_invalid_output_on_every_attempt_never_becomes_approval(self):
         env = self.make_env()
@@ -829,6 +854,11 @@ class SharedValidatorTests(ConvergenceFixture, unittest.TestCase):
         code, out = run_cli(env, ["check-review", "--context", str(partial), "--result", str(path)])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertIn("have no ledger entry", out["refused"])
+        incomplete = {"R1-F1": {"status": "open", "blocks_readiness": False}}
+        partial.write_text(json.dumps(dict(ctx, ledger=incomplete)), encoding="utf-8")
+        code, out = run_cli(env, ["check-review", "--context", str(partial), "--result", str(path)])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("needs its status, category and blocks_readiness", out["refused"])
         common.remove("--ledger")
         common.remove(str(ledger))
         code, out = run_cli(env, common)
