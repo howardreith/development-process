@@ -30,6 +30,7 @@ by deterministic comparison; reworded, repeated or regenerated evidence earns no
 import json
 import posixpath
 import re
+import tokenize
 from collections import Counter
 from difflib import SequenceMatcher
 from itertools import groupby
@@ -620,7 +621,7 @@ def _unique_block_offset(document, old, start, stop):
     return None
 
 
-def _map_positions(document, positions, old, alignment):
+def _map_positions(path, document, positions, old, alignment):
     """Current -> historical offsets, retaining adjacency inside cited ranges and order between ranges."""
     if old is None:
         return None
@@ -628,7 +629,7 @@ def _map_positions(document, positions, old, alignment):
         return {i: i for i in positions}
     if not document or len(positions) == len(document):
         return None  # a complete script also witnesses the absence of a leading guard or a final operation
-    _, matched = alignment(old, document)
+    _, matched, _ = alignment(path, old, document)
     mapped = {}
     previous = -1
     for _, group in groupby(enumerate(sorted(positions)), key=lambda pair: pair[1] - pair[0]):
@@ -651,11 +652,13 @@ class SourceCoverage:
         self.revisions = {}
         self.alignments = {}
 
-    def alignment(self, old, document):
-        key = (old, document)
+    def alignment(self, path, old, document):
+        python_source = path.lower().endswith((".py", ".pyi", ".pyw"))
+        key = (python_source, old, document)
         if key not in self.alignments:
             matcher = SequenceMatcher(None, old, document, autojunk=False)
-            self.alignments[key] = matcher, _matched_occurrences(old, document)
+            mapped, stationary = _matched_occurrences(old, document, python_source)
+            self.alignments[key] = matcher, mapped, stationary
         return self.alignments[key]
 
     def remember(self, head, traces):
@@ -680,7 +683,7 @@ class SourceCoverage:
                     witness = self.read(head, path)
                     files[path] = (witness.document if witness is not None else None, set())
                 old, cited = files[path]
-                mapped = _map_positions(document, positions, old, self.alignment)
+                mapped = _map_positions(path, document, positions, old, self.alignment)
                 if mapped is None:
                     break
                 covered.update((path, i) for i, j in mapped.items() if j in cited)
@@ -708,7 +711,7 @@ class SourceCoverage:
         for old, cited in versions.items():
             if old == trace.document:
                 continue
-            matcher, mapped = self.alignment(old, trace.document)
+            matcher, mapped, stationary = self.alignment(trace.path, old, trace.document)
             for tag, a, b, c, d in matcher.get_opcodes():
                 if tag == "equal":
                     continue
@@ -729,36 +732,54 @@ class SourceCoverage:
                     continue
                 if not unseen.isdisjoint(witness):
                     return True
-            if _reorders_cited_blocks(trace, mapped, cited, unseen, whole):
+            if _changed_arrangement(trace, mapped, stationary, cited, unseen, whole):
                 return True
-            # An operation moved in from elsewhere can split two formerly adjacent cited
-            # operations. The edit is visible at the new joins, even if no text was added.
-            current = {mapped[i]: i for i in trace.positions if i in mapped and mapped[i] in cited}
-            for j, left in current.items():
-                right = current.get(j + 1)
-                if right is not None and right > left + 1:
-                    if not unseen.isdisjoint((left, left + 1, right - 1, right)):
-                        return True
         return False
 
 
-def _enclosing_lines(document):
+def _python_continuations(document):
+    """Physical continuation lines belong to the statement that opened them, including a signature's closing line."""
+    continuations, first = set(), None
+    try:
+        lines = iter(line + "\n" for line in document)
+        for token in tokenize.generate_tokens(lambda: next(lines, "")):
+            if token.type == tokenize.NEWLINE:
+                if first is not None:
+                    continuations.update(range(first, token.start[0]))
+                first = None
+            elif first is None and token.type not in (tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.COMMENT):
+                first = token.start[0]
+    except (SyntaxError, tokenize.TokenError):
+        pass  # retain completed statements; the remaining source still has physical line context
+    return continuations
+
+
+def _enclosing_lines(document, python_source):
     """Group offsets by their less-indented ancestors. This is a correspondence hint for repeated text."""
     groups, stack = {}, []
+    continued = _python_continuations(document) if python_source else set()
     for i, line in enumerate(document):
-        indent = len(line[:len(line) - len(line.lstrip())].expandtabs())
+        if i in continued:
+            groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
+            continue
+        content = line.lstrip()
+        indent = len(line[:len(line) - len(content)].expandtabs())
+        if python_source and content.startswith("#"):
+            groups.setdefault(tuple(parent for level, parent in stack if level < indent), []).append(i)
+            continue
         while stack and stack[-1][0] >= indent:
             stack.pop()
         groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
-        stack.append((indent, line))
+        named = re.match(r"(?:async\s+def|def|class)\s+\w+", content) if python_source else None
+        stack.append((indent, named[0] if named else line))
     return groups
 
 
-def _matched_occurrences(old, document):
+def _matched_occurrences(old, document, python_source):
     """Prefer an occurrence in the same enclosing block, then match text that changed context."""
-    mapped, used = {}, set()
+    mapped, used, stationary = {}, set(), set()
 
-    def match(before, after):
+    def match(before, after, same_context=False):
         if not before or not after:
             return
         blocks = SequenceMatcher(None, [old[i] for i in before], [document[i] for i in after], autojunk=False)
@@ -766,6 +787,8 @@ def _matched_occurrences(old, document):
             for j, i in zip(before[a:a + length], after[b:b + length]):
                 mapped[i] = j
                 used.add(j)
+                if same_context:
+                    stationary.add(i)
         by_line = {}
         for j in reversed(before):
             if j not in used:
@@ -775,20 +798,29 @@ def _matched_occurrences(old, document):
                 mapped[i] = by_line[document[i]].pop()
                 used.add(mapped[i])
 
-    previous = _enclosing_lines(old)
-    for context, offsets in _enclosing_lines(document).items():
-        match(previous.get(context), offsets)
+    previous = _enclosing_lines(old, python_source)
+    for context, offsets in _enclosing_lines(document, python_source).items():
+        match(previous.get(context), offsets, same_context=True)
     match([j for j in range(len(old)) if j not in used], [i for i in range(len(document)) if i not in mapped])
-    return mapped
+    return mapped, stationary
 
 
-def _reorders_cited_blocks(trace, mapped, cited, unseen, whole):
-    """Charge a new ordering between intact blocks once, regardless of padding within an already cited block."""
+def _changed_arrangement(trace, mapped, stationary, cited, unseen, whole):
+    """A new join or reversal connects intact source blocks. Padding inside a block cannot itself establish either."""
     furthest = furthest_unseen = -1
+    previous_end, previous_cited = None, False
     for shift, block in groupby(trace.positions, key=lambda i: mapped[i] - i if i in mapped else None):
         if shift is None:
+            previous_end, previous_cited = None, False
             continue
+        block = list(block)
         anchors = [i for i in block if whole or mapped[i] in cited]
+        if previous_end is not None and (previous_cited or anchors):
+            # The new join is visible even if a comment sits between it and the cited write.
+            # Credit only the boundary occurrence that changed placement in its enclosing block.
+            if any(i in unseen and i not in stationary for i in (previous_end, block[0])):
+                return True
+        previous_end, previous_cited = block[-1], bool(anchors)
         if not anchors:
             continue
         start, end = mapped[anchors[0]], mapped[anchors[-1]]

@@ -1541,18 +1541,32 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             self.assertEqual(["R1-F1"] if n == 3 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
 
     def test_moving_an_intact_pair_and_then_swapping_it(self):
-        prefix = "def handle(record):\n"
-        pair = "    persist(record)\n    validate(record)\n"
-        suffix = "    return record\n"
-        neighbor = "def retry(record):\n    a()\n    b()\n    c()\n    persist(record)\n    return record\n"
-        tail = "def later():\n    x()\n    y()\n    z()\n    return 19\n"
-        env = self.make_env(extra_files={"handler.py": prefix + pair + suffix + neighbor + tail})
-        trace = item("source", "handler.py:2-3", "order of the two calls", ["R1-F1"])
+        self.moving_and_reversing_pair(False)
+
+    def test_moved_multiline_handler_reversal_earns_one_call(self):
+        self.moving_and_reversing_pair(True)
+
+    @staticmethod
+    def moved_handlers(multiline, reverse=False):
+        signature = "(\n    record,\n):\n" if multiline else "(record):\n"
+        pair = ("    validate(record)\n    persist(record)\n" if reverse else
+                "    persist(record)\n    validate(record)\n")
+        handler = "def handle" + signature + pair + "    return record\n"
+        retry = "def retry" + signature + "    a()\n    b()\n    c()\n    persist(record)\n    return record\n"
+        tail = "def later" + signature + "    x()\n    y()\n    z()\n    return 19\n"
+        return handler, retry, tail
+
+    def moving_and_reversing_pair(self, multiline):
+        handler, neighbor, tail = self.moved_handlers(multiline)
+        swapped, _, _ = self.moved_handlers(multiline, reverse=True)
+        env = self.make_env(extra_files={"handler.py": handler + neighbor + tail})
+        old_ref = "handler.py:4-5" if multiline else "handler.py:2-3"
+        trace = item("source", old_ref, "order of the two calls", ["R1-F1"])
         self.first_round(env, finding("R1-F1"), finding("R1-F2"), evidence_delta=[
             dict(trace, finding_ids=[]), item("source", "caller.py:1", "the caller")])
-        relocated = dict(trace, reference="handler.py:8-9")
-        for n, body in ((2, pair), (3, "    validate(record)\n    persist(record)\n")):
-            fix = self.change(env, "handler.py", neighbor + prefix + body + suffix + tail)
+        relocated = dict(trace, reference="handler.py:12-13" if multiline else "handler.py:8-9")
+        for n, body in ((2, handler), (3, swapped)):
+            fix = self.change(env, "handler.py", neighbor + body + tail)
             sibling = f"R{n-1}-F2"
             findings = [finding("R1-F1"), finding("R2-F2")] if n == 2 else [finding("R1-F1")]
             env.reviewer.script = [{"decision": "changes_required", "findings": findings,
@@ -1565,20 +1579,26 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
                 code, out = self.review(env, [rebutted("R1-F1"), rebutted("R2-F2")],
                                         evidence_delta=[dict(relocated, finding_ids=["R1-F1", "R2-F2"])])
                 self.assertEqual(ar.EXIT_USAGE, code, out)
-                single = dict(relocated, reference="handler.py:8", support="caller.py:1", finding_ids=["R1-F1", "R2-F2"])
+                single = dict(relocated, reference="handler.py:12" if multiline else "handler.py:8",
+                              support="caller.py:1", finding_ids=["R1-F1", "R2-F2"])
                 code, out = self.review(env, [rebutted("R1-F1"), rebutted("R2-F2")], evidence_delta=[single])
                 self.assertEqual(ar.EXIT_USAGE, code, out)
                 self.assertEqual(2, len(env.reviewer.calls))
         self.assert_new_trace_reviewed_once(env, relocated)
 
     def test_reversed_moved_handler_with_shared_call_counts_as_a_second_attempt(self):
-        handler = "def handle(record):\n    persist(record)\n    validate(record)\n    return record\n"
-        retry = "def retry(record):\n    a()\n    b()\n    c()\n    persist(record)\n    return record\n"
-        tail = "def later():\n    x()\n    y()\n    z()\n    return 19\n"
-        reversed_handler = handler.replace("persist(record)\n    validate(record)", "validate(record)\n    persist(record)")
+        self.rejected_moved_handler(False)
+
+    def test_rejected_multiline_handler_reversal_needs_diagnosis(self):
+        self.rejected_moved_handler(True)
+
+    def rejected_moved_handler(self, multiline):
+        handler, retry, tail = self.moved_handlers(multiline)
+        reversed_handler, _, _ = self.moved_handlers(multiline, reverse=True)
         env = self.make_env(extra_files={"handler.py": handler + retry + tail})
         self.first_round(env, finding("R1-F1"), finding("R1-F2"))
-        for n, ref in ((2, "handler.py:2-3"), (3, "handler.py:8-9")):
+        refs = ("handler.py:4-5", "handler.py:12-13") if multiline else ("handler.py:2-3", "handler.py:8-9")
+        for n, ref in enumerate(refs, 2):
             fix = self.change(env) if n == 2 else self.change(env, "handler.py", retry + reversed_handler + tail)
             sibling = f"R{n-1}-F2"
             env.reviewer.script = [{"decision": "changes_required", "findings": [
@@ -1612,13 +1632,23 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
                 self.assertEqual(2, len(env.reviewer.calls))
 
     def test_unchanged_retry_occurrence_is_stale_when_the_neighbor_reverses(self):
-        handler = "def handle(record):\n    persist(record)\n    validate(record)\n    return record\n"
-        retry = "def retry(record):\n    a()\n    b()\n    c()\n    persist(record)\n    return record\n"
-        tail = "def later():\n    x()\n    y()\n    z()\n    return 19\n"
-        env = self.make_env(extra_files={"handler.py": handler + retry + tail})
-        trace = dict(item("source", "handler.py:9", "retry persists the record"), support="caller.py:1")
+        self.unchanged_retry(False)
+
+    def test_unchanged_multiline_retry_earns_no_call(self):
+        self.unchanged_retry(True)
+
+    def test_rewrapping_the_signature_preserves_the_unchanged_retry_occurrence(self):
+        self.unchanged_retry(True, old_multiline=False)
+
+    def unchanged_retry(self, multiline, old_multiline=None):
+        if old_multiline is None:
+            old_multiline = multiline
+        original = "".join(self.moved_handlers(old_multiline))
+        swapped, retry, tail = self.moved_handlers(multiline, reverse=True)
+        env = self.make_env(extra_files={"handler.py": original})
+        trace = dict(item("source", "handler.py:13" if old_multiline else "handler.py:9", "retry persists the record"),
+                     support="caller.py:1")
         self.first_round(env, evidence_delta=[trace])
-        swapped = handler.replace("persist(record)\n    validate(record)", "validate(record)\n    persist(record)")
         fix = self.change(env, "handler.py", retry + swapped + tail)
         env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
                                 "assessments": [("R1-F1", "fix_rejected")]}]
@@ -1627,33 +1657,70 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
                                 "assessments": [("R1-F1", "rebuttal_rejected")]}]
         code, out = self.review(env, [rebutted("R1-F1")],
-                                evidence_delta=[dict(trace, reference="handler.py:5", finding_ids=["R1-F1"])])
+                                evidence_delta=[dict(trace, reference="handler.py:7" if multiline else "handler.py:5",
+                                                     finding_ids=["R1-F1"])])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertEqual(2, len(env.reviewer.calls))
 
-    def validation_moved_into_write_path(self):
+    def validation_moved_into_write_path(self, exchange=False, comment=False):
         begin = "def handle(record):\n    begin(record)\n"
         persist = "    persist(record)\n    return record\n"
         inspect = "def inspect(record):\n"
         validate, audit = "    validate(record)\n", "    audit(record)\n"
-        env = self.make_env(extra_files={"handler.py": begin + persist + inspect + validate + audit})
+        if comment:
+            begin = begin.replace("begin(record)", "# store the record")
+        old = begin + (audit if exchange else "") + persist + inspect + validate + ("" if exchange else audit)
+        env = self.make_env(extra_files={"handler.py": old})
         return env, begin + validate + persist + inspect + audit
 
     def test_operation_moved_between_cited_neighbors_earns_one_review(self):
-        env, changed = self.validation_moved_into_write_path()
-        trace = item("source", "handler.py:2-3", "validation on the write path")
+        self.moved_write_review("handler.py:2-4")
+
+    def test_short_citation_of_validation_and_write_earns_one_review(self):
+        self.moved_write_review("handler.py:3-4")
+
+    def test_changed_destination_can_include_an_intact_comment_before_the_write(self):
+        begin = "def handle(record):\n    begin(record)\n"
+        write = "    # save the checked record\n    persist(record)\n    return record\n"
+        inspect = "def inspect(record):\n"
+        validate, audit = "    validate(record)\n", "    audit(record)\n"
+        env = self.make_env(extra_files={"handler.py": begin + write + inspect + validate + audit})
+        trace = item("source", "handler.py:4", "the write destination")
+        self.first_round(env, evidence_delta=[trace])
+        fix = self.change(env, "handler.py", begin + validate + write + inspect + audit)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assert_new_trace_reviewed_once(env, dict(trace, reference="handler.py:3-5"))
+
+    def test_validation_exchanged_with_audit_earns_one_review(self):
+        self.moved_write_review("handler.py:2-4", exchange=True)
+
+    def moved_write_review(self, ref, exchange=False):
+        env, changed = self.validation_moved_into_write_path(exchange=exchange)
+        trace = item("source", "handler.py:2-4" if exchange else "handler.py:2-3", "validation on the write path")
         self.first_round(env, evidence_delta=[trace])
         fix = self.change(env, "handler.py", changed)
         env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
                                 "assessments": [("R1-F1", "fix_rejected")]}]
         code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
         self.assertEqual(ar.EXIT_OK, code, out)
-        self.assert_new_trace_reviewed_once(env, dict(trace, reference="handler.py:2-4"))
+        self.assert_new_trace_reviewed_once(env, dict(trace, reference=ref))
 
     def test_rejecting_a_moved_validation_on_the_write_path_requires_diagnosis(self):
-        env, changed = self.validation_moved_into_write_path()
+        self.rejected_write_trace("handler.py:2-4")
+
+    def test_rejecting_short_validation_write_trace_requires_diagnosis(self):
+        self.rejected_write_trace("handler.py:3-4")
+
+    def test_rejecting_exchanged_validation_write_trace_requires_diagnosis(self):
+        self.rejected_write_trace("handler.py:2-4", exchange=True)
+
+    def rejected_write_trace(self, revised_ref, exchange=False):
+        env, changed = self.validation_moved_into_write_path(exchange=exchange)
         self.first_round(env, finding("R1-F1"), finding("R1-F2"))
-        for n, ref in ((2, "handler.py:2-3"), (3, "handler.py:2-4")):
+        for n, ref in ((2, "handler.py:2-4" if exchange else "handler.py:2-3"), (3, revised_ref)):
             sibling = f"R{n-1}-F2"
             fix = self.change(env) if n == 2 else self.change(env, "handler.py", changed)
             env.reviewer.script = [{"decision": "changes_required", "findings": [
@@ -1663,6 +1730,23 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
             self.assertEqual(n, len(env.reviewer.calls))
             self.assertEqual(["R1-F1"] if n == 3 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+
+    def test_widening_reviewed_validation_and_write_through_a_leading_comment_earns_no_call(self):
+        env, changed = self.validation_moved_into_write_path(comment=True)
+        self.first_round(env, evidence_delta=[item("source", "handler.py:2-3", "store the record"),
+                                              item("source", "handler.py:6", "validate the record")])
+        fix = self.change(env, "handler.py", changed)
+        trace = item("source", "handler.py:3-4", "validation precedes persistence", ["R1-F1"])
+        rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
+                    "assessments": [("R1-F1", "fix_rejected")]}
+        env.reviewer.script = [rejected]
+        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[trace])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual([RP.evidence_label(trace)], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+        env.reviewer.script = [dict(rejected, assessments=[("R1-F1", "rebuttal_rejected")])]
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[dict(trace, reference="handler.py:2-4")])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
 
     def test_new_call_at_the_edge_of_a_previously_cited_sequence(self):
         before = "def run():\n    check()\n    reload()\n    return True\n"
