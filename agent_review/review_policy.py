@@ -667,13 +667,14 @@ class SourceCoverage:
             _, cited = files.setdefault(trace.path, (trace.document, set()))
             cited.update(trace.evidence_positions)
 
-    def uncited_positions(self, *traces):
-        """Positions still unseen after crediting only revisions containing the complete submitted trace."""
+    def compare(self, *traces):
+        """Return unseen occurrences and whether the submission demonstrates an independent source edit."""
         requested = {}
         for trace in filter(None, traces):
             if trace.evidence_positions:
                 requested.setdefault((trace.path, trace.document), set()).update(trace.evidence_positions)
         unseen = {(path, i) for (path, _), positions in requested.items() for i in positions}
+        compatible = []
         for head, files in self.revisions.items():
             if not unseen:
                 break
@@ -688,23 +689,53 @@ class SourceCoverage:
                     break
                 covered.update((path, i) for i, j in mapped.items() if j in cited)
             else:  # every file and every range coexisted in this revision
+                compatible.append(files)
                 unseen.difference_update(covered)
-        # A compatible revision may already have demonstrated the move. In that case
-        # formerly cited context around the same move is padding in either citation field.
+        independent_edit = False
         for trace in filter(None, traces):
-            path, document, positions = trace
-            missing = {i for i in positions if (path, i) in unseen}
-            known = set(positions) - missing
-            if not missing or len(known) < 2:
+            missing = {i for i in trace.evidence_positions if (trace.path, i) in unseen}
+            if not missing:
                 continue
-            for old, cited in self.cited_versions(path).items():
-                if old == document:
+            versions = self.cited_versions(trace.path)
+            if not versions:
+                independent_edit = True
+                continue
+            known = set(trace.positions) - missing
+            joins = self.reviewed_joins(trace, compatible)
+            padding = set()
+            for old, cited in versions.items():
+                if old == trace.document:
                     continue
-                _, mapped, moves = self.alignment(path, old, document)
-                shown, reviewed = _arrangement_edits(positions, mapped, moves, cited, known)
-                if shown and shown <= reviewed:
-                    unseen.difference_update((path, i) for i in missing if mapped.get(i) in cited)
-        return unseen
+                matcher, mapped, moves = self.alignment(trace.path, old, trace.document)
+                if not missing.isdisjoint(_text_edits(trace, old, cited, matcher, mapped)):
+                    independent_edit = True
+                    break
+                anchors = set(mapped.values()) if len(trace.positions) == len(trace.document) else cited
+                shown, reviewed = _arrangement_edits(trace.positions, mapped, moves, anchors, known, joins)
+                if shown - reviewed:
+                    independent_edit = True
+                    break
+                if shown:
+                    padding.update(i for i in missing if mapped.get(i) in cited)
+            else:
+                # All cited versions were checked for independent content and boundary changes.
+                unseen.difference_update((trace.path, i) for i in padding)
+        return unseen, independent_edit
+
+    def reviewed_joins(self, trace, compatible):
+        """A reviewed edge can establish a move even when a later citation shows only its other end."""
+        joins = set()
+        for files in compatible:
+            old, cited = files[trace.path]
+            if not cited or not old:
+                continue
+            if old == trace.document:
+                joins.update(i for i in cited if i + 1 in cited)
+            else:
+                _, mapped, _ = self.alignment(trace.path, old, trace.document)
+                joins.update(i for i, j in mapped.items()
+                             if j in cited and j + 1 in cited and mapped.get(i + 1) == j + 1)
+        return joins
 
     def cited_versions(self, path):
         versions = {}
@@ -714,48 +745,41 @@ class SourceCoverage:
                 versions.setdefault(old, set()).update(cited)
         return versions
 
+    def uncited_positions(self, *traces):
+        return self.compare(*traces)[0]
+
     def new_source(self, trace, support=None):
-        """One rule for checkpoint admission and obligation-local attempts. Standalone novelty belongs to the edit."""
         if not trace or not trace.evidence_positions:
             return False
-        remaining = self.uncited_positions(trace, support)
-        if not remaining or support is not None:
-            return bool(remaining)
-        unseen = {pos for _, pos in remaining}
-        versions = self.cited_versions(trace.path)
-        if not versions:
-            return True
-        whole = len(trace.positions) == len(trace.document)
-        start, stop = trace.positions.start, trace.positions.stop
-        for old, cited in versions.items():
-            if old == trace.document:
-                continue
-            matcher, mapped, moves = self.alignment(trace.path, old, trace.document)
-            for tag, a, b, c, d in matcher.get_opcodes():
-                if tag == "equal":
-                    continue
-                if a < b:
-                    cited_edit = not cited.isdisjoint(range(a, b))
-                else:
-                    left, right = a - 1 in cited, a in cited
-                    cited_edit = ((a == 0 or left) and (a == len(old) or right)
-                                  or (left and c - 1 in trace.positions) or (right and d in trace.positions))
-                if not whole and not cited_edit:
-                    continue
-                if c < d:
-                    witness = (i for i in range(c, d) if i not in mapped)
-                elif whole or start < c < stop:
-                    # A deletion is witnessed by the join between its surviving neighbors, or a file boundary.
-                    witness = range(max(0, c - 1), min(len(trace.document), c + 1)) if trace.document else (None,)
-                else:
-                    continue
-                if not unseen.isdisjoint(witness):
-                    return True
-            anchors = set(mapped.values()) if whole else cited
-            shown, reviewed = _arrangement_edits(trace.positions, mapped, moves, anchors, set(trace.positions) - unseen)
-            if shown - reviewed:
-                return True
-        return False
+        remaining, edited = self.compare(trace, support)
+        return bool(remaining) if support is not None else edited
+
+
+def _text_edits(trace, old, cited, matcher, mapped):
+    """Occurrences that establish added/replaced text, a deletion join, or an altered file boundary."""
+    start, stop = trace.positions.start, trace.positions.stop
+    whole = len(trace.positions) == len(trace.document)
+    surviving = set(mapped.values())
+    for tag, a, b, c, d in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if a < b:
+            cited_edit = not cited.isdisjoint(range(a, b))
+        else:
+            left, right = a - 1 in cited, a in cited
+            cited_edit = ((a == 0 or left) and (a == len(old) or right)
+                          or (left and c - 1 in trace.positions) or (right and d in trace.positions))
+        if not whole and not cited_edit:
+            continue
+        if c < d:
+            yield from (i for i in range(c, d) if i not in mapped)
+        elif (whole or start < c < stop) and any(j not in surviving for j in range(a, b)):
+            yield from (range(max(0, c - 1), min(len(trace.document), c + 1)) if trace.document else (None,))
+    # An intact enclosing block can move and defeat a file-wide diff's hunk boundaries.
+    # The submitted range still establishes new text next to a previously cited occurrence.
+    for i in trace.positions:
+        if i not in mapped and any(j in trace.positions and mapped.get(j) in cited for j in (i - 1, i + 1)):
+            yield i
 
 
 def _python_statements(document):
@@ -788,19 +812,19 @@ def _python_statements(document):
 
 
 def _brace_header(document, i):
-    """An opening brace belongs to the declaration before it, including a wrapped parameter list."""
+    """Keep the declaration up to its opening brace, including parameter lists and trailing constraints."""
     line = document[i].strip()
     if not line.endswith("{"):
         return document[i]
     parts = [line[:-1]]
-    depth = parts[0].count(")") - parts[0].count("(")
-    while i and (not parts[-1].strip() or depth > 0):
+    while i:
         i -= 1
         part = document[i].strip()
         if part.startswith(("//", "/*", "*")):
             continue
+        if part.partition("//")[0].rstrip().endswith(("{", "}", ";")):
+            break
         parts.append(part)
-        depth += part.count(")") - part.count("(")
     return tuple(re.findall(r"\w+|[^\w\s]", " ".join(reversed(parts))))
 
 
@@ -849,8 +873,22 @@ def _matched_occurrences(old, document, python_source):
                 used.add(mapped[i])
 
     previous = _enclosing_lines(old, python_source)
-    for context, offsets in _enclosing_lines(document, python_source).items():
+    current = _enclosing_lines(document, python_source)
+    for context, offsets in current.items():
         match(previous.get(context), offsets, same_context=True)
+    # A declaration can survive a change to its outer type. Prefer the longest
+    # remaining shared enclosing context before considering file-wide matches.
+    def suffixes(groups, depth, claimed):
+        result = {}
+        for context, offsets in groups.items():
+            if len(context) >= depth:
+                result.setdefault(context[-depth:], []).extend(i for i in offsets if i not in claimed)
+        return result
+
+    for depth in range(min(max(map(len, previous), default=0), max(map(len, current), default=0)), 0, -1):
+        before = suffixes(previous, depth, used)
+        for context, offsets in suffixes(current, depth, mapped).items():
+            match(sorted(before.get(context, ())), sorted(offsets), same_context=True)
     match([j for j in range(len(old)) if j not in used], [i for i in range(len(document)) if i not in mapped])
     # Either boundary of the same relocated run demonstrates one move.
     moves = {}
@@ -861,25 +899,37 @@ def _matched_occurrences(old, document, python_source):
     return mapped, moves
 
 
-def _arrangement_edits(positions, mapped, moves, cited, known):
-    """Return the edits demonstrated by adjacent intact blocks and those already visible at a covered join."""
+def _arrangement_edits(positions, mapped, moves, cited, known, reviewed_joins):
+    """Compare the changes demonstrated in this citation with those already shown in compatible revisions."""
+    def edit_keys(left, right):
+        return {moves[i] for i in (left, right) if i in moves} or {("join", mapped[left], mapped[right])}
+
     shown, reviewed = set(), set()
-    previous_end, previous_cited = None, False
-    ordered = sorted(i for i in positions if i in mapped)
+    for left in reviewed_joins:
+        right = left + 1
+        if left in mapped and right in mapped and mapped[right] != mapped[left] + 1:
+            reviewed.update(edit_keys(left, right))
+    previous_end, previous_cited, last_anchor = None, False, None
+    ordered = [i for i in positions if i in mapped]
     for _, run in groupby(enumerate(ordered), key=lambda pair: (pair[1] - pair[0], mapped[pair[1]] - pair[1])):
         block = [i for _, i in run]
         first = block[0]
-        anchored = any(mapped[i] in cited for i in block)
-        if previous_end is not None and previous_end + 1 == first and (previous_cited or anchored):
-            edits = {moves[i] for i in (previous_end, first) if i in moves}
-            if not edits:
-                # The boundary itself proves a change when both endpoints stayed in order:
-                # an operation that used to separate them was removed or moved away.
-                edits.add(("join", mapped[previous_end], mapped[first]))
-            shown.update(edits)
+        anchors = [i for i in block if mapped[i] in cited]
+        if previous_end is not None and previous_end + 1 == first and (previous_cited or anchors):
+            keys = edit_keys(previous_end, first)
+            shown.update(keys)
             if previous_end in known and first in known:
-                reviewed.update(edits)
-        previous_end, previous_cited = block[-1], anchored
+                reviewed.update(keys)
+        # Inserted or uncited operations between two anchors do not erase the order
+        # of those anchors. Both must have been cited for this nonadjacent comparison.
+        if anchors:
+            if last_anchor is not None and mapped[last_anchor] > mapped[anchors[0]]:
+                keys = edit_keys(last_anchor, anchors[0])
+                shown.update(keys)
+                if last_anchor in known and anchors[0] in known:
+                    reviewed.update(keys)
+            last_anchor = anchors[-1]
+        previous_end, previous_cited = block[-1], bool(anchors)
     return shown, reviewed
 
 

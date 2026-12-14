@@ -316,6 +316,9 @@ kept.
     intervening operation moved away. Either end of the same relocated block can demonstrate its move.
     Once that move is reviewed, adding previously cited surrounding text earns no second review,
     including when the developer supplies the same corroborating caller.
+    A shorter citation of the other end of that move retains the earlier credit. Independent
+    changes to file boundaries or source contents still count. Two previously cited operations
+    can also demonstrate a reversal when the repair inserts another operation between them.
     Extending an already reviewed edit through unchanged lines earns no further credit.
 
   The first use of an owned requirement for another finding can justify dispatch for that finding.
