@@ -411,13 +411,25 @@ def semantic_problems(result, ctx):
 
 # -- obligation groups and diagnosis --------------------------------------------------------------------------
 
-def obligation_groups(ledger, owned_ids=()):
-    """{finding ID: group representative}: findings linked through `related_to`, or citing the same owned acceptance
-    ID or the same required gate observation (`gate:<id>`) in their basis, share one behavioral obligation (the
-    representative is the group's earliest ID by first round, then ID). Generic references (the mission, an exit
-    condition, an amendment, a guarantee, a file) group nothing by themselves."""
+def inherit_obligations(ledger):
+    children = {}
+    frontier = [fid for fid, entry in ledger.items() if entry_obligation(entry)]
+    for fid, entry in ledger.items():
+        for parent in entry.get("related_to") or []:
+            children.setdefault(parent, []).append(fid)
+    while frontier:
+        for child in children.get(frontier.pop(), ()):
+            if not entry_obligation(ledger[child]):
+                ledger[child]["correctness_obligation"] = True
+                frontier.append(child)
+
+
+def obligation_groups(ledger, owned_ids=(), rounds=()):
+    """Group linked findings and findings sharing a specific acceptance ID, gate or authenticated checkpoint exit.
+    Each representative is the group's earliest ID by first round, then ID."""
     parent = {fid: fid for fid in ledger}
     owned = set(owned_ids)
+    accepted = {r["round"]: r for r in rounds if r.get("status") == "accepted"}
 
     def root(fid):
         while parent[fid] != fid:
@@ -434,11 +446,19 @@ def obligation_groups(ledger, owned_ids=()):
         for other in entry.get("related_to") or []:
             if other in parent:
                 join(fid, other)
-        for ref in tokens(basis_of(entry.get("finding") or {}).get("reference"), owned):
+        finding = entry.get("finding") or {}
+        rnd = accepted.get(entry.get("finding_round"), {})
+        for ref in tokens(basis_of(finding).get("reference"), owned):
             if ref in owned or ref.startswith("gate:"):
-                if ref in by_id:
-                    join(fid, by_id[ref])
-                by_id.setdefault(ref, fid)
+                key = ref
+            elif (ref.startswith("exit:") and imposes_obligation(finding)
+                  and ref in (rnd.get("policy_inputs") or {}).get("requirement_refs", [])):
+                key = (rnd["checkpoint_id"], ref)
+            else:
+                continue
+            if key in by_id:
+                join(fid, by_id[key])
+            by_id.setdefault(key, fid)
     return {fid: root(fid) for fid in ledger}
 
 
@@ -485,11 +505,23 @@ def evidence_delta_problems(delta, ctx):
     return problems
 
 
+def source_path(reference):
+    return posixpath.normpath(reference)
+
+
+def trace_covered(trace, earlier):
+    """A previously reviewed run of whole source lines includes all of its subranges."""
+    path, lines = trace
+    content = "\n" + "\n".join(lines) + "\n"
+    return any(path == previous_path and content in "\n" + "\n".join(previous_lines) + "\n"
+               for previous_path, previous_lines in earlier)
+
+
 def evidence_identity(item, gate_key=None):
     """Use the repository path, contract reference, gate argument identity or normalized observed result."""
     kind, ref = item.get("kind"), (item.get("reference") or "").strip()
     if kind == "source":
-        return "source", posixpath.normpath(re.sub(r":\d+(?:-\d+)?$", "", ref))
+        return "source", source_path(re.sub(r":\d+(?:-\d+)?$", "", ref))
     if kind == "gate":
         return "gate", gate_key(ref) if gate_key else ref
     if kind == "observation":
@@ -505,6 +537,8 @@ def earlier_identities(items, refs, gate_key=None):
     """Identities of everything submitted before: earlier evidence items, and earlier evidence_refs strings read as a
     source file, a contract reference or an observation."""
     seen = {evidence_identity(i, gate_key) for i in items}
+    seen.update(("label", evidence_label(i)) for i in items if i["kind"] == "observation")
+    seen.update(evidence_identity({"kind": "source", "reference": i["support"]}) for i in items if "support" in i)
     for ref in refs:
         text = str(ref).strip()
         seen |= {evidence_identity({"kind": "source", "reference": text}), ("contract", text),
@@ -512,7 +546,7 @@ def earlier_identities(items, refs, gate_key=None):
     return seen
 
 
-def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_key=None):
+def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_key=None, reviewed_traces=()):
     """The items of `delta` that are materially new, by structured identity:
     - a completed gate outcome differs from the last review of the checkpoint;
     - a new source file or contract reference suffices;
@@ -523,12 +557,16 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
         if kind == "gate":
             if ident in gate_runs and previous_runs.get(ident) != gate_runs[ident]:
                 new.append(item)
-        elif (support := item.get("support_key")) is not None:
-            if ("support", support) not in seen and (kind != "observation" or (kind, ident) not in seen):
-                new.append(item)
-        elif kind == "observation" and same_candidate:
             continue
-        elif (kind, ident) not in seen:
+        primary_new = (kind, ident) not in seen
+        support = item.get("support_key")
+        support_new = support is not None and not trace_covered(support, reviewed_traces)
+        if kind == "observation":
+            if not primary_new or ("label", evidence_label(item)) in seen:
+                continue
+            if (same_candidate or "support" in item) and not support_new:
+                continue
+        if primary_new or support_new:
             new.append(item)
     return new
 

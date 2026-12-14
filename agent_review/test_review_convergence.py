@@ -356,6 +356,40 @@ class MaterialityTests(ConvergenceFixture, unittest.TestCase):
             self.assertEqual(ar.EXIT_USAGE, code, out)
             self.assertIn("inherited from R1-F1", out["refused"])
 
+    def test_promoting_a_parent_preserves_child_correctness_in_either_finding_order(self):
+        for child_first in (True, False):
+            with self.subTest(child_first=child_first):
+                env = self.make_env()
+                self.first_round(env, finding("R1-F1", category="evidence_gap"))
+                fix = self.change(env)
+                parent = finding("R1-F1")
+                child = finding("R2-F1", category="evidence_gap", related_to=["R1-F1"])
+                env.reviewer.script = [{"decision": "changes_required",
+                                        "findings": [child, parent] if child_first else [parent, child],
+                                        "assessments": [("R1-F1", "fix_rejected")]}]
+                code, out = self.review(env, [fixed("R1-F1", fix)])
+                self.assertEqual(ar.EXIT_OK, code, out)
+                ledger = self.state(env)["findings"]
+                self.assertTrue(all(ledger[fid]["correctness_obligation"] for fid in ("R1-F1", "R2-F1")))
+
+                amendment = env.root / "amendment.md"
+                amendment.write_text("Simulated owner allows optional gaps to be deferred.", encoding="utf-8")
+                code, out = self.cli(env, "resume", "--reason", "owner clarifies scope", "--amend-mission", str(amendment))
+                self.assertEqual(ar.EXIT_OK, code, out)
+                env.developer.show(json.dumps(out))
+                cite = out["effective_task"]["amendments"]["report_citation"]
+                fix = self.change(env)
+                authority = item("contract", "amendment:1", "owner defers optional gaps", ["R2-F1"])
+                code, out = self.review(env, [fixed("R1-F1", fix), deferred("R2-F1")], evidence_delta=[authority], cite=cite)
+                self.assertEqual(ar.EXIT_USAGE, code, out)
+                self.assertIn("cannot be deferred as optional", out["refused"])
+                self.assertEqual(2, len(env.reviewer.calls))
+                env.reviewer.script = [{"decision": "ready_for_owner_review",
+                                        "assessments": [("R1-F1", "fix_verified"), ("R2-F1", "fix_verified")]}]
+                code, out = self.review(env, [fixed("R1-F1", fix), fixed("R2-F1", fix)], cite=cite)
+                self.assertEqual(ar.EXIT_OK, code, out)
+                self.assertEqual([], self.state(env)["pending_findings"])
+
     def test_invalid_output_on_every_attempt_never_becomes_approval(self):
         env = self.make_env()
         self.first_round(env)
@@ -506,7 +540,8 @@ class CorrectionTests(ConvergenceFixture, unittest.TestCase):
         verified = [("R1-F1", "fix_verified")]
         env.reviewer.script = [{"decision": "changes_required", "findings": [stale], "assessments": verified},
                                {"decision": "changes_required", "findings": [bound], "assessments": verified}]
-        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[dict(old, finding_ids=["R1-F1"]), new])
+        repeated = dict(old, shows=old["shows"] + ".", finding_ids=["R1-F1"])
+        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[repeated, new])
         self.assertEqual(ar.EXIT_OK, code, out)
         reasons = self.attempts(env)[0]["reasons"]
         self.assertTrue(any("evidence:observation:trace-001 is not new evidence of this round" in r for r in reasons))
@@ -743,6 +778,20 @@ class DispatchTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(ar.EXIT_OK, self.review(env, [rebutted("R1-F1")], evidence_delta=[trace])[0])
         self.assertEqual(3, len(env.reviewer.calls))
 
+    def test_source_and_support_share_one_history(self):
+        env = self.make_env()
+        old = dict(item("source", "caller.py:1-2", "caller imports and increments VALUE"), support="lib.py:1")
+        self.first_round(env, evidence_delta=[old])
+        for trace in (item("source", "./lib.py:1", "move prior support", ["R1-F1"]),
+                      dict(item("source", "caller.py:1", "reuse a subset", ["R1-F1"]), support="caller.py:2")):
+            self.assertEqual(ar.EXIT_USAGE, self.review(env, [rebutted("R1-F1")], evidence_delta=[trace])[0])
+        self.assertEqual(1, len(env.reviewer.calls))
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "rebuttal_accepted")]}]
+        primary = dict(item("source", "feature.txt:1", "independent feature value", ["R1-F1"]), support="lib.py:1")
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[primary])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
+
 
 class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     """A8: repeated unsuccessful repairs of one obligation, under changing IDs, require a diagnosis."""
@@ -832,21 +881,28 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(3, len(env.reviewer.calls))
 
     def test_a_repeated_rebuttal_on_a_sibling_repair_counts_once(self):
-        env = self.make_env()
+        env = self.make_env(extra_files={"lib.py": "VALUE = 1\nOTHER = 2\n"})
         self.first_round(env, finding("R1-F1"), finding("R1-F2"))
-        for number, ref in enumerate(("lib.py:1", "./lib.py:1", "caller.py:1"), 2):
+        for number in (2, 3, 4):
             sibling = f"R{number - 1}-F2"
-            fix = self.change(env)
+            fix = self.change(env, "lib.py", "VALUE = 7\nOTHER = 2\n") if number == 4 else self.change(env)
             env.reviewer.script = [{"decision": "changes_required", "findings": [
                 finding("R1-F1"), finding(f"R{number}-F2")], "assessments": [
                     ("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
-            code, out = self.review(env, [rebutted("R1-F1"), fixed(sibling, fix)], evidence_delta=[
-                item("source", ref, "the source supports the rebuttal", ["R1-F1"])])
+            rebuttal = rebutted("R1-F1", "lib.py" if number == 2 else "see bound source")
+            delta = [] if number == 2 else [item("source", "./lib.py:1", "the module defines VALUE", ["R1-F1"])]
+            code, out = self.review(env, [rebuttal, fixed(sibling, fix)], evidence_delta=delta)
             self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
             self.assertEqual(number, len(env.reviewer.calls))
             self.assertEqual(["R1-F1"] if number == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
             if code == ar.EXIT_BLOCKED and number < 4:
                 self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner reviewed the stop")[0])
+
+    def test_same_checkpoint_exit_condition_groups_changing_ids(self):
+        env = self.make_env()
+        self.repeat(env, lambda fid, prev: finding(fid, reference="exit:2"))
+        self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        self.diagnosed(env, "R3-F1")
 
     def test_a_rebuttal_diagnosis_can_rest_on_decisive_source_evidence(self):
         env = self.make_env()

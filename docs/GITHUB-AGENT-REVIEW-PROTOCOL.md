@@ -261,10 +261,12 @@ kept.
 - **Stable obligations.** Reuse the ID for the same unresolved defect.
   `related_to` links findings that continue one behavioral obligation; it may
   name only earlier ledger findings. Findings that cite the same owned
-  acceptance ID or the same required `gate:<id>` share an obligation too. A repair
+  acceptance ID, required `gate:<id>` or specific `exit:<n>` of one checkpoint share an obligation too.
+  A linked finding inherits correctness from its parent, including a parent promoted to a defect in the same result. A repair
   of the obligation counts as unsuccessful when it is rejected, or when a
   verified repair is followed by a continuing finding. Reusing a fix commit
   counts once. Repeating a rebuttal with the same bound evidence on a sibling's repair counts once.
+  Source evidence follows the tracked contents across disposition, primary and supporting citations.
   After two unsuccessful
   repairs of an outstanding correctness obligation, the next report needs a
   `repair_diagnoses` entry, or it is refused before any review. The entry gives
@@ -287,9 +289,10 @@ kept.
   - a tracked source file or contract reference absent from earlier
     `evidence_refs`, disposition evidence and `evidence_delta`. Equivalent repository paths
     have the same identity. A source trace in the same file may cite an independent corroborating
-    range in `support`. Its content must differ from previously cited ranges.
+    range in `support`. Primary and supporting citations share one history, including the subranges of a cited
+    range. A previously uncited primary file qualifies even with familiar supporting lines.
 
-  Free-form observations need a distinct observed result and a new corroborating range
+  A new observation needs a distinguishable citation. Free-form observations need a distinct observed result and a new corroborating range
   when used on an unchanged candidate or to satisfy a diagnosis.
   A report recording an unresolved blocker publishes the disposition and
   stops even when a diagnosis is due. Headless enrollments keep their

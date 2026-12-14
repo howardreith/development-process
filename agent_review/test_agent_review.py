@@ -519,6 +519,27 @@ class HeadlessCycleTests(Base):
         self.assertIn("no required status checks", env.gh.comments_list[-1]["body"])
         self.assertEqual("done", s["phase"])
 
+    def test_headless_continuation_after_two_rejected_repairs(self):
+        env = self.env
+
+        def repair(fixture):
+            prompt = fixture.developer.calls[-1]["prompt"]
+            self.assertIn("R1-F1", prompt)
+            self.assertNotIn("repair_diagnoses", prompt)
+            head = fixture.commit("feature.txt", f"repair {len(fixture.developer.calls)}\n", "repair feature")
+            fixture.push()
+            return report(fixture, "phase-1", [fixed("R1-F1", head)], evidence_delta=[])
+
+        env.developer.script = [lambda fixture: report(fixture, "phase-1"), repair, repair, repair,
+                                lambda fixture: report(fixture, "final")]
+        rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
+                    "assessments": [("R1-F1", "fix_rejected")]}
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}, rejected, rejected,
+                               {"decision": "checkpoint_passed", "assessments": [("R1-F1", "fix_verified")]},
+                               {"decision": "ready_for_owner_review"}]
+        self.assertEqual("AWAITING_OWNER_REVIEW", env.controller().run_loop())
+        self.assertEqual(5, len(env.reviewer.calls))
+
     def test_headless_invocation_identity_and_budget(self):
         """F17: wrong session or non-zero exit is not accepted; budget is charged before launch."""
         env = self.env

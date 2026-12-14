@@ -2937,6 +2937,7 @@ class Controller:
         self._migrate()
         self.cfg = self.state["project"]
         self.git = Git(self.state["repo_root"])
+        self.source_paths = {}
         if not self.state.get("worktree_git_dir") and Path(self.state["repo_root"]).exists():
             # older enrollments: where the worktree's own marker lives (kept by the next save), so a cancel after the
             # worktree folder moved or disappeared can still find and release it
@@ -3179,7 +3180,7 @@ class Controller:
         if self.state.get("mode") != "foreground":
             return {}
         ledger = self.state.get("findings", {})
-        groups = review_policy.obligation_groups(ledger, self.owned_ids())
+        groups = review_policy.obligation_groups(ledger, self.owned_ids(), self.state["rounds"])
         members = collections.defaultdict(list)
         for fid, root in groups.items():
             members[root].append(fid)
@@ -3193,7 +3194,7 @@ class Controller:
             rounds |= {ledger[f].get("first_round") for f in fids if ledger[f].get("related_to")}
             rounds |= {ledger[f].get("first_round") for f in fids if root != f and ledger[f].get("first_round")
                        and not ledger[f].get("related_to")}  # a later finding grouped by a shared acceptance ID
-            corrections, cited, rebuttal_evidence = [], set(), set()
+            corrections, cited, rebuttal_evidence, cited_traces = [], set(), set(), set()
             rebutted_before = False
             for r in self.state["rounds"]:
                 if r["status"] != "accepted":
@@ -3203,30 +3204,36 @@ class Controller:
                 rebutted = {d["finding_id"] for d in mine if d["disposition"] == "rebutted"}
                 report = r.get("report") or {}
                 runs = (r.get("policy_inputs") or {}).get("gate_runs") or {}
-                bound = set()
+                bound, traces = set(), set()
                 for disposition in mine:
                     if disposition["disposition"] != "rebutted":
                         continue
                     ref = disposition["evidence"].strip()
                     if ref in (r.get("policy_inputs") or {}).get("requirement_refs", []):
                         bound.add(("contract", ref))
-                    elif self.source_witness(r["H"], ref):
-                        bound.add(review_policy.evidence_identity({"kind": "source", "reference": ref}))
+                    elif (trace := self.source_witness(r["H"], ref)) is not None:
+                        traces.add(trace)
                 for item in report.get("evidence_delta") or []:
                     if rebutted.isdisjoint(item["finding_ids"]):
                         continue
                     if item["kind"] == "gate":
                         if self.gate_key(item["reference"]) in runs:
                             bound.add(review_policy.evidence_label(item, self.gate_key, runs))
+                    elif item["kind"] == "source":
+                        traces.add(self.source_witness(r["H"], item["reference"]))
                     else:
                         bound.add(review_policy.evidence_identity(item))
                     if item.get("support"):
-                        bound.add(("support", self.source_witness(r["H"], item["support"])))
-                attempt = bool(commits - cited) or (rebutted and (not rebutted_before or bound - rebuttal_evidence))
+                        traces.add(self.source_witness(r["H"], item["support"]))
+                traces.discard(None)
+                new_trace = any(not review_policy.trace_covered(trace, cited_traces) for trace in traces)
+                new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or new_trace)
+                attempt = bool(commits - cited or new_rebuttal)
                 if r["round"] in rounds and attempt:  # a fix already cited earlier is not a new attempt
                     corrections.append(r)
                 cited |= commits
                 rebuttal_evidence.update(bound)
+                cited_traces.update(traces)
                 rebutted_before = rebutted_before or bool(rebutted)
             if len(corrections) >= 2:
                 required[root] = corrections
@@ -3238,7 +3245,7 @@ class Controller:
         the obligation (for a repair, typically the test or gate run that fails before and passes after; for a
         rebuttal, decisive source or contract evidence)."""
         supplied = report.get("repair_diagnoses", [])
-        groups = review_policy.obligation_groups(self.state.get("findings", {}), self.owned_ids())
+        groups = review_policy.obligation_groups(self.state.get("findings", {}), self.owned_ids(), self.state["rounds"])
         diagnoses = {groups.get(d["finding_id"], d["finding_id"]): d for d in supplied}
         required = self.required_repair_diagnoses()
         if len(supplied) != len(diagnoses) or diagnoses.keys() != required.keys():
@@ -3303,22 +3310,27 @@ class Controller:
 
     def source_text(self, head, path):
         """The lines of a tracked blob at the reviewed commit."""
-        if not path or not self.git.ok("cat-file", "-e", f"{head}:{path}") or \
-                self.git("cat-file", "-t", f"{head}:{path}").strip() != "blob":
+        if head not in self.source_paths:
+            names = run(["git", "-C", self.git.root, "ls-tree", "-r", "-z", "--name-only", head]).stdout
+            self.source_paths[head] = set(names.rstrip("\0").split("\0"))
+        path = review_policy.source_path(path)
+        if path not in self.source_paths[head] or self.git("cat-file", "-t", f"{head}:{path}") != "blob":
             return None
         blob = run(["git", "-C", self.git.root, "cat-file", "-p", f"{head}:{path}"], check=False).stdout
         return blob.splitlines()
 
     def source_witness(self, head, reference, read=None):
         match = re.fullmatch(r"(.*?):(\d+)(?:-(\d+))?", reference.strip())
-        if not match:
+        path = match[1] if match else reference.strip()
+        lines = (read or self.source_text)(head, path)
+        if lines is None:
             return None
-        lines = (read or self.source_text)(head, match[1])
-        start, end = int(match[2]), int(match[3] or match[2])
-        if lines is None or not 1 <= start <= end <= len(lines):
-            return None
-        observed = "\n".join(lines[start - 1:end]).strip()
-        return sha256_text(observed) if observed else None
+        if match:
+            start, end = int(match[2]), int(match[3] or match[2])
+            if not 1 <= start <= end <= len(lines):
+                return None
+            lines = lines[start - 1:end]
+        return review_policy.source_path(path), tuple(lines)
 
     def deferral_authority(self, report, delta):
         """(refusal or None, {finding: amendment reference}). Deferring a blocking finding that is not a correctness
@@ -3368,8 +3380,10 @@ class Controller:
         for item in delta:
             if "support" in item:
                 key = self.source_witness(head, item["support"], lines)
-                if not key or item["kind"] not in ("source", "observation") or (
-                        item["kind"] == "source" and key == self.source_witness(head, item["reference"], lines)):
+                primary = self.source_witness(head, item["reference"], lines) if item["kind"] == "source" else None
+                if (not key or not re.search(r":\d+(?:-\d+)?$", item["support"].strip())
+                        or not any(line.strip() for line in key[1]) or item["kind"] not in ("source", "observation")
+                        or (primary and review_policy.trace_covered(key, [primary]))):
                     problems.append("support must cite an independent, nonempty tracked line range for a source or observation")
                 item = dict(item, support_key=key)
             supported.append(item)
@@ -3386,7 +3400,8 @@ class Controller:
         seen = review_policy.earlier_identities([i for rep in earlier for i in rep.get("evidence_delta") or []],
                                                 [ref for rep in earlier for ref in review_policy.report_references(rep)],
                                                 self.gate_key)
-        if any("support" in item for item in delta):
+        reviewed_traces = set()
+        if any(item.get("support_key") for item in supported):
             for rnd in rounds:
                 prior = rnd.get("report") or {}
                 refs = review_policy.report_references(prior)
@@ -3395,9 +3410,9 @@ class Controller:
                         refs.append(item["reference"])
                     if "support" in item:
                         refs.append(item["support"])
-                seen.update(("support", key) for ref in refs if (key := self.source_witness(rnd["H"], ref, lines)))
+                reviewed_traces.update(key for ref in refs if (key := self.source_witness(rnd["H"], ref, lines)))
         new = review_policy.novel_evidence(supported, seen, runs, self.previous_gate_runs(), same,
-                                           self.gate_key)
+                                           self.gate_key, reviewed_traces)
         if self.state.get("mode") != "foreground" or not previous or previous.get("decision") != "changes_required" \
                 or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
                 or self.binding_of(previous, "amendments") != self.current_binding("amendments") or not same:
@@ -5538,11 +5553,11 @@ class Controller:
             # an obligation is kept across restatements; a follow-up (never blocking) does not create one
             related = review_policy.basis_of(f).get("related_to") or []
             entry["correctness_obligation"] = (review_policy.entry_obligation(entry)
-                or (f["category"] == "defect" and not review_policy.is_follow_up(f))
-                or any(review_policy.entry_obligation(ledger[parent]) for parent in related))
+                or (f["category"] == "defect" and not review_policy.is_follow_up(f)))
             entry.update({k: f[k] for k in ("title", "priority", "category")}, finding=f, finding_round=rnd["round"])
             entry["related_to"] = sorted(set(entry.get("related_to") or []) | set(related))
             entry.update(blocks_readiness=f["blocks_readiness"] or was_blocking, status="open", last_round=rnd["round"])
+        review_policy.inherit_obligations(ledger)
         previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
                     and r["checkpoint_id"] == rnd["checkpoint_id"]]
         candidate_changed = bool(previous) and previous[-1]["H"] != rnd["H"]

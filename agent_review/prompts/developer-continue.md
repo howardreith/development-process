@@ -66,20 +66,6 @@ only tests a neighboring condition does not establish the fix. Optional polish
 remains optional; do not grow generic recovery or compatibility infrastructure
 to satisfy speculative findings.
 
-Resubmitting the same candidate (no new commit) needs an `evidence_delta`
-item not cited before that shows something new: a changed gate outcome, a
-previously uncited source file or a new contract reference. Cite the exact
-`evidence_reference` printed by `verify` for a filtered gate. A second trace
-in an already cited module can use `support` to identify an independent
-corroborating source range. A free-form observation alone, rewording, a repeated
-rebuttal or regenerated identical evidence earns no review. After two rejected
-repairs of one obligation (the controller names it in `status`
-`repair_diagnoses_required`), include a `repair_diagnoses` entry: why the
-approaches failed, the property that must hold, what is materially different
-and the observation that distinguishes success (for a defect, preferably a test
-that fails before and passes after; for a rebuttal, decisive source or contract
-evidence).
-
 When done, return the structured report (`agent-review.developer.v1`) with
 `status` `checkpoint_ready`, `candidate_commit` equal to the pushed clean HEAD,
 `checkpoint_id` `$checkpoint_id`, a disposition for every pending finding,
