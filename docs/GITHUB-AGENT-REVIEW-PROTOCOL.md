@@ -311,9 +311,11 @@ kept.
     including when the enclosing function moves. The function header and return need not be cited.
     Across revisions, each old occurrence matches at most one new occurrence in the file alignment.
     An intact block carries its existing lines when moved. Repeated calls can be distinguished
-    by their enclosing lines, including a Python definition with a multiline signature.
-    A bounded citation can establish that a moved operation now immediately precedes or
-    follows a cited operation. The first citation demonstrating that move earns credit once.
+    by their enclosing declarations, including typed and wrapped signatures and brace-form methods.
+    A bounded citation can establish a new adjacency to a cited operation, including when the
+    intervening operation moved away. Either end of the same relocated block can demonstrate its move.
+    Once that move is reviewed, adding previously cited surrounding text earns no second review,
+    including when the developer supplies the same corroborating caller.
     Extending an already reviewed edit through unchanged lines earns no further credit.
 
   The first use of an owned requirement for another finding can justify dispatch for that finding.

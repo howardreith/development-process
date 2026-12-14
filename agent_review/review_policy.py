@@ -657,8 +657,8 @@ class SourceCoverage:
         key = (python_source, old, document)
         if key not in self.alignments:
             matcher = SequenceMatcher(None, old, document, autojunk=False)
-            mapped, stationary = _matched_occurrences(old, document, python_source)
-            self.alignments[key] = matcher, mapped, stationary
+            mapped, moves = _matched_occurrences(old, document, python_source)
+            self.alignments[key] = matcher, mapped, moves
         return self.alignments[key]
 
     def remember(self, head, traces):
@@ -689,7 +689,30 @@ class SourceCoverage:
                 covered.update((path, i) for i, j in mapped.items() if j in cited)
             else:  # every file and every range coexisted in this revision
                 unseen.difference_update(covered)
+        # A compatible revision may already have demonstrated the move. In that case
+        # formerly cited context around the same move is padding in either citation field.
+        for trace in filter(None, traces):
+            path, document, positions = trace
+            missing = {i for i in positions if (path, i) in unseen}
+            known = set(positions) - missing
+            if not missing or len(known) < 2:
+                continue
+            for old, cited in self.cited_versions(path).items():
+                if old == document:
+                    continue
+                _, mapped, moves = self.alignment(path, old, document)
+                shown, reviewed = _arrangement_edits(positions, mapped, moves, cited, known)
+                if shown and shown <= reviewed:
+                    unseen.difference_update((path, i) for i in missing if mapped.get(i) in cited)
         return unseen
+
+    def cited_versions(self, path):
+        versions = {}
+        for files in self.revisions.values():
+            old, cited = files.get(path, (None, ()))
+            if cited:
+                versions.setdefault(old, set()).update(cited)
+        return versions
 
     def new_source(self, trace, support=None):
         """One rule for checkpoint admission and obligation-local attempts. Standalone novelty belongs to the edit."""
@@ -699,11 +722,7 @@ class SourceCoverage:
         if not remaining or support is not None:
             return bool(remaining)
         unseen = {pos for _, pos in remaining}
-        versions = {}
-        for files in self.revisions.values():
-            old, cited = files.get(trace.path, (None, ()))
-            if cited:
-                versions.setdefault(old, set()).update(cited)
+        versions = self.cited_versions(trace.path)
         if not versions:
             return True
         whole = len(trace.positions) == len(trace.document)
@@ -711,7 +730,7 @@ class SourceCoverage:
         for old, cited in versions.items():
             if old == trace.document:
                 continue
-            matcher, mapped, stationary = self.alignment(trace.path, old, trace.document)
+            matcher, mapped, moves = self.alignment(trace.path, old, trace.document)
             for tag, a, b, c, d in matcher.get_opcodes():
                 if tag == "equal":
                     continue
@@ -732,32 +751,63 @@ class SourceCoverage:
                     continue
                 if not unseen.isdisjoint(witness):
                     return True
-            if _changed_arrangement(trace, mapped, stationary, cited, unseen, whole):
+            anchors = set(mapped.values()) if whole else cited
+            shown, reviewed = _arrangement_edits(trace.positions, mapped, moves, anchors, set(trace.positions) - unseen)
+            if shown - reviewed:
                 return True
         return False
 
 
-def _python_continuations(document):
-    """Physical continuation lines belong to the statement that opened them, including a signature's closing line."""
-    continuations, first = set(), None
+def _python_statements(document):
+    """Use the whole logical declaration as a context hint, independent of physical wrapping."""
+    continuations, headers, decorators = set(), {}, []
+    tokens, first = [], None
     try:
         lines = iter(line + "\n" for line in document)
         for token in tokenize.generate_tokens(lambda: next(lines, "")):
             if token.type == tokenize.NEWLINE:
                 if first is not None:
                     continuations.update(range(first, token.start[0]))
+                    # A trailing comma is commonly added when a declaration is wrapped.
+                    signature = tuple(t for i, t in enumerate(tokens)
+                                      if t != "," or tokens[i + 1:i + 2] != [")"])
+                    if tokens[0] == "@":
+                        decorators.append(signature)
+                    else:
+                        headers[first - 1] = (*decorators, signature)
+                        decorators.clear()
+                    tokens.clear()
                 first = None
-            elif first is None and token.type not in (tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.COMMENT):
-                first = token.start[0]
+            elif token.type not in (tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.COMMENT, tokenize.ENDMARKER):
+                if first is None:
+                    first = token.start[0]
+                tokens.append(token.string)
     except (SyntaxError, tokenize.TokenError):
         pass  # retain completed statements; the remaining source still has physical line context
-    return continuations
+    return continuations, headers
+
+
+def _brace_header(document, i):
+    """An opening brace belongs to the declaration before it, including a wrapped parameter list."""
+    line = document[i].strip()
+    if not line.endswith("{"):
+        return document[i]
+    parts = [line[:-1]]
+    depth = parts[0].count(")") - parts[0].count("(")
+    while i and (not parts[-1].strip() or depth > 0):
+        i -= 1
+        part = document[i].strip()
+        if part.startswith(("//", "/*", "*")):
+            continue
+        parts.append(part)
+        depth += part.count(")") - part.count("(")
+    return tuple(re.findall(r"\w+|[^\w\s]", " ".join(reversed(parts))))
 
 
 def _enclosing_lines(document, python_source):
     """Group offsets by their less-indented ancestors. This is a correspondence hint for repeated text."""
     groups, stack = {}, []
-    continued = _python_continuations(document) if python_source else set()
+    continued, headers = _python_statements(document) if python_source else (set(), {})
     for i, line in enumerate(document):
         if i in continued:
             groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
@@ -770,8 +820,8 @@ def _enclosing_lines(document, python_source):
         while stack and stack[-1][0] >= indent:
             stack.pop()
         groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
-        named = re.match(r"(?:async\s+def|def|class)\s+\w+", content) if python_source else None
-        stack.append((indent, named[0] if named else line))
+        key = headers.get(i, line) if python_source else _brace_header(document, i)
+        stack.append((indent, key))
     return groups
 
 
@@ -802,35 +852,35 @@ def _matched_occurrences(old, document, python_source):
     for context, offsets in _enclosing_lines(document, python_source).items():
         match(previous.get(context), offsets, same_context=True)
     match([j for j in range(len(old)) if j not in used], [i for i in range(len(document)) if i not in mapped])
-    return mapped, stationary
+    # Either boundary of the same relocated run demonstrates one move.
+    moves = {}
+    displaced = sorted(mapped.keys() - stationary)
+    for _, run in groupby(enumerate(displaced), key=lambda pair: (pair[1] - pair[0], mapped[pair[1]] - pair[1])):
+        offsets = [i for _, i in run]
+        moves.update(dict.fromkeys(offsets, ("move", mapped[offsets[0]])))
+    return mapped, moves
 
 
-def _changed_arrangement(trace, mapped, stationary, cited, unseen, whole):
-    """A new join or reversal connects intact source blocks. Padding inside a block cannot itself establish either."""
-    furthest = furthest_unseen = -1
+def _arrangement_edits(positions, mapped, moves, cited, known):
+    """Return the edits demonstrated by adjacent intact blocks and those already visible at a covered join."""
+    shown, reviewed = set(), set()
     previous_end, previous_cited = None, False
-    for shift, block in groupby(trace.positions, key=lambda i: mapped[i] - i if i in mapped else None):
-        if shift is None:
-            previous_end, previous_cited = None, False
-            continue
-        block = list(block)
-        anchors = [i for i in block if whole or mapped[i] in cited]
-        if previous_end is not None and (previous_cited or anchors):
-            # The new join is visible even if a comment sits between it and the cited write.
-            # Credit only the boundary occurrence that changed placement in its enclosing block.
-            if any(i in unseen and i not in stationary for i in (previous_end, block[0])):
-                return True
-        previous_end, previous_cited = block[-1], bool(anchors)
-        if not anchors:
-            continue
-        start, end = mapped[anchors[0]], mapped[anchors[-1]]
-        new = all(i in unseen for i in anchors)
-        if start < furthest_unseen or (new and start < furthest):
-            return True
-        furthest = max(furthest, end)
-        if new:
-            furthest_unseen = max(furthest_unseen, end)
-    return False
+    ordered = sorted(i for i in positions if i in mapped)
+    for _, run in groupby(enumerate(ordered), key=lambda pair: (pair[1] - pair[0], mapped[pair[1]] - pair[1])):
+        block = [i for _, i in run]
+        first = block[0]
+        anchored = any(mapped[i] in cited for i in block)
+        if previous_end is not None and previous_end + 1 == first and (previous_cited or anchored):
+            edits = {moves[i] for i in (previous_end, first) if i in moves}
+            if not edits:
+                # The boundary itself proves a change when both endpoints stayed in order:
+                # an operation that used to separate them was removed or moved away.
+                edits.add(("join", mapped[previous_end], mapped[first]))
+            shown.update(edits)
+            if previous_end in known and first in known:
+                reviewed.update(edits)
+        previous_end, previous_cited = block[-1], anchored
+    return shown, reviewed
 
 
 def evidence_identity(item, gate_key=None):
