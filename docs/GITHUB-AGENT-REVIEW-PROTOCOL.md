@@ -268,7 +268,9 @@ kept.
   of the obligation counts as unsuccessful when it is rejected, or when a
   verified material repair is followed by a continuing material finding. Reopening a resolved example
   under its existing ID can continue the obligation. Accepted verdicts establish the group's history,
-  including links that predate a later restatement of a finding's basis. Reusing a fix commit
+  including specific requirements cited before a finding's basis was restated. When a later verdict
+  links examples, that relationship applies to earlier verified repairs whose verdict opened a
+  material example of the same failure. Reusing a fix commit
   counts once. Repeating a rebuttal with the same bound evidence on a sibling's repair counts once.
   Source evidence follows the tracked contents across disposition, primary and supporting citations.
   After two unsuccessful
@@ -300,7 +302,9 @@ kept.
     in every revision contributing coverage. Contiguous ranges match contiguous nonblank code. An intact
     block may move past uncited code, including when repeated lines are identifiable by their context.
     A range covering every nonblank line also establishes the file boundaries. An earlier longer script
-    cannot establish the absence of its leading guard or final operation.
+    cannot establish the absence of its leading guard or final operation. A standalone source citation
+    can establish a changed whole file or an edit within previously cited lines. A tracked file
+    emptied by a repair can be cited by path in either citation field. Blank padding is ignored.
 
   Each observation in a report needs a distinguishable citation. Use separate run sections for different
   measurements or put all affected finding IDs on a single measurement. Free-form observations need a distinct observed result and a new corroborating range

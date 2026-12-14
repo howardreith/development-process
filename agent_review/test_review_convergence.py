@@ -1023,7 +1023,8 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
             self.assertEqual(number, len(env.reviewer.calls))
             if number >= 3:
-                self.assertEqual([], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+                fresh = ["source:lib.py:1-2"] if number == 4 else []
+                self.assertEqual(fresh, self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
             self.assertEqual(["R1-F1"] if number == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
             if code == ar.EXIT_BLOCKED and number < 4:
                 self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
@@ -1405,6 +1406,107 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(ar.EXIT_OK, code, out)
         self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
         self.diagnosed(env, "R2-F1")
+
+    def test_changed_standalone_config_and_emptied_hook_each_earn_one_review(self):
+        for path, original, revised, support in (
+                ("policy.toml", "retry_limit = 3\n", "retry_limit = 0\n", None),
+                ("hook.py", "flush()\n", "", "caller.py:1")):
+            with self.subTest(path=path):
+                env = self.make_env(extra_files={path: original})
+                ref = path if support else f"{path}:1"
+                trace = item("source", ref, "operations configured at this source")
+                if support:
+                    trace["support"] = support
+                self.first_round(env, evidence_delta=[trace])
+                fix = env.commit(path, revised, "change configured behavior")
+                env.push()
+                env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                        "assessments": [("R1-F1", "fix_rejected")]}]
+                code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+                self.assertEqual(ar.EXIT_OK, code, out)
+                self.assert_new_trace_reviewed_once(env, trace)
+
+    def test_standalone_range_requires_a_change_to_previously_cited_code(self):
+        env = self.make_env(extra_files={"policy.toml": "retry = 3\nother = 7\n"})
+        trace = item("source", "policy.toml:1", "configured retry count")
+        self.first_round(env, evidence_delta=[trace])
+        fix = self.change(env, "policy.toml", "retry = 0\nother = 7\n")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        unchanged = dict(trace, reference="policy.toml:2", finding_ids=["R1-F1"])
+        self.assertEqual(ar.EXIT_USAGE, self.review(env, [rebutted("R1-F1")], evidence_delta=[unchanged])[0])
+        self.assertEqual(2, len(env.reviewer.calls))
+        self.assert_new_trace_reviewed_once(env, trace)
+
+    def test_standalone_trace_shows_an_insertion_or_deletion_inside_cited_code(self):
+        original = "begin()\nwrite()\n"
+        guarded = "begin()\ncheck()\nwrite()\n"
+        for before, after in ((original, guarded), (guarded, original)):
+            with self.subTest(before=before):
+                env = self.make_env(extra_files={"lib.py": before + "other()\n"})
+                trace = item("source", f"lib.py:1-{len(before.splitlines())}", "operations before write")
+                self.first_round(env, evidence_delta=[trace])
+                fix = self.change(env, "lib.py", after + "other()\n")
+                env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                        "assessments": [("R1-F1", "fix_rejected")]}]
+                code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+                self.assertEqual(ar.EXIT_OK, code, out)
+                self.assert_new_trace_reviewed_once(env, dict(trace, reference=f"lib.py:1-{len(after.splitlines())}"))
+
+    def test_empty_hook_as_support_is_distinct_from_padding(self):
+        env = self.make_env(extra_files={"hook.py": "flush()\n"})
+        trace = dict(item("source", "caller.py:1", "what the hook executes"), support="hook.py:1")
+        self.first_round(env, evidence_delta=[trace])
+        fix = self.change(env, "hook.py", " \n\n")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        blank_slice = dict(trace, support="hook.py:2", finding_ids=["R1-F1"])
+        self.assertEqual(ar.EXIT_USAGE, self.review(env, [rebutted("R1-F1")], evidence_delta=[blank_slice])[0])
+        self.assertEqual(2, len(env.reviewer.calls))
+        self.assert_new_trace_reviewed_once(env, dict(trace, support="hook.py"))
+
+    def test_later_link_attributes_the_first_verified_repair_to_the_continued_failure(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1", "A2"]})
+        first = finding("R1-F1", reference="A1")
+        second = finding("R2-F1", reference="A2")
+        self.first_round(env, first)
+        fix = self.change(env)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [second],
+                                "assessments": [("R1-F1", "fix_verified")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual([], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        fix = self.change(env)
+        linked = dict(second, basis=dict(second["basis"], related_to=["R1-F1"]))
+        env.reviewer.script = [{"decision": "changes_required", "findings": [linked],
+                                "assessments": [("R2-F1", "fix_rejected")]}]
+        code, out = self.review(env, [fixed("R2-F1", fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        self.diagnosed(env, "R2-F1")
+
+    def test_owned_requirement_remains_associated_before_a_successor_first_cites_it(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1", "A2"]})
+        first = finding("R1-F1", reference="A1")
+        restated = finding("R1-F1", kind="protected_guarantee", reference="guarantee:data_loss")
+        second = finding("R3-F1", reference="A1")
+        self.first_round(env, first, finding("R1-F2", reference="A2"))
+        fix = self.change(env)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [restated],
+                                "assessments": [("R1-F1", "rebuttal_rejected"), ("R1-F2", "fix_verified")]}]
+        code, out = self.review(env, [rebutted("R1-F1"), fixed("R1-F2", fix)], evidence_delta=[])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        fix = self.change(env)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [second],
+                                "assessments": [("R1-F1", "fix_verified")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        self.diagnosed(env, "R3-F1")
 
     def test_same_checkpoint_exit_condition_groups_changing_ids(self):
         env = self.make_env()

@@ -3254,7 +3254,8 @@ class Controller:
         rebuttal, decisive source or contract evidence)."""
         supplied = report.get("repair_diagnoses", [])
         history = review_policy.repair_history(self.state.get("findings", {}), self.owned_ids(), self.state["rounds"])
-        groups, _ = history
+        ledger = self.state.get("findings", {})
+        groups = {fid: root for fid, root in history[0].items() if review_policy.material_member(ledger[fid])}
         diagnoses = {groups.get(d["finding_id"], d["finding_id"]): d for d in supplied}
         required = self.required_repair_diagnoses(history)
         if len(supplied) != len(diagnoses) or diagnoses.keys() != required.keys():
@@ -3340,6 +3341,8 @@ class Controller:
             start, end = int(match[2]), int(match[3] or match[2])
             if not 1 <= start <= end <= len(lines):
                 return None
+            if not document and (start != 1 or end != len(lines)):
+                return None
             offset = sum(1 for line in lines[:start - 1] if line.strip())
             count = sum(1 for line in lines[start - 1:end] if line.strip())
             positions = range(offset, offset + count)
@@ -3391,15 +3394,18 @@ class Controller:
             "gates": set(self.cfg.get("gates") or {}) | set(runs), "finding_ids": sorted(ledger)})
         supported = []
         for item in delta:
+            primary = self.source_witness(head, item["reference"], lines) if item["kind"] == "source" else None
+            if item["kind"] == "source" and (primary is None or not primary.evidence_positions):
+                problems.append("source must cite tracked code or a complete empty file")
+            key = None
             if "support" in item:
                 key = self.source_witness(head, item["support"], lines)
-                primary = self.source_witness(head, item["reference"], lines) if item["kind"] == "source" else None
-                if (not key or not re.search(r":\d+(?:-\d+)?$", item["support"].strip())
-                        or not key.positions or item["kind"] not in ("source", "observation")
-                        or (primary and (not primary.positions or primary.contains(key) or key.contains(primary)))):
-                    problems.append("support must cite an independent, nonempty tracked line range for a source or observation")
-                item = dict(item, support_key=key, primary_trace=primary)
-            supported.append(item)
+                if (not key or not key.evidence_positions or item["kind"] not in ("source", "observation")
+                        or (key.document and not re.search(r":\d+(?:-\d+)?$", item["support"].strip()))
+                        or (primary and (primary.contains(key) or key.contains(primary)))):
+                    problems.append("support must cite an independent tracked line range or a complete empty file "
+                                    "for a source or observation")
+            supported.append(dict(item, support_key=key, primary_trace=primary))
         problems += [f"evidence_delta: gate {i['reference']!r} names a gate argument list the project does not permit"
                      for i in delta if i.get("kind") == "gate" and " -- " in (i.get("reference") or "")
                      and not self.gate_args_permitted(i["reference"])]
@@ -3414,7 +3420,7 @@ class Controller:
                                                 [ref for rep in earlier for ref in review_policy.report_references(rep)],
                                                 self.gate_key)
         coverage = review_policy.SourceCoverage(lambda head, path: self.source_witness(head, path, lines))
-        if any(item.get("support_key") for item in supported):
+        if any(item["support_key"] or item["primary_trace"] for item in supported):
             for rnd in rounds:
                 prior = rnd.get("report") or {}
                 refs = review_policy.report_references(prior)

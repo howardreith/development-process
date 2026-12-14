@@ -746,7 +746,8 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   outcome. Copy `evidence_reference` from `verify` to preserve exact arguments, including spaces inside one
   argument. Simple runs also accept `unit` or `focused -- caseA`. The previous review supplies the comparison
   outcome. A citation in a disposition still counts when moved to another report field.
-  For an independent trace in a previously cited module, set `support` to a second tracked `path:line-range`
+  A standalone source item can show a changed file in full or an edit within previously cited lines.
+  Use the tracked path itself for an emptied hook. To show an independent trace in a previously cited module, set `support` to a second tracked `path:line-range`
   that corroborates the finding. The controller compares the lines at the cited commits across both citation
   fields. Either half of a corroborated trace can supply a new occurrence of a line. A second lock check
   after a reload can establish a different behavior from the first check. The caller and helper must coexist
@@ -763,7 +764,8 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   exit condition of one checkpoint share an obligation. A rebuttal can establish a distinct attempt through
   materially changed cited code. Only dispositions the reviewer assessed can contribute failed attempts,
   including a verified material repair whose obligation continues under a new or reopened material finding.
-  Restating the basis of a defect preserves its established group history. An accepted
+  A later accepted link can identify which earlier repair the new example continued. Each material
+  finding keeps its accepted associations with specific requirements across restatements. An accepted
   rebuttal closes its reported example. An observation counts as a new rebuttal attempt when admission records
   its citation as new and the report binds it to the rebutted finding. Its supporting lines also enter the
   obligation's citation history. A report that records an unresolved

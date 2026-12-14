@@ -468,7 +468,9 @@ def repair_history(ledger, owned_ids=(), rounds=()):
     parent = {fid: fid for fid in ledger}
     accepted = [r for r in rounds if r.get("status") == "accepted"]
     by_number = {r["round"]: r for r in accepted}
-    failures = {}
+    by_ref = {}
+    ever_material = set()
+    assessments = {}
 
     def order(fid):
         return ledger[fid].get("first_round") or 0, fid
@@ -484,14 +486,15 @@ def repair_history(ledger, owned_ids=(), rounds=()):
         parent[b] = a
 
     def record_links(snapshot):
-        by_ref = {}
         members = {fid for fid, entry in snapshot.items() if fid in parent and material_member(entry)}
+        ever_material.update(members)
         for fid in members:
             entry = snapshot[fid]
-            for other in entry.get("related_to") or []:
-                if other in members:
-                    join(fid, other)
             finding = entry.get("finding") or {}
+            links = set(entry.get("related_to") or ()) | set(basis_of(finding).get("related_to") or ())
+            for other in links:
+                if other in ever_material:
+                    join(fid, other)
             rnd = by_number.get(entry.get("finding_round"), {})
             inputs = rnd.get("policy_inputs") or {}
             owned = inputs.get("owned_ids", owned_ids)
@@ -518,19 +521,26 @@ def repair_history(ledger, owned_ids=(), rounds=()):
         number = rnd["round"]
         active = {fid: e for fid, e in after.items() if (e.get("first_round") or 0) <= number}
         members = record_links(active)
-        continued = {root(fid) for fid in members if active[fid].get("status") == "open" and (
+        opened = {fid for fid in members if active[fid].get("status") == "open" and (
             active[fid].get("first_round") == number or (before is not None and
                 (not material_member(before.get(fid)) or before[fid].get("status") != "open")))}
         prior_material = {fid for fid in members if material_member(before.get(fid))} if before is not None else members
-        failures[number] = {fid for fid in prior_material for a in active[fid].get("assessments", [])
-                            if a["round"] == number and (a["assessment"] in REJECTING_ASSESSMENTS or
-                                (a["assessment"] == "fix_verified" and root(fid) in continued))}
+        assessed = {fid: a["assessment"] for fid in prior_material for a in active[fid].get("assessments", [])
+                    if a["round"] == number}
+        assessments[number] = (assessed, opened)
 
     current = record_links(ledger)
+    # A later accepted verdict can establish that two earlier examples were the same failure. Which
+    # material edits were assessed and which material findings actually opened remains fixed per verdict.
+    failures = {}
+    for number, (assessed, opened) in assessments.items():
+        continued = {root(fid) for fid in opened}
+        failures[number] = {fid for fid, outcome in assessed.items() if outcome in REJECTING_ASSESSMENTS or
+                            (outcome == "fix_verified" and root(fid) in continued)}
     representatives = {}
     for fid in sorted(current, key=order):
         representatives.setdefault(root(fid), fid)
-    return {fid: representatives[root(fid)] for fid in current}, failures
+    return {fid: representatives[root(fid)] for fid in ever_material if root(fid) in representatives}, failures
 
 
 def obligation_groups(ledger, owned_ids=(), rounds=()):
@@ -587,6 +597,12 @@ class SourceRange(NamedTuple):
     document: tuple  # ordered nonblank Git blob lines
     positions: range  # offsets into document, so blank padding changes no citation
 
+    @property
+    def evidence_positions(self):
+        # The empty tracked file is one witness. Reading an uncited file or selecting only blank
+        # padding inside a populated file supplies no such witness.
+        return self.positions if self.document else (None,)
+
     def contains(self, other):
         return (self.path == other.path and self.document == other.document
                 and self.positions.start <= other.positions.start and other.positions.stop <= self.positions.stop)
@@ -637,7 +653,7 @@ def _map_positions(document, positions, old):
         return None
     if old == document:
         return {i: i for i in positions}
-    if len(positions) == len(document):
+    if not document or len(positions) == len(document):
         return None  # a complete script also witnesses the absence of a leading guard or a final operation
     mapped = {}
     previous = -1
@@ -661,13 +677,13 @@ class SourceCoverage:
         for trace in filter(None, traces):
             files = self.revisions.setdefault(head, {})
             _, cited = files.setdefault(trace.path, (trace.document, set()))
-            cited.update(trace.positions)
+            cited.update(trace.evidence_positions)
 
     def adds_lines(self, *traces):
         requested = {}
         for trace in filter(None, traces):
-            if trace.positions:
-                requested.setdefault((trace.path, trace.document), set()).update(trace.positions)
+            if trace.evidence_positions:
+                requested.setdefault((trace.path, trace.document), set()).update(trace.evidence_positions)
         unseen = {(path, i) for (path, _), positions in requested.items() for i in positions}
         for head, files in self.revisions.items():
             if not unseen:
@@ -685,6 +701,29 @@ class SourceCoverage:
             else:  # every file and every range coexisted in this revision
                 unseen.difference_update(covered)
         return bool(unseen)
+
+    def changed_citation(self, trace):
+        """An unsupported source citation needs a change to previously cited code, beyond a new location."""
+        if not trace or not self.adds_lines(trace):
+            return False
+        for files in self.revisions.values():
+            old, cited = files.get(trace.path, (None, ()))
+            if not cited or old == trace.document:
+                continue
+            if len(trace.positions) == len(trace.document):
+                return True
+            # A partial citation can show an edited region: a replacement, an insertion between
+            # cited lines, or the new adjacency left by deleting previously cited code.
+            start, stop = trace.positions.start, trace.positions.stop
+            for tag, a, b, c, d in SequenceMatcher(None, old, trace.document, autojunk=False).get_opcodes():
+                if tag == "equal":
+                    continue
+                covers_edit = max(c, start) < min(d, stop) if c < d else start < c < stop
+                cited_edit = (not cited.isdisjoint(range(a, b)) if a < b else
+                              (a == 0 or a - 1 in cited) and (a == len(old) or a in cited))
+                if covers_edit and cited_edit:
+                    return True
+        return False
 
 
 def evidence_identity(item, gate_key=None):
@@ -729,8 +768,8 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
                 new.append(item)
             continue
         primary_new = (kind, ident) not in seen
-        # Admission supplies these witnesses together for corroborated items. An observation has only support.
-        trace_new = coverage.adds_lines(item.get("support_key"), item.get("primary_trace"))
+        primary, support = item.get("primary_trace"), item.get("support_key")
+        trace_new = coverage.adds_lines(primary, support) if support else coverage.changed_citation(primary)
         if kind == "observation":
             if not primary_new or ("label", evidence_label(item)) in seen:
                 continue
