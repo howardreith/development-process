@@ -608,46 +608,19 @@ class SourceRange(NamedTuple):
                 and self.positions.start <= other.positions.start and other.positions.stop <= self.positions.stop)
 
 
-def _block_offset(document, old, start, stop):
-    """Locate this exact contiguous block in the old file. Context distinguishes repeated occurrences."""
+def _unique_block_offset(document, old, start, stop):
     block = document[start:stop]
-    size = len(block)
 
     def occurrences(lines):
-        return [i for i, line in enumerate(lines) if line == block[0] and lines[i:i + size] == block]
-
-    def context(i, j):
-        left = 0
-        while left < min(i, j) and document[i - left - 1] == old[j - left - 1]:
-            left += 1
-        right = 0
-        limit = min(len(document) - i, len(old) - j) - size
-        while right < limit and document[i + size + right] == old[j + size + right]:
-            right += 1
-        return left + right
+        return [i for i, line in enumerate(lines) if line == block[0] and lines[i:i + len(block)] == block]
 
     prior = occurrences(old)
-    if not prior:
-        return None
-    current = occurrences(document)
-    if len(prior) == len(current) == 1:
+    if len(prior) == 1 and len(occurrences(document)) == 1:
         return prior[0]
-    # Require a reciprocal match. One previously cited call cannot cover both copies after duplication.
-    scores = {j: context(start, j) for j in prior}
-    best = max(scores.values())
-    prior = [j for j in prior if scores[j] == best]
-    if len(prior) == 1 and all(context(i, prior[0]) < best for i in current if i != start):
-        return prior[0]
-    # Identical surrounding text can leave a tie. Preserve occurrence order within unchanged blocks.
-    for i, j, length in SequenceMatcher(None, document, old, autojunk=False).get_matching_blocks():
-        if i <= start and stop <= i + length:
-            mapped = j + start - i
-            if mapped in prior and all(context(k, mapped) <= best for k in current):
-                return mapped
     return None
 
 
-def _map_positions(document, positions, old):
+def _map_positions(document, positions, old, alignment):
     """Current -> historical offsets, retaining adjacency inside cited ranges and order between ranges."""
     if old is None:
         return None
@@ -655,11 +628,15 @@ def _map_positions(document, positions, old):
         return {i: i for i in positions}
     if not document or len(positions) == len(document):
         return None  # a complete script also witnesses the absence of a leading guard or a final operation
+    _, matched = alignment(old, document)
     mapped = {}
     previous = -1
     for _, group in groupby(enumerate(sorted(positions)), key=lambda pair: pair[1] - pair[0]):
         run = [pos for _, pos in group]
-        offset = _block_offset(document, old, run[0], run[-1] + 1)
+        offset = matched.get(run[0])
+        if offset is None or any(matched.get(i) != offset + i - run[0] for i in run):
+            # A unique intact block can be identified even when a larger match took one of its duplicate lines.
+            offset = _unique_block_offset(document, old, run[0], run[-1] + 1)
         if offset is None or offset <= previous:
             return None
         mapped.update(zip(run, range(offset, offset + len(run))))
@@ -672,6 +649,14 @@ class SourceCoverage:
     def __init__(self, read):
         self.read = read
         self.revisions = {}
+        self.alignments = {}
+
+    def alignment(self, old, document):
+        key = (old, document)
+        if key not in self.alignments:
+            matcher = SequenceMatcher(None, old, document, autojunk=False)
+            self.alignments[key] = matcher, _matched_occurrences(old, document, matcher)
+        return self.alignments[key]
 
     def remember(self, head, traces):
         for trace in filter(None, traces):
@@ -695,7 +680,7 @@ class SourceCoverage:
                     witness = self.read(head, path)
                     files[path] = (witness.document if witness is not None else None, set())
                 old, cited = files[path]
-                mapped = _map_positions(document, positions, old)
+                mapped = _map_positions(document, positions, old, self.alignment)
                 if mapped is None:
                     break
                 covered.update((path, i) for i, j in mapped.items() if j in cited)
@@ -711,16 +696,20 @@ class SourceCoverage:
         if not remaining or support is not None:
             return bool(remaining)
         unseen = {pos for _, pos in remaining}
-        versions = [files[trace.path] for files in self.revisions.values()
-                    if trace.path in files and files[trace.path][1]]
+        versions = {}
+        for files in self.revisions.values():
+            old, cited = files.get(trace.path, (None, ()))
+            if cited:
+                versions.setdefault(old, set()).update(cited)
         if not versions:
             return True
         whole = len(trace.positions) == len(trace.document)
         start, stop = trace.positions.start, trace.positions.stop
-        for old, cited in versions:
+        for old, cited in versions.items():
             if old == trace.document:
                 continue
-            for tag, a, b, c, d in SequenceMatcher(None, old, trace.document, autojunk=False).get_opcodes():
+            matcher, mapped = self.alignment(old, trace.document)
+            for tag, a, b, c, d in matcher.get_opcodes():
                 if tag == "equal":
                     continue
                 if a < b:
@@ -732,7 +721,7 @@ class SourceCoverage:
                 if not whole and not cited_edit:
                     continue
                 if c < d:
-                    witness = range(c, d)
+                    witness = (i for i in range(c, d) if i not in mapped)
                 elif whole or start < c < stop:
                     # A deletion is witnessed by the join between its surviving neighbors, or a file boundary.
                     witness = range(max(0, c - 1), min(len(trace.document), c + 1)) if trace.document else (None,)
@@ -740,33 +729,48 @@ class SourceCoverage:
                     continue
                 if not unseen.isdisjoint(witness):
                     return True
-            if _reorders_cited_lines(trace, old, cited, unseen):
+            if _reorders_cited_blocks(trace, mapped, cited, unseen, whole):
                 return True
         return False
 
 
-def _reorders_cited_lines(trace, old, cited, unseen):
-    """A pair of identifiable, previously cited occurrences crosses inside the submitted range."""
-    if (len(trace.positions) < 2 or len(cited) < 2 or
-            _map_positions(trace.document, trace.positions, old) is not None):
-        return False
-    old_counts, current_counts = Counter(old), Counter(trace.document)
-    offsets = {old[i]: i for i in cited}
+def _matched_occurrences(old, document, matcher):
+    """Match unchanged blocks first, then moved blocks and remaining equal lines. Each old offset is used once."""
+    mapped = {b + k: a + k for a, b, length in matcher.get_matching_blocks() for k in range(length)}
+    used = set(mapped.values())
+    before = [i for i in range(len(old)) if i not in used]
+    after = [i for i in range(len(document)) if i not in mapped]
+    moved = SequenceMatcher(None, [old[i] for i in before], [document[i] for i in after], autojunk=False)
+    for a, b, length in moved.get_matching_blocks():
+        for k in range(length):
+            mapped[after[b + k]] = before[a + k]
+            used.add(before[a + k])
+    remaining = {}
+    for i in reversed(before):
+        if i not in used:
+            remaining.setdefault(old[i], []).append(i)
+    for i in after:
+        if i not in mapped and remaining.get(document[i]):
+            mapped[i] = remaining[document[i]].pop()
+    return mapped
+
+
+def _reorders_cited_blocks(trace, mapped, cited, unseen, whole):
+    """Charge a new ordering between intact blocks once, regardless of padding within an already cited block."""
     furthest = furthest_unseen = -1
-    for i in trace.positions:
-        line = trace.document[i]
-        if line not in offsets:
+    for shift, block in groupby(trace.positions, key=lambda i: mapped[i] - i if i in mapped else None):
+        if shift is None:
             continue
-        j = offsets[line]
-        if old_counts[line] != 1 or current_counts[line] != 1:
-            j = _block_offset(trace.document, old, i, i + 1)
-            if j not in cited:
-                continue
-        if j < furthest_unseen or (i in unseen and j < furthest):
+        anchors = [i for i in block if whole or mapped[i] in cited]
+        if not anchors:
+            continue
+        start, end = mapped[anchors[0]], mapped[anchors[-1]]
+        new = all(i in unseen for i in anchors)
+        if start < furthest_unseen or (new and start < furthest):
             return True
-        furthest = max(furthest, j)
-        if i in unseen:
-            furthest_unseen = max(furthest_unseen, j)
+        furthest = max(furthest, end)
+        if new:
+            furthest_unseen = max(furthest_unseen, end)
     return False
 
 

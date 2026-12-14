@@ -309,6 +309,8 @@ kept.
     A revision can credit that edit only if the whole submitted trace existed together there.
     A bounded range can establish a change in the relative order of previously cited statements,
     including when the enclosing function moves. The function header and return need not be cited.
+    Across revisions, each old occurrence matches at most one new occurrence in the file alignment.
+    An intact block carries its existing lines when moved. Its changed order earns credit once.
     Extending an already reviewed edit through unchanged lines earns no further credit.
 
   The first use of an owned requirement for another finding can justify dispatch for that finding.
