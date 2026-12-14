@@ -30,6 +30,8 @@ by deterministic comparison; reworded, repeated or regenerated evidence earns no
 import json
 import posixpath
 import re
+from difflib import SequenceMatcher
+from typing import NamedTuple
 
 DECISIONS_BY_TYPE = {
     "intermediate": {"changes_required", "checkpoint_passed", "blocked"},
@@ -75,6 +77,13 @@ def entry_obligation(entry):
         return True
     finding = entry.get("finding") or {}
     return entry.get("category") == "defect" and not is_follow_up(finding)
+
+
+def unresolved_correctness(entry):
+    if not entry_obligation(entry):
+        return False
+    last = (entry.get("assessments") or [{}])[-1]
+    return entry["status"] != "resolved" or last.get("assessment") not in ("fix_verified", "rebuttal_accepted")
 
 
 TOKEN_PREFIXES = ("file:", "evidence:", "gate:", "guarantee:", "instruction:", "amendment:", "exit:")
@@ -123,6 +132,11 @@ def ledger_problems(ledger):
                 not isinstance(item.get("disposition"), str) or item["disposition"] not in COMPATIBLE_ASSESSMENTS
                 for item in history):
             problems.append(f"{fid}: malformed disposition history")
+        assessments = entry.get("assessments", [])
+        if not isinstance(assessments, list) or any(not isinstance(a, dict) or
+                not isinstance(a.get("assessment"), str) or
+                a["assessment"] not in POSITIVE_ASSESSMENTS | REJECTING_ASSESSMENTS for a in assessments):
+            problems.append(f"{fid}: malformed reviewer assessment history")
         finding = entry.get("finding") or {}
         if not isinstance(finding, dict):
             problems.append(f"{fid}: malformed ledger finding")
@@ -415,6 +429,7 @@ def verdict_ledger(previous, result):
     for a in result["prior_finding_assessments"]:
         entry = ledger.get(a["finding_id"])
         if entry is not None:  # semantic validation reports unknown assessments
+            entry["assessments"] = [*entry.get("assessments", []), {"round": number, **a}]
             entry["status"] = "resolved" if a["assessment"] in POSITIVE_ASSESSMENTS else "open"
     for f in result["findings"]:
         entry = ledger.setdefault(f["id"], {"first_round": number, "rounds_open": 0})
@@ -436,9 +451,8 @@ def verdict_ledger(previous, result):
                 ledger[child]["correctness_obligation"] = True
                 frontier.append(child)
     for entry in ledger.values():
-        last = (entry.get("dispositions") or [{}])[-1]
-        if entry["status"] == "resolved" and entry_obligation(entry) and last.get("disposition") == "deferred_optional":
-            entry["status"] = "open"  # an earlier deferral cannot discharge newly inherited correctness
+        if unresolved_correctness(entry):
+            entry["status"] = "open"
     return ledger
 
 
@@ -527,17 +541,42 @@ def source_path(reference):
     return posixpath.normpath(reference)
 
 
-def source_lines(traces):
-    """Union of (tracked path, nonblank line content) from the supplied Git witnesses, irrespective of range boundaries."""
-    return {(path, line) for path, lines in filter(None, traces) for line in lines}
+class SourceRange(NamedTuple):
+    path: str
+    document: tuple  # ordered nonblank Git blob lines
+    positions: range  # offsets into document, so blank padding changes no citation
+
+    def contains(self, other):
+        return (self.path == other.path and self.document == other.document
+                and self.positions.start <= other.positions.start and other.positions.stop <= self.positions.stop)
 
 
-def trace_covered(trace, earlier):
-    """A previously reviewed run of whole source lines includes all of its subranges."""
-    path, lines = trace
-    content = "\n" + "\n".join(lines) + "\n"
-    return any(path == previous_path and content in "\n" + "\n".join(previous_lines) + "\n"
-               for previous_path, previous_lines in earlier)
+class SourceCoverage:
+    """Remember cited occurrences per file version. Across versions, match unchanged lines in order."""
+    def __init__(self, traces=()):
+        self.files = {}
+        self.remember(traces)
+
+    def remember(self, traces):
+        for trace in filter(None, traces):
+            versions = self.files.setdefault(trace.path, {})
+            versions.setdefault(trace.document, set()).update(trace.positions)
+
+    def adds_lines(self, trace):
+        if trace is None:
+            return False
+        versions = self.files.get(trace.path, {})
+        unseen = set(trace.positions).difference(versions.get(trace.document, ()))
+        for old, cited in versions.items():
+            if not unseen:
+                break
+            if old == trace.document:
+                continue
+            for before, after, length in SequenceMatcher(None, old, trace.document, autojunk=False).get_matching_blocks():
+                start = max(after, trace.positions.start)
+                stop = min(after + length, trace.positions.stop)
+                unseen.difference_update(i for i in range(start, stop) if before + i - after in cited)
+        return bool(unseen)
 
 
 def evidence_identity(item, gate_key=None):
@@ -574,7 +613,7 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
     - a completed gate outcome differs from the last review of the checkpoint;
     - a new source file or contract reference suffices;
     - a new supporting trace can corroborate an already cited source or a distinct observation on the same head."""
-    reviewed_lines = source_lines(reviewed_traces)
+    coverage = SourceCoverage(reviewed_traces)
     new = []
     for item in delta or []:
         kind, ident = evidence_identity(item, gate_key)
@@ -584,8 +623,7 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
             continue
         primary_new = (kind, ident) not in seen
         # Admission supplies these witnesses together for corroborated items. An observation has only support.
-        supplied_lines = source_lines((item.get("support_key"), item.get("primary_trace")))
-        trace_new = not supplied_lines.issubset(reviewed_lines)
+        trace_new = coverage.adds_lines(item.get("support_key")) or coverage.adds_lines(item.get("primary_trace"))
         if kind == "observation":
             if not primary_new or ("label", evidence_label(item)) in seen:
                 continue

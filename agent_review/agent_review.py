@@ -3194,7 +3194,8 @@ class Controller:
             rounds |= {ledger[f].get("first_round") for f in fids if ledger[f].get("related_to")}
             rounds |= {ledger[f].get("first_round") for f in fids if root != f and ledger[f].get("first_round")
                        and not ledger[f].get("related_to")}  # a later finding grouped by a shared acceptance ID
-            corrections, cited, rebuttal_evidence, cited_lines = [], set(), set(), set()
+            corrections, cited, rebuttal_evidence = [], set(), set()
+            coverage = review_policy.SourceCoverage()
             rebutted_before = False
             for r in self.state["rounds"]:
                 if r["status"] != "accepted":
@@ -3204,7 +3205,7 @@ class Controller:
                 rebutted = {d["finding_id"] for d in mine if d["disposition"] == "rebutted"}
                 report = r.get("report") or {}
                 runs = (r.get("policy_inputs") or {}).get("gate_runs") or {}
-                bound, traces = set(), set()
+                bound, traces, observation_support = set(), set(), set()
                 for disposition in mine:
                     if disposition["disposition"] != "rebutted":
                         continue
@@ -3225,19 +3226,21 @@ class Controller:
                         label = review_policy.evidence_label(item)
                         if label in (r.get("policy_inputs") or {}).get("new_evidence", []):
                             bound.add(("observation", label))
-                        continue  # admission already assessed this observation together with its support
+                        if item.get("support"):
+                            observation_support.add(self.source_witness(r["H"], item["support"]))
+                        continue  # the label determines novelty; its support stays in the obligation's history
                     else:
                         bound.add(review_policy.evidence_identity(item))
                     if item.get("support"):
                         traces.add(self.source_witness(r["H"], item["support"]))
-                lines = review_policy.source_lines(traces)
-                new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or lines - cited_lines)
+                new_source = any(coverage.adds_lines(trace) for trace in traces)
+                new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or new_source)
                 attempt = bool(commits - cited or new_rebuttal)
                 if r["round"] in rounds and attempt:  # a fix already cited earlier is not a new attempt
                     corrections.append(r)
                 cited |= commits
                 rebuttal_evidence.update(bound)
-                cited_lines.update(lines)
+                coverage.remember(traces | observation_support)
                 rebutted_before = rebutted_before or bool(rebutted)
             if len(corrections) >= 2:
                 required[root] = corrections
@@ -3329,12 +3332,16 @@ class Controller:
         lines = (read or self.source_text)(head, path)
         if lines is None:
             return None
+        document = tuple(line for line in lines if line.strip())
+        positions = range(len(document))
         if match:
             start, end = int(match[2]), int(match[3] or match[2])
             if not 1 <= start <= end <= len(lines):
                 return None
-            lines = lines[start - 1:end]
-        return review_policy.source_path(path), tuple(line for line in lines if line.strip())
+            offset = sum(1 for line in lines[:start - 1] if line.strip())
+            count = sum(1 for line in lines[start - 1:end] if line.strip())
+            positions = range(offset, offset + count)
+        return review_policy.SourceRange(review_policy.source_path(path), document, positions)
 
     def deferral_authority(self, report, delta):
         """(refusal or None, {finding: amendment reference}). Deferring a blocking finding that is not a correctness
@@ -3386,9 +3393,8 @@ class Controller:
                 key = self.source_witness(head, item["support"], lines)
                 primary = self.source_witness(head, item["reference"], lines) if item["kind"] == "source" else None
                 if (not key or not re.search(r":\d+(?:-\d+)?$", item["support"].strip())
-                        or not key[1] or item["kind"] not in ("source", "observation")
-                        or (primary and (not primary[1] or review_policy.trace_covered(key, [primary])
-                                         or review_policy.trace_covered(primary, [key])))):
+                        or not key.positions or item["kind"] not in ("source", "observation")
+                        or (primary and (not primary.positions or primary.contains(key) or key.contains(primary)))):
                     problems.append("support must cite an independent, nonempty tracked line range for a source or observation")
                 item = dict(item, support_key=key, primary_trace=primary)
             supported.append(item)
@@ -5548,8 +5554,6 @@ class Controller:
                        + "); re-run the gates and submit a report for review")
         cp = self.checkpoint
         ledger = review_policy.verdict_ledger(self.state.get("findings", {}), result)
-        for a in result["prior_finding_assessments"]:
-            ledger[a["finding_id"]].setdefault("assessments", []).append({"round": rnd["round"], **a})
         self.state["findings"] = ledger
         previous = [r for r in self.state["rounds"] if r.get("status") == "accepted" and r is not rnd
                     and r["checkpoint_id"] == rnd["checkpoint_id"]]
@@ -8066,7 +8070,7 @@ class Controller:
         if uncovered:
             reasons.append("committed records lack delivered parts of " + ", ".join(uncovered))
         open_defects = sorted(fid for fid, e in self.state.get("findings", {}).items()
-                              if review_policy.entry_obligation(e) and e.get("status") != "resolved")
+                              if review_policy.unresolved_correctness(e))
         if open_defects:  # protocol section 11: actionable correctness findings need accepted dispositions
             reasons.append("actionable correctness findings without an accepted disposition: " + ", ".join(open_defects))
         if unresolved:

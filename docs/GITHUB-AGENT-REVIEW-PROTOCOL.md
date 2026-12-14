@@ -263,7 +263,8 @@ kept.
   name only earlier ledger findings. Findings that cite the same owned
   acceptance ID, required `gate:<id>` or specific `exit:<n>` of one checkpoint share an obligation too.
   Validation and persistence use the obligations resulting from the entire verdict. When a parent becomes a
-  defect, its linked child inherits correctness in that verdict. An earlier deferral reopens for disposition. A repair
+  defect, its linked child inherits correctness in that verdict. An earlier deferral reopens for disposition.
+  Correctness closes on the reviewer's accepted fix or rebuttal. A later developer entry alone cannot close it. A repair
   of the obligation counts as unsuccessful when it is rejected, or when a
   verified repair is followed by a continuing finding. Reusing a fix commit
   counts once. Repeating a rebuttal with the same bound evidence on a sibling's repair counts once.
@@ -292,7 +293,8 @@ kept.
     have the same identity. A source trace in the same file may cite an independent corroborating
     range in `support`. Primary and supporting citations share one history, including the subranges of a cited
     range. A previously uncited primary file qualifies even with familiar supporting lines. With a corroborating
-    range, either citation may supply new nonblank source lines from its file.
+    range, either citation may supply new nonblank source lines from its file. Comparison tracks occurrences
+    in source order, mapping unchanged runs of lines across file revisions.
 
   A new observation needs a distinguishable citation. Free-form observations need a distinct observed result and a new corroborating range
   when used on an unchanged candidate or to satisfy a diagnosis.

@@ -450,11 +450,30 @@ class MaterialityTests(ConvergenceFixture, unittest.TestCase):
                      "why_repairs_failed": "both attempts missed the restart caller",
                      "required_property": "restart restores the saved value",
                      "changed_approach": "repair recovery at the shared entry point", "new_evidence": delta["shows"]}
-        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[delta], cite=cite, diagnoses=[diagnosis])
+        # The resolved child is mentioned in the report, but only its parent can be assessed in this round.
+        code, out = self.review(env, [fixed("R1-F1", fix), rebutted("R2-F1")],
+                                evidence_delta=[delta], cite=cite, diagnoses=[diagnosis])
         self.assertEqual(ar.EXIT_OK, code, out)
         ledger = self.state(env)["findings"]
         self.assertEqual(("open", True), (ledger["R2-F1"]["status"], ledger["R2-F1"]["correctness_obligation"]))
         self.assertEqual(["R1-F1", "R2-F1"], self.state(env)["pending_findings"])
+
+        fix = self.change(env)
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": assessments} for assessments in (
+            [("R1-F1", "fix_verified")], [("R1-F1", "fix_verified"), ("R2-F1", "fix_verified")])]
+        proof = item("source", "lib.py:1", "recovery restores the retained value", ["R1-F1"])
+        code, out = self.review(env, [fixed("R1-F1", fix), fixed("R2-F1", fix)], evidence_delta=[proof],
+                                cite=cite, diagnoses=[dict(diagnosis, new_evidence=proof["shows"])])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertIn("R2-F1", " ".join(self.reasons(env)))
+        self.assertEqual([], self.state(env)["pending_findings"])
+        code, ctx = self.cli(env, "check-review", "--round", "5")
+        self.assertEqual(ar.EXIT_OK, code, ctx)
+        ctx["qualification_due"] = ["full"]
+        for attempt, valid in ((1, False), (2, True)):
+            result = ar.read_json(env.dir / f"rounds/r05/result-{attempt}.json")
+            result["decision"] = RP.STAGED_DECISION
+            self.assertEqual(valid, not RP.semantic_problems(result, ctx))
 
     def test_invalid_output_on_every_attempt_never_becomes_approval(self):
         env = self.make_env()
@@ -1029,11 +1048,75 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             if code == ar.EXIT_BLOCKED and number < 4:
                 self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
 
+    def test_observation_support_is_remembered_when_carried_in_a_disposition(self):
+        env = self.make_env()
+        self.first_round(env, finding("R1-F1"), finding("R1-F2"))
+        for number in (2, 3, 4):
+            sibling = f"R{number - 1}-F2"
+            fix = self.change(env)
+            observation = dict(item("observation", "restart-log", "0 restart events", ["R1-F1"]), support="lib.py:1")
+            if number == 4:
+                observation.update(reference="crash-log", shows="2 restarts after a crash", support="caller.py:1")
+            env.reviewer.script = [{"decision": "changes_required", "findings": [
+                finding("R1-F1"), finding(f"R{number}-F2")], "assessments": [
+                    ("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+            response = rebutted("R1-F1", "see log" if number == 2 else "lib.py:1")
+            code, out = self.review(env, [response, fixed(sibling, fix)], evidence_delta=[observation])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(number, len(env.reviewer.calls))
+            self.assertEqual(["R1-F1"] if number == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+            if code == ar.EXIT_BLOCKED and number < 4:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+
+    def test_second_lock_check_is_new_for_dispatch_and_diagnosis(self):
+        source = "check_lock()\nreload()\ncheck_lock()\n"
+        old = dict(item("source", "caller.py:1", "checks the lock before reload"), support="helper.py:1-2")
+        extended = dict(old, support="helper.py:1-3", shows="checks the lock again after reload", finding_ids=["R1-F1"])
+        env = self.make_env(extra_files={"helper.py": source})
+        self.first_round(env, evidence_delta=[old])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "rebuttal_rejected")]}]
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[extended])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)  # review reached the unchanged-candidate no-progress stop
+        self.assertEqual(2, len(env.reviewer.calls))
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+        self.assertEqual(ar.EXIT_USAGE, self.review(env, [rebutted("R1-F1")], evidence_delta=[extended])[0])
+        self.assertEqual(2, len(env.reviewer.calls))
+
+        env = self.make_env(extra_files={"helper.py": source})
+        self.first_round(env, finding("R1-F1"), finding("R1-F2"))
+        for number, support in ((2, "helper.py:1-2"), (3, "helper.py:2-3"), (4, "helper.py:2-4")):
+            sibling = f"R{number - 1}-F2"
+            fix = self.change(env, "helper.py", "# sibling-only edit\n" + source) if number == 3 else self.change(env)
+            trace = dict(extended, support=support)
+            env.reviewer.script = [{"decision": "changes_required", "findings": [
+                finding("R1-F1"), finding(f"R{number}-F2")], "assessments": [
+                    ("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+            code, out = self.review(env, [rebutted("R1-F1"), fixed(sibling, fix)], evidence_delta=[trace])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(["R1-F1"] if number == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+            if code == ar.EXIT_BLOCKED and number < 4:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+
     def test_same_checkpoint_exit_condition_groups_changing_ids(self):
         env = self.make_env()
         self.repeat(env, lambda fid, prev: finding(fid, reference="exit:2"))
         self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
         self.diagnosed(env, "R3-F1")
+
+    def test_reordered_calls_count_as_a_distinct_source_rebuttal(self):
+        env = self.make_env(extra_files={"helper.py": "check_lock()\nreload()\n"})
+        self.first_round(env, finding("R1-F1"), finding("R1-F2"))
+        for number in (2, 3):
+            sibling = f"R{number - 1}-F2"
+            fix = self.change(env) if number == 2 else self.change(env, "helper.py", "reload()\ncheck_lock()\n")
+            trace = item("source", "helper.py:1-2", "inspect where the helper checks the lock", ["R1-F1"])
+            env.reviewer.script = [{"decision": "changes_required", "findings": [
+                finding("R1-F1"), finding(f"R{number}-F2")], "assessments": [
+                    ("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+            code, out = self.review(env, [rebutted("R1-F1"), fixed(sibling, fix)], evidence_delta=[trace])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(["R1-F1"] if number == 3 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
 
     def test_a_rebuttal_diagnosis_can_rest_on_decisive_source_evidence(self):
         env = self.make_env()
