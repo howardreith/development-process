@@ -679,12 +679,15 @@ class SourceCoverage:
             _, cited = files.setdefault(trace.path, (trace.document, set()))
             cited.update(trace.evidence_positions)
 
-    def adds_lines(self, *traces):
+    def adds_lines(self, *traces, context=None, edge=None):
         requested = {}
         for trace in filter(None, traces):
             if trace.evidence_positions:
                 requested.setdefault((trace.path, trace.document), set()).update(trace.evidence_positions)
         unseen = {(path, i) for (path, _), positions in requested.items() for i in positions}
+        if context is not None:
+            # The adjacent code must coexist with the edit. Only the edited positions earn novelty credit.
+            requested[(context.path, context.document)].update(context.evidence_positions)
         for head, files in self.revisions.items():
             if not unseen:
                 break
@@ -695,34 +698,51 @@ class SourceCoverage:
                     files[path] = (witness.document if witness is not None else None, set())
                 old, cited = files[path]
                 mapped = _map_positions(document, positions, old)
-                if mapped is None:
+                if mapped is None or (document and (
+                        (edge == "start" and mapped.get(0) != 0) or
+                        (edge == "end" and mapped.get(len(document) - 1) != len(old) - 1))):
                     break
                 covered.update((path, i) for i, j in mapped.items() if j in cited)
             else:  # every file and every range coexisted in this revision
                 unseen.difference_update(covered)
         return bool(unseen)
 
-    def changed_citation(self, trace):
-        """An unsupported source citation needs a change to previously cited code, beyond a new location."""
-        if not trace or not self.adds_lines(trace):
+    def new_source(self, trace, support=None):
+        """One rule for checkpoint admission and obligation-local attempts. Standalone novelty belongs to the edit."""
+        if not trace or not trace.evidence_positions:
             return False
-        for files in self.revisions.values():
-            old, cited = files.get(trace.path, (None, ()))
-            if not cited or old == trace.document:
+        if support:
+            return self.adds_lines(trace, support)
+        versions = [files[trace.path] for files in self.revisions.values()
+                    if trace.path in files and files[trace.path][1]]
+        if not versions:
+            return True
+        if not self.adds_lines(trace):
+            return False
+        whole = len(trace.positions) == len(trace.document)
+        start, stop = trace.positions.start, trace.positions.stop
+        for old, cited in versions:
+            if old == trace.document:
                 continue
-            if len(trace.positions) == len(trace.document):
-                return True
-            # A partial citation can show an edited region: a replacement, an insertion between
-            # cited lines, or the new adjacency left by deleting previously cited code.
-            start, stop = trace.positions.start, trace.positions.stop
             for tag, a, b, c, d in SequenceMatcher(None, old, trace.document, autojunk=False).get_opcodes():
                 if tag == "equal":
                     continue
-                covers_edit = max(c, start) < min(d, stop) if c < d else start < c < stop
                 cited_edit = (not cited.isdisjoint(range(a, b)) if a < b else
                               (a == 0 or a - 1 in cited) and (a == len(old) or a in cited))
-                if covers_edit and cited_edit:
-                    return True
+                if not whole and not cited_edit:
+                    continue
+                if c < d:
+                    lo, hi = max(start, c), min(stop, d)
+                    edit = trace._replace(positions=range(lo, hi))
+                    neighbors = trace._replace(positions=range(max(start, lo - 1), min(stop, hi + 1)))
+                    if lo < hi and self.adds_lines(edit, context=neighbors):
+                        return True
+                elif whole or start < c < stop:
+                    # A deletion is witnessed by the join between its surviving neighbors, or a file boundary.
+                    join = trace._replace(positions=range(max(0, c - 1), min(len(trace.document), c + 1)))
+                    edge = "start" if c == 0 else "end" if c == len(trace.document) else None
+                    if self.adds_lines(join, edge=edge):
+                        return True
         return False
 
 
@@ -769,7 +789,7 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
             continue
         primary_new = (kind, ident) not in seen
         primary, support = item.get("primary_trace"), item.get("support_key")
-        trace_new = coverage.adds_lines(primary, support) if support else coverage.changed_citation(primary)
+        trace_new = coverage.new_source(primary, support) if primary else coverage.adds_lines(support)
         if kind == "observation":
             if not primary_new or ("label", evidence_label(item)) in seen:
                 continue
@@ -783,6 +803,32 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
 def new_gate_runs(gate_runs, previous_runs):
     return [f"gate:{key}={outcome}" for key, outcome in sorted(gate_runs.items())
             if previous_runs.get(key) != outcome]
+
+
+def new_requirement_bindings(delta, earlier, owned, checkpoint_new):
+    """A known owned requirement can first answer another finding without becoming a new verdict origin."""
+    published_now = {item["reference"].strip() for item in checkpoint_new if item["kind"] == "contract"}
+    candidates = [item for item in delta if item["kind"] == "contract"
+                  and item["reference"].strip() in owned and item["reference"].strip() not in published_now]
+    bindings = {item["reference"].strip(): set() for item in candidates}
+    if not bindings:
+        return []
+    for report in earlier:
+        for item in report.get("evidence_delta") or []:
+            ref = item["reference"].strip()
+            if item["kind"] == "contract" and ref in bindings:
+                bindings[ref].update(item["finding_ids"])
+        for disposition in report.get("dispositions") or []:
+            ref = disposition["evidence"].strip()
+            if ref in bindings:
+                bindings[ref].add(disposition["finding_id"])
+    new = []
+    for item in candidates:
+        prior = bindings[item["reference"].strip()]
+        ids = set(item["finding_ids"]) - prior
+        if ids:
+            new.append(dict(item, finding_ids=sorted(ids), prior_requirement_findings=sorted(prior)))
+    return new
 
 
 def evidence_label(item, gate_key=None, runs=None):

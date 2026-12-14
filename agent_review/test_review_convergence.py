@@ -1508,6 +1508,99 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
         self.diagnosed(env, "R3-F1")
 
+    def test_reviewed_edit_cannot_lend_novelty_to_an_unchanged_comment(self):
+        env = self.make_env(extra_files={"policy.toml": "retry_limit = 3\n# the retry limit\nother = 1\n"})
+        trace = item("source", "policy.toml:1", "configured retry limit")
+        self.first_round(env, evidence_delta=[trace])
+        fix = self.change(env, "policy.toml", "retry_limit = 0\n# the retry limit\nother = 1\n")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assert_new_trace_reviewed_once(env, trace)
+        for ref in ("policy.toml:1-2", "policy.toml"):
+            widened = dict(trace, reference=ref, finding_ids=["R1-F1"])
+            env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                    "assessments": [("R1-F1", "rebuttal_rejected")]}]
+            code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[widened],
+                                    diagnoses=[dict(self.DIAGNOSIS, finding_id="R1-F1")])
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("adds no new evidence", out["refused"])
+            self.assertEqual(3, len(env.reviewer.calls))
+
+    def test_standalone_stale_range_counts_once_in_both_report_fields(self):
+        source = "retry_limit = 3\n# the retry limit\nother = 1\n"
+        for in_disposition in (False, True):
+            with self.subTest(in_disposition=in_disposition):
+                env = self.make_env(extra_files={"policy.toml": source})
+                self.first_round(env, finding("R1-F1"), finding("R1-F2"))
+                for n in (2, 3, 4):
+                    sibling = f"R{n-1}-F2"
+                    fix = self.change(env, "policy.toml", source.replace("= 3", "= 0")) if n == 4 else self.change(env)
+                    ref = "policy.toml:1" if n == 2 else "policy.toml:1-2"
+                    delta = [] if in_disposition else [item("source", ref, "configured retry limit", ["R1-F1"])]
+                    response = rebutted("R1-F1", ref if in_disposition else "see bound source")
+                    env.reviewer.script = [{"decision": "changes_required", "findings": [
+                        finding("R1-F1"), finding(f"R{n}-F2")], "assessments": [
+                            ("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+                    code, out = self.review(env, [response, fixed(sibling, fix)], evidence_delta=delta)
+                    self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+                    self.assertEqual(n, len(env.reviewer.calls))
+                    if n == 3:
+                        self.assertEqual([], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+                    self.assertEqual(["R1-F1"] if n == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+                    if code == ar.EXIT_BLOCKED and n < 4:
+                        self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+
+    def test_owned_requirement_first_binding_to_a_second_finding_is_not_a_new_origin(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1", "A2"]})
+        self.first_round(env)
+        proof = item("contract", "A1", "the owner requires retry on restart", ["R1-F1"])
+        second = finding("R2-F1", reference="A2")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [second],
+                                "assessments": [("R1-F1", "rebuttal_accepted")]}]
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[proof])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        proof = dict(proof, finding_ids=["R2-F1"])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [second],
+                                "assessments": [("R2-F1", "rebuttal_rejected")]}]
+        code, out = self.review(env, [rebutted("R2-F1")], evidence_delta=[proof])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertEqual(3, len(env.reviewer.calls))
+        self.assertEqual([], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+        result = ar.read_json(env.dir / "rounds" / "r03" / "result-1.json")
+        result["findings"].append(finding("R3-F1", origin="new_evidence", reference="A2, evidence:contract:A1"))
+        check, verdict = self.check(env, result, "--round", "3")
+        self.assertEqual(ar.EXIT_BLOCKED, check, verdict)
+        self.assertTrue(any("not new evidence" in reason for reason in verdict["reasons"]))
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+        self.assertEqual(ar.EXIT_USAGE, self.review(env, [rebutted("R2-F1")], evidence_delta=[proof])[0])
+        self.assertEqual(3, len(env.reviewer.calls))
+
+    def test_requirement_with_mixed_bindings_only_covers_its_new_finding(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1"]})
+        fids = ["R1-F1", "R1-F2"]
+        self.first_round(env, *(finding(fid) for fid in fids))
+        self.change(env)
+        responses = [rebutted(fid) for fid in fids]
+        proof = item("contract", "A1", "the required restart behavior", [fids[0]])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding(fid) for fid in fids],
+                                "assessments": [(fid, "rebuttal_rejected") for fid in fids]}]
+        code, out = self.review(env, responses, evidence_delta=[proof])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        both = dict(proof, finding_ids=fids)
+        code, out = self.review(env, responses, evidence_delta=[both])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("adds no new evidence for: R1-F1", out["refused"])
+        self.assertEqual(2, len(env.reviewer.calls))
+        env.reviewer.script = [{"decision": "ready_for_owner_review",
+                                "assessments": [(fid, "rebuttal_accepted") for fid in fids]}]
+        separate = item("source", "caller.py:1", "the caller enforces the requirement", [fids[0]])
+        code, out = self.review(env, responses, evidence_delta=[both, separate])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(3, len(env.reviewer.calls))
+        self.assertEqual(["source:caller.py:1"], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+
     def test_same_checkpoint_exit_condition_groups_changing_ids(self):
         env = self.make_env()
         self.repeat(env, lambda fid, prev: finding(fid, reference="exit:2"))

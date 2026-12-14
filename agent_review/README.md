@@ -747,6 +747,7 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   argument. Simple runs also accept `unit` or `focused -- caseA`. The previous review supplies the comparison
   outcome. A citation in a disposition still counts when moved to another report field.
   A standalone source item can show a changed file in full or an edit within previously cited lines.
+  Once the edit has been reviewed, extending its citation through unchanged lines earns no review.
   Use the tracked path itself for an emptied hook. To show an independent trace in a previously cited module, set `support` to a second tracked `path:line-range`
   that corroborates the finding. The controller compares the lines at the cited commits across both citation
   fields. Either half of a corroborated trace can supply a new occurrence of a line. A second lock check
@@ -758,6 +759,8 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   Give each observation a distinguishable citation, such as the specific measurement in a run log.
   Bind a shared measurement to its findings in one row. The reviewer judges what it establishes. A free-form observation used on an
   unchanged candidate or for diagnosis also needs a distinct result in `shows` and a new supporting range.
+  An owned requirement can first answer a different finding on the same candidate. List the finding
+  IDs it answers. The citation retains its original publication history for judging a verdict's origin.
 - **Diagnose after two unsuccessful repairs of one obligation.** `status` lists them under
   `repair_diagnoses_required`. Add a `repair_diagnoses` entry naming any finding of the obligation before
   resubmitting, and bind a new evidence item to a material member of the group. Two material findings citing the same specific

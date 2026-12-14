@@ -305,6 +305,11 @@ kept.
     cannot establish the absence of its leading guard or final operation. A standalone source citation
     can establish a changed whole file or an edit within previously cited lines. A tracked file
     emptied by a repair can be cited by path in either citation field. Blank padding is ignored.
+    Admission and diagnosis measure the novelty of a standalone citation by the edit it establishes.
+    Extending an already reviewed edit through unchanged lines earns no further credit.
+
+  The first use of an owned requirement for another finding can justify dispatch for that finding.
+  Its checkpoint-wide publication history still determines eligibility as a new-evidence origin.
 
   Each observation in a report needs a distinguishable citation. Use separate run sections for different
   measurements or put all affected finding IDs on a single measurement. Free-form observations need a distinct observed result and a new corroborating range

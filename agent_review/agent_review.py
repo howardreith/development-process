@@ -3233,7 +3233,7 @@ class Controller:
                         continue  # the label determines novelty; its support stays in the obligation's history
                     else:
                         bound.add(review_policy.evidence_identity(item))
-                new_source = any(coverage.adds_lines(*pair) for pair in traces)
+                new_source = any(coverage.new_source(*pair) for pair in traces)
                 new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or new_source)
                 attempt = bool(commits - cited or new_rebuttal)
                 if attempt:
@@ -3274,6 +3274,7 @@ class Controller:
             if evidence in previous:
                 return f"{root}: a rejected correction's evidence cannot be resubmitted as new evidence"
             if new_items is not None and not any(set(i.get("finding_ids") or []) & fids
+                    and not fids.intersection(i.get("prior_requirement_findings", ()))
                     and (i["kind"] != "observation" or i.get("support_key")) for i in new_items):
                 return (f"{root}: the diagnosis needs a discriminating observation: a new evidence_delta item bound to "
                         f"a finding of the obligation ({', '.join(sorted(fids))}): for a repair, the test or gate run "
@@ -3432,6 +3433,7 @@ class Controller:
                 coverage.remember(rnd["H"], (self.source_witness(rnd["H"], ref, lines) for ref in refs))
         new = review_policy.novel_evidence(supported, seen, runs, self.previous_gate_runs(), same,
                                            self.gate_key, coverage)
+        new += review_policy.new_requirement_bindings(supported, earlier, self.owned_ids(), new)
         if self.state.get("mode") != "foreground" or not previous or previous.get("decision") != "changes_required" \
                 or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
                 or self.binding_of(previous, "amendments") != self.current_binding("amendments") or not same:
@@ -4888,7 +4890,8 @@ class Controller:
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
                           last_report_fix_commits=fix_commits, last_report_new_evidence=[
-                              review_policy.evidence_label(item) for item in new_items if item["kind"] != "gate"],
+                              review_policy.evidence_label(item) for item in new_items
+                              if item["kind"] != "gate" and "prior_requirement_findings" not in item],
                           last_report_deferral_authority=deferral_authority,
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
