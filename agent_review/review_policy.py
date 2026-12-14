@@ -679,15 +679,13 @@ class SourceCoverage:
             _, cited = files.setdefault(trace.path, (trace.document, set()))
             cited.update(trace.evidence_positions)
 
-    def adds_lines(self, *traces, context=None, edge=None):
+    def uncited_positions(self, *traces):
+        """Positions still unseen after crediting only revisions containing the complete submitted trace."""
         requested = {}
         for trace in filter(None, traces):
             if trace.evidence_positions:
                 requested.setdefault((trace.path, trace.document), set()).update(trace.evidence_positions)
         unseen = {(path, i) for (path, _), positions in requested.items() for i in positions}
-        if context is not None:
-            # The adjacent code must coexist with the edit. Only the edited positions earn novelty credit.
-            requested[(context.path, context.document)].update(context.evidence_positions)
         for head, files in self.revisions.items():
             if not unseen:
                 break
@@ -698,27 +696,25 @@ class SourceCoverage:
                     files[path] = (witness.document if witness is not None else None, set())
                 old, cited = files[path]
                 mapped = _map_positions(document, positions, old)
-                if mapped is None or (document and (
-                        (edge == "start" and mapped.get(0) != 0) or
-                        (edge == "end" and mapped.get(len(document) - 1) != len(old) - 1))):
+                if mapped is None:
                     break
                 covered.update((path, i) for i, j in mapped.items() if j in cited)
             else:  # every file and every range coexisted in this revision
                 unseen.difference_update(covered)
-        return bool(unseen)
+        return unseen
 
     def new_source(self, trace, support=None):
         """One rule for checkpoint admission and obligation-local attempts. Standalone novelty belongs to the edit."""
         if not trace or not trace.evidence_positions:
             return False
-        if support:
-            return self.adds_lines(trace, support)
+        remaining = self.uncited_positions(trace, support)
+        if not remaining or support is not None:
+            return bool(remaining)
+        unseen = {pos for _, pos in remaining}
         versions = [files[trace.path] for files in self.revisions.values()
                     if trace.path in files and files[trace.path][1]]
         if not versions:
             return True
-        if not self.adds_lines(trace):
-            return False
         whole = len(trace.positions) == len(trace.document)
         start, stop = trace.positions.start, trace.positions.stop
         for old, cited in versions:
@@ -732,17 +728,14 @@ class SourceCoverage:
                 if not whole and not cited_edit:
                     continue
                 if c < d:
-                    lo, hi = max(start, c), min(stop, d)
-                    edit = trace._replace(positions=range(lo, hi))
-                    neighbors = trace._replace(positions=range(max(start, lo - 1), min(stop, hi + 1)))
-                    if lo < hi and self.adds_lines(edit, context=neighbors):
-                        return True
+                    witness = range(c, d)
                 elif whole or start < c < stop:
                     # A deletion is witnessed by the join between its surviving neighbors, or a file boundary.
-                    join = trace._replace(positions=range(max(0, c - 1), min(len(trace.document), c + 1)))
-                    edge = "start" if c == 0 else "end" if c == len(trace.document) else None
-                    if self.adds_lines(join, edge=edge):
-                        return True
+                    witness = range(max(0, c - 1), min(len(trace.document), c + 1)) if trace.document else (None,)
+                else:
+                    continue
+                if not unseen.isdisjoint(witness):
+                    return True
         return False
 
 
@@ -789,7 +782,7 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
             continue
         primary_new = (kind, ident) not in seen
         primary, support = item.get("primary_trace"), item.get("support_key")
-        trace_new = coverage.new_source(primary, support) if primary else coverage.adds_lines(support)
+        trace_new = coverage.new_source(primary, support) if primary else bool(coverage.uncited_positions(support))
         if kind == "observation":
             if not primary_new or ("label", evidence_label(item)) in seen:
                 continue

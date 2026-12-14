@@ -1508,6 +1508,28 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
         self.diagnosed(env, "R3-F1")
 
+    def test_standalone_edits_must_coexist_in_the_execution_path_being_cited(self):
+        for trailer, ref in (("", "handler.py"), ("other = 7\n", "handler.py:1-3")):
+            with self.subTest(reference=ref):
+                preview = "enabled = True\nif enabled:\n    preview(record)\n" + trailer
+                disabled = preview.replace("True", "False").replace("preview(record)", "persist(record)")
+                combined = disabled.replace("False", "True")
+                env = self.make_env(extra_files={"handler.py": preview})
+                trace = item("source", ref, "whether the handler persists the record")
+                self.first_round(env, finding("R1-F1"), finding("R1-F2"), evidence_delta=[trace])
+                for n, source in ((2, disabled), (3, combined)):
+                    sibling = f"R{n-1}-F2"
+                    fix = self.change(env, "handler.py", source)
+                    delta = [dict(trace, finding_ids=[sibling])] if n == 2 else []
+                    findings = [finding("R1-F1"), finding("R2-F2")] if n == 2 else [finding("R1-F1")]
+                    env.reviewer.script = [{"decision": "changes_required", "findings": findings,
+                                            "assessments": [("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+                    code, out = self.review(env, [rebutted("R1-F1"), fixed(sibling, fix)], evidence_delta=delta)
+                    self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+                    if code == ar.EXIT_BLOCKED:
+                        self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+                self.assert_new_trace_reviewed_once(env, trace)
+
     def test_reviewed_edit_cannot_lend_novelty_to_an_unchanged_comment(self):
         env = self.make_env(extra_files={"policy.toml": "retry_limit = 3\n# the retry limit\nother = 1\n"})
         trace = item("source", "policy.toml:1", "configured retry limit")

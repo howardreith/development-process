@@ -306,6 +306,7 @@ kept.
     can establish a changed whole file or an edit within previously cited lines. A tracked file
     emptied by a repair can be cited by path in either citation field. Blank padding is ignored.
     Admission and diagnosis measure the novelty of a standalone citation by the edit it establishes.
+    A revision can credit that edit only if the whole submitted trace existed together there.
     Extending an already reviewed edit through unchanged lines earns no further credit.
 
   The first use of an owned requirement for another finding can justify dispatch for that finding.
