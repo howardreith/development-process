@@ -28,6 +28,7 @@ Dispatch. A report on the same substantive candidate as a rejected one needs a s
 by deterministic comparison; reworded, repeated or regenerated evidence earns no review.
 """
 import json
+import posixpath
 import re
 
 DECISIONS_BY_TYPE = {
@@ -54,7 +55,7 @@ BASIS_FIELDS = ("kind", "reference", "consequence", "evidence", "origin", "origi
 
 
 def basis_of(finding):
-    basis = (finding or {}).get("basis")
+    basis = finding.get("basis") if isinstance(finding, dict) else None
     return basis if isinstance(basis, dict) else {}
 
 
@@ -122,6 +123,20 @@ def ledger_problems(ledger):
                 not isinstance(item.get("disposition"), str) or item["disposition"] not in COMPATIBLE_ASSESSMENTS
                 for item in history):
             problems.append(f"{fid}: malformed disposition history")
+        finding = entry.get("finding") or {}
+        if not isinstance(finding, dict):
+            problems.append(f"{fid}: malformed ledger finding")
+            continue
+        links = [entry.get("related_to", []), basis_of(finding).get("related_to", [])]
+        if any(not isinstance(ids, list) or any(not isinstance(parent, str) for parent in ids) for ids in links):
+            problems.append(f"{fid}: malformed ledger parent links")
+            continue
+        parents = links[0] + links[1]
+        for parent in set(parents):
+            if not isinstance(ledger.get(parent), dict):
+                problems.append(f"{fid}: the ledger lacks its parent {parent}")
+            elif entry_obligation(ledger[parent]) and not entry_obligation(entry):
+                problems.append(f"{fid}: the ledger omits the correctness obligation inherited from {parent}")
     return problems
 
 
@@ -164,12 +179,10 @@ def parse_review_result(raw, object_pairs_hook=None):
         return None, [f"malformed JSON: {exc}"]
 
 
-def basis_problems(f, ctx, new_blocker, new=None):
-    """Why one finding's basis is not acceptable in its round's context (empty: acceptable). new: the finding's ID is
-    not in the ledger (a restated finding keeps the basis it was accepted with, including its evidence citation)."""
+def basis_problems(f, ctx, new_blocker):
+    """Check materiality, previously validated citations and the origin of a newly blocking finding."""
     fid, basis, problems = f["id"], basis_of(f), []
     ledger = ctx.get("ledger") or {}
-    new = fid not in ledger if new is None else new
     if f["category"] in ("optional_polish", "question") and f["blocks_readiness"]:
         problems.append(f"{fid}: {f['category']} cannot block readiness")
     if basis.get("kind") not in BASIS_KINDS:
@@ -218,7 +231,8 @@ def basis_problems(f, ctx, new_blocker, new=None):
     cited = [t for t in every if t.startswith("evidence:")]
     refs = [t for t in every if not t.startswith("evidence:")]
     fresh = {f"evidence:{e}" for e in ctx.get("new_evidence") or ()}
-    previous_basis = basis_of((ledger.get(fid) or {}).get("finding"))
+    prior = (ledger.get(fid) or {}).get("finding") or {}
+    previous_basis = basis_of(prior) if imposes_obligation(prior) else {}
     previous_refs = tokens(previous_basis.get("reference"), ctx.get("requirement_refs") or ())
     for t in cited:
         if t not in fresh and t not in previous_refs:
@@ -342,7 +356,8 @@ def semantic_problems(result, ctx):
                       "requested_evidence"):
             if not f[field].strip():
                 reasons.append(f"{f['id']}: {field} is blank")
-        reasons += basis_problems(f, ctx, new_blocker=new and f["blocks_readiness"], new=new)
+        previously_blocking = (ledger.get(f["id"]) or {}).get("blocks_readiness")
+        reasons += basis_problems(f, ctx, new_blocker=f["blocks_readiness"] and not previously_blocking)
     if len(ids) != len(set(ids)):
         reasons.append("duplicate finding IDs")
     for f in result["findings"]:
@@ -438,8 +453,8 @@ def _norm(text):
 
 
 def evidence_delta_problems(delta, ctx):
-    """Why a report's `evidence_delta` items are malformed (empty: well formed). ctx: source_lines (a callable giving a
-    tracked file's line count at the candidate, or None when the path is not a tracked file), requirement_refs, gates
+    """Why a report's `evidence_delta` items are malformed (empty: well formed). ctx: source_text (a callable giving a
+    tracked file's lines at the candidate, or None when the path is not a tracked file), requirement_refs, gates
     and finding_ids (the ledger's IDs)."""
     problems = []
     known = set(ctx.get("finding_ids") or ())
@@ -462,27 +477,28 @@ def evidence_delta_problems(delta, ctx):
         elif kind == "source":
             m = re.fullmatch(r"(.*?):(\d+)(?:-(\d+))?", ref)
             path = m.group(1) if m else ref
-            lines = ctx["source_lines"](path)
+            lines = ctx["source_text"](path)
             if lines is None:
                 problems.append(f"evidence_delta {n}: source {path!r} is not a tracked file of the candidate")
-            elif m and not (1 <= int(m.group(2)) <= int(m.group(3) or m.group(2)) <= lines):
-                problems.append(f"evidence_delta {n}: source {ref!r} cites lines outside {path} (1-{lines})")
+            elif m and not (1 <= int(m.group(2)) <= int(m.group(3) or m.group(2)) <= len(lines)):
+                problems.append(f"evidence_delta {n}: source {ref!r} cites lines outside {path} (1-{len(lines)})")
     return problems
 
 
 def evidence_identity(item, gate_key=None):
-    """The deterministic identity of an evidence item, never its prose: a source is its file (another line of an
-    already cited file is not a new observation), a contract item its reference, a gate item the exact run it names
-    (`gate_key` resolves `<gate>[ -- <args>]` to the controller's `<gate>#<argument list id>`), an observation its
-    normalized reference."""
+    """Use the repository path, contract reference, gate argument identity or normalized observed result."""
     kind, ref = item.get("kind"), (item.get("reference") or "").strip()
     if kind == "source":
-        return "source", re.sub(r":\d+(?:-\d+)?$", "", ref)
+        return "source", posixpath.normpath(re.sub(r":\d+(?:-\d+)?$", "", ref))
     if kind == "gate":
         return "gate", gate_key(ref) if gate_key else ref
     if kind == "observation":
-        return "observation", _norm(ref)
+        return "observation", _norm(item.get("shows"))
     return kind, ref
+
+
+def report_references(report):
+    return [*report.get("evidence_refs", []), *(d["evidence"] for d in report.get("dispositions", []))]
 
 
 def earlier_identities(items, refs, gate_key=None):
@@ -491,23 +507,24 @@ def earlier_identities(items, refs, gate_key=None):
     seen = {evidence_identity(i, gate_key) for i in items}
     for ref in refs:
         text = str(ref).strip()
-        seen |= {("source", re.sub(r":\d+(?:-\d+)?$", "", text)), ("contract", text), ("observation", _norm(text))}
+        seen |= {evidence_identity({"kind": "source", "reference": text}), ("contract", text),
+                 ("observation", _norm(text))}
     return seen
 
 
-def novel_evidence(delta, seen, gate_runs, earlier_gate_runs, same_candidate, gate_key=None):
+def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_key=None):
     """The items of `delta` that are materially new, by structured identity:
-    - a gate item is new only when it names a completed run (gate and argument list) whose outcome no earlier review
-      saw: a regenerated receipt, another filter's run or a missing run is not new;
-    - a source or contract item is new only when its identity was never submitted before;
-    - on the same candidate, a free-form observation is never new: the controller cannot establish its novelty, so a
-      gate run, a source location or a contract reference must carry the delta."""
-    seen_runs = {(k, v) for runs in earlier_gate_runs for k, v in (runs or {}).items()}
+    - a completed gate outcome differs from the last review of the checkpoint;
+    - a new source file or contract reference suffices;
+    - a new supporting trace can corroborate an already cited source or a distinct observation on the same head."""
     new = []
     for item in delta or []:
         kind, ident = evidence_identity(item, gate_key)
         if kind == "gate":
-            if ident in (gate_runs or {}) and (ident, gate_runs[ident]) not in seen_runs:
+            if ident in gate_runs and previous_runs.get(ident) != gate_runs[ident]:
+                new.append(item)
+        elif (support := item.get("support_key")) is not None:
+            if ("support", support) not in seen and (kind != "observation" or (kind, ident) not in seen):
                 new.append(item)
         elif kind == "observation" and same_candidate:
             continue
@@ -516,15 +533,19 @@ def novel_evidence(delta, seen, gate_runs, earlier_gate_runs, same_candidate, ga
     return new
 
 
-def new_gate_runs(gate_runs, earlier_gate_runs):
-    """Completed runs whose outcome no earlier review saw, as evidence labels (`gate:<gate>#<argument list id>`)."""
-    seen = {(k, v) for runs in earlier_gate_runs for k, v in (runs or {}).items()}
-    return [f"gate:{k}" for k, v in sorted((gate_runs or {}).items()) if (k, v) not in seen]
+def new_gate_runs(gate_runs, previous_runs):
+    return [f"gate:{key}={outcome}" for key, outcome in sorted(gate_runs.items())
+            if previous_runs.get(key) != outcome]
 
 
-def evidence_label(item, gate_key=None):
+def evidence_label(item, gate_key=None, runs=None):
     kind, ref = item.get("kind"), (item.get("reference") or "").strip()
-    return f"gate:{gate_key(ref) if gate_key else ref}" if kind == "gate" else f"{kind}:{ref}"
+    if kind == "gate":
+        key = gate_key(ref)
+        return f"gate:{key}={(runs or {}).get(key, 'absent')}"
+    if item.get("support"):
+        return f"{kind}:{ref} (support {item['support']})"
+    return f"{kind}:{ref}"
 
 
 def uncovered_dispositions(dispositions, new_items):

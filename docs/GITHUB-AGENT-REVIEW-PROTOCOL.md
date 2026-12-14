@@ -264,7 +264,8 @@ kept.
   acceptance ID or the same required `gate:<id>` share an obligation too. A repair
   of the obligation counts as unsuccessful when it is rejected, or when a
   verified repair is followed by a continuing finding. Reusing a fix commit
-  counts once. After two unsuccessful
+  counts once. Repeating a rebuttal with the same bound evidence on a sibling's repair counts once.
+  After two unsuccessful
   repairs of an outstanding correctness obligation, the next report needs a
   `repair_diagnoses` entry, or it is refused before any review. The entry gives
   why the approaches failed, the property that must hold, and what is
@@ -279,14 +280,17 @@ kept.
   amendments, each fixed, rebutted or deferred disposition of a foreground
   report needs its own item, bound to its finding, that is new by deterministic
   comparison with everything submitted before:
-  - a gate with a completed outcome new for that gate and argument list.
-    Cite `<gate>` or `<gate> -- <args>`. Reviewers see the corresponding
-    `gate:<id>#<argument list id>` label even when the report omitted the receipt;
+  - a completed gate outcome that differs from the latest review of the checkpoint.
+    Cite the exact `<gate>#<argument list id>` printed by `verify`, or use
+    `<gate>[ -- <space-separated arguments>]`. Reviewers see
+    `gate:<id>#<argument list id>=passed` or `=failed` even when the report omitted the receipt;
   - a tracked source file or contract reference absent from earlier
-    `evidence_refs` and `evidence_delta`. A different line or claim about a
-    previously cited file has the same identity.
+    `evidence_refs`, disposition evidence and `evidence_delta`. Equivalent repository paths
+    have the same identity. A source trace in the same file may cite an independent corroborating
+    range in `support`. Its content must differ from previously cited ranges.
 
-  A free-form observation cannot establish novelty on an unchanged candidate.
+  Free-form observations need a distinct observed result and a new corroborating range
+  when used on an unchanged candidate or to satisfy a diagnosis.
   A report recording an unresolved blocker publishes the disposition and
   stops even when a diagnosis is due. Headless enrollments keep their
   previous admission rules.

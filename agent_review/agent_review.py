@@ -3193,16 +3193,41 @@ class Controller:
             rounds |= {ledger[f].get("first_round") for f in fids if ledger[f].get("related_to")}
             rounds |= {ledger[f].get("first_round") for f in fids if root != f and ledger[f].get("first_round")
                        and not ledger[f].get("related_to")}  # a later finding grouped by a shared acceptance ID
-            corrections, cited = [], set()
+            corrections, cited, rebuttal_evidence = [], set(), set()
+            rebutted_before = False
             for r in self.state["rounds"]:
                 if r["status"] != "accepted":
                     continue
                 mine = [d for d in (r.get("report") or {}).get("dispositions", []) if d["finding_id"] in fids]
                 commits = {c for f in fids for c in ((r.get("fix_commits") or {}).get(f) or [])}
-                attempt = any(d["disposition"] == "rebutted" for d in mine) or bool(commits - cited)
+                rebutted = {d["finding_id"] for d in mine if d["disposition"] == "rebutted"}
+                report = r.get("report") or {}
+                runs = (r.get("policy_inputs") or {}).get("gate_runs") or {}
+                bound = set()
+                for disposition in mine:
+                    if disposition["disposition"] != "rebutted":
+                        continue
+                    ref = disposition["evidence"].strip()
+                    if ref in (r.get("policy_inputs") or {}).get("requirement_refs", []):
+                        bound.add(("contract", ref))
+                    elif self.source_witness(r["H"], ref):
+                        bound.add(review_policy.evidence_identity({"kind": "source", "reference": ref}))
+                for item in report.get("evidence_delta") or []:
+                    if rebutted.isdisjoint(item["finding_ids"]):
+                        continue
+                    if item["kind"] == "gate":
+                        if self.gate_key(item["reference"]) in runs:
+                            bound.add(review_policy.evidence_label(item, self.gate_key, runs))
+                    else:
+                        bound.add(review_policy.evidence_identity(item))
+                    if item.get("support"):
+                        bound.add(("support", self.source_witness(r["H"], item["support"])))
+                attempt = bool(commits - cited) or (rebutted and (not rebutted_before or bound - rebuttal_evidence))
                 if r["round"] in rounds and attempt:  # a fix already cited earlier is not a new attempt
                     corrections.append(r)
                 cited |= commits
+                rebuttal_evidence.update(bound)
+                rebutted_before = rebutted_before or bool(rebutted)
             if len(corrections) >= 2:
                 required[root] = corrections
         return required
@@ -3231,7 +3256,8 @@ class Controller:
                             if groups.get(d["finding_id"], d["finding_id"]) == root)
             if evidence in previous:
                 return f"{root}: a rejected correction's evidence cannot be resubmitted as new evidence"
-            if new_items is not None and not any(set(i.get("finding_ids") or []) & fids for i in new_items):
+            if new_items is not None and not any(set(i.get("finding_ids") or []) & fids
+                    and (i["kind"] != "observation" or i.get("support_key")) for i in new_items):
                 return (f"{root}: the diagnosis needs a discriminating observation: a new evidence_delta item bound to "
                         f"a finding of the obligation ({', '.join(sorted(fids))}): for a repair, the test or gate run "
                         "that distinguishes success; for a rebuttal, decisive source or contract evidence")
@@ -3260,7 +3286,10 @@ class Controller:
         return bool(pattern) and bool(re.fullmatch(pattern, args.strip()))
 
     def gate_key(self, reference):
-        """`<gate>[ -- <args>]` -> the controller's run identity `<gate>#<argument list id>` (None if not declared)."""
+        """A receipt key preserves the exact argv. The CLI shorthand separates arguments at whitespace."""
+        exact = re.fullmatch(r"(.+)#([0-9a-f]{10})", reference.strip())
+        if exact and exact[1] in (self.cfg.get("gates") or {}):
+            return exact[0]
         name, _, args = (reference or "").strip().partition(" -- ")
         gate = (self.cfg.get("gates") or {}).get(name.strip())
         if not gate:
@@ -3268,17 +3297,28 @@ class Controller:
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + args.split()
         return f"{name.strip()}#{argv_id(argv)}"
 
-    def earlier_gate_runs(self):
-        return [(r.get("policy_inputs") or {}).get("gate_runs") or {} for r in self.state["rounds"]
-                if r.get("status") == "accepted" and r.get("checkpoint_id") == self.checkpoint["id"]]
+    def previous_gate_runs(self):
+        return next(((rnd.get("policy_inputs") or {}).get("gate_runs") or {} for rnd in reversed(self.state["rounds"])
+                     if rnd.get("status") == "accepted" and rnd.get("checkpoint_id") == self.checkpoint["id"]), {})
 
-    def source_lines(self, head, path):
-        """The line count of a tracked file at head, or None when the path is not a file there."""
+    def source_text(self, head, path):
+        """The lines of a tracked blob at the reviewed commit."""
         if not path or not self.git.ok("cat-file", "-e", f"{head}:{path}") or \
                 self.git("cat-file", "-t", f"{head}:{path}").strip() != "blob":
             return None
         blob = run(["git", "-C", self.git.root, "cat-file", "-p", f"{head}:{path}"], check=False).stdout
-        return len(blob.splitlines())  # the untrimmed blob: leading blank lines count
+        return blob.splitlines()
+
+    def source_witness(self, head, reference, read=None):
+        match = re.fullmatch(r"(.*?):(\d+)(?:-(\d+))?", reference.strip())
+        if not match:
+            return None
+        lines = (read or self.source_text)(head, match[1])
+        start, end = int(match[2]), int(match[3] or match[2])
+        if lines is None or not 1 <= start <= end <= len(lines):
+            return None
+        observed = "\n".join(lines[start - 1:end]).strip()
+        return sha256_text(observed) if observed else None
 
     def deferral_authority(self, report, delta):
         """(refusal or None, {finding: amendment reference}). Deferring a blocking finding that is not a correctness
@@ -3301,7 +3341,7 @@ class Controller:
         return None, authority
 
     def dispatch_problem(self, report, head):
-        """(refusal or None, new evidence labels) for a checkpoint_ready report on head, after its dispositions were
+        """(refusal or None, new evidence items) for a checkpoint_ready report on head, after its dispositions were
         validated.
         - Every evidence_delta item is well formed (known findings, tracked source files and lines, declared gates,
           requirement references).
@@ -3312,9 +3352,27 @@ class Controller:
           an unresolved blocker is never held back here: it stops on its own path."""
         delta = report.get("evidence_delta") or []
         ledger = self.state.get("findings", {})
+        runs = self.gate_runs(head)
+        cache = {}
+
+        def lines(commit, path):
+            key = commit, path
+            if key not in cache:
+                cache[key] = self.source_text(commit, path)
+            return cache[key]
+
         problems = review_policy.evidence_delta_problems(delta, {
-            "source_lines": lambda path: self.source_lines(head, path), "requirement_refs": self.requirement_refs(),
-            "gates": sorted(self.cfg.get("gates") or {}), "finding_ids": sorted(ledger)})
+            "source_text": lambda path: lines(head, path), "requirement_refs": self.requirement_refs(),
+            "gates": set(self.cfg.get("gates") or {}) | set(runs), "finding_ids": sorted(ledger)})
+        supported = []
+        for item in delta:
+            if "support" in item:
+                key = self.source_witness(head, item["support"], lines)
+                if not key or item["kind"] not in ("source", "observation") or (
+                        item["kind"] == "source" and key == self.source_witness(head, item["reference"], lines)):
+                    problems.append("support must cite an independent, nonempty tracked line range for a source or observation")
+                item = dict(item, support_key=key)
+            supported.append(item)
         problems += [f"evidence_delta: gate {i['reference']!r} names a gate argument list the project does not permit"
                      for i in delta if i.get("kind") == "gate" and " -- " in (i.get("reference") or "")
                      and not self.gate_args_permitted(i["reference"])]
@@ -3326,19 +3384,28 @@ class Controller:
         previous = rounds[-1] if rounds else None
         same = bool(previous) and (previous["H"] == head or not self.changed_paths(previous["H"], head))
         seen = review_policy.earlier_identities([i for rep in earlier for i in rep.get("evidence_delta") or []],
-                                                [e for rep in earlier for e in rep.get("evidence_refs") or []],
+                                                [ref for rep in earlier for ref in review_policy.report_references(rep)],
                                                 self.gate_key)
-        new = review_policy.novel_evidence(delta, seen, self.gate_runs(head), self.earlier_gate_runs(), same,
+        if any("support" in item for item in delta):
+            for rnd in rounds:
+                prior = rnd.get("report") or {}
+                refs = review_policy.report_references(prior)
+                for item in prior.get("evidence_delta") or []:
+                    if item["kind"] == "source":
+                        refs.append(item["reference"])
+                    if "support" in item:
+                        refs.append(item["support"])
+                seen.update(("support", key) for ref in refs if (key := self.source_witness(rnd["H"], ref, lines)))
+        new = review_policy.novel_evidence(supported, seen, runs, self.previous_gate_runs(), same,
                                            self.gate_key)
-        labels = [review_policy.evidence_label(i, self.gate_key) for i in new]
         if self.state.get("mode") != "foreground" or not previous or previous.get("decision") != "changes_required" \
                 or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
                 or self.binding_of(previous, "amendments") != self.current_binding("amendments") or not same:
-            return None, labels
+            return None, new
         missing = review_policy.uncovered_dispositions(report["dispositions"], new)
         disposed = {d["finding_id"] for d in report["dispositions"]}
         if new and not missing and disposed:
-            return None, labels
+            return None, new
         outstanding = missing or sorted(set(self.state.get("pending_findings", [])) | disposed)
         needed = "; ".join(
             f"{fid} ({((ledger.get(fid) or {}).get('assessments') or [{}])[-1].get('assessment') or 'raised in round ' + str((ledger.get(fid) or {}).get('first_round'))}"
@@ -4686,7 +4753,7 @@ class Controller:
                 return value
             if previous and previous["H"] == report["candidate_commit"] and all(
                     substance(previous["report"], k) == substance(report, k) for k in evidence_keys) \
-                    and not review_policy.new_gate_runs(self.gate_runs(previous["H"]), self.earlier_gate_runs()):
+                    and not review_policy.new_gate_runs(self.gate_runs(previous["H"]), self.previous_gate_runs()):
                 return "the candidate and its submitted evidence are unchanged; investigate before asking for another review"
         # headless: the guidance included in the input of the invocation that returned this report (foreground
         # enrollments never carry guidance)
@@ -4769,14 +4836,12 @@ class Controller:
                         return f"{item['finding_id']} cites {commit}, which is not in the candidate history"
         if problem:
             return problem
-        problem, new_evidence = self.dispatch_problem(report, head)
+        problem, new_items = self.dispatch_problem(report, head)
         if problem:  # nothing a review could decide differently: no reviewer is launched
             return problem
         if not any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]):
             # diagnosis gates a report that would launch a review; an unresolved blocker stops on its own path
-            delta = report.get("evidence_delta") or []
-            problem = self.repair_diagnosis_problem(
-                report, [i for i in delta if review_policy.evidence_label(i, self.gate_key) in set(new_evidence)])
+            problem = self.repair_diagnosis_problem(report, new_items)
             if problem:
                 return problem
         # each cited fix as the full commit ID it names now, while HEAD and abbreviations still identify this candidate:
@@ -4788,7 +4853,8 @@ class Controller:
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
-                          last_report_fix_commits=fix_commits, last_report_new_evidence=new_evidence,
+                          last_report_fix_commits=fix_commits, last_report_new_evidence=[
+                              review_policy.evidence_label(item) for item in new_items if item["kind"] != "gate"],
                           last_report_deferral_authority=deferral_authority,
                           last_report_instructions=bindings,
                           last_report_guidance={"guidance_revision": report_binding[0],
@@ -5346,13 +5412,13 @@ class Controller:
         cp = self.checkpoint
         previous = next((r for r in reversed(self.state["rounds"]) if r.get("status") == "accepted"
                          and r.get("checkpoint_id") == cp["id"]), None)
+        runs = self.gate_runs(candidate["H"])
         return {"correction": previous is not None, "previous_H": previous["H"] if previous else None,
                 "changed_files": self.changed_paths(candidate["M"], candidate["H"]),
                 "repair_files": self.changed_paths(previous["H"], candidate["H"]) if previous else [],
                 "new_evidence": sorted(set(self.state.get("last_report_new_evidence") or [])
-                                       | set(review_policy.new_gate_runs(self.gate_runs(candidate["H"]),
-                                                                         self.earlier_gate_runs()))),
-                "gate_runs": self.gate_runs(candidate["H"]),
+                                       | set(review_policy.new_gate_runs(runs, self.previous_gate_runs()))),
+                "gate_runs": runs,
                 "previous_amendment_revision": previous.get("amendment_revision") if previous else None,
                 "ledger": json.loads(json.dumps(self.state.get("findings", {}))),
                 "requirement_refs": self.requirement_refs(cp), "owned_ids": self.owned_ids(cp),
@@ -5635,15 +5701,17 @@ class Controller:
                           *[f"- {key.replace('_', ' ')} — {item[key]}" for key in DIAGNOSIS_FIELDS]]
             if report.get("evidence_delta"):
                 fresh = set((rnd.get("policy_inputs") or {}).get("new_evidence") or [])
+                runs = (rnd.get("policy_inputs") or {}).get("gate_runs") or {}
                 for label, items in (("new since the previous review",
                                       [i for i in report["evidence_delta"]
-                                       if review_policy.evidence_label(i, self.gate_key) in fresh]),
+                                       if review_policy.evidence_label(i, self.gate_key, runs) in fresh]),
                                      ("cited before (not new)",
                                       [i for i in report["evidence_delta"]
-                                       if review_policy.evidence_label(i, self.gate_key) not in fresh])):
+                                       if review_policy.evidence_label(i, self.gate_key, runs) not in fresh])):
                     if items:
                         lines += ["", f"**Evidence delta ({label}):**",
                                   *[f"- `{i['kind']}` {i['reference']}"
+                                    + (f" (support: {i['support']})" if i.get("support") else "")
                                     + (f" ({', '.join(i['finding_ids'])})" if i.get("finding_ids") else "")
                                     + f" — {i['shows']}" for i in items]]
             if report.get("evidence_refs"):
@@ -11151,8 +11219,10 @@ def dispatch(args, root=HERE):
                 if problems:
                     raise UsageError("verify refused: " + "; ".join(problems))
                 receipt = controller.run_gate(args.gate, args.extra)
-            print(json.dumps({k: receipt[k] for k in ("gate", "candidate", "exit_code", "worktree_unchanged",
-                                                      "passed", "duration_s", "log")}, indent=2))
+            output = {k: receipt[k] for k in ("gate", "candidate", "exit_code", "worktree_unchanged",
+                                              "passed", "duration_s", "log")}
+            output["evidence_reference"] = f"{receipt['gate']}#{argv_id(receipt['argv'])}"
+            print(json.dumps(output, indent=2))
             return EXIT_OK if receipt["passed"] else EXIT_BLOCKED
         if args.command == "check-review":
             return check_review_command(args, root)

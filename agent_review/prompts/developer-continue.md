@@ -68,8 +68,10 @@ to satisfy speculative findings.
 
 Resubmitting the same candidate (no new commit) needs an `evidence_delta`
 item not cited before that shows something new: a changed gate outcome, a
-previously uncited source file or a new contract reference. Cite a filtered gate
-as `<gate> -- <args>`. A free-form observation alone, rewording, a repeated
+previously uncited source file or a new contract reference. Cite the exact
+`evidence_reference` printed by `verify` for a filtered gate. A second trace
+in an already cited module can use `support` to identify an independent
+corroborating source range. A free-form observation alone, rewording, a repeated
 rebuttal or regenerated identical evidence earns no review. After two rejected
 repairs of one obligation (the controller names it in `status`
 `repair_diagnoses_required`), include a `repair_diagnoses` entry: why the

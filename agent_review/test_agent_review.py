@@ -441,7 +441,8 @@ class Base(unittest.TestCase):
             if data["repair_diagnoses"]:
                 value = git(self.env.work, "show", "HEAD:feature.txt")
                 data["evidence_delta"] = [{"kind": "observation", "reference": f"feature value {value}",
-                                           "shows": value, "finding_ids": [d["finding_id"] for d in dispositions]}]
+                                           "shows": value, "support": "feature.txt:1",
+                                           "finding_ids": [d["finding_id"] for d in dispositions]}]
         error = ctl.accept_report(data)
         self.assertIsNone(error)
         ctl.transition("review", "test submit")
@@ -15346,6 +15347,8 @@ class ForegroundSprintTests(unittest.TestCase):
             env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
                                     "assessments": [("R1-F1", "fix_rejected")]}]
             data = self.child_report([{**fixed("R1-F1", head), "evidence": f"fixture {number}"}])
+            data["evidence_delta"] = [{"kind": "observation", "reference": f"run-{number}", "finding_ids": ["R1-F1"],
+                                       "shows": "the old boundary is still present"}]
             self.assertEqual("changes_required", self.submit(ctl, data))
         ctl = env.controller()  # each foreground command reloads durable state
         head = env.commit("feature.txt", "third repair\n", "repair at the shared entry point")
@@ -15362,8 +15365,11 @@ class ForegroundSprintTests(unittest.TestCase):
         # five strings are not enough: the diagnosis needs a discriminating observation bound to the obligation
         self.assertIn("needs a discriminating observation", ctl.admit_report(data, "diagnosis prose only"))
         self.assertEqual(3, len(env.reviewer.calls))
-        data["evidence_delta"] = [{"kind": "source", "reference": "feature.txt:1", "finding_ids": ["R1-F1"],
-                                   "shows": "the boundary the earlier repairs missed"}]
+        data["evidence_delta"] = [{"kind": "observation", "reference": "fresh run token", "finding_ids": ["R1-F1"],
+                                   "shows": "the old boundary is still present", "support": "feature.txt:1"}]
+        self.assertIn("needs a discriminating observation", ctl.admit_report(data, "renamed run"))
+        self.assertEqual(3, len(env.reviewer.calls))
+        data["evidence_delta"][0]["shows"] = "the third repair now handles the boundary"
         env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
         self.assertEqual("ready_for_owner_review", self.submit(ctl, data))
 
@@ -15381,13 +15387,15 @@ class ForegroundSprintTests(unittest.TestCase):
         self.enroll()
         ctl = env.controller()
         ctl.run_gate("unit")
-        self.assertFalse(ctl.run_gate("extra")["passed"])
+        flag.write_text("earlier pass\n", encoding="utf-8")
+        self.assertTrue(ctl.run_gate("extra")["passed"])
         env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
         self.assertEqual("changes_required", self.submit(ctl, self.child_report()))
         gate_item = {"kind": "gate", "reference": "extra", "finding_ids": ["R1-F1"], "shows": "the supplemental check"}
         env.commit("feature.txt", "proposed correction\n", "correction")
         env.push()
         ctl.run_gate("unit")
+        flag.unlink()
         self.assertFalse(ctl.run_gate("extra")["passed"])
         data = {**self.child_report([{"finding_id": "R1-F1", "disposition": "rebutted", "commits": [],
                                       "evidence": "the supplemental check settles it"}]), "evidence_delta": [gate_item]}

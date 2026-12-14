@@ -49,6 +49,7 @@
         "properties": {
           "kind": {"type": "string", "enum": ["gate", "source", "contract", "observation"]},
           "reference": {"type": "string"},
+          "support": {"type": "string"},
           "finding_ids": {"type": "array", "items": {"type": "string"}},
           "shows": {"type": "string"}
         }

@@ -743,10 +743,13 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
 - **Resubmitting the same candidate needs new evidence for each disposition.** Add `evidence_delta` items to the
   report. Each has a `kind` (`gate`, `source`, `contract` or `observation`), a `reference`, the `finding_ids` it
   bears on and `shows`. Cite a previously uncited tracked file or contract reference, or a newly completed gate
-  outcome. Write a gate reference as `unit` or `focused -- caseA` for a filtered run. Its gate, arguments and
-  outcome identify the observation. Earlier report references count even if moved into a different field.
-  Another line of a cited file, a free-form observation or a rerun producing the same outcome cannot authorize
-  another review of the same candidate. The refusal names each uncovered finding and the observation it needs.
+  outcome. Copy `evidence_reference` from `verify` to preserve exact arguments, including spaces inside one
+  argument. Simple runs also accept `unit` or `focused -- caseA`. The previous review supplies the comparison
+  outcome. A citation in a disposition still counts when moved to another report field.
+  For an independent trace in a previously cited module, set `support` to a second tracked `path:line-range`
+  that corroborates the finding. The controller checks the selected text at the commit and compares its digest
+  with earlier cited ranges. The reviewer judges what it establishes. A free-form observation used on an
+  unchanged candidate or for diagnosis also needs a distinct result in `shows` and a new supporting range.
 - **Diagnose after two unsuccessful repairs of one obligation.** `status` lists them under
   `repair_diagnoses_required`. Add a `repair_diagnoses` entry naming any finding of the obligation before
   resubmitting, and bind a new evidence item to a member of the group. A report that records an unresolved
