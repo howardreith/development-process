@@ -749,15 +749,18 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   For an independent trace in a previously cited module, set `support` to a second tracked `path:line-range`
   that corroborates the finding. The controller compares the lines at the cited commits across both citation
   fields. Either half of a corroborated trace can supply a new occurrence of a line. A second lock check
-  after a reload can establish a different behavior from the first check. Swapping the two ranges,
+  after a reload can establish a different behavior from the first check. Each file's cited occurrences
+  must have appeared in order in a single previously cited version to count as familiar. Swapping the two ranges,
   regrouping previously cited lines or padding them with blank lines adds no evidence.
-  Give each new observation a distinguishable citation. The reviewer judges what it establishes. A free-form observation used on an
+  Give each observation a distinguishable citation, such as the specific measurement in a run log.
+  Bind a shared measurement to its findings in one row. The reviewer judges what it establishes. A free-form observation used on an
   unchanged candidate or for diagnosis also needs a distinct result in `shows` and a new supporting range.
 - **Diagnose after two unsuccessful repairs of one obligation.** `status` lists them under
   `repair_diagnoses_required`. Add a `repair_diagnoses` entry naming any finding of the obligation before
   resubmitting, and bind a new evidence item to a member of the group. Two findings citing the same specific
   exit condition of one checkpoint share an obligation. A rebuttal can establish a distinct attempt through
-  materially changed cited code. An observation counts as a new rebuttal attempt when admission records
+  materially changed cited code. Only dispositions the reviewer assessed can contribute failed attempts,
+  including a verified repair whose obligation continues under a new finding. An observation counts as a new rebuttal attempt when admission records
   its citation as new and the report binds it to the rebutted finding. Its supporting lines also enter the
   obligation's citation history. A report that records an unresolved
   blocker publishes the disposition and stops.

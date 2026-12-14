@@ -3189,23 +3189,32 @@ class Controller:
             if not any(ledger[f]["status"] == "open" and (ledger[f].get("blocks_readiness")
                                                           or review_policy.entry_obligation(ledger[f])) for f in fids):
                 continue
-            rounds = {a["round"] for f in fids for a in ledger[f].get("assessments", [])
-                      if a["assessment"] in REJECTING_ASSESSMENTS}
-            rounds |= {ledger[f].get("first_round") for f in fids if ledger[f].get("related_to")}
-            rounds |= {ledger[f].get("first_round") for f in fids if root != f and ledger[f].get("first_round")
-                       and not ledger[f].get("related_to")}  # a later finding grouped by a shared acceptance ID
+            assessments = collections.defaultdict(dict)
+            continuations = collections.defaultdict(set)
+            for fid in fids:
+                for a in ledger[fid].get("assessments", []):
+                    assessments[a["round"]][fid] = a["assessment"]
+                if fid != root:
+                    # Explicit links identify the continued findings. An implicit continuation shares
+                    # the group's specific requirement. Only assessed dispositions can supply an attempt.
+                    continuations[ledger[fid].get("first_round")].update(ledger[fid].get("related_to") or fids)
             corrections, cited, rebuttal_evidence = [], set(), set()
             coverage = review_policy.SourceCoverage()
             rebutted_before = False
             for r in self.state["rounds"]:
                 if r["status"] != "accepted":
                     continue
-                mine = [d for d in (r.get("report") or {}).get("dispositions", []) if d["finding_id"] in fids]
-                commits = {c for f in fids for c in ((r.get("fix_commits") or {}).get(f) or [])}
+                failed = {fid for fid, outcome in assessments[r["round"]].items()
+                          if outcome in REJECTING_ASSESSMENTS or fid in continuations[r["round"]]}
+                if not failed:
+                    continue
+                mine = [d for d in (r.get("report") or {}).get("dispositions", []) if d["finding_id"] in failed]
+                commits = {c for f in failed for c in ((r.get("fix_commits") or {}).get(f) or [])}
                 rebutted = {d["finding_id"] for d in mine if d["disposition"] == "rebutted"}
                 report = r.get("report") or {}
                 runs = (r.get("policy_inputs") or {}).get("gate_runs") or {}
-                bound, traces, observation_support = set(), set(), set()
+                bound, traces, observation_support = set(), [], set()
+                ambiguous = review_policy.ambiguous_observations(report.get("evidence_delta"))
                 for disposition in mine:
                     if disposition["disposition"] != "rebutted":
                         continue
@@ -3213,7 +3222,7 @@ class Controller:
                     if ref in (r.get("policy_inputs") or {}).get("requirement_refs", []):
                         bound.add(("contract", ref))
                     elif (trace := self.source_witness(r["H"], ref)) is not None:
-                        traces.add(trace)
+                        traces.append((trace,))
                 for item in report.get("evidence_delta") or []:
                     if rebutted.isdisjoint(item["finding_ids"]):
                         continue
@@ -3221,26 +3230,28 @@ class Controller:
                         if self.gate_key(item["reference"]) in runs:
                             bound.add(review_policy.evidence_label(item, self.gate_key, runs))
                     elif item["kind"] == "source":
-                        traces.add(self.source_witness(r["H"], item["reference"]))
+                        pair = [self.source_witness(r["H"], item["reference"])]
+                        if item.get("support"):
+                            pair.append(self.source_witness(r["H"], item["support"]))
+                        traces.append(pair)
                     elif item["kind"] == "observation":
                         label = review_policy.evidence_label(item)
-                        if label in (r.get("policy_inputs") or {}).get("new_evidence", []):
+                        if label not in ambiguous and label in (r.get("policy_inputs") or {}).get("new_evidence", []):
                             bound.add(("observation", label))
                         if item.get("support"):
                             observation_support.add(self.source_witness(r["H"], item["support"]))
                         continue  # the label determines novelty; its support stays in the obligation's history
                     else:
                         bound.add(review_policy.evidence_identity(item))
-                    if item.get("support"):
-                        traces.add(self.source_witness(r["H"], item["support"]))
-                new_source = any(coverage.adds_lines(trace) for trace in traces)
+                new_source = any(coverage.adds_lines(*pair) for pair in traces)
                 new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or new_source)
                 attempt = bool(commits - cited or new_rebuttal)
-                if r["round"] in rounds and attempt:  # a fix already cited earlier is not a new attempt
+                if attempt:
                     corrections.append(r)
                 cited |= commits
                 rebuttal_evidence.update(bound)
-                coverage.remember(traces | observation_support)
+                coverage.remember(trace for pair in traces for trace in pair)
+                coverage.remember(observation_support)
                 rebutted_before = rebutted_before or bool(rebutted)
             if len(corrections) >= 2:
                 required[root] = corrections
@@ -5713,6 +5724,7 @@ class Controller:
                           *[f"- {key.replace('_', ' ')} — {item[key]}" for key in DIAGNOSIS_FIELDS]]
             if report.get("evidence_delta"):
                 fresh = set((rnd.get("policy_inputs") or {}).get("new_evidence") or [])
+                fresh -= review_policy.ambiguous_observations(report["evidence_delta"])
                 runs = (rnd.get("policy_inputs") or {}).get("gate_runs") or {}
                 for label, items in (("new since the previous review",
                                       [i for i in report["evidence_delta"]

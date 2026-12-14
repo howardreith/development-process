@@ -1098,6 +1098,105 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             if code == ar.EXIT_BLOCKED and number < 4:
                 self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
 
+    def test_moved_observation_support_counts_once_until_its_value_changes(self):
+        constants = "RESTART_LIMIT = 0\nIDLE = 1\nTIMEOUT = 9\n"
+        moved = "IDLE = 1\nTIMEOUT = 9\nRESTART_LIMIT = 0\n"
+        env = self.make_env(extra_files={"lib.py": constants})
+        self.first_round(env, finding("R1-F1"), finding("R1-F2"))
+        for number, source, line in ((2, None, 1), (3, moved, 3), (4, moved.replace("= 0", "= 2"), 3)):
+            sibling = f"R{number - 1}-F2"
+            fix = self.change(env, "lib.py", source) if source else self.change(env)
+            ref = f"lib.py:{line}"
+            observation = dict(item("observation", "run-1", "0 restarts", ["R1-F1"]), support=ref)
+            env.reviewer.script = [{"decision": "changes_required", "findings": [
+                finding("R1-F1"), finding(f"R{number}-F2")], "assessments": [
+                    ("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+            code, out = self.review(env, [rebutted("R1-F1", ref if number > 2 else "see run-1"),
+                                          fixed(sibling, fix)], evidence_delta=[observation])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(number, len(env.reviewer.calls))
+            self.assertEqual(["R1-F1"] if number == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+            if code == ar.EXIT_BLOCKED and number < 4:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+
+    def test_incompatible_versions_do_not_cover_one_combined_execution(self):
+        env = self.make_env(extra_files={"helper.py": "check_lock()\nreload()\n"})
+        trace = dict(item("source", "caller.py:1", "timing of lock checks"), support="helper.py:1-2")
+        self.first_round(env, evidence_delta=[trace])
+        for source, delta in (("reload()\ncheck_lock()\n", [dict(trace, finding_ids=["R1-F1"])]),
+                              ("check_lock()\nreload()\ncheck_lock()\n", [])):
+            fix = self.change(env, "helper.py", source)
+            env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                    "assessments": [("R1-F1", "fix_rejected")]}]
+            code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=delta)
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            if code == ar.EXIT_BLOCKED:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+        combined = dict(trace, finding_ids=["R1-F1"], support="helper.py:1-3")
+        diagnosis = dict(self.DIAGNOSIS, finding_id="R1-F1", new_evidence=combined["shows"])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "rebuttal_rejected")]}]
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[combined], diagnoses=[diagnosis])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertEqual(4, len(env.reviewer.calls))
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+        self.assertEqual(ar.EXIT_USAGE, self.review(env, [rebutted("R1-F1")], evidence_delta=[combined])[0])
+        self.assertEqual(4, len(env.reviewer.calls))
+
+    def test_unassessed_resolved_member_supplies_no_failed_attempt(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1"]})
+        def joined(fid):
+            return finding(fid, reference="A1", acceptance_ids=["A1"])
+
+        self.first_round(env, joined("R1-F1"), joined("R1-F2"), finding("R1-F3"))
+        for number in (2, 3, 4):
+            fix = self.change(env)
+            sibling = f"R{number - 1}-F3"
+            assessments = [("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]
+            if number == 2:
+                assessments.append(("R1-F2", "fix_verified"))
+            env.reviewer.script = [{"decision": "changes_required", "assessments": assessments,
+                                    "findings": [joined("R1-F1"), finding(f"R{number}-F3")]}]
+            evidence = "caller.py:1" if number == 4 else "lib.py:1"
+            code, out = self.review(env, [rebutted("R1-F1", evidence), fixed("R1-F2", fix), fixed(sibling, fix)],
+                                    evidence_delta=[])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(number, len(env.reviewer.calls))
+            self.assertEqual(["R1-F1"] if number == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+            if code == ar.EXIT_BLOCKED and number < 4:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+
+    def test_shared_observation_citation_cannot_lend_its_freshness_to_a_sibling(self):
+        env = self.make_env()
+        self.first_round(env, finding("R1-F1"), finding("R1-F2"))
+        fix = self.change(env)
+        stale = item("observation", "old-run", "0 restarts", ["R1-F1"])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1"), finding("R2-F2")],
+                                "assessments": [("R1-F1", "rebuttal_rejected"), ("R1-F2", "fix_verified")]}]
+        code, out = self.review(env, [rebutted("R1-F1"), fixed("R1-F2", fix)], evidence_delta=[stale])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        fix = self.change(env)
+        dispositions = [rebutted("R1-F1"), fixed("R2-F2", fix)]
+        stale = dict(stale, reference="new-run", support="lib.py:1")
+        fresh = dict(stale, shows="3 flushed buffers", finding_ids=["R2-F2"])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "rebuttal_rejected"), ("R2-F2", "fix_verified")]}]
+        code, out = self.review(env, dispositions, evidence_delta=[stale, fresh])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("distinguishable observation", out["refused"])
+        self.assertEqual(2, len(env.reviewer.calls))
+        fresh["reference"] = "new-run#buffers"
+        code, out = self.review(env, dispositions, evidence_delta=[stale, fresh])
+        self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+        self.assertEqual(3, len(env.reviewer.calls))
+        self.assertEqual([], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        self.assertEqual([RP.evidence_label(fresh)], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+        request = [c["body"] for c in env.gh.comments_list if "review request" in c["body"]][-1]
+        fresh_text, old_text = request.split("**Evidence delta (cited before (not new)):**")
+        self.assertIn("3 flushed buffers", fresh_text)
+        self.assertNotIn("0 restarts", fresh_text)
+        self.assertIn("0 restarts", old_text)
+
     def test_same_checkpoint_exit_condition_groups_changing_ids(self):
         env = self.make_env()
         self.repeat(env, lambda fid, prev: finding(fid, reference="exit:2"))

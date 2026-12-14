@@ -30,6 +30,7 @@ by deterministic comparison; reworded, repeated or regenerated evidence earns no
 import json
 import posixpath
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 from typing import NamedTuple
 
@@ -509,6 +510,8 @@ def evidence_delta_problems(delta, ctx):
     tracked file's lines at the candidate, or None when the path is not a tracked file), requirement_refs, gates
     and finding_ids (the ledger's IDs)."""
     problems = []
+    if ambiguous_observations(delta):
+        problems.append("evidence_delta needs a distinguishable observation citation for each measurement and binding")
     known = set(ctx.get("finding_ids") or ())
     for n, item in enumerate(delta or [], 1):
         kind, ref = item.get("kind"), (item.get("reference") or "").strip()
@@ -552,7 +555,7 @@ class SourceRange(NamedTuple):
 
 
 class SourceCoverage:
-    """Remember cited occurrences per file version. Across versions, match unchanged lines in order."""
+    """One earlier version must cover all cited occurrences of a file in their current order."""
     def __init__(self, traces=()):
         self.files = {}
         self.remember(traces)
@@ -562,21 +565,32 @@ class SourceCoverage:
             versions = self.files.setdefault(trace.path, {})
             versions.setdefault(trace.document, set()).update(trace.positions)
 
-    def adds_lines(self, trace):
-        if trace is None:
-            return False
-        versions = self.files.get(trace.path, {})
-        unseen = set(trace.positions).difference(versions.get(trace.document, ()))
-        for old, cited in versions.items():
-            if not unseen:
-                break
-            if old == trace.document:
-                continue
-            for before, after, length in SequenceMatcher(None, old, trace.document, autojunk=False).get_matching_blocks():
-                start = max(after, trace.positions.start)
-                stop = min(after + length, trace.positions.stop)
-                unseen.difference_update(i for i in range(start, stop) if before + i - after in cited)
-        return bool(unseen)
+    @staticmethod
+    def covers(old, cited, document, positions):
+        if old == document:
+            return positions <= cited
+        # Unique lines can move outside the longest unchanged block. Match duplicates by their
+        # surrounding sequence, then check ordering across the entire citation, including moved lines.
+        old_counts, new_counts = Counter(old), Counter(document)
+        unique = {line: i for i, line in enumerate(old) if old_counts[line] == new_counts[line] == 1}
+        matched = {}
+        for before, after, length in SequenceMatcher(None, old, document, autojunk=False).get_matching_blocks():
+            matched.update((after + offset, before + offset) for offset in range(length))
+        previous = -1
+        for i in sorted(positions):
+            offset = matched.get(i, unique.get(document[i]))
+            if offset not in cited or offset <= previous:
+                return False
+            previous = offset
+        return True
+
+    def adds_lines(self, *traces):
+        requested = {}
+        for trace in filter(None, traces):
+            requested.setdefault((trace.path, trace.document), set()).update(trace.positions)
+        return any(positions and not any(self.covers(old, cited, document, positions)
+                                         for old, cited in self.files.get(path, {}).items())
+                   for (path, document), positions in requested.items())
 
 
 def evidence_identity(item, gate_key=None):
@@ -623,7 +637,7 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
             continue
         primary_new = (kind, ident) not in seen
         # Admission supplies these witnesses together for corroborated items. An observation has only support.
-        trace_new = coverage.adds_lines(item.get("support_key")) or coverage.adds_lines(item.get("primary_trace"))
+        trace_new = coverage.adds_lines(item.get("support_key"), item.get("primary_trace"))
         if kind == "observation":
             if not primary_new or ("label", evidence_label(item)) in seen:
                 continue
@@ -647,6 +661,11 @@ def evidence_label(item, gate_key=None, runs=None):
     if item.get("support"):
         return f"{kind}:{ref} (support {item['support']})"
     return f"{kind}:{ref}"
+
+
+def ambiguous_observations(items):
+    labels = Counter(evidence_label(i) for i in items or [] if i.get("kind") == "observation")
+    return {label for label, count in labels.items() if count > 1}
 
 
 def uncovered_dispositions(dispositions, new_items):
