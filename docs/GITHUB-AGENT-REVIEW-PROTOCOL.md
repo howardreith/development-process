@@ -294,8 +294,9 @@ kept.
     range in `support`. Primary and supporting citations share one history, including the subranges of a cited
     range. A previously uncited primary file qualifies even with familiar supporting lines. With a corroborating
     range, either citation may supply new nonblank source lines from its file. Comparison tracks occurrences
-    in source order. For each cited file, one earlier version must cover the trace in order. A unique
-    unchanged line can move with respect to uncited lines and still match.
+    in source order. The complete trace, including a supporting range in another file, must have existed
+    in every revision contributing coverage. Contiguous ranges match contiguous nonblank code. An intact
+    block may move past uncited code, including when repeated lines are identifiable by their context.
 
   Each observation in a report needs a distinguishable citation. Use separate run sections for different
   measurements or put all affected finding IDs on a single measurement. Free-form observations need a distinct observed result and a new corroborating range

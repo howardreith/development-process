@@ -32,6 +32,7 @@ import posixpath
 import re
 from collections import Counter
 from difflib import SequenceMatcher
+from itertools import groupby
 from typing import NamedTuple
 
 DECISIONS_BY_TYPE = {
@@ -499,6 +500,33 @@ def _order(ledger, fid):
     return (ledger[fid].get("first_round") or 0, fid)
 
 
+def failed_repair_members(ledger, rounds, owned_ids):
+    """Recover which assessments counted as failures at each accepted verdict, using the frozen ledger history."""
+    failures = {}
+    after = ledger
+    for rnd in reversed(rounds):
+        if rnd.get("status") != "accepted":
+            continue
+        number = rnd["round"]
+        inputs = rnd.get("policy_inputs") or {}
+        before = inputs.get("ledger")
+        groups = obligation_groups(after, inputs.get("owned_ids", owned_ids), rounds)
+        continued = set()
+        for fid, entry in after.items():
+            if not (entry.get("blocks_readiness") or entry_obligation(entry)):
+                continue
+            prior = (before or {}).get(fid)
+            if entry.get("first_round") == number or (prior and not (
+                    prior.get("blocks_readiness") or entry_obligation(prior))):
+                continued.add(groups[fid])
+        failures[number] = {fid for fid, entry in after.items() for a in entry.get("assessments", [])
+                            if a["round"] == number and (a["assessment"] in REJECTING_ASSESSMENTS or
+                                (a["assessment"] == "fix_verified" and groups[fid] in continued))}
+        if before is not None:
+            after = before
+    return failures
+
+
 # -- dispatch: does a report justify another review? -------------------------------------------------------------
 
 def _norm(text):
@@ -554,43 +582,97 @@ class SourceRange(NamedTuple):
                 and self.positions.start <= other.positions.start and other.positions.stop <= self.positions.stop)
 
 
+def _block_offset(document, old, start, stop):
+    """Locate this exact contiguous block in the old file. Context distinguishes repeated occurrences."""
+    block = document[start:stop]
+    size = len(block)
+
+    def occurrences(lines):
+        return [i for i, line in enumerate(lines) if line == block[0] and lines[i:i + size] == block]
+
+    def context(i, j):
+        left = 0
+        while left < min(i, j) and document[i - left - 1] == old[j - left - 1]:
+            left += 1
+        right = 0
+        limit = min(len(document) - i, len(old) - j) - size
+        while right < limit and document[i + size + right] == old[j + size + right]:
+            right += 1
+        return left + right
+
+    prior = occurrences(old)
+    if not prior:
+        return None
+    current = occurrences(document)
+    if len(prior) == len(current) == 1:
+        return prior[0]
+    # Require a reciprocal match. One previously cited call cannot cover both copies after duplication.
+    scores = {j: context(start, j) for j in prior}
+    best = max(scores.values())
+    prior = [j for j in prior if scores[j] == best]
+    if len(prior) == 1 and all(context(i, prior[0]) < best for i in current if i != start):
+        return prior[0]
+    # Identical surrounding text can leave a tie. Preserve occurrence order within unchanged blocks.
+    for i, j, length in SequenceMatcher(None, document, old, autojunk=False).get_matching_blocks():
+        if i <= start and stop <= i + length:
+            mapped = j + start - i
+            if mapped in prior and all(context(k, mapped) <= best for k in current):
+                return mapped
+    return None
+
+
+def _map_positions(document, positions, old):
+    """Current -> historical offsets, retaining adjacency inside cited ranges and order between ranges."""
+    if old is None:
+        return None
+    if old == document:
+        return {i: i for i in positions}
+    mapped = {}
+    previous = -1
+    for _, group in groupby(enumerate(sorted(positions)), key=lambda pair: pair[1] - pair[0]):
+        run = [pos for _, pos in group]
+        offset = _block_offset(document, old, run[0], run[-1] + 1)
+        if offset is None or offset <= previous:
+            return None
+        mapped.update(zip(run, range(offset, offset + len(run))))
+        previous = offset + len(run) - 1
+    return mapped
+
+
 class SourceCoverage:
-    """One earlier version must cover all cited occurrences of a file in their current order."""
-    def __init__(self, traces=()):
-        self.files = {}
-        self.remember(traces)
+    """A prior citation counts only if the entire proposed trace existed in its Git revision."""
+    def __init__(self, read):
+        self.read = read
+        self.revisions = {}
 
-    def remember(self, traces):
+    def remember(self, head, traces):
         for trace in filter(None, traces):
-            versions = self.files.setdefault(trace.path, {})
-            versions.setdefault(trace.document, set()).update(trace.positions)
-
-    @staticmethod
-    def covers(old, cited, document, positions):
-        if old == document:
-            return positions <= cited
-        # Unique lines can move outside the longest unchanged block. Match duplicates by their
-        # surrounding sequence, then check ordering across the entire citation, including moved lines.
-        old_counts, new_counts = Counter(old), Counter(document)
-        unique = {line: i for i, line in enumerate(old) if old_counts[line] == new_counts[line] == 1}
-        matched = {}
-        for before, after, length in SequenceMatcher(None, old, document, autojunk=False).get_matching_blocks():
-            matched.update((after + offset, before + offset) for offset in range(length))
-        previous = -1
-        for i in sorted(positions):
-            offset = matched.get(i, unique.get(document[i]))
-            if offset not in cited or offset <= previous:
-                return False
-            previous = offset
-        return True
+            files = self.revisions.setdefault(head, {})
+            _, cited = files.setdefault(trace.path, (trace.document, set()))
+            cited.update(trace.positions)
 
     def adds_lines(self, *traces):
         requested = {}
         for trace in filter(None, traces):
-            requested.setdefault((trace.path, trace.document), set()).update(trace.positions)
-        return any(positions and not any(self.covers(old, cited, document, positions)
-                                         for old, cited in self.files.get(path, {}).items())
-                   for (path, document), positions in requested.items())
+            if trace.positions:
+                requested.setdefault((trace.path, trace.document), set()).update(trace.positions)
+        unseen = {(path, i) for (path, _), positions in requested.items() for i in positions}
+        for head, files in self.revisions.items():
+            if not unseen:
+                break
+            covered = set()
+            for (path, document), positions in requested.items():
+                if path not in files:
+                    witness = self.read(head, path)
+                    files[path] = (witness.document if witness is not None else None, set())
+                old, cited = files[path]
+                mapped = _map_positions(document, positions, old)
+                if mapped is None:
+                    break
+                covered.update((path, i) for i, j in mapped.items() if j in cited)
+            else:  # every file and every range coexisted in this revision
+                unseen.difference_update(covered)
+        return bool(unseen)
 
 
 def evidence_identity(item, gate_key=None):
@@ -622,12 +704,11 @@ def earlier_identities(items, refs, gate_key=None):
     return seen
 
 
-def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_key=None, reviewed_traces=()):
+def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_key, coverage):
     """The items of `delta` that are materially new, by structured identity:
     - a completed gate outcome differs from the last review of the checkpoint;
     - a new source file or contract reference suffices;
     - a new supporting trace can corroborate an already cited source or a distinct observation on the same head."""
-    coverage = SourceCoverage(reviewed_traces)
     new = []
     for item in delta or []:
         kind, ident = evidence_identity(item, gate_key)

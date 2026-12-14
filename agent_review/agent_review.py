@@ -3181,6 +3181,7 @@ class Controller:
             return {}
         ledger = self.state.get("findings", {})
         groups = review_policy.obligation_groups(ledger, self.owned_ids(), self.state["rounds"])
+        failures = review_policy.failed_repair_members(ledger, self.state["rounds"], self.owned_ids())
         members = collections.defaultdict(list)
         for fid, root in groups.items():
             members[root].append(fid)
@@ -3189,23 +3190,13 @@ class Controller:
             if not any(ledger[f]["status"] == "open" and (ledger[f].get("blocks_readiness")
                                                           or review_policy.entry_obligation(ledger[f])) for f in fids):
                 continue
-            assessments = collections.defaultdict(dict)
-            continuations = collections.defaultdict(set)
-            for fid in fids:
-                for a in ledger[fid].get("assessments", []):
-                    assessments[a["round"]][fid] = a["assessment"]
-                if fid != root:
-                    # Explicit links identify the continued findings. An implicit continuation shares
-                    # the group's specific requirement. Only assessed dispositions can supply an attempt.
-                    continuations[ledger[fid].get("first_round")].update(ledger[fid].get("related_to") or fids)
             corrections, cited, rebuttal_evidence = [], set(), set()
-            coverage = review_policy.SourceCoverage()
+            coverage = review_policy.SourceCoverage(self.source_witness)
             rebutted_before = False
             for r in self.state["rounds"]:
                 if r["status"] != "accepted":
                     continue
-                failed = {fid for fid, outcome in assessments[r["round"]].items()
-                          if outcome in REJECTING_ASSESSMENTS or fid in continuations[r["round"]]}
+                failed = failures[r["round"]].intersection(fids)
                 if not failed:
                     continue
                 mine = [d for d in (r.get("report") or {}).get("dispositions", []) if d["finding_id"] in failed]
@@ -3250,8 +3241,8 @@ class Controller:
                     corrections.append(r)
                 cited |= commits
                 rebuttal_evidence.update(bound)
-                coverage.remember(trace for pair in traces for trace in pair)
-                coverage.remember(observation_support)
+                coverage.remember(r["H"], (trace for pair in traces for trace in pair))
+                coverage.remember(r["H"], observation_support)
                 rebutted_before = rebutted_before or bool(rebutted)
             if len(corrections) >= 2:
                 required[root] = corrections
@@ -3422,7 +3413,7 @@ class Controller:
         seen = review_policy.earlier_identities([i for rep in earlier for i in rep.get("evidence_delta") or []],
                                                 [ref for rep in earlier for ref in review_policy.report_references(rep)],
                                                 self.gate_key)
-        reviewed_traces = set()
+        coverage = review_policy.SourceCoverage(lambda head, path: self.source_witness(head, path, lines))
         if any(item.get("support_key") for item in supported):
             for rnd in rounds:
                 prior = rnd.get("report") or {}
@@ -3432,9 +3423,9 @@ class Controller:
                         refs.append(item["reference"])
                     if "support" in item:
                         refs.append(item["support"])
-                reviewed_traces.update(key for ref in refs if (key := self.source_witness(rnd["H"], ref, lines)))
+                coverage.remember(rnd["H"], (self.source_witness(rnd["H"], ref, lines) for ref in refs))
         new = review_policy.novel_evidence(supported, seen, runs, self.previous_gate_runs(), same,
-                                           self.gate_key, reviewed_traces)
+                                           self.gate_key, coverage)
         if self.state.get("mode") != "foreground" or not previous or previous.get("decision") != "changes_required" \
                 or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
                 or self.binding_of(previous, "amendments") != self.current_binding("amendments") or not same:

@@ -1197,6 +1197,135 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertNotIn("0 restarts", fresh_text)
         self.assertIn("0 restarts", old_text)
 
+    def test_intact_moved_function_with_a_repeated_return_counts_once(self):
+        helper = "def restart_limit():\n    return 0\n"
+        neighbor = "def backoff(n):\n    if n:\n        return n\n    return 0\n"
+        env = self.make_env(extra_files={"lib.py": helper + neighbor})
+        self.first_round(env, finding("R1-F1"), finding("R1-F2"))
+        for n, source, ref in ((2, None, "lib.py:1-2"), (3, neighbor + helper, "lib.py:5-6"),
+                               (4, neighbor + helper.replace("return 0", "return 7"), "lib.py:5-6")):
+            fix = self.change(env, "lib.py", source) if source else self.change(env)
+            sibling = f"R{n - 1}-F2"
+            observation = dict(item("observation", "run-1", "0 restarts", ["R1-F1"]), support=ref)
+            env.reviewer.script = [{"decision": "changes_required", "findings": [
+                finding("R1-F1"), finding(f"R{n}-F2")], "assessments": [
+                    ("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+            code, out = self.review(env, [rebutted("R1-F1", ref if n > 2 else "see run-1"), fixed(sibling, fix)],
+                                    evidence_delta=[observation])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(n, len(env.reviewer.calls))
+            self.assertEqual(["R1-F1"] if n == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+            if code == ar.EXIT_BLOCKED and n < 4:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+
+    def assert_new_trace_reviewed_once(self, env, trace):
+        trace = dict(trace, finding_ids=["R1-F1"])
+        response = [rebutted("R1-F1")]
+        before = len(env.reviewer.calls)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "rebuttal_rejected")]}]
+        code, out = self.review(env, response, evidence_delta=[trace])
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertEqual(before + 1, len(env.reviewer.calls))
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+        self.assertEqual(ar.EXIT_USAGE, self.review(env, response, evidence_delta=[trace])[0])
+        self.assertEqual(before + 1, len(env.reviewer.calls))
+
+    def test_caller_and_helper_evidence_must_coexist_in_a_revision(self):
+        call = "persist(record)\n"
+        env = self.make_env(extra_files={"caller.py": call * 2, "lib.py": "def persist(record):\n    pass\n"})
+        trace = dict(item("source", "caller.py:1-2", "number of writes"), support="lib.py:1-2")
+        self.first_round(env, finding("R1-F1"), finding("R1-F2"), evidence_delta=[trace])
+        self.change(env, "caller.py", call)
+        for n, path, source, delta in ((2, "lib.py", "def persist(record):\n    records.append(record)\n",
+                                         [dict(trace, reference="caller.py:1", finding_ids=["R1-F2"])]),
+                                        (3, "caller.py", call * 2, [])):
+            fix = self.change(env, path, source)
+            sibling = f"R{n-1}-F2"
+            findings = [finding("R1-F1"), finding("R2-F2")] if n == 2 else [finding("R1-F1")]
+            env.reviewer.script = [{"decision": "changes_required", "findings": findings,
+                                    "assessments": [("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+            code, out = self.review(env, [rebutted("R1-F1"), fixed(sibling, fix)], evidence_delta=delta)
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            if code == ar.EXIT_BLOCKED:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+        self.assert_new_trace_reviewed_once(env, trace)
+
+    def test_removing_a_guard_changes_the_complete_cited_trace(self):
+        header, write = "def persist(record):\n", "    write(record)\n"
+        env = self.make_env(extra_files={"lib.py": header + "    if record.cached:\n        return\n" + write})
+        trace = dict(item("source", "caller.py:1", "cached records reaching write"), support="lib.py:1-4")
+        self.first_round(env, evidence_delta=[trace])
+        fix = self.change(env, "lib.py", header + write)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assert_new_trace_reviewed_once(env, dict(trace, support="lib.py:1-2"))
+
+    def test_separately_cited_caller_and_helper_stay_known_across_compatible_revisions(self):
+        env = self.make_env()
+        self.first_round(env, evidence_delta=[item("source", "caller.py:1", "caller imports VALUE")])
+        fix = self.change(env, "caller.py", "# explanation\nfrom lib import VALUE\nprint(VALUE + 1)\n")
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        code, out = self.review(env, [fixed("R1-F1", fix)],
+                                evidence_delta=[item("source", "lib.py:1", "module defines VALUE", ["R1-F1"])])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        trace = dict(item("source", "caller.py:2", "caller imports the defined value", ["R1-F1"]), support="lib.py:1")
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[trace])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
+
+    def test_accepted_rebuttal_does_not_count_as_a_failed_patch(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1"]})
+        first = finding("R1-F1", reference="A1")
+        successor = finding("R2-F1", reference="A1")
+        self.first_round(env, first)
+        self.change(env)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [successor],
+                                "assessments": [("R1-F1", "rebuttal_accepted")]}]
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        for n in (3, 4):
+            fix = self.change(env)
+            env.reviewer.script = [{"decision": "changes_required", "findings": [successor],
+                                    "assessments": [("R2-F1", "fix_rejected")]}]
+            code, out = self.review(env, [fixed("R2-F1", fix)])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(["R1-F1"] if n == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+
+    def test_advisory_successor_does_not_turn_a_verified_fix_into_a_failed_patch(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1"]})
+        first, sibling = (finding(fid, reference="A1") for fid in ("R1-F1", "R1-F2"))
+        self.first_round(env, first, sibling)
+        for n in (2, 3, 4):
+            fix = self.change(env)
+            dispositions = [rebutted("R1-F1", "caller.py:1" if n == 4 else "lib.py:1")]
+            assessments = [("R1-F1", "rebuttal_rejected")]
+            findings = [first]
+            if n < 4:
+                dispositions.append(fixed("R1-F2", fix))
+                assessments.append(("R1-F2", "fix_rejected" if n == 2 else "fix_verified"))
+                findings.append(sibling if n == 2 else follow_up("R3-F1", reference="A1", origin="earlier_omission"))
+            else:
+                dispositions.append(deferred("R3-F1"))
+                assessments.append(("R3-F1", "deferral_accepted"))
+            env.reviewer.script = [{"decision": "changes_required", "findings": findings, "assessments": assessments}]
+            code, out = self.review(env, dispositions, evidence_delta=[])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(n, len(env.reviewer.calls))
+            self.assertEqual(["R1-F1"] if n == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+            if code == ar.EXIT_BLOCKED and n < 4:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+
+    def test_explicit_ancestor_and_shared_requirement_both_continue_verified_repairs(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1"]})
+        self.repeat(env, lambda fid, prev: finding(fid, reference="A1", acceptance_ids=["A1"],
+                                                   related_to=["R1-F1"] if fid == "R3-F1" else []))
+        self.assertEqual(["R1-F1"], self.cli(env, "status")[1]["repair_diagnoses_required"])
+        self.diagnosed(env, "R3-F1")
+
     def test_same_checkpoint_exit_condition_groups_changing_ids(self):
         env = self.make_env()
         self.repeat(env, lambda fid, prev: finding(fid, reference="exit:2"))
