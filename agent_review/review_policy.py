@@ -527,6 +527,11 @@ def source_path(reference):
     return posixpath.normpath(reference)
 
 
+def source_lines(traces):
+    """Union of (tracked path, nonblank line content) from the supplied Git witnesses, irrespective of range boundaries."""
+    return {(path, line) for path, lines in filter(None, traces) for line in lines}
+
+
 def trace_covered(trace, earlier):
     """A previously reviewed run of whole source lines includes all of its subranges."""
     path, lines = trace
@@ -569,17 +574,7 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
     - a completed gate outcome differs from the last review of the checkpoint;
     - a new source file or contract reference suffices;
     - a new supporting trace can corroborate an already cited source or a distinct observation on the same head."""
-    reviewed_lines = {}
-    for path, lines in reviewed_traces:
-        reviewed_lines.setdefault(path, set()).update(lines)
-
-    def has_new_lines(trace):
-        if not trace:
-            return False
-        path, lines = trace
-        seen_lines = reviewed_lines.get(path, set())
-        return any(line not in seen_lines for line in lines)
-
+    reviewed_lines = source_lines(reviewed_traces)
     new = []
     for item in delta or []:
         kind, ident = evidence_identity(item, gate_key)
@@ -588,14 +583,15 @@ def novel_evidence(delta, seen, gate_runs, previous_runs, same_candidate, gate_k
                 new.append(item)
             continue
         primary_new = (kind, ident) not in seen
-        support = item.get("support_key")
-        support_new = has_new_lines(support)
+        # Admission supplies these witnesses together for corroborated items. An observation has only support.
+        supplied_lines = source_lines((item.get("support_key"), item.get("primary_trace")))
+        trace_new = not supplied_lines.issubset(reviewed_lines)
         if kind == "observation":
             if not primary_new or ("label", evidence_label(item)) in seen:
                 continue
-            if (same_candidate or "support" in item) and not support_new:
+            if (same_candidate or "support" in item) and not trace_new:
                 continue
-        if primary_new or support_new or (support and has_new_lines(item.get("primary_trace"))):
+        if primary_new or trace_new:
             new.append(item)
     return new
 

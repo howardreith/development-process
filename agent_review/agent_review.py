@@ -3194,7 +3194,7 @@ class Controller:
             rounds |= {ledger[f].get("first_round") for f in fids if ledger[f].get("related_to")}
             rounds |= {ledger[f].get("first_round") for f in fids if root != f and ledger[f].get("first_round")
                        and not ledger[f].get("related_to")}  # a later finding grouped by a shared acceptance ID
-            corrections, cited, rebuttal_evidence, cited_traces = [], set(), set(), set()
+            corrections, cited, rebuttal_evidence, cited_lines = [], set(), set(), set()
             rebutted_before = False
             for r in self.state["rounds"]:
                 if r["status"] != "accepted":
@@ -3230,15 +3230,14 @@ class Controller:
                         bound.add(review_policy.evidence_identity(item))
                     if item.get("support"):
                         traces.add(self.source_witness(r["H"], item["support"]))
-                traces.discard(None)
-                new_trace = any(not review_policy.trace_covered(trace, cited_traces) for trace in traces)
-                new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or new_trace)
+                lines = review_policy.source_lines(traces)
+                new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or lines - cited_lines)
                 attempt = bool(commits - cited or new_rebuttal)
                 if r["round"] in rounds and attempt:  # a fix already cited earlier is not a new attempt
                     corrections.append(r)
                 cited |= commits
                 rebuttal_evidence.update(bound)
-                cited_traces.update(traces)
+                cited_lines.update(lines)
                 rebutted_before = rebutted_before or bool(rebutted)
             if len(corrections) >= 2:
                 required[root] = corrections

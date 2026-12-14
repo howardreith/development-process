@@ -985,6 +985,30 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             if code == ar.EXIT_BLOCKED and number < 4:
                 self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner reviewed the stop")[0])
 
+    def test_regrouped_source_rebuttal_counts_once_until_the_cited_content_changes(self):
+        env = self.make_env(extra_files={"lib.py": "VALUE = 1\nOTHER = 2\n"})
+        self.first_round(env, finding("R1-F1"), finding("R1-F2"))
+        for number in (2, 3, 4):
+            sibling = f"R{number - 1}-F2"
+            if number == 4:
+                fix = self.change(env, "lib.py", "VALUE = 7\nOTHER = 2\n")
+            else:
+                fix = self.change(env)
+            source = item("source", "lib.py:1-2", "the values used by the caller", ["R1-F1"])
+            if number == 2:
+                source.update(reference="lib.py:1", support="lib.py:2")
+            env.reviewer.script = [{"decision": "changes_required", "findings": [
+                finding("R1-F1"), finding(f"R{number}-F2")], "assessments": [
+                    ("R1-F1", "rebuttal_rejected"), (sibling, "fix_verified")]}]
+            code, out = self.review(env, [rebutted("R1-F1"), fixed(sibling, fix)], evidence_delta=[source])
+            self.assertIn(code, (ar.EXIT_OK, ar.EXIT_BLOCKED), out)
+            self.assertEqual(number, len(env.reviewer.calls))
+            if number >= 3:
+                self.assertEqual([], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+            self.assertEqual(["R1-F1"] if number == 4 else [], self.cli(env, "status")[1]["repair_diagnoses_required"])
+            if code == ar.EXIT_BLOCKED and number < 4:
+                self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner inspected the stop")[0])
+
     def test_stale_observation_on_a_sibling_repair_counts_once(self):
         env = self.make_env()
         self.first_round(env, finding("R1-F1"), finding("R1-F2"))
