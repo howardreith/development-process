@@ -723,8 +723,12 @@ class SourceCoverage:
             for tag, a, b, c, d in SequenceMatcher(None, old, trace.document, autojunk=False).get_opcodes():
                 if tag == "equal":
                     continue
-                cited_edit = (not cited.isdisjoint(range(a, b)) if a < b else
-                              (a == 0 or a - 1 in cited) and (a == len(old) or a in cited))
+                if a < b:
+                    cited_edit = not cited.isdisjoint(range(a, b))
+                else:
+                    left, right = a - 1 in cited, a in cited
+                    cited_edit = ((a == 0 or left) and (a == len(old) or right)
+                                  or (left and c - 1 in trace.positions) or (right and d in trace.positions))
                 if not whole and not cited_edit:
                     continue
                 if c < d:
@@ -736,7 +740,34 @@ class SourceCoverage:
                     continue
                 if not unseen.isdisjoint(witness):
                     return True
+            if _reorders_cited_lines(trace, old, cited, unseen):
+                return True
         return False
+
+
+def _reorders_cited_lines(trace, old, cited, unseen):
+    """A pair of identifiable, previously cited occurrences crosses inside the submitted range."""
+    if (len(trace.positions) < 2 or len(cited) < 2 or
+            _map_positions(trace.document, trace.positions, old) is not None):
+        return False
+    old_counts, current_counts = Counter(old), Counter(trace.document)
+    offsets = {old[i]: i for i in cited}
+    furthest = furthest_unseen = -1
+    for i in trace.positions:
+        line = trace.document[i]
+        if line not in offsets:
+            continue
+        j = offsets[line]
+        if old_counts[line] != 1 or current_counts[line] != 1:
+            j = _block_offset(trace.document, old, i, i + 1)
+            if j not in cited:
+                continue
+        if j < furthest_unseen or (i in unseen and j < furthest):
+            return True
+        furthest = max(furthest, j)
+        if i in unseen:
+            furthest_unseen = max(furthest_unseen, j)
+    return False
 
 
 def evidence_identity(item, gate_key=None):
