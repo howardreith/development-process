@@ -655,7 +655,7 @@ class SourceCoverage:
         key = (old, document)
         if key not in self.alignments:
             matcher = SequenceMatcher(None, old, document, autojunk=False)
-            self.alignments[key] = matcher, _matched_occurrences(old, document, matcher)
+            self.alignments[key] = matcher, _matched_occurrences(old, document)
         return self.alignments[key]
 
     def remember(self, head, traces):
@@ -731,27 +731,54 @@ class SourceCoverage:
                     return True
             if _reorders_cited_blocks(trace, mapped, cited, unseen, whole):
                 return True
+            # An operation moved in from elsewhere can split two formerly adjacent cited
+            # operations. The edit is visible at the new joins, even if no text was added.
+            current = {mapped[i]: i for i in trace.positions if i in mapped and mapped[i] in cited}
+            for j, left in current.items():
+                right = current.get(j + 1)
+                if right is not None and right > left + 1:
+                    if not unseen.isdisjoint((left, left + 1, right - 1, right)):
+                        return True
         return False
 
 
-def _matched_occurrences(old, document, matcher):
-    """Match unchanged blocks first, then moved blocks and remaining equal lines. Each old offset is used once."""
-    mapped = {b + k: a + k for a, b, length in matcher.get_matching_blocks() for k in range(length)}
-    used = set(mapped.values())
-    before = [i for i in range(len(old)) if i not in used]
-    after = [i for i in range(len(document)) if i not in mapped]
-    moved = SequenceMatcher(None, [old[i] for i in before], [document[i] for i in after], autojunk=False)
-    for a, b, length in moved.get_matching_blocks():
-        for k in range(length):
-            mapped[after[b + k]] = before[a + k]
-            used.add(before[a + k])
-    remaining = {}
-    for i in reversed(before):
-        if i not in used:
-            remaining.setdefault(old[i], []).append(i)
-    for i in after:
-        if i not in mapped and remaining.get(document[i]):
-            mapped[i] = remaining[document[i]].pop()
+def _enclosing_lines(document):
+    """Group offsets by their less-indented ancestors. This is a correspondence hint for repeated text."""
+    groups, stack = {}, []
+    for i, line in enumerate(document):
+        indent = len(line[:len(line) - len(line.lstrip())].expandtabs())
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
+        stack.append((indent, line))
+    return groups
+
+
+def _matched_occurrences(old, document):
+    """Prefer an occurrence in the same enclosing block, then match text that changed context."""
+    mapped, used = {}, set()
+
+    def match(before, after):
+        if not before or not after:
+            return
+        blocks = SequenceMatcher(None, [old[i] for i in before], [document[i] for i in after], autojunk=False)
+        for a, b, length in blocks.get_matching_blocks():
+            for j, i in zip(before[a:a + length], after[b:b + length]):
+                mapped[i] = j
+                used.add(j)
+        by_line = {}
+        for j in reversed(before):
+            if j not in used:
+                by_line.setdefault(old[j], []).append(j)
+        for i in after:
+            if i not in mapped and by_line.get(document[i]):
+                mapped[i] = by_line[document[i]].pop()
+                used.add(mapped[i])
+
+    previous = _enclosing_lines(old)
+    for context, offsets in _enclosing_lines(document).items():
+        match(previous.get(context), offsets)
+    match([j for j in range(len(old)) if j not in used], [i for i in range(len(document)) if i not in mapped])
     return mapped
 
 
