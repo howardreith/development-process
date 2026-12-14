@@ -57,7 +57,7 @@ def concrete(f, trigger, actual, consequence, evidence, resolve):
 def full_context(**overrides):
     ctx = {"request": {"request_id": "q", "round": 2, "checkpoint_id": "final", "checkpoint_type": "final",
                        "candidate_commit": "h"}, "pending_findings": [], "ledger": {}, "qualification_due": [],
-           "correction": True, "requirement_refs": ["mission"], "owned_ids": [], "instruction_files": [],
+           "correction": True, "requirement_refs": ["mission"], "owned_ids": [], "declared_ids": [], "instruction_files": [],
            "required_gates": [], "changed_files": [], "repair_files": [], "new_evidence": [],
            "amendment_revision": None, "previous_amendment_revision": None, "deferral_authority": {}}
     ctx.update(overrides)
@@ -421,7 +421,7 @@ class CorrectionTests(ConvergenceFixture, unittest.TestCase):
 class DispatchTests(ConvergenceFixture, unittest.TestCase):
     """A6, A7 and their neighbors: a resubmission of the same candidate needs evidence that is new, per finding."""
 
-    CLAIM = item("source", "feature.txt:1", "the input is validated on line 1")
+    CLAIM = item("source", "caller.py:1", "the input is validated where it is imported")
 
     def reviewed_with_claim(self, env, *findings):
         self.first_round(env, *(findings or [finding("R1-F1")]), evidence_delta=[self.CLAIM])
@@ -432,9 +432,11 @@ class DispatchTests(ConvergenceFixture, unittest.TestCase):
         self.reviewed_with_claim(env)
         attempts = (
             ([rebutted("R1-F1", "As stated, validation happens in feature.txt.")], []),  # reworded, no evidence
-            ([rebutted("R1-F1")], [item("source", "feature.txt:1", "The input is validated on line 1.", ["R1-F1"])]),
-            ([rebutted("R1-F1")], [item("source", "README.md:1", "the input is validated on line 1", ["R1-F1"])]),
-            ([rebutted("R1-F1", "the input is validated on line 1")], []),  # the old claim as disposition text
+            ([rebutted("R1-F1")], [item("source", "caller.py:1", "Validation happens at the import.", ["R1-F1"])]),
+            ([rebutted("R1-F1")], [item("source", "caller.py:2", "the input is validated where it is imported",
+                                        ["R1-F1"])]),  # another line of the same file: not a new observation
+            ([rebutted("R1-F1")], [item("observation", "run-7f3a", "a fresh run token", ["R1-F1"])]),  # token only
+            ([rebutted("R1-F1", "the input is validated where it is imported")], []),  # the old claim, reworded place
         )
         for dispositions, delta in attempts:
             code, out = self.review(env, dispositions, evidence_delta=delta)
@@ -449,17 +451,17 @@ class DispatchTests(ConvergenceFixture, unittest.TestCase):
         self.reviewed_with_claim(env)
         env.reviewer.script.append({"decision": "ready_for_owner_review",
                                     "assessments": [("R1-F1", "rebuttal_accepted")]})
-        new = item("source", "caller.py:1", "the only caller imports an already validated value", ["R1-F1"])
+        new = item("source", "lib.py:1", "the input is validated where it is imported", ["R1-F1"])  # corroborates
         code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[new])
         self.assertEqual(ar.EXIT_OK, code, out)
         self.assertEqual(2, len(env.reviewer.calls))
         self.assertEqual("finalize", self.state(env)["phase"])
-        self.assertEqual(["source:caller.py:1"], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
+        self.assertEqual(["source:lib.py:1"], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
 
     def test_each_resubmitted_disposition_needs_its_own_new_evidence(self):
         env = self.make_env()
         self.reviewed_with_claim(env, finding("R1-F1"), finding("R1-F2"))
-        one = item("source", "caller.py:1", "the caller imports VALUE directly", ["R1-F1"])
+        one = item("source", "README.md:1", "the base README documents the import", ["R1-F1"])
         code, out = self.review(env, [rebutted("R1-F1"), rebutted("R1-F2")], evidence_delta=[one])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertIn("adds no new evidence for: R1-F2 (raised in round 1; needed: v)", out["refused"])
@@ -489,18 +491,25 @@ class DispatchTests(ConvergenceFixture, unittest.TestCase):
         env = self.make_env(gates=gates, required=["unit"])
         self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "unit")[0])
         self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "focused", "--", "caseA")[0])
-        self.reviewed_with_claim(env)
-        gate = item("gate", "focused", "the requested case passes", ["R1-F1"])
+        self.reviewed_with_claim(env, finding("R1-F1"), finding("R1-F2"))
+        case_a = item("gate", "focused -- caseA", "the requested case passes", ["R1-F1"])
+        case_b = item("gate", "focused -- caseB", "the requested case passes", ["R1-F2"])
         self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "focused", "--", "caseA")[0])  # regenerated
-        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[gate])
+        code, out = self.review(env, [rebutted("R1-F1"), rebutted("R1-F2")], evidence_delta=[case_a])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertIn("adds no new evidence", out["refused"])
         self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "focused", "--", "caseB")[0])  # a new case
-        env.reviewer.script.append({"decision": "ready_for_owner_review",
-                                    "assessments": [("R1-F1", "rebuttal_accepted")]})
-        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[gate])
+        code, out = self.review(env, [rebutted("R1-F1"), rebutted("R1-F2")], evidence_delta=[case_a, case_b])
+        self.assertEqual(ar.EXIT_USAGE, code, out)  # caseB is new; the repeated caseA item does not cover R1-F1
+        self.assertIn("adds no new evidence for: R1-F1", out["refused"])
+        env.reviewer.script.append({"decision": "ready_for_owner_review", "assessments": [
+            ("R1-F1", "rebuttal_accepted"), ("R1-F2", "rebuttal_accepted")]})
+        code, out = self.review(env, [rebutted("R1-F1"), rebutted("R1-F2")],
+                                evidence_delta=[dict(case_b, finding_ids=["R1-F1", "R1-F2"])])
         self.assertEqual(ar.EXIT_OK, code, out)
         self.assertEqual(2, len(env.reviewer.calls))
+        new = self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"]
+        self.assertEqual([env.controller().gate_key("focused -- caseB")], [n[5:] for n in new])  # citable
 
     def test_a_malformed_evidence_delta_is_refused_before_any_review(self):
         env = self.make_env(extra_files={"docs/notes.md": "one line\n"})
@@ -581,7 +590,7 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             env.reviewer.script.append({"decision": "changes_required", "findings": [finding("R1-F1")],
                                         "assessments": [("R1-F1", "rebuttal_rejected")]})
             code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[
-                item("observation", f"note-{n}", f"rebuttal attempt {n}", ["R1-F1"])])
+                item("source", {2: "lib.py:1", 3: "README.md:1"}[n], f"rebuttal attempt {n}", ["R1-F1"])])
             self.assertEqual(ar.EXIT_BLOCKED, code, out)
             self.assertIn("no progress", out["reason"])
             self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "owner reviewed the stop")[0])

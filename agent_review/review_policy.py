@@ -76,9 +76,23 @@ def entry_obligation(entry):
     return entry.get("category") == "defect" and not is_follow_up(finding)
 
 
-def tokens(reference):
-    """The references a basis cites, separated by commas or line breaks (a path may contain spaces)."""
-    return [t.strip() for t in re.split(r"[,\n]+", reference or "") if t.strip()]
+TOKEN_PREFIXES = ("file:", "evidence:", "gate:", "guarantee:", "instruction:", "amendment:", "exit:")
+
+
+def tokens(reference, known=()):
+    """The references a basis cites, separated by commas or line breaks. A piece after a comma that does not begin a
+    reference (a known prefix, `mission` or a known ID) belongs to the previous one, so a path may contain spaces and
+    commas."""
+    out = []
+    for line in (reference or "").splitlines():
+        for piece in line.split(","):
+            word = piece.strip()
+            starts = word.startswith(TOKEN_PREFIXES) or word == "mission" or word in known
+            if out and word and not starts and out[-1][1] == len(out):
+                out[-1][0] += "," + piece
+            elif word:
+                out.append([word, len(out) + 1])
+    return [t[0].strip() for t in out]
 
 
 def _changed(token, files):
@@ -86,8 +100,8 @@ def _changed(token, files):
 
 
 CONTEXT_KEYS = ("request", "pending_findings", "ledger", "qualification_due", "correction", "requirement_refs",
-                "owned_ids", "instruction_files", "required_gates", "changed_files", "repair_files", "new_evidence",
-                "amendment_revision", "previous_amendment_revision", "deferral_authority")
+                "owned_ids", "declared_ids", "instruction_files", "required_gates", "changed_files", "repair_files",
+                "new_evidence", "amendment_revision", "previous_amendment_revision", "deferral_authority")
 REQUEST_KEYS = ("request_id", "round", "checkpoint_id", "checkpoint_type", "candidate_commit")
 
 
@@ -102,13 +116,20 @@ def context_problems(ctx):
         problems.append("the context's request needs " + ", ".join(REQUEST_KEYS))
     elif request.get("checkpoint_type") not in DECISIONS_BY_TYPE:
         problems.append("the context's checkpoint_type must be intermediate or final")
-    for key in ("pending_findings", "qualification_due", "requirement_refs", "owned_ids", "instruction_files",
-                "required_gates", "changed_files", "repair_files", "new_evidence"):
+    for key in ("pending_findings", "qualification_due", "requirement_refs", "owned_ids", "declared_ids",
+                "instruction_files", "required_gates", "changed_files", "repair_files", "new_evidence"):
         if key in ctx and not (isinstance(ctx[key], list) and all(isinstance(x, str) for x in ctx[key])):
             problems.append(f"the context's {key} must be a list of strings")
     for key in ("ledger", "deferral_authority"):
         if key in ctx and not isinstance(ctx[key], dict):
             problems.append(f"the context's {key} must be an object")
+    ledger = ctx.get("ledger")
+    if isinstance(ledger, dict):
+        if any(not isinstance(e, dict) for e in ledger.values()):
+            problems.append("the context's ledger entries must be objects")
+        missing = [f for f in ctx.get("pending_findings") or [] if f not in ledger]
+        if missing:
+            problems.append(f"the context's pending findings {missing} have no ledger entry")
     return problems
 
 
@@ -123,10 +144,12 @@ def parse_review_result(raw, object_pairs_hook=None):
         return None, [f"malformed JSON: {exc}"]
 
 
-def basis_problems(f, ctx, new_blocker):
-    """Why one finding's basis is not acceptable in its round's context (empty: acceptable)."""
+def basis_problems(f, ctx, new_blocker, new=None):
+    """Why one finding's basis is not acceptable in its round's context (empty: acceptable). new: the finding's ID is
+    not in the ledger (a restated finding keeps the basis it was accepted with, including its evidence citation)."""
     fid, basis, problems = f["id"], basis_of(f), []
     ledger = ctx.get("ledger") or {}
+    new = fid not in ledger if new is None else new
     if f["category"] in ("optional_polish", "question") and f["blocks_readiness"]:
         problems.append(f"{fid}: {f['category']} cannot block readiness")
     if basis.get("kind") not in BASIS_KINDS:
@@ -145,7 +168,7 @@ def basis_problems(f, ctx, new_blocker):
         if rid == fid or rid not in ledger:
             problems.append(f"{fid}: related_to names {rid!r}, which is not an earlier finding in the ledger")
     owned = set(ctx.get("owned_ids") or ())
-    if owned and any(a not in owned for a in f.get("acceptance_ids") or []):
+    if (owned or ctx.get("declared_ids")) and any(a not in owned for a in f.get("acceptance_ids") or []):
         problems.append(f"{fid}: acceptance_ids {sorted(set(f['acceptance_ids']) - owned)} are not owned by this "
                         f"checkpoint (owned: {sorted(owned)})")
     if is_follow_up(f):
@@ -158,6 +181,11 @@ def basis_problems(f, ctx, new_blocker):
                 problems.append(f"{fid}: a follow_up cannot continue {rid}, a correctness obligation; the continuing "
                                 "failure keeps its obligation")
         return problems
+    carried = [rid for rid in related if rid in ledger
+               and (entry_obligation(ledger[rid]) or ledger[rid].get("blocks_readiness"))]
+    if carried and not imposes_obligation(f):
+        problems.append(f"{fid}: it continues {', '.join(carried)}, a correctness obligation, which it keeps: it must "
+                        "block readiness or be a defect")
     if not imposes_obligation(f):
         return problems
     for field, value in (("trigger", f["trigger"]), ("requested_evidence", f["requested_evidence"]),
@@ -166,11 +194,11 @@ def basis_problems(f, ctx, new_blocker):
         if not isinstance(value, str) or not value.strip():
             problems.append(f"{fid}: a blocking finding needs {field} (requirement, trigger, consequence, evidence "
                             "and the observation that resolves it)")
-    every = tokens(basis.get("reference"))
+    every = tokens(basis.get("reference"), set(ctx.get("requirement_refs") or ()))
     cited = [t for t in every if t.startswith("evidence:")]
     refs = [t for t in every if not t.startswith("evidence:")]
     fresh = {f"evidence:{e}" for e in ctx.get("new_evidence") or ()}
-    for t in cited:
+    for t in cited if new else ():  # a restated finding's citation was checked in the round that accepted it
         if t not in fresh:
             problems.append(f"{fid}: {t} is not new evidence of this round (new: {sorted(fresh) or 'none'})")
     requirements = set(ctx.get("requirement_refs") or ())
@@ -208,7 +236,7 @@ def origin_problems(f, ctx):
     """A new blocker in a correction review: its origin must be one the controller can check, bound to what
     supports it."""
     fid, basis = f["id"], basis_of(f)
-    origin, refs = basis.get("origin"), tokens(basis.get("reference"))
+    origin, refs = basis.get("origin"), tokens(basis.get("reference"), set(ctx.get("requirement_refs") or ()))
     if origin == "first_review":
         return [f"{fid}: a new blocker in a correction review must state its origin (repair_regression, "
                 "new_evidence, scope_change or earlier_omission)"]
@@ -292,7 +320,7 @@ def semantic_problems(result, ctx):
                       "requested_evidence"):
             if not f[field].strip():
                 reasons.append(f"{f['id']}: {field} is blank")
-        reasons += basis_problems(f, ctx, new_blocker=new and f["blocks_readiness"])
+        reasons += basis_problems(f, ctx, new_blocker=new and f["blocks_readiness"], new=new)
     if len(ids) != len(set(ids)):
         reasons.append("duplicate finding IDs")
     for f in result["findings"]:
@@ -317,9 +345,11 @@ def semantic_problems(result, ctx):
         last = (entry.get("dispositions") or [{}])[-1].get("disposition")
         if a["assessment"] not in COMPATIBLE_ASSESSMENTS[last]:
             reasons.append(f"{a['finding_id']}: assessment {a['assessment']} does not answer disposition {last}")
+        authority = (ctx.get("deferral_authority") or {}).get(a["finding_id"])
+        authorized = isinstance(authority, str) and re.fullmatch(r"amendment:\d+", authority) \
+            and 1 <= int(authority[10:]) <= int(ctx.get("amendment_revision") or 0)
         if a["assessment"] == "deferral_accepted" and (
-                entry_obligation(entry) or (entry["blocks_readiness"]
-                                            and a["finding_id"] not in (ctx.get("deferral_authority") or {}))):
+                entry_obligation(entry) or (entry["blocks_readiness"] and not authorized)):
             reasons.append(f"{a['finding_id']}: a blocking or actionable correctness finding cannot be resolved "
                            "by deferral (a blocking finding that is not a correctness obligation only under a cited "
                            "owner amendment)")
@@ -346,9 +376,9 @@ def semantic_problems(result, ctx):
 
 def obligation_groups(ledger, owned_ids=()):
     """{finding ID: group representative}: findings linked through `related_to`, or citing the same owned acceptance
-    ID in their basis, share one behavioral obligation (the representative is the group's earliest ID by first round,
-    then ID). Generic references (the mission, an exit condition, an amendment, a guarantee, a file) group nothing by
-    themselves."""
+    ID or the same required gate observation (`gate:<id>`) in their basis, share one behavioral obligation (the
+    representative is the group's earliest ID by first round, then ID). Generic references (the mission, an exit
+    condition, an amendment, a guarantee, a file) group nothing by themselves."""
     parent = {fid: fid for fid in ledger}
     owned = set(owned_ids)
 
@@ -367,8 +397,8 @@ def obligation_groups(ledger, owned_ids=()):
         for other in entry.get("related_to") or []:
             if other in parent:
                 join(fid, other)
-        for ref in tokens(basis_of(entry.get("finding") or {}).get("reference")):
-            if ref in owned:
+        for ref in tokens(basis_of(entry.get("finding") or {}).get("reference"), owned):
+            if ref in owned or ref.startswith("gate:"):
                 if ref in by_id:
                     join(fid, by_id[ref])
                 by_id.setdefault(ref, fid)
@@ -407,7 +437,7 @@ def evidence_delta_problems(delta, ctx):
         unknown = [f for f in item.get("finding_ids") or [] if f not in known]
         if unknown:
             problems.append(f"evidence_delta {n}: finding_ids {unknown} are not findings of this enrollment")
-        if kind == "gate" and ref not in set(ctx.get("gates") or ()):
+        if kind == "gate" and ref.partition(" -- ")[0].strip() not in set(ctx.get("gates") or ()):
             problems.append(f"evidence_delta {n}: gate {ref!r} is not a declared gate")
         elif kind == "contract" and ref not in set(ctx.get("requirement_refs") or ()):
             problems.append(f"evidence_delta {n}: contract reference {ref!r} is not one of "
@@ -423,30 +453,61 @@ def evidence_delta_problems(delta, ctx):
     return problems
 
 
-def novel_evidence(delta, earlier_items, earlier_texts, gate_runs, earlier_gate_runs):
-    """The items of `delta` that are materially new, by deterministic comparison with everything submitted before:
-    - a gate item is new only when the controller recorded a completed run of that gate (by its argument list) whose
-      outcome no earlier review saw: a regenerated receipt with the same outcome, or a missing run, is not new;
-    - any other item is new only when neither its reference nor what it says it shows was cited before, in an
-      earlier evidence item or as earlier disposition evidence (a new line number, timestamp or wording for the same
-      claim is not new)."""
-    seen_keys = {delta_key(i) for i in earlier_items}
-    seen_shows = {_norm(i.get("shows")) for i in earlier_items} | {_norm(t) for t in earlier_texts}
+def evidence_identity(item, gate_key=None):
+    """The deterministic identity of an evidence item, never its prose: a source is its file (another line of an
+    already cited file is not a new observation), a contract item its reference, a gate item the exact run it names
+    (`gate_key` resolves `<gate>[ -- <args>]` to the controller's `<gate>#<argument list id>`), an observation its
+    normalized reference."""
+    kind, ref = item.get("kind"), (item.get("reference") or "").strip()
+    if kind == "source":
+        return "source", re.sub(r":\d+(?:-\d+)?$", "", ref)
+    if kind == "gate":
+        return "gate", gate_key(ref) if gate_key else ref
+    if kind == "observation":
+        return "observation", _norm(ref)
+    return kind, ref
+
+
+def earlier_identities(items, refs, gate_key=None):
+    """Identities of everything submitted before: earlier evidence items, and earlier evidence_refs strings read as a
+    source file, a contract reference or an observation."""
+    seen = {evidence_identity(i, gate_key) for i in items}
+    for ref in refs:
+        text = str(ref).strip()
+        seen |= {("source", re.sub(r":\d+(?:-\d+)?$", "", text)), ("contract", text), ("observation", _norm(text))}
+    return seen
+
+
+def novel_evidence(delta, seen, gate_runs, earlier_gate_runs, same_candidate, gate_key=None):
+    """The items of `delta` that are materially new, by structured identity:
+    - a gate item is new only when it names a completed run (gate and argument list) whose outcome no earlier review
+      saw: a regenerated receipt, another filter's run or a missing run is not new;
+    - a source or contract item is new only when its identity was never submitted before;
+    - on the same candidate, a free-form observation is never new: the controller cannot establish its novelty, so a
+      gate run, a source location or a contract reference must carry the delta."""
     seen_runs = {(k, v) for runs in earlier_gate_runs for k, v in (runs or {}).items()}
     new = []
     for item in delta or []:
-        if item.get("kind") == "gate":
-            ref = (item.get("reference") or "").strip()
-            if any(k.split("#", 1)[0] == ref and (k, v) not in seen_runs for k, v in (gate_runs or {}).items()):
+        kind, ident = evidence_identity(item, gate_key)
+        if kind == "gate":
+            if ident in (gate_runs or {}) and (ident, gate_runs[ident]) not in seen_runs:
                 new.append(item)
+        elif kind == "observation" and same_candidate:
             continue
-        if delta_key(item) not in seen_keys and _norm(item.get("shows")) not in seen_shows:
+        elif (kind, ident) not in seen:
             new.append(item)
     return new
 
 
-def evidence_label(item):
-    return f"{item.get('kind')}:{(item.get('reference') or '').strip()}"
+def new_gate_runs(gate_runs, earlier_gate_runs):
+    """Completed runs whose outcome no earlier review saw, as evidence labels (`gate:<gate>#<argument list id>`)."""
+    seen = {(k, v) for runs in earlier_gate_runs for k, v in (runs or {}).items()}
+    return [f"gate:{k}" for k, v in sorted((gate_runs or {}).items()) if (k, v) not in seen]
+
+
+def evidence_label(item, gate_key=None):
+    kind, ref = item.get("kind"), (item.get("reference") or "").strip()
+    return f"gate:{gate_key(ref) if gate_key else ref}" if kind == "gate" else f"{kind}:{ref}"
 
 
 def uncovered_dispositions(dispositions, new_items):

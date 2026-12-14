@@ -15351,8 +15351,41 @@ class ForegroundSprintTests(unittest.TestCase):
         self.assertIn("cannot be resubmitted", ctl.admit_report(data, "same evidence"))
         self.assertEqual(3, len(env.reviewer.calls))
         data["repair_diagnoses"][0]["new_evidence"] = "fixture exercises the failed boundary and positive neighbor"
+        # five strings are not enough: the diagnosis needs a discriminating observation bound to the obligation
+        self.assertIn("needs a discriminating observation", ctl.admit_report(data, "diagnosis prose only"))
+        self.assertEqual(3, len(env.reviewer.calls))
+        data["evidence_delta"] = [{"kind": "source", "reference": "feature.txt:1", "finding_ids": ["R1-F1"],
+                                   "shows": "the boundary the earlier repairs missed"}]
         env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
         self.assertEqual("ready_for_owner_review", self.submit(ctl, data))
+
+    def test_a_newly_completed_gate_outcome_is_not_an_unchanged_sprint_submission(self):
+        """A supplemental gate cited for R1-F1 failed when the round was reviewed; on the same candidate it now passes.
+        The otherwise identical report is admitted once (one reviewer call); an identical rerun earns none."""
+        env = self.env
+        flag = env.root / "gate-flag"
+        cfg_path = env.wf / "projects" / "test.json"
+        cfg = ar.read_json(cfg_path)
+        cfg["gates"]["extra"] = {"argv": [sys.executable, "-c",
+                                          f"import os, sys; sys.exit(0 if os.path.exists({str(flag)!r}) else 1)"]}
+        ar.atomic_write_json(cfg_path, cfg)
+        self.create()
+        self.enroll()
+        ctl = env.controller()
+        ctl.run_gate("unit")
+        self.assertFalse(ctl.run_gate("extra")["passed"])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        self.assertEqual("changes_required", self.submit(ctl, self.child_report()))
+        gate_item = {"kind": "gate", "reference": "extra", "finding_ids": ["R1-F1"], "shows": "the supplemental check"}
+        data = {**self.child_report([{"finding_id": "R1-F1", "disposition": "rebutted", "commits": [],
+                                      "evidence": "the supplemental check settles it"}]), "evidence_delta": [gate_item]}
+        self.assertIn("adds no new evidence", ctl.admit_report(data, "failing outcome, cited"))
+        flag.write_text("pass
+", encoding="utf-8")
+        self.assertTrue(ctl.run_gate("extra")["passed"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review", "assessments": [("R1-F1", "rebuttal_accepted")]}]
+        self.assertEqual("ready_for_owner_review", self.submit(ctl, data))
+        self.assertEqual(2, len(env.reviewer.calls))
 
     def test_stacked_child_compares_from_reviewed_source_without_predecessor_archive(self):
         env = self.env

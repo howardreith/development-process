@@ -3193,9 +3193,16 @@ class Controller:
             rounds |= {ledger[f].get("first_round") for f in fids if ledger[f].get("related_to")}
             rounds |= {ledger[f].get("first_round") for f in fids if root != f and ledger[f].get("first_round")
                        and not ledger[f].get("related_to")}  # a later finding grouped by a shared acceptance ID
-            corrections = [r for r in self.state["rounds"] if r["round"] in rounds and r["status"] == "accepted"
-                           and any(d["finding_id"] in fids and d["disposition"] in ("fixed", "rebutted")
-                                   for d in (r.get("report") or {}).get("dispositions", []))]
+            corrections, cited = [], set()
+            for r in self.state["rounds"]:
+                if r["status"] != "accepted":
+                    continue
+                mine = [d for d in (r.get("report") or {}).get("dispositions", []) if d["finding_id"] in fids]
+                commits = {c for f in fids for c in ((r.get("fix_commits") or {}).get(f) or [])}
+                attempt = any(d["disposition"] == "rebutted" for d in mine) or bool(commits - cited)
+                if r["round"] in rounds and attempt:  # a fix already cited earlier is not a new attempt
+                    corrections.append(r)
+                cited |= commits
             if len(corrections) >= 2:
                 required[root] = corrections
         return required
@@ -3246,12 +3253,32 @@ class Controller:
                     runs[f"{gate}#{argv}"] = kind
         return runs
 
+    def gate_args_permitted(self, reference):
+        name, _, args = reference.partition(" -- ")
+        gate = (self.cfg.get("gates") or {}).get(name.strip()) or {}
+        pattern = gate.get("extra_args_pattern")
+        return bool(pattern) and bool(re.fullmatch(pattern, args.strip()))
+
+    def gate_key(self, reference):
+        """`<gate>[ -- <args>]` -> the controller's run identity `<gate>#<argument list id>` (None if not declared)."""
+        name, _, args = (reference or "").strip().partition(" -- ")
+        gate = (self.cfg.get("gates") or {}).get(name.strip())
+        if not gate:
+            return None
+        argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + args.split()
+        return f"{name.strip()}#{argv_id(argv)}"
+
+    def earlier_gate_runs(self):
+        return [(r.get("policy_inputs") or {}).get("gate_runs") or {} for r in self.state["rounds"]
+                if r.get("status") == "accepted" and r.get("checkpoint_id") == self.checkpoint["id"]]
+
     def source_lines(self, head, path):
         """The line count of a tracked file at head, or None when the path is not a file there."""
         if not path or not self.git.ok("cat-file", "-e", f"{head}:{path}") or \
                 self.git("cat-file", "-t", f"{head}:{path}").strip() != "blob":
             return None
-        return len(self.git("show", f"{head}:{path}").splitlines())
+        blob = run(["git", "-C", self.git.root, "cat-file", "-p", f"{head}:{path}"], check=False).stdout
+        return len(blob.splitlines())  # the untrimmed blob: leading blank lines count
 
     def deferral_authority(self, report, delta):
         """(refusal or None, {finding: amendment reference}). Deferring a blocking finding that is not a correctness
@@ -3288,22 +3315,25 @@ class Controller:
         problems = review_policy.evidence_delta_problems(delta, {
             "source_lines": lambda path: self.source_lines(head, path), "requirement_refs": self.requirement_refs(),
             "gates": sorted(self.cfg.get("gates") or {}), "finding_ids": sorted(ledger)})
+        problems += [f"evidence_delta: gate {i['reference']!r} names a gate argument list the project does not permit"
+                     for i in delta if i.get("kind") == "gate" and " -- " in (i.get("reference") or "")
+                     and not self.gate_args_permitted(i["reference"])]
         if problems:
             return "; ".join(problems), []
         rounds = [r for r in self.state["rounds"] if r.get("status") == "accepted"
                   and r.get("checkpoint_id") == self.checkpoint["id"]]
         earlier = [r.get("report") or {} for r in rounds]
-        new = review_policy.novel_evidence(
-            delta, [i for rep in earlier for i in rep.get("evidence_delta") or []],
-            [d.get("evidence") or "" for rep in earlier for d in rep.get("dispositions") or []]
-            + [str(e) for rep in earlier for e in rep.get("evidence_refs") or []],
-            self.gate_runs(head), [(r.get("policy_inputs") or {}).get("gate_runs") or {} for r in rounds])
-        labels = [review_policy.evidence_label(i) for i in new]
         previous = rounds[-1] if rounds else None
+        same = bool(previous) and (previous["H"] == head or not self.changed_paths(previous["H"], head))
+        seen = review_policy.earlier_identities([i for rep in earlier for i in rep.get("evidence_delta") or []],
+                                                [e for rep in earlier for e in rep.get("evidence_refs") or []],
+                                                self.gate_key)
+        new = review_policy.novel_evidence(delta, seen, self.gate_runs(head), self.earlier_gate_runs(), same,
+                                           self.gate_key)
+        labels = [review_policy.evidence_label(i, self.gate_key) for i in new]
         if self.state.get("mode") != "foreground" or not previous or previous.get("decision") != "changes_required" \
                 or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
-                or self.binding_of(previous, "amendments") != self.current_binding("amendments") \
-                or (previous["H"] != head and self.changed_paths(previous["H"], head)):
+                or self.binding_of(previous, "amendments") != self.current_binding("amendments") or not same:
             return None, labels
         missing = review_policy.uncovered_dispositions(report["dispositions"], new)
         disposed = {d["finding_id"] for d in report["dispositions"]}
@@ -4642,9 +4672,6 @@ class Controller:
                 return "criterion_evidence must cover exactly these acceptance IDs: " + ", ".join(assigned)
             if not report.get("self_review", "").strip():
                 return "record the bounded self-review before requesting independent review"
-            problem = self.repair_diagnosis_problem(report)
-            if problem:
-                return problem
             previous = next((r for r in reversed(self.state["rounds"])
                              if r["status"] == "accepted" and r["decision"] == "changes_required"), None)
             evidence_keys = ("criterion_evidence", "dispositions", "evidence_refs", "evidence_delta",
@@ -4658,7 +4685,8 @@ class Controller:
                     return value or []  # omitted and empty both mean none (as admission reads them)
                 return value
             if previous and previous["H"] == report["candidate_commit"] and all(
-                    substance(previous["report"], k) == substance(report, k) for k in evidence_keys):
+                    substance(previous["report"], k) == substance(report, k) for k in evidence_keys) \
+                    and not review_policy.new_gate_runs(self.gate_runs(previous["H"]), self.earlier_gate_runs()):
                 return "the candidate and its submitted evidence are unchanged; investigate before asking for another review"
         # headless: the guidance included in the input of the invocation that returned this report (foreground
         # enrollments never carry guidance)
@@ -4744,10 +4772,11 @@ class Controller:
         problem, new_evidence = self.dispatch_problem(report, head)
         if problem:  # nothing a review could decide differently: no reviewer is launched
             return problem
-        if "sprint" not in self.state:  # sprint children check their diagnoses above
+        if not any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]):
+            # diagnosis gates a report that would launch a review; an unresolved blocker stops on its own path
             delta = report.get("evidence_delta") or []
             problem = self.repair_diagnosis_problem(
-                report, [i for i in delta if review_policy.evidence_label(i) in set(new_evidence)])
+                report, [i for i in delta if review_policy.evidence_label(i, self.gate_key) in set(new_evidence)])
             if problem:
                 return problem
         # each cited fix as the full commit ID it names now, while HEAD and abbreviations still identify this candidate:
@@ -5282,6 +5311,15 @@ class Controller:
                 ids.update(other.get("acceptance_ids") or [])
         return sorted(ids)
 
+    def declared_ids(self):
+        """Every acceptance ID the plan (or sprint) declares: when there are any, a checkpoint may cite only the IDs it
+        owns, even if it owns none."""
+        ids = set(self.state["plan"].get("acceptance_ids") or [])
+        for cp in self.state["plan"]["checkpoints"]:
+            ids.update(cp.get("acceptance_ids") or [])
+        ids.update((self.state.get("sprint") or {}).get("acceptance_ids") or [])
+        return sorted(ids)
+
     def requirement_refs(self, checkpoint=None):
         """The requirement references a finding or an evidence delta may cite: the authenticated mission, each owner
         amendment revision, the checkpoint's exit conditions and the acceptance IDs it owns."""
@@ -5296,7 +5334,8 @@ class Controller:
         """Repository paths that differ between two commits, exactly as stored (NUL-separated, never quoted),
         transcript records excluded."""
         exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
-        out = self.git("diff", "--name-only", "-z", "--no-renames", base, head, "--", ".", exclude)
+        out = run(["git", "-C", self.git.root, "diff", "--name-only", "-z", "--no-renames", base, head, "--", ".",
+                   exclude]).stdout
         return sorted(p for p in out.split("\0") if p)
 
     def round_policy_inputs(self, candidate):
@@ -5310,11 +5349,14 @@ class Controller:
         return {"correction": previous is not None, "previous_H": previous["H"] if previous else None,
                 "changed_files": self.changed_paths(candidate["M"], candidate["H"]),
                 "repair_files": self.changed_paths(previous["H"], candidate["H"]) if previous else [],
-                "new_evidence": list(self.state.get("last_report_new_evidence") or []),
+                "new_evidence": sorted(set(self.state.get("last_report_new_evidence") or [])
+                                       | set(review_policy.new_gate_runs(self.gate_runs(candidate["H"]),
+                                                                         self.earlier_gate_runs()))),
                 "gate_runs": self.gate_runs(candidate["H"]),
                 "previous_amendment_revision": previous.get("amendment_revision") if previous else None,
                 "ledger": json.loads(json.dumps(self.state.get("findings", {}))),
                 "requirement_refs": self.requirement_refs(cp), "owned_ids": self.owned_ids(cp),
+                "declared_ids": self.declared_ids(),
                 "instruction_files": list(self.cfg.get("instructions") or []),
                 "required_gates": self.required_gates(cp),
                 "deferral_authority": dict(self.state.get("last_report_deferral_authority") or {})}
@@ -5334,6 +5376,7 @@ class Controller:
                 "correction": bool(inputs.get("correction")),
                 "requirement_refs": frozen("requirement_refs", lambda: self.requirement_refs(cp)),
                 "owned_ids": frozen("owned_ids", lambda: self.owned_ids(cp)),
+                "declared_ids": frozen("declared_ids", self.declared_ids),
                 "instruction_files": frozen("instruction_files", lambda: list(self.cfg.get("instructions") or [])),
                 "required_gates": frozen("required_gates", lambda: self.required_gates(cp)),
                 "changed_files": list(inputs.get("changed_files") or []),
@@ -10692,6 +10735,9 @@ def build_review_context(args):
     """A review context for a direct review outside any enrollment, from a Git range and an optional prior ledger
     (`check-review --build-context`). Read-only."""
     repo = Git(args.repo)
+    if args.previous_head and not args.ledger:
+        raise UsageError("a correction (--previous-head) needs the prior findings --ledger (an empty object when there "
+                         "were no findings)")
     try:
         ledger = read_json(args.ledger) if args.ledger else {}
     except (OSError, ValueError) as exc:
@@ -10699,13 +10745,22 @@ def build_review_context(args):
     if not isinstance(ledger, dict):
         raise UsageError("the ledger must be a JSON object of finding entries (as in an enrollment's state)")
 
+    exclude = f":(exclude){args.transcript_dir.strip('/')}"  # as the controller: transcript records are not code
+
     def changed(base, head):
-        out = repo("diff", "--name-only", "-z", "--no-renames", base, head)
+        out = run(["git", "-C", repo.root, "diff", "--name-only", "-z", "--no-renames", base, head, "--", ".",
+                   exclude]).stdout
         return sorted(p for p in out.split("\0") if p)
     head = repo("rev-parse", "--verify", f"{args.head}^{{commit}}")
     base = repo("merge-base", repo("rev-parse", "--verify", f"{args.base}^{{commit}}"), head)
     previous = repo("rev-parse", "--verify", f"{args.previous_head}^{{commit}}") if args.previous_head else None
     revision = args.amendment_revision or 0
+    authority = {}
+    for entry in args.deferral or []:
+        fid, _, ref = entry.partition("=")
+        if not fid or not re.fullmatch(r"amendment:\d+", ref) or not 1 <= int(ref[10:]) <= revision:
+            raise UsageError(f"--deferral {entry!r} must be FINDING=amendment:<n> with n up to --amendment-revision")
+        authority[fid] = ref
     refs = sorted({"mission", *(f"amendment:{n}" for n in range(1, revision + 1)),
                    *(f"exit:{k}" for k in range(1, (args.exit_conditions or 0) + 1)), *(args.acceptance_id or [])})
     return {"request": {"request_id": args.request_id, "round": args.round or (2 if previous else 1),
@@ -10714,10 +10769,11 @@ def build_review_context(args):
             "pending_findings": sorted(f for f, e in ledger.items() if e.get("status") == "open"),
             "ledger": ledger, "qualification_due": list(args.qualification_due or []), "correction": bool(previous),
             "requirement_refs": refs, "owned_ids": sorted(args.acceptance_id or []),
+            "declared_ids": sorted(set(args.acceptance_id or []) | set(args.declared_id or [])),
             "instruction_files": list(args.instruction or []), "required_gates": list(args.required_gate or []),
             "changed_files": changed(base, head), "repair_files": changed(previous, head) if previous else [],
             "new_evidence": list(args.new_evidence or []), "amendment_revision": revision or None,
-            "previous_amendment_revision": args.previous_amendment_revision, "deferral_authority": {}}
+            "previous_amendment_revision": args.previous_amendment_revision, "deferral_authority": authority}
 
 
 def check_review_command(args, root):
@@ -10883,6 +10939,12 @@ def build_parser():
     p.add_argument("--instruction", action="append", help="--build-context: a configured instruction file")
     p.add_argument("--qualification-due", action="append", help="--build-context: a delayed gate still due")
     p.add_argument("--new-evidence", action="append", help="--build-context: kind:reference of new evidence")
+    p.add_argument("--declared-id", action="append", help="--build-context: an acceptance ID the plan declares for "
+                   "another checkpoint (not owned here)")
+    p.add_argument("--deferral", action="append", help="--build-context: FINDING=amendment:<n>, the owner amendment "
+                   "authorizing deferral of a blocking finding")
+    p.add_argument("--transcript-dir", default="docs/agent-reviews",
+                   help="--build-context: the transcript directory excluded from changed files")
     p = sub.add_parser("check-project", help="validate a project config against its repository and GitHub")
     p.add_argument("--project", required=True)
     p.add_argument("--repo", required=True)
