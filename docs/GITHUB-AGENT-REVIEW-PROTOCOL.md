@@ -240,8 +240,8 @@ kept.
   constructed cases and unrelated pre-existing issues are `follow_up`. They
   never block, never become obligations and may be deferred.
   `optional_polish` is always a follow-up. An existing correctness obligation
-  cannot be relabelled as a follow-up, and a follow-up cannot continue one
-  through `related_to`. Deferring a blocking finding that is not a correctness
+  cannot be relabelled as a follow-up. A finding continuing one through
+  `related_to` must block or remain a non-follow-up defect. Deferring a blocking finding that is not a correctness
   obligation needs a contract evidence item `amendment:<n>` bound to it.
   Correctness obligations are never deferrable.
 - **First review.** It examines the complete relevant implementation, affected
@@ -261,10 +261,10 @@ kept.
 - **Stable obligations.** Reuse the ID for the same unresolved defect.
   `related_to` links findings that continue one behavioral obligation; it may
   name only earlier ledger findings. Findings that cite the same owned
-  acceptance ID share an obligation too; generic references group nothing. A
-  repair
+  acceptance ID or the same required `gate:<id>` share an obligation too. A repair
   of the obligation counts as unsuccessful when it is rejected, or when a
-  verified repair is followed by a continuing finding. After two unsuccessful
+  verified repair is followed by a continuing finding. Reusing a fix commit
+  counts once. After two unsuccessful
   repairs of an outstanding correctness obligation, the next report needs a
   `repair_diagnoses` entry, or it is refused before any review. The entry gives
   why the approaches failed, the property that must hold, and what is
@@ -279,14 +279,16 @@ kept.
   amendments, each fixed, rebutted or deferred disposition of a foreground
   report needs its own item, bound to its finding, that is new by deterministic
   comparison with everything submitted before:
-  - a gate run (by its argument list) with a controller-recorded completed
-    outcome not seen before;
-  - a source, contract or observation item whose reference and claim were not
-    cited before.
+  - a gate with a completed outcome new for that gate and argument list.
+    Cite `<gate>` or `<gate> -- <args>`. Reviewers see the corresponding
+    `gate:<id>#<argument list id>` label even when the report omitted the receipt;
+  - a tracked source file or contract reference absent from earlier
+    `evidence_refs` and `evidence_delta`. A different line or claim about a
+    previously cited file has the same identity.
 
-  A free-form observation is judged by the reviewer. The controller only
-  establishes that it is specific, bound and new. A report recording an
-  unresolved blocker stops on its own path. Headless enrollments keep their
+  A free-form observation cannot establish novelty on an unchanged candidate.
+  A report recording an unresolved blocker publishes the disposition and
+  stops even when a diagnosis is due. Headless enrollments keep their
   previous admission rules.
 
   Rewording, a repeated assertion or rebuttal, regenerated identical evidence,

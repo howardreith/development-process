@@ -85,14 +85,16 @@ def tokens(reference, known=()):
     commas."""
     out = []
     for line in (reference or "").splitlines():
+        parts = []
         for piece in line.split(","):
             word = piece.strip()
             starts = word.startswith(TOKEN_PREFIXES) or word == "mission" or word in known
-            if out and word and not starts and out[-1][1] == len(out):
-                out[-1][0] += "," + piece
+            if parts and not starts and parts[-1].startswith(("file:", "instruction:", "evidence:")):
+                parts[-1] += "," + piece
             elif word:
-                out.append([word, len(out) + 1])
-    return [t[0].strip() for t in out]
+                parts.append(word)
+        out.extend(parts)
+    return out
 
 
 def _changed(token, files):
@@ -127,7 +129,8 @@ def context_problems(ctx):
     if isinstance(ledger, dict):
         if any(not isinstance(e, dict) for e in ledger.values()):
             problems.append("the context's ledger entries must be objects")
-        missing = [f for f in ctx.get("pending_findings") or [] if f not in ledger]
+        pending = ctx.get("pending_findings")
+        missing = [fid for fid in pending if isinstance(fid, str) and fid not in ledger] if isinstance(pending, list) else []
         if missing:
             problems.append(f"the context's pending findings {missing} have no ledger entry")
     return problems
@@ -198,8 +201,10 @@ def basis_problems(f, ctx, new_blocker, new=None):
     cited = [t for t in every if t.startswith("evidence:")]
     refs = [t for t in every if not t.startswith("evidence:")]
     fresh = {f"evidence:{e}" for e in ctx.get("new_evidence") or ()}
-    for t in cited if new else ():  # a restated finding's citation was checked in the round that accepted it
-        if t not in fresh:
+    previous_basis = basis_of((ledger.get(fid) or {}).get("finding"))
+    previous_refs = tokens(previous_basis.get("reference"), ctx.get("requirement_refs") or ())
+    for t in cited:
+        if t not in fresh and t not in previous_refs:
             problems.append(f"{fid}: {t} is not new evidence of this round (new: {sorted(fresh) or 'none'})")
     requirements = set(ctx.get("requirement_refs") or ())
     kind = basis["kind"]
@@ -413,11 +418,6 @@ def _order(ledger, fid):
 
 def _norm(text):
     return " ".join((text or "").split()).casefold()
-
-
-def delta_key(item):
-    """The deterministic identity of an evidence item: its kind and normalized reference."""
-    return item.get("kind"), _norm(item.get("reference"))
 
 
 def evidence_delta_problems(delta, ctx):

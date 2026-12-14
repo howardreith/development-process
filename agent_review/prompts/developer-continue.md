@@ -68,7 +68,8 @@ to satisfy speculative findings.
 
 Resubmitting the same candidate (no new commit) needs an `evidence_delta`
 item not cited before that shows something new: a changed gate outcome, a
-source location, a contract reference or an observation. Rewording, a repeated
+previously uncited source file or a new contract reference. Cite a filtered gate
+as `<gate> -- <args>`. A free-form observation alone, rewording, a repeated
 rebuttal or regenerated identical evidence earns no review. After two rejected
 repairs of one obligation (the controller names it in `status`
 `repair_diagnoses_required`), include a `repair_diagnoses` entry: why the

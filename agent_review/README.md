@@ -742,22 +742,27 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   never block.
 - **Resubmitting the same candidate needs new evidence for each disposition.** Add `evidence_delta` items to the
   report. Each has a `kind` (`gate`, `source`, `contract` or `observation`), a `reference`, the `finding_ids` it
-  bears on and `shows`. A reworded rebuttal, a repeated claim, a rerun gate with the same outcome, or the same claim
-  at another line number is refused before any reviewer is launched. The refusal names each uncovered finding, its
-  prior assessment and the evidence it asked for.
+  bears on and `shows`. Cite a previously uncited tracked file or contract reference, or a newly completed gate
+  outcome. Write a gate reference as `unit` or `focused -- caseA` for a filtered run. Its gate, arguments and
+  outcome identify the observation. Earlier report references count even if moved into a different field.
+  Another line of a cited file, a free-form observation or a rerun producing the same outcome cannot authorize
+  another review of the same candidate. The refusal names each uncovered finding and the observation it needs.
 - **Diagnose after two unsuccessful repairs of one obligation.** `status` lists them under
   `repair_diagnoses_required`. Add a `repair_diagnoses` entry naming any finding of the obligation before
-  resubmitting.
+  resubmitting, and bind a new evidence item to a member of the group. A report that records an unresolved
+  blocker publishes the disposition and stops.
 - **Direct CLI review.** Use `prompts/direct-review.md`, then judge the result with the same rules:
 
   ```
   python $ar check-review --result <result.json> --context <context.json>
   python $ar check-review --enrollment <id> [--round N] [--result <result.json>]
   python $ar check-review --build-context --repo <repo> --base <target> --head <H> [--previous-head P] \
-      [--ledger prior.json] [--exit-conditions N] [--acceptance-id ID] [--required-gate G] [--result <result.json>]
+      [--ledger prior.json] [--exit-conditions N] [--acceptance-id ID] [--declared-id ID] [--required-gate G] [--result <result.json>]
   ```
 
-  Without `--result`, the command prints the round's context. A rejected result is not a verdict.
+  Supply the prior ledger with `--previous-head`, including an explicit empty object when appropriate.
+  Set `--transcript-dir` for a custom archive path. Use `--amendment-revision N --deferral FID=amendment:N`
+  for a blocking gap covered by an owner amendment. Without `--result`, the command prints the round's context.
 
 ### Owner transfer to an interactive Codex thread or Claude session
 

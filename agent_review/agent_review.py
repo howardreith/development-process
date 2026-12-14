@@ -3348,7 +3348,7 @@ class Controller:
                 f"changes. This report adds no new evidence for: {needed}. Rewording, a repeated assertion or rebuttal, "
                 "and regenerated identical evidence earn no new review. Commit a correction, or add for each finding an "
                 "evidence_delta item bound to it that was not cited before (a changed gate outcome, a source location, "
-                "a contract reference or an observation)"), []
+                "or a contract reference)"), []
 
     def worktree_missing(self):
         """The enrolled worktree folder no longer exists (for example removed after the PR merged)."""
@@ -5635,10 +5635,11 @@ class Controller:
             if report.get("evidence_delta"):
                 fresh = set((rnd.get("policy_inputs") or {}).get("new_evidence") or [])
                 for label, items in (("new since the previous review",
-                                      [i for i in report["evidence_delta"] if review_policy.evidence_label(i) in fresh]),
+                                      [i for i in report["evidence_delta"]
+                                       if review_policy.evidence_label(i, self.gate_key) in fresh]),
                                      ("cited before (not new)",
                                       [i for i in report["evidence_delta"]
-                                       if review_policy.evidence_label(i) not in fresh])):
+                                       if review_policy.evidence_label(i, self.gate_key) not in fresh])):
                     if items:
                         lines += ["", f"**Evidence delta ({label}):**",
                                   *[f"- `{i['kind']}` {i['reference']}"

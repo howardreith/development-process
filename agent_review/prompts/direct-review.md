@@ -6,7 +6,7 @@ candidate. Save its JSON result, then judge it with the same validator:
 
     # outside an enrollment: build the context from the Git range and the prior findings ledger, if any
     python agent_review/agent_review.py check-review --build-context --repo <repo> --base <target> --head <H> \
-        [--previous-head <previous H>] [--ledger <ledger.json>] [--exit-conditions N] [--acceptance-id ID ...] \
+        [--previous-head <previous H> --ledger <ledger.json>] [--exit-conditions N] [--acceptance-id ID ...] \
         [--required-gate G ...] [--qualification-due G ...] [--new-evidence kind:reference ...] \
         --result <result.json>
     # an enrolled candidate's round
