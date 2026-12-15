@@ -1689,13 +1689,23 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_new_save_order_in_brace_class_remains_admissible(self):
         self.same_named_class_methods("Handlers.cs", reversal=True)
 
-    def same_named_class_methods(self, path, reversal=False):
+    def test_attributed_csharp_classes_with_identical_bodies_preserve_retry_identity(self):
+        self.same_named_class_methods("Handlers.cs", attributed=True)
+
+    def test_attributed_csharp_classes_with_identical_bodies_preserve_save_reversal(self):
+        self.same_named_class_methods("Handlers.cs", reversal=True, attributed=True)
+
+    def same_named_class_methods(self, path, reversal=False, attributed=False):
         handler, retry, later = self.moved_handlers(False)
         swapped, _, _ = self.moved_handlers(False, reverse=True)
+        if attributed:
+            retry = handler
 
         def body(name, code, parentheses):
             if path.endswith(".cs"):
                 declaration = ("internal " if parentheses else "") + f"class {name}\n{{\n"
+                if attributed:
+                    declaration = f'[DisplayName("{name}")]\n' + declaration
                 calls = "".join("    " + line + ";\n" for line in code.splitlines()[1:])
                 return declaration + "    Record Handle(Record record)\n    {\n" + calls + "    }\n}\n"
             declaration = f"class {name}" + ("():" if parentheses else ":")
@@ -1893,6 +1903,9 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_old_support_across_a_gap_preserves_credit_for_the_move(self):
         self.leading_extension(False, caller=False, split=True, gap=True)
 
+    def test_header_history_and_disjoint_old_support_preserve_move_credit(self):
+        self.leading_extension(False, caller=True, header=True, split=True, gap=True)
+
     def test_an_independent_change_beyond_a_reviewed_move_still_earns_one_call(self):
         handle = "def handle(record):\n    # store the record\n"
         write, finish = "    persist(record)\n", "    finish(record)\n"
@@ -1966,6 +1979,16 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         original = "if not enabled: raise SystemExit\nvalidate(record)\npersist(record)\nnotify()\naudit()\nflush()\n"
         repaired = "audit()\nflush()\n# ready to validate\nvalidate(record)\npersist(record)\nnotify()\n"
         self.complete_guard_removal(original, repaired, "hook.py:2-4")
+
+    def test_leading_telemetry_does_not_conceal_the_removed_guard(self):
+        original = "if not enabled: raise SystemExit\nvalidate(record)\npersist(record)\n"
+        repaired = "# record the attempt\nrecord_attempt()\nvalidate(record)\npersist(record)\n"
+        self.complete_guard_removal(original, repaired, "hook.py:1-2")
+
+    def test_boundary_guard_replaced_by_one_different_operation_remains_absent(self):
+        original = "if not enabled: raise SystemExit\nvalidate(record)\npersist(record)\n"
+        repaired = "record_attempt()\nvalidate(record)\npersist(record)\n"
+        self.complete_guard_removal(original, repaired, "hook.py:1")
 
     def complete_guard_removal(self, original, repaired, pair="hook.py:2-3"):
         env = self.make_env(extra_files={"hook.py": original})
@@ -2046,17 +2069,34 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         primary = "    save_primary()\n    flush()\n"
         backup = "    prepare_backup()\n    save_backup()\n    flush()\n"
         tail = "    notify()\n    record_metrics()\n    finish()\n"
-        env = self.make_env(extra_files={"handler.py": header + primary + backup + tail})
-        trace = item("source", "handler.py:2-3", "the primary save flushes")
+        self.intact_flush_pair(header + primary + backup + tail, header + backup + primary + tail,
+                              "handler.py:2-3", "handler.py:5-6")
+
+    def test_tied_flush_occurrences_keep_the_identifiable_cited_pair(self):
+        before = self.flush_order("abcd")
+        after = self.flush_order("adcb")
+        self.intact_flush_pair(before, after, "handler.py:4-5", "handler.py:8-9")
+
+    def test_tied_flush_before_a_named_save_can_also_identify_the_cited_pair(self):
+        self.intact_flush_pair(self.flush_order("abcd"), self.flush_order("adcb"), "handler.py:3-4", "handler.py:7-8")
+
+    @staticmethod
+    def flush_order(destinations):
+        return ("def update():\n" + "".join(f"    save_{name}()\n    flush()\n" for name in destinations)
+                + "    finish()\n")
+
+    def intact_flush_pair(self, old, new, old_ref, new_ref):
+        env = self.make_env(extra_files={"handler.py": old})
+        trace = item("source", old_ref, "the cited save flushes")
         self.first_round(env, evidence_delta=[trace])
-        fix = self.change(env, "handler.py", header + backup + primary + tail)
+        fix = self.change(env, "handler.py", new)
         rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
                     "assessments": [("R1-F1", "fix_rejected")]}
         env.reviewer.script = [rejected]
         self.assertEqual(ar.EXIT_OK, self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])[0])
         env.reviewer.script = [dict(rejected, assessments=[("R1-F1", "rebuttal_rejected")])]
         code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[
-            dict(trace, reference="handler.py:5-6", finding_ids=["R1-F1"])])
+            dict(trace, reference=new_ref, finding_ids=["R1-F1"])])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertEqual(2, len(env.reviewer.calls))
 

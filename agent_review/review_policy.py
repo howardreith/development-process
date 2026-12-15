@@ -623,7 +623,7 @@ def _map_positions(path, document, positions, old, alignment):
         return {i: i for i in positions}
     if not document or len(positions) == len(document):
         return None  # a complete script also witnesses the absence of a leading guard or a final operation
-    _, matched, _ = alignment(path, old, document)
+    _, matched, _ = alignment(path, old, document, positions)
     mapped = {}
     previous = -1
     for run in _position_ranges(positions):
@@ -642,12 +642,15 @@ class SourceCoverage:
         self.revisions = {}
         self.alignments = {}
 
-    def alignment(self, path, old, document):
+    def alignment(self, path, old, document, positions=()):
         python_source = path.lower().endswith((".py", ".pyi", ".pyw"))
-        key = (python_source, old, document)
+        spans = ()
+        if document and len(positions) < len(document):
+            spans = tuple(r for r in _position_ranges(positions) if len(r) > 1)
+        key = (python_source, old, document, spans)
         if key not in self.alignments:
             matcher = SequenceMatcher(None, old, document, autojunk=False)
-            mapped, moves = _matched_occurrences(old, document, python_source)
+            mapped, moves = _matched_occurrences(old, document, python_source, spans)
             self.alignments[key] = matcher, mapped, moves
         return self.alignments[key]
 
@@ -693,30 +696,30 @@ class SourceCoverage:
                 independent_edit = True
                 continue
             known = positions - missing
-            joins = self.reviewed_joins(path, document, compatible)
+            joins = self.reviewed_joins(path, document, compatible, positions)
             spans = [SourceRange(path, document, s) for s in (_position_ranges(positions) if document else (range(0),))]
             ordered = sorted(positions) if document else ()
             padding = set()
             for old, cited in versions.items():
                 if old == document:
                     continue
-                matcher, mapped, moves = self.alignment(path, old, document)
+                matcher, mapped, moves = self.alignment(path, old, document, positions)
                 if any(not missing.isdisjoint(_text_edits(span, old, cited, matcher, mapped)) for span in spans):
                     independent_edit = True
                     break
                 anchors = set(mapped.values()) if len(ordered) == len(document) else cited
-                shown, reviewed = _arrangement_edits(ordered, mapped, moves, anchors, known, joins)
-                if shown - reviewed:
+                novel, credited = _arrangement_edits(ordered, mapped, moves, anchors, known, joins)
+                if novel:
                     independent_edit = True
                     break
-                if shown:
+                if credited:
                     padding.update(i for i in missing if mapped.get(i) in cited)
             else:
                 # All cited versions were checked for independent content and boundary changes.
                 unseen.difference_update((path, i) for i in padding)
         return unseen, independent_edit
 
-    def reviewed_joins(self, path, document, compatible):
+    def reviewed_joins(self, path, document, compatible, positions):
         """A reviewed edge can establish a move even when a later citation shows only its other end."""
         joins = set()
         for files in compatible:
@@ -726,7 +729,7 @@ class SourceCoverage:
             if old == document:
                 joins.update(i for i in cited if i + 1 in cited)
             else:
-                _, mapped, _ = self.alignment(path, old, document)
+                _, mapped, _ = self.alignment(path, old, document, positions)
                 joins.update(i for i, j in mapped.items()
                              if j in cited and j + 1 in cited and mapped.get(i + 1) == j + 1)
         return joins
@@ -759,9 +762,10 @@ def _text_edits(trace, old, cited, matcher, mapped):
         # operation, even when new explanatory text occurs in the same diff hunk.
         first, last = min(mapped), max(mapped)
         first_old, last_old = min(surviving), max(surviving)
-        prefix_lost = first_old > 0 and (first_old > first or mapped[first] != first_old)
+        prefix_lost = first_old > 0 and (
+            mapped[first] != first_old or _boundary_loss(old[:first_old], trace.document[:first]))
         suffix_lost = last_old < len(old) - 1 and (
-            len(old) - last_old > len(trace.document) - last or mapped[last] != last_old)
+            mapped[last] != last_old or _boundary_loss(old[last_old + 1:], trace.document[last + 1:]))
         if prefix_lost or suffix_lost:
             yield from trace.evidence_positions
             return
@@ -788,6 +792,14 @@ def _text_edits(trace, old, cited, matcher, mapped):
     for i in trace.positions:
         if i not in mapped and any(j in trace.positions and mapped.get(j) in cited for j in (i - 1, i + 1)):
             yield i
+
+
+def _boundary_loss(before, after):
+    """Compare the lexical operation at each unmatched boundary line. An edited value retains its assignment target."""
+    def operation(line):
+        match = re.match(r"\s*([\w.$@-]+)\s*(\(|=|:)?", line)
+        return match.groups() if match else line.strip()
+    return bool(Counter(map(operation, before)) - Counter(map(operation, after)))
 
 
 class _ClassHeader(NamedTuple):
@@ -841,8 +853,15 @@ def _brace_header(document, i):
         if part.partition("//")[0].rstrip().endswith(("{", "}", ";")):
             break
         parts.append(part)
-    tokens = tuple(re.findall(r"\w+|[^\w\s]", " ".join(reversed(parts))))
+    tokens = tuple(re.findall(r'''@?"(?:""|\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\w+|[^\w\s]''', " ".join(reversed(parts))))
+    brackets = 0
     for keyword, name in zip(tokens, tokens[1:]):
+        if keyword == "[":
+            brackets += 1
+        elif keyword == "]" and brackets:
+            brackets -= 1
+        if brackets:
+            continue
         if keyword in ("(", "where"):
             break
         if keyword in ("class", "struct", "interface", "enum", "record") and name.isidentifier():
@@ -872,53 +891,64 @@ def _enclosing_lines(document, python_source):
     return groups
 
 
-def _occurrence_keys(old, document, before, after):
-    """Distinguish repeated lines by their adjacent identified occurrences in the same context."""
-    def by_text(lines, offsets):
-        groups = {}
-        for i in offsets:
-            groups.setdefault(lines[i], []).append(i)
-        return groups
-
-    earlier, later = by_text(old, before), by_text(document, after)
-    pairs = [(js[0], later[line][0]) for line, js in earlier.items()
-             if len(js) == 1 and len(later.get(line, ())) == 1]
-    old_keys = {j: old[j] for j in before}
-    new_keys = {i: document[i] for i in after}
-    while pairs:
-        for j, i in pairs:
-            old_keys[j] = new_keys[i] = j
-        # A long common suffix cannot take a flush from its distinct save when
-        # both save/flush pairs can retain their immediately adjacent anchors.
-        support = Counter()
-        for j, i in pairs:
-            for step in (-1, 1):
-                a, b = j + step, i + step
-                if a in old_keys and b in new_keys and isinstance(old_keys[a], str) and old_keys[a] == new_keys[b]:
-                    support[a, b] += 1
-        old_degree = Counter(j for j, _ in support)
-        new_degree = Counter(i for _, i in support)
-        def preference(pair):
-            a, b = pair
-            return -support[pair], min(old_degree[a], new_degree[b]), old_degree[a] + new_degree[b], a, b
-
-        pairs, used_old, used_new = [], set(), set()
-        for j, i in sorted(support, key=preference):
-            if j not in used_old and i not in used_new:
-                pairs.append((j, i))
-                used_old.add(j)
-                used_new.add(i)
-    return old_keys, new_keys
+def _owner_context(context):
+    return tuple(("class", part.name) if isinstance(part, _ClassHeader) else part for part in context)
 
 
-def _matched_occurrences(old, document, python_source):
-    """Prefer an occurrence in the same enclosing block, then match text that changed context."""
+def _cited_block_pairs(old, document, previous, current, spans):
+    """A cited intact block can identify a repeated line when it is unique inside the corresponding declaration."""
+    if not spans:
+        return {}
+
+    def occurrences(lines, groups):
+        keys = [None] * len(lines)
+        starts = {}
+        for context, offsets in groups.items():
+            owner = _owner_context(context)
+            for i in offsets:
+                keys[i] = (owner, lines[i])
+                starts.setdefault(keys[i], []).append(i)
+        return keys, starts
+
+    def unique_start(keys, starts, block):
+        found = None
+        for i in starts.get(block[0], ()):
+            if keys[i:i + len(block)] == block:
+                if found is not None:
+                    return None
+                found = i
+        return found
+
+    earlier, earlier_starts = occurrences(old, previous)
+    later, later_starts = occurrences(document, current)
+    pairs, claimed = {}, set()
+    for span in spans:
+        block = later[span.start:span.stop]
+        start = unique_start(earlier, earlier_starts, block)
+        if start is None or unique_start(later, later_starts, block) != span.start:
+            continue
+        historical = range(start, start + len(span))
+        if not claimed.isdisjoint(historical):
+            return {}  # competing claims on one old occurrence cannot both anchor the correspondence
+        pairs.update(zip(span, historical))
+        claimed.update(historical)
+    return pairs
+
+
+def _matched_occurrences(old, document, python_source, spans):
+    """Bind identifiable cited blocks, then match remaining occurrences within their enclosing declarations."""
     mapped, used, stationary = {}, set(), set()
+    previous = _enclosing_lines(old, python_source)
+    current = _enclosing_lines(document, python_source)
+    pins = _cited_block_pairs(old, document, previous, current, spans)
+    pinned_old = set(pins.values())
 
     def match(before, after, same_context=False):
         if not before or not after:
             return
-        old_keys, new_keys = _occurrence_keys(old, document, before, after)
+        # An integer denotes the identified old occurrence. Other lines compare by their text.
+        old_keys = {j: j if j in pinned_old else old[j] for j in before}
+        new_keys = {i: pins.get(i, document[i]) for i in after}
         blocks = SequenceMatcher(None, [old_keys[j] for j in before], [new_keys[i] for i in after], autojunk=False)
         for a, b, length in blocks.get_matching_blocks():
             for j, i in zip(before[a:a + length], after[b:b + length]):
@@ -935,8 +965,6 @@ def _matched_occurrences(old, document, python_source):
                 mapped[i] = by_line[new_keys[i]].pop()
                 used.add(mapped[i])
 
-    previous = _enclosing_lines(old, python_source)
-    current = _enclosing_lines(document, python_source)
     for context, offsets in current.items():
         match(previous.get(context), offsets, same_context=True)
     # A declaration can survive a change to its outer type. Prefer the longest
@@ -949,8 +977,7 @@ def _matched_occurrences(old, document, python_source):
                 if remaining:
                     # Keep the named owner when a base list or decoration changes.
                     # The complete declaration already had first choice above.
-                    key = tuple(("class", part.name) if isinstance(part, _ClassHeader) else part
-                                for part in context[-depth:])
+                    key = _owner_context(context[-depth:])
                     result.setdefault(key, []).extend(remaining)
         return result
 
@@ -973,7 +1000,7 @@ def _arrangement_edits(positions, mapped, moves, cited, known, reviewed_joins):
     def edit_keys(left, right):
         return {moves[i] for i in (left, right) if i in moves} or {("join", mapped[left], mapped[right])}
 
-    shown, reviewed = set(), set()
+    shown, eligible, reviewed = set(), set(), set()
     for left in reviewed_joins:
         right = left + 1
         if left in mapped and right in mapped and mapped[right] != mapped[left] + 1:
@@ -984,9 +1011,11 @@ def _arrangement_edits(positions, mapped, moves, cited, known, reviewed_joins):
         block = [i for _, i in run]
         first = block[0]
         anchors = [i for i in block if mapped[i] in cited]
-        if previous_end is not None and previous_end + 1 == first and (previous_cited or anchors):
+        if previous_end is not None and previous_end + 1 == first:
             keys = edit_keys(previous_end, first)
             shown.update(keys)
+            if previous_cited or anchors:
+                eligible.update(keys)
             if previous_end in known and first in known:
                 reviewed.update(keys)
         # Inserted or uncited operations between two anchors do not erase the order
@@ -995,11 +1024,12 @@ def _arrangement_edits(positions, mapped, moves, cited, known, reviewed_joins):
             if last_anchor is not None and mapped[last_anchor] > mapped[anchors[0]]:
                 keys = edit_keys(last_anchor, anchors[0])
                 shown.update(keys)
+                eligible.update(keys)
                 if last_anchor in known and anchors[0] in known:
                     reviewed.update(keys)
             last_anchor = anchors[-1]
         previous_end, previous_cited = block[-1], bool(anchors)
-    return shown, reviewed
+    return eligible - reviewed, bool(shown) and shown <= reviewed
 
 
 def evidence_identity(item, gate_key=None):
