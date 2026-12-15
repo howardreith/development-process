@@ -1695,7 +1695,12 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_attributed_csharp_classes_with_identical_bodies_preserve_save_reversal(self):
         self.same_named_class_methods("Handlers.cs", reversal=True, attributed=True)
 
-    def same_named_class_methods(self, path, reversal=False, attributed=False):
+    def test_inline_attribute_comments_preserve_retry_and_the_real_save_reversal(self):
+        for reversal in (False, True):
+            with self.subTest(reversal=reversal):
+                self.same_named_class_methods("Handlers.cs", reversal=reversal, attributed=True, commented=True)
+
+    def same_named_class_methods(self, path, reversal=False, attributed=False, commented=False):
         handler, retry, later = self.moved_handlers(False)
         swapped, _, _ = self.moved_handlers(False, reverse=True)
         if attributed:
@@ -1705,7 +1710,9 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             if path.endswith(".cs"):
                 declaration = ("internal " if parentheses else "") + f"class {name}\n{{\n"
                 if attributed:
-                    declaration = f'[DisplayName("{name}")]\n' + declaration
+                    label = f"docs://{name}]" if commented else name
+                    suffix = " // Used by Register()" if commented else ""
+                    declaration = f'[DisplayName("{label}")]{suffix}\n' + declaration
                 calls = "".join("    " + line + ";\n" for line in code.splitlines()[1:])
                 return declaration + "    Record Handle(Record record)\n    {\n" + calls + "    }\n}\n"
             declaration = f"class {name}" + ("():" if parentheses else ":")
@@ -1906,6 +1913,9 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_header_history_and_disjoint_old_support_preserve_move_credit(self):
         self.leading_extension(False, caller=True, header=True, split=True, gap=True)
 
+    def test_subrange_of_reviewed_move_with_old_support_across_gap(self):
+        self.leading_extension(True, caller=True, header=True, split=True, gap=True)
+
     def test_an_independent_change_beyond_a_reviewed_move_still_earns_one_call(self):
         handle = "def handle(record):\n    # store the record\n"
         write, finish = "    persist(record)\n", "    finish(record)\n"
@@ -1932,22 +1942,22 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         old = old_inspect + old_handle if inspect_first else old_handle + old_inspect
         changed = new_inspect + new_handle if inspect_first else new_handle + new_inspect
         env = self.make_env(extra_files={"handler.py": old})
-        store_ref, validate_ref = ("5-6", "2") if inspect_first else ("2-3", "6")
-        if gap:
-            store_ref, validate_ref = "2-4", "7"
-        if header:
-            store_ref = "1-2"
+        old_lines, new_lines = old.splitlines(), changed.splitlines()
+        comment = "    # store the record"
+        old_comment = old_lines.index(comment) + 1
+        old_write = old_lines.index("    persist(record)") + 1
+        store_ref = f"{old_comment - 1}-{old_comment}" if header else f"{old_comment}-{old_write}"
+        validate_ref = old_lines.index(validate.rstrip()) + 1
         support = {"support": "caller.py:1"} if caller else {}
         initial = [dict(item("source", f"handler.py:{store_ref}", "store"), **support)]
         if not header:
             initial.append(item("source", f"handler.py:{validate_ref}", "validate"))
         self.first_round(env, evidence_delta=initial)
         fix = self.change(env, "handler.py", changed)
-        reviewed, widened = ("5-6", "4-6") if inspect_first else ("3-4", "2-4")
-        if gap:
-            reviewed, widened = "4-5", "2-5"
-        if shorten:
-            widened = "2-3"
+        new_comment = new_lines.index(comment) + 1
+        new_validate = new_lines.index(validate.rstrip()) + 1
+        reviewed = f"{new_validate}-{new_validate + 1}"
+        widened = f"{new_comment}-{new_validate if shorten else new_validate + 1}"
         trace = dict(item("source", f"handler.py:{reviewed}", "validation precedes persistence", ["R1-F1"]), **support)
         rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
                     "assessments": [("R1-F1", "fix_rejected")]}
@@ -1958,10 +1968,15 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         env.reviewer.script = [dict(rejected, assessments=[("R1-F1", "rebuttal_rejected")])]
         extension = dict(trace, reference=f"handler.py:{widened}")
         if split:
-            extension = dict(trace, support="handler.py:2")
+            extension = dict(trace, support=f"handler.py:{new_comment}")
         code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[extension])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertEqual(2, len(env.reviewer.calls))
+        if split and gap:
+            subset = dict(extension, reference=f"handler.py:{new_validate}")
+            code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[subset])
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertEqual(2, len(env.reviewer.calls))
         if caller:
             self.assert_new_trace_reviewed_once(env, dict(trace, reference=f"handler.py:{widened}", support="caller.py:2"))
 
@@ -1990,7 +2005,22 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         repaired = "record_attempt()\nvalidate(record)\npersist(record)\n"
         self.complete_guard_removal(original, repaired, "hook.py:1")
 
-    def complete_guard_removal(self, original, repaired, pair="hook.py:2-3"):
+    def test_widening_conditional_telemetry_shows_removed_exit_once(self):
+        body = "validate(record)\npersist(record)\n"
+        self.complete_guard_removal("if not enabled: raise SystemExit\n" + body,
+                                   "if debug: record_attempt()\n" + body, "hook.py:1")
+
+    def test_widening_reviewed_comment_edit_over_unchanged_calls_earns_no_call(self):
+        body = "validate(record)\npersist(record)\n"
+        self.complete_guard_removal("# write the record\n" + body, "# save the record\n" + body,
+                                    "hook.py:1", expect_loss=False)
+
+    def test_widening_reviewed_condition_edit_preserves_credit_for_same_exit(self):
+        body = "validate(record)\npersist(record)\n"
+        self.complete_guard_removal("if offline: raise SystemExit\n" + body, "if disabled: raise SystemExit\n" + body,
+                                   "hook.py:1", expect_loss=False)
+
+    def complete_guard_removal(self, original, repaired, pair="hook.py:2-3", expect_loss=True):
         env = self.make_env(extra_files={"hook.py": original})
         trace = item("source", "hook.py", "the complete execution path")
         self.first_round(env, evidence_delta=[trace])
@@ -2000,7 +2030,16 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         code, out = self.review(env, [fixed("R1-F1", fix)],
                                 evidence_delta=[dict(trace, reference=pair, finding_ids=["R1-F1"])])
         self.assertEqual(ar.EXIT_OK, code, out)
-        self.assert_new_trace_reviewed_once(env, trace)
+        if expect_loss:
+            self.assert_new_trace_reviewed_once(env, trace)
+        else:
+            env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                    "assessments": [("R1-F1", "rebuttal_rejected")]}]
+            code, out = self.review(env, [rebutted("R1-F1")],
+                                    evidence_delta=[dict(trace, finding_ids=["R1-F1"])])
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("adds no new evidence", out["refused"])
+            self.assertEqual(2, len(env.reviewer.calls))
 
     def test_restored_enabled_assignment_still_establishes_an_independent_change(self):
         original = "enabled = True\n# store the record\npersist(record)\nvalidate(record)\n"
@@ -2065,12 +2104,25 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.rejected_write_path(env, changed, "handler.py", "handler.py:2-3")
 
     def test_intact_primary_flush_pair_survives_a_swap_with_backup_in_one_function(self):
+        self.primary_flush_swap("handler.py:5-6")
+
+    def test_primary_flush_subrange_keeps_the_identity_of_its_reviewed_pair(self):
+        self.primary_flush_swap("handler.py:6", supported=True)
+
+    def test_primary_flush_pair_survives_return_annotation_and_swap(self):
+        self.primary_flush_swap("handler.py:5-6", supported=True, annotation=True)
+
+    def test_primary_flush_subrange_survives_separation_from_end_of_old_citation(self):
+        self.primary_flush_swap("handler.py:6", supported=True, old_ref="handler.py:2-4")
+
+    def primary_flush_swap(self, ref, supported=False, annotation=False, old_ref="handler.py:2-3"):
         header = "def update():\n"
+        revised_header = "def update() -> None:\n" if annotation else header
         primary = "    save_primary()\n    flush()\n"
         backup = "    prepare_backup()\n    save_backup()\n    flush()\n"
         tail = "    notify()\n    record_metrics()\n    finish()\n"
-        self.intact_flush_pair(header + primary + backup + tail, header + backup + primary + tail,
-                              "handler.py:2-3", "handler.py:5-6")
+        self.intact_flush_pair(header + primary + backup + tail, revised_header + backup + primary + tail,
+                              old_ref, ref, supported)
 
     def test_tied_flush_occurrences_keep_the_identifiable_cited_pair(self):
         before = self.flush_order("abcd")
@@ -2085,9 +2137,11 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         return ("def update():\n" + "".join(f"    save_{name}()\n    flush()\n" for name in destinations)
                 + "    finish()\n")
 
-    def intact_flush_pair(self, old, new, old_ref, new_ref):
+    def intact_flush_pair(self, old, new, old_ref, new_ref, supported=False):
         env = self.make_env(extra_files={"handler.py": old})
         trace = item("source", old_ref, "the cited save flushes")
+        if supported:
+            trace["support"] = "caller.py:1"
         self.first_round(env, evidence_delta=[trace])
         fix = self.change(env, "handler.py", new)
         rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],

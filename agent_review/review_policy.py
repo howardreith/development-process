@@ -615,7 +615,7 @@ def _position_ranges(positions):
         yield range(run[0], run[-1] + 1)
 
 
-def _map_positions(path, document, positions, old, alignment):
+def _map_positions(path, document, positions, old, cited, alignment):
     """Current -> historical offsets, retaining adjacency inside cited ranges and order between ranges."""
     if old is None:
         return None
@@ -623,7 +623,7 @@ def _map_positions(path, document, positions, old, alignment):
         return {i: i for i in positions}
     if not document or len(positions) == len(document):
         return None  # a complete script also witnesses the absence of a leading guard or a final operation
-    _, matched, _ = alignment(path, old, document, positions)
+    _, matched, _ = alignment(path, old, document, positions, cited)
     mapped = {}
     previous = -1
     for run in _position_ranges(positions):
@@ -642,15 +642,17 @@ class SourceCoverage:
         self.revisions = {}
         self.alignments = {}
 
-    def alignment(self, path, old, document, positions=()):
+    def alignment(self, path, old, document, positions, cited):
         python_source = path.lower().endswith((".py", ".pyi", ".pyw"))
-        spans = ()
-        if document and len(positions) < len(document):
-            spans = tuple(r for r in _position_ranges(positions) if len(r) > 1)
-        key = (python_source, old, document, spans)
+        def partial_spans(lines, selected):
+            if lines and len(selected) < len(lines):
+                return tuple(_position_ranges(selected))
+            return ()
+        spans, history = partial_spans(document, positions), partial_spans(old, cited)
+        key = (python_source, old, document, spans, history)
         if key not in self.alignments:
             matcher = SequenceMatcher(None, old, document, autojunk=False)
-            mapped, moves = _matched_occurrences(old, document, python_source, spans)
+            mapped, moves = _matched_occurrences(old, document, python_source, spans, history)
             self.alignments[key] = matcher, mapped, moves
         return self.alignments[key]
 
@@ -677,7 +679,7 @@ class SourceCoverage:
                     witness = self.read(head, path)
                     files[path] = (witness.document if witness is not None else None, set())
                 old, cited = files[path]
-                mapped = _map_positions(path, document, positions, old, self.alignment)
+                mapped = _map_positions(path, document, positions, old, cited, self.alignment)
                 if mapped is None:
                     break
                 covered.update((path, i) for i, j in mapped.items() if j in cited)
@@ -703,7 +705,7 @@ class SourceCoverage:
             for old, cited in versions.items():
                 if old == document:
                     continue
-                matcher, mapped, moves = self.alignment(path, old, document, positions)
+                matcher, mapped, moves = self.alignment(path, old, document, positions, cited)
                 if any(not missing.isdisjoint(_text_edits(span, old, cited, matcher, mapped)) for span in spans):
                     independent_edit = True
                     break
@@ -729,7 +731,7 @@ class SourceCoverage:
             if old == document:
                 joins.update(i for i in cited if i + 1 in cited)
             else:
-                _, mapped, _ = self.alignment(path, old, document, positions)
+                _, mapped, _ = self.alignment(path, old, document, positions, cited)
                 joins.update(i for i, j in mapped.items()
                              if j in cited and j + 1 in cited and mapped.get(i + 1) == j + 1)
         return joins
@@ -794,16 +796,43 @@ def _text_edits(trace, old, cited, matcher, mapped):
             yield i
 
 
+_CODE_TOKENS = r'''@"(?:""|[^"])*"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\w+|\s+|[^\w\s]'''
+_BRACE_TOKENS = re.compile(r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|" + _CODE_TOKENS)
+_BOUNDARY_TOKENS = re.compile(r"#[^\n]*|" + _BRACE_TOKENS.pattern)
+
+
 def _boundary_loss(before, after):
-    """Compare the lexical operation at each unmatched boundary line. An edited value retains its assignment target."""
-    def operation(line):
-        match = re.match(r"\s*([\w.$@-]+)\s*(\(|=|:)?", line)
-        return match.groups() if match else line.strip()
-    return bool(Counter(map(operation, before)) - Counter(map(operation, after)))
+    """Compare statement targets and explicit transfers at the file boundary, ignoring comments and literal contents."""
+    def operations(lines):
+        statements = {}
+        row = 0
+        for match in _BOUNDARY_TOKENS.finditer("\n".join(lines)):
+            token = match.group()
+            if not (token.isspace() or token.startswith(("#", "//", "/*"))):
+                statements.setdefault(row, []).append(token)
+            row += token.count("\n")
+        for tokens in statements.values():
+            # Preserve assignment targets (including qualified names), independent of a new scalar value.
+            end = next((i for i, t in enumerate(tokens) if t in ("=", "(", ":")), None)
+            if end is None or tokens[0] in ("if", "elif", "while", "for", "switch"):
+                yield (tokens[0],)
+            else:
+                yield tuple(tokens[:end + 1])
+            for i, token in enumerate(tokens):
+                if token in ("raise", "throw", "return", "exit", "break", "continue"):
+                    yield ("transfer", token)
+                if token == "(" and i and tokens[i - 1].isidentifier():
+                    yield ("call", tokens[i - 1])
+    return bool(Counter(operations(before)) - Counter(operations(after)))
 
 
 class _ClassHeader(NamedTuple):
     name: str
+    declaration: tuple
+
+
+class _FunctionHeader(NamedTuple):
+    parameters: tuple
     declaration: tuple
 
 
@@ -826,6 +855,9 @@ def _python_statements(document):
                         header = (*decorators, signature)
                         if signature[:1] == ("class",) and len(signature) > 1:
                             header = _ClassHeader(signature[1], header)
+                        elif signature[:1] == ("def",) or signature[:2] == ("async", "def"):
+                            end = signature.index("->") if "->" in signature else len(signature) - 1
+                            header = _FunctionHeader((*decorators, signature[:end]), header)
                         headers[first - 1] = header
                         decorators.clear()
                     tokens.clear()
@@ -839,21 +871,8 @@ def _python_statements(document):
     return continuations, headers
 
 
-def _brace_header(document, i):
-    """Keep the declaration up to its opening brace, including parameter lists and trailing constraints."""
-    line = document[i].strip()
-    if not line.endswith("{"):
-        return document[i]
-    parts = [line[:-1]]
-    while i:
-        i -= 1
-        part = document[i].strip()
-        if part.startswith(("//", "/*", "*")):
-            continue
-        if part.partition("//")[0].rstrip().endswith(("{", "}", ";")):
-            break
-        parts.append(part)
-    tokens = tuple(re.findall(r'''@?"(?:""|\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\w+|[^\w\s]''', " ".join(reversed(parts))))
+def _brace_header(tokens):
+    """Extract the type name outside attributes and method parameter lists."""
     brackets = 0
     for keyword, name in zip(tokens, tokens[1:]):
         if keyword == "[":
@@ -870,10 +889,31 @@ def _brace_header(document, i):
     return tokens
 
 
+def _brace_headers(document):
+    """Read declarations in order. Quotes and comments each form one token, including across lines."""
+    headers, declaration = {}, []
+    line = depth = 0
+    for match in _BRACE_TOKENS.finditer("\n".join(document)):
+        token = match.group()
+        if not (token.isspace() or token.startswith(("//", "/*"))):
+            if token in ("[", "("):
+                depth += 1
+            elif token in ("]", ")"):
+                depth = max(0, depth - 1)
+            if depth == 0 and token in ("{", "}", ";"):
+                if token == "{":
+                    headers[line] = _brace_header(tuple(declaration))
+                declaration.clear()
+            else:
+                declaration.append(token)
+        line += token.count("\n")
+    return headers
+
+
 def _enclosing_lines(document, python_source):
     """Group offsets by their less-indented ancestors. This is a correspondence hint for repeated text."""
     groups, stack = {}, []
-    continued, headers = _python_statements(document) if python_source else (set(), {})
+    continued, headers = _python_statements(document) if python_source else (set(), _brace_headers(document))
     for i, line in enumerate(document):
         if i in continued:
             groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
@@ -886,16 +926,22 @@ def _enclosing_lines(document, python_source):
         while stack and stack[-1][0] >= indent:
             stack.pop()
         groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
-        key = headers.get(i, line) if python_source else _brace_header(document, i)
+        key = headers.get(i, line)
         stack.append((indent, key))
     return groups
 
 
 def _owner_context(context):
-    return tuple(("class", part.name) if isinstance(part, _ClassHeader) else part for part in context)
+    def identity(part):
+        if isinstance(part, _ClassHeader):
+            return "class", part.name
+        if isinstance(part, _FunctionHeader):
+            return "function", part.parameters
+        return part
+    return tuple(map(identity, context))
 
 
-def _cited_block_pairs(old, document, previous, current, spans):
+def _cited_block_pairs(old, document, previous, current, spans, history):
     """A cited intact block can identify a repeated line when it is unique inside the corresponding declaration."""
     if not spans:
         return {}
@@ -921,26 +967,62 @@ def _cited_block_pairs(old, document, previous, current, spans):
 
     earlier, earlier_starts = occurrences(old, previous)
     later, later_starts = occurrences(document, current)
-    pairs, claimed = {}, set()
+    pairs, inverse = {}, {}
+
+    def bind(current_start, old_start, length):
+        for offset in range(length):
+            i, j = current_start + offset, old_start + offset
+            if pairs.setdefault(i, j) != j or inverse.setdefault(j, i) != i:
+                return False
+        return True
+
     for span in spans:
+        if len(span) < 2:
+            continue
         block = later[span.start:span.stop]
         start = unique_start(earlier, earlier_starts, block)
         if start is None or unique_start(later, later_starts, block) != span.start:
             continue
-        historical = range(start, start + len(span))
-        if not claimed.isdisjoint(historical):
-            return {}  # competing claims on one old occurrence cannot both anchor the correspondence
-        pairs.update(zip(span, historical))
-        claimed.update(historical)
+        if not bind(span.start, start, len(span)):
+            return {}
+    # A previously cited range can identify a shorter current citation. Find the intact
+    # part around the submitted occurrence, even if the ends of the historical range changed.
+    proposed = {i for span in spans for i in span}
+    for span in history:
+        if len(span) < 2:
+            continue
+        block = earlier[span.start:span.stop]
+        start = unique_start(later, later_starts, block)
+        if start is not None and unique_start(earlier, earlier_starts, block) == span.start:
+            if not proposed.isdisjoint(range(start, start + len(span))) and not bind(start, span.start, len(span)):
+                return {}
+            continue
+        for i in proposed:
+            for j in earlier_starts.get(later[i], ()):
+                if j not in span:
+                    continue
+                left = right = 0
+                while i > left and j - left > span.start and later[i - left - 1] == earlier[j - left - 1]:
+                    left += 1
+                while (i + right + 1 < len(later) and j + right + 1 < span.stop
+                       and later[i + right + 1] == earlier[j + right + 1]):
+                    right += 1
+                if not (left or right):
+                    continue
+                block = later[i - left:i + right + 1]
+                if (unique_start(earlier, earlier_starts, block) == j - left
+                        and unique_start(later, later_starts, block) == i - left
+                        and not bind(i - left, j - left, len(block))):
+                    return {}
     return pairs
 
 
-def _matched_occurrences(old, document, python_source, spans):
+def _matched_occurrences(old, document, python_source, spans, history):
     """Bind identifiable cited blocks, then match remaining occurrences within their enclosing declarations."""
     mapped, used, stationary = {}, set(), set()
     previous = _enclosing_lines(old, python_source)
     current = _enclosing_lines(document, python_source)
-    pins = _cited_block_pairs(old, document, previous, current, spans)
+    pins = _cited_block_pairs(old, document, previous, current, spans, history)
     pinned_old = set(pins.values())
 
     def match(before, after, same_context=False):
@@ -1004,7 +1086,10 @@ def _arrangement_edits(positions, mapped, moves, cited, known, reviewed_joins):
     for left in reviewed_joins:
         right = left + 1
         if left in mapped and right in mapped and mapped[right] != mapped[left] + 1:
-            reviewed.update(edit_keys(left, right))
+            keys = edit_keys(left, right)
+            reviewed.update(keys)
+            if left in known or right in known:
+                shown.update(keys)
     previous_end, previous_cited, last_anchor = None, False, None
     ordered = [i for i in positions if i in mapped]
     for _, run in groupby(enumerate(ordered), key=lambda pair: (pair[1] - pair[0], mapped[pair[1]] - pair[1])):

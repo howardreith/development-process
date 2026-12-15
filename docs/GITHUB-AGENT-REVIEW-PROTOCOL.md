@@ -321,8 +321,9 @@ kept.
     can also demonstrate a reversal when the repair inserts another operation between them.
     Historical coverage uses the same occurrence mapping as the edit comparison. A matching
     sequence in another handler cannot establish the old order in the cited handler.
-    When occurrences tie inside a declaration, an intact cited sequence unique in that
-    declaration in both revisions identifies its lines for the submitted trace.
+    When occurrences tie inside a declaration, a unique intact sequence in a current
+    or historical citation identifies its lines in both revisions. A shorter citation
+    of the same sequence retains the earlier credit.
     Disjoint ranges in one file retain their joint review history. A complete file can establish
     a lost boundary operation. An interior deletion is established at its surviving neighbors.
     Extending an already reviewed edit through unchanged lines earns no further credit.
