@@ -319,6 +319,8 @@ kept.
     A shorter citation of the other end of that move retains the earlier credit. Independent
     changes to file boundaries or source contents still count. Two previously cited operations
     can also demonstrate a reversal when the repair inserts another operation between them.
+    Historical coverage uses the same occurrence mapping as the edit comparison. A matching
+    sequence in another handler cannot establish the old order in the cited handler.
     Extending an already reviewed edit through unchanged lines earns no further credit.
 
   The first use of an owned requirement for another finding can justify dispatch for that finding.

@@ -609,16 +609,10 @@ class SourceRange(NamedTuple):
                 and self.positions.start <= other.positions.start and other.positions.stop <= self.positions.stop)
 
 
-def _unique_block_offset(document, old, start, stop):
-    block = document[start:stop]
-
-    def occurrences(lines):
-        return [i for i, line in enumerate(lines) if line == block[0] and lines[i:i + len(block)] == block]
-
-    prior = occurrences(old)
-    if len(prior) == 1 and len(occurrences(document)) == 1:
-        return prior[0]
-    return None
+def _position_ranges(positions):
+    for _, group in groupby(enumerate(sorted(positions)), key=lambda pair: pair[1] - pair[0]):
+        run = [i for _, i in group]
+        yield range(run[0], run[-1] + 1)
 
 
 def _map_positions(path, document, positions, old, alignment):
@@ -632,13 +626,9 @@ def _map_positions(path, document, positions, old, alignment):
     _, matched, _ = alignment(path, old, document)
     mapped = {}
     previous = -1
-    for _, group in groupby(enumerate(sorted(positions)), key=lambda pair: pair[1] - pair[0]):
-        run = [pos for _, pos in group]
+    for run in _position_ranges(positions):
         offset = matched.get(run[0])
-        if offset is None or any(matched.get(i) != offset + i - run[0] for i in run):
-            # A unique intact block can be identified even when a larger match took one of its duplicate lines.
-            offset = _unique_block_offset(document, old, run[0], run[-1] + 1)
-        if offset is None or offset <= previous:
+        if offset is None or offset <= previous or any(matched.get(i) != offset + i - run[0] for i in run):
             return None
         mapped.update(zip(run, range(offset, offset + len(run))))
         previous = offset + len(run) - 1
@@ -692,7 +682,11 @@ class SourceCoverage:
                 compatible.append(files)
                 unseen.difference_update(covered)
         independent_edit = False
-        for trace in filter(None, traces):
+        # Compare the actual coverage once, independent of how adjacent lines were
+        # divided between the primary and supporting citation.
+        ranges = (SourceRange(path, document, span) for (path, document), positions in requested.items()
+                  for span in (_position_ranges(positions) if document else (range(0),)))
+        for trace in ranges:
             missing = {i for i in trace.evidence_positions if (trace.path, i) in unseen}
             if not missing:
                 continue
@@ -771,15 +765,26 @@ def _text_edits(trace, old, cited, matcher, mapped):
                           or (left and c - 1 in trace.positions) or (right and d in trace.positions))
         if not whole and not cited_edit:
             continue
-        if c < d:
-            yield from (i for i in range(c, d) if i not in mapped)
-        elif (whole or start < c < stop) and any(j not in surviving for j in range(a, b)):
-            yield from (range(max(0, c - 1), min(len(trace.document), c + 1)) if trace.document else (None,))
+        added = [i for i in range(c, d) if i not in mapped]
+        yield from added
+        # A replacement may simultaneously place existing text and remove old text.
+        # A complete script witnesses the absence. A bounded trace must span the join.
+        removed = sum(j not in surviving for j in range(a, b))
+        if (whole or start < c <= d < stop) and removed > len(added):
+            if whole:
+                yield from trace.evidence_positions
+            else:
+                yield from range(c - 1, d + 1)
     # An intact enclosing block can move and defeat a file-wide diff's hunk boundaries.
     # The submitted range still establishes new text next to a previously cited occurrence.
     for i in trace.positions:
         if i not in mapped and any(j in trace.positions and mapped.get(j) in cited for j in (i - 1, i + 1)):
             yield i
+
+
+class _ClassHeader(NamedTuple):
+    name: str
+    declaration: tuple
 
 
 def _python_statements(document):
@@ -798,7 +803,10 @@ def _python_statements(document):
                     if tokens[0] == "@":
                         decorators.append(signature)
                     else:
-                        headers[first - 1] = (*decorators, signature)
+                        header = (*decorators, signature)
+                        if signature[:1] == ("class",) and len(signature) > 1:
+                            header = _ClassHeader(signature[1], header)
+                        headers[first - 1] = header
                         decorators.clear()
                     tokens.clear()
                 first = None
@@ -882,7 +890,13 @@ def _matched_occurrences(old, document, python_source):
         result = {}
         for context, offsets in groups.items():
             if len(context) >= depth:
-                result.setdefault(context[-depth:], []).extend(i for i in offsets if i not in claimed)
+                remaining = [i for i in offsets if i not in claimed]
+                if remaining:
+                    # Keep the named owner when a base list or decoration changes.
+                    # The complete declaration already had first choice above.
+                    key = tuple(("class", part.name) if isinstance(part, _ClassHeader) else part
+                                for part in context[-depth:])
+                    result.setdefault(key, []).extend(remaining)
         return result
 
     for depth in range(min(max(map(len, previous), default=0), max(map(len, current), default=0)), 0, -1):

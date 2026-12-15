@@ -1680,6 +1680,34 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_changed_enclosing_class_header_preserves_the_unchanged_write(self):
         self.unchanged_registered_write("handlers.py", changed_class=True)
 
+    def test_same_named_methods_retain_their_enclosing_class_during_a_move(self):
+        handler, retry, later = self.moved_handlers(False)
+        swapped, _, _ = self.moved_handlers(False, reverse=True)
+
+        def body(name, code, parentheses):
+            declaration = f"class {name}" + ("():" if parentheses else ":")
+            code = "def handle(self, record):\n" + code.partition("\n")[2]
+            return declaration + "\n" + "".join("    " + line for line in code.splitlines(keepends=True))
+
+        save, old_retry = body("Save", handler, True), body("Retry", retry, True)
+        old = save + old_retry + body("Later", later, True)
+        env = self.make_env(extra_files={"handlers.py": old})
+        retry_line = next(i for i, line in enumerate(old_retry.splitlines(), 1) if "persist(record)" in line)
+        trace = dict(item("source", f"handlers.py:{len(save.splitlines()) + retry_line}", "Retry writes"),
+                     support="caller.py:1")
+        self.first_round(env, evidence_delta=[trace])
+        new = body("Retry", retry, False) + body("Save", swapped, False) + body("Later", later, False)
+        fix = self.change(env, "handlers.py", new)
+        rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
+                    "assessments": [("R1-F1", "fix_rejected")]}
+        env.reviewer.script = [rejected]
+        self.assertEqual(ar.EXIT_OK, self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])[0])
+        env.reviewer.script = [dict(rejected, assessments=[("R1-F1", "rebuttal_rejected")])]
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[
+            dict(trace, reference=f"handlers.py:{retry_line}", finding_ids=["R1-F1"])])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
+
     def unchanged_registered_write(self, path, rewrap=False, constrained=False, changed_class=False, reversal=False):
         def method(name, calls, wrapped):
             if path.endswith(".py"):
@@ -1839,6 +1867,9 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_shortening_the_range_still_credits_the_reviewed_move(self):
         self.leading_extension(False, caller=True, shorten=True)
 
+    def test_splitting_the_reviewed_pair_and_old_comment_preserves_credit(self):
+        self.leading_extension(False, caller=False, split=True)
+
     def test_an_independent_change_beyond_a_reviewed_move_still_earns_one_call(self):
         handle = "def handle(record):\n    # store the record\n"
         write, finish = "    persist(record)\n", "    finish(record)\n"
@@ -1854,7 +1885,7 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(ar.EXIT_OK, code, out)
         self.assert_new_trace_reviewed_once(env, dict(trace, reference="handler.py:4-8"))
 
-    def leading_extension(self, inspect_first, caller, header=False, shorten=False):
+    def leading_extension(self, inspect_first, caller, header=False, shorten=False, split=False):
         inspect, audit = "def inspect(record):\n", "    audit(record)\n"
         handle = "def handle(record):\n    # store the record\n"
         write, validate = "    persist(record)\n    return record\n", "    validate(record)\n"
@@ -1883,7 +1914,10 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(ar.EXIT_OK, code, out)
         self.assertEqual([RP.evidence_label(trace)], self.state(env)["rounds"][-1]["policy_inputs"]["new_evidence"])
         env.reviewer.script = [dict(rejected, assessments=[("R1-F1", "rebuttal_rejected")])]
-        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[dict(trace, reference=f"handler.py:{widened}")])
+        extension = dict(trace, reference=f"handler.py:{widened}")
+        if split:
+            extension = dict(trace, support="handler.py:2")
+        code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[extension])
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertEqual(2, len(env.reviewer.calls))
         if caller:
@@ -1892,6 +1926,14 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_whole_hook_still_establishes_the_removed_guard_after_review_of_the_move(self):
         original = "if not enabled: raise SystemExit\n# store the record\npersist(record)\nvalidate(record)\n"
         repaired = "# store the record\nvalidate(record)\npersist(record)\n"
+        self.complete_guard_removal(original, repaired)
+
+    def test_moved_block_in_replacement_hunk_preserves_the_removed_guard(self):
+        original = "if not enabled: raise SystemExit\nvalidate(record)\npersist(record)\nnotify()\naudit()\nflush()\n"
+        repaired = "audit()\nflush()\nvalidate(record)\npersist(record)\nnotify()\n"
+        self.complete_guard_removal(original, repaired)
+
+    def complete_guard_removal(self, original, repaired):
         env = self.make_env(extra_files={"hook.py": original})
         trace = item("source", "hook.py", "the complete execution path")
         self.first_round(env, evidence_delta=[trace])
@@ -1943,6 +1985,27 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_rejected_reversal_with_intervening_new_audit_requires_diagnosis(self):
         env, changed = self.reversed_pair_with_intervening_audit()
         self.rejected_write_path(env, changed, "handler.py:2-3", "handler.py:8-10")
+
+    def ordering_previously_in_retry(self):
+        save, retry = "def save(record):\n", "def retry(record):\n"
+        write, validate, done = "    persist(record)\n", "    validate(record)\n", "    return record\n"
+        original = save + write + validate + done + retry + validate + write + done
+        changed = save + validate + write + done + retry + write + done
+        return self.make_env(extra_files={"handler.py": original}), changed
+
+    def test_changed_save_order_cannot_take_historical_credit_from_retry(self):
+        env, changed = self.ordering_previously_in_retry()
+        trace = item("source", "handler.py", "the order in each handler")
+        self.first_round(env, evidence_delta=[trace])
+        fix = self.change(env, "handler.py", changed)
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                "assessments": [("R1-F1", "fix_rejected")]}]
+        self.assertEqual(ar.EXIT_OK, self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])[0])
+        self.assert_new_trace_reviewed_once(env, dict(trace, reference="handler.py:2-3"))
+
+    def test_changed_save_order_counts_as_a_distinct_rebuttal_even_if_retry_once_had_it(self):
+        env, changed = self.ordering_previously_in_retry()
+        self.rejected_write_path(env, changed, "handler.py", "handler.py:2-3")
 
     def test_new_call_at_the_edge_of_a_previously_cited_sequence(self):
         before = "def run():\n    check()\n    reload()\n    return True\n"
