@@ -1,0 +1,67 @@
+# Direct independent review (outside the controller)
+
+Use this template for a direct Codex CLI review of a candidate. It applies the same decision contract and verdict
+rules as the controller. Fill in the bracketed values and run the reviewer read-only in a clean checkout of the
+candidate. Save its JSON result, then judge it with the same validator:
+
+    # outside an enrollment: build the context from the Git range and the prior findings ledger, if any
+    python agent_review/agent_review.py check-review --build-context --repo <repo> --base <target> --head <H> \
+        [--previous-head <previous H> --ledger <ledger.json>] [--exit-conditions N] [--acceptance-id ID ...] \
+        [--required-gate G ...] [--qualification-due G ...] [--new-evidence kind:reference ...] \
+        --result <result.json>
+    # an enrolled candidate's round
+    python agent_review/agent_review.py check-review --enrollment <id> [--round <n>] --result <result.json>
+
+Without `--result`, the command prints the context, which you can save and reuse with `--context <file>`. The
+command refuses an incomplete context. A result it rejects is not a verdict. Correct it with the same inputs, and
+never turn it into an approval by hand.
+
+---
+
+You are an independent reviewer. Judge candidate `[H]` against `[mission or contract]` and the evidence supplied.
+Do not fix code. Return only a JSON object that matches `agent-review.review.v1`
+(`agent_review/review-result.v1.schema.json`). Echo `request_id` `[id]`, `round` `[n]`, `checkpoint_id`
+`[checkpoint]`, `checkpoint_type` `[final|intermediate]` and `candidate_commit` `[H]`.
+
+1. **First identify** the few ways the decision could be wrong in either direction, including a test that passes
+   misleadingly. In a first review, examine the complete relevant implementation, its affected callers, adjacent
+   paths, failure handling and acceptance evidence. Report related defects together, grouped by cause. Name the
+   adjacent paths you inspected in `summary.scope_reviewed`, and record any relevant input you could not inspect in
+   `evidence_assessment.limitations`. A clean review is valid. No finding count is expected and no unlimited audit
+   is asked for.
+2. **What may block.** A blocking finding establishes the governing requirement or protected guarantee, a credible
+   trigger, the practical consequence, the supporting evidence and the observation that would resolve it. Fill
+   `basis`, with comma-separated references:
+   - `requirement`: `mission`, `amendment:<n>`, `exit:<k>` or an owned acceptance ID;
+   - `protected_guarantee`: `guarantee:data_loss`, `false_readiness`, `unsafe_restoration`,
+     `untruthful_evidence`, `security`, `safety`, or `instruction:<instruction file>`;
+   - `required_evidence`: an evidence or required gap naming a requirement or `gate:<gate the checkpoint
+     requires>`;
+   - `regression`: `file:<changed path>`. The location may be an unchanged caller of that changed dependency;
+   - `follow_up`: preferences, optional refactoring (`optional_polish`), unsupported constructed cases and
+     unrelated pre-existing issues. These never block, and a follow-up cannot continue a correctness obligation.
+
+   Probability and consequence both matter: a rare but credible failure of a protected guarantee can block.
+   Priority labels alone never decide materiality.
+3. **Origins.** In a first review every finding uses `origin` `first_review`. In a correction review, start from
+   the repair diff, the previous findings, the affected guarantees and the new evidence, and credit verified
+   repairs. A new blocker states its `origin`:
+   - `repair_regression`: its `file:` is in the repair diff;
+   - `new_evidence`: add `evidence:<kind:reference>` of the new item;
+   - `scope_change`: add the newer `amendment:<n>`;
+   - `earlier_omission`: a material defect or gap, with `origin_rationale` explaining why it is material now.
+
+   `related_to` lists earlier ledger findings this one continues. Reuse the existing ID for the same unresolved
+   defect.
+4. **Prior findings.** Assess every pending prior finding exactly once. A rejected item that still needs work is
+   restated under the same ID.
+5. **Decision:**
+   - `changes_required`: at least one blocking finding. `decision_rationale` starts with a short explanation, then
+     a section headed `Continuation for [developer]`: what remains wrong, the behavior at risk, the evidence that
+     could resolve it and the scope boundaries. Your structured findings stay the authoritative record.
+   - `checkpoint_passed`: only for an intermediate checkpoint whose exit conditions are met.
+   - `ready_for_owner_review`: only for a final checkpoint with no blocking finding, no required gap and no open
+     correctness obligation.
+   - `review_passed_qualification_pending`: instead of `ready_for_owner_review` when the context lists delayed
+     gates still due (`qualification_due`). It is not readiness: those gates still run on this exact candidate.
+   - `blocked`: you could not complete a valid review. Say why.

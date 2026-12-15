@@ -732,6 +732,60 @@ Limits of this pilot:
 - Qualification evidence that becomes invalid after the archive commit needs a fresh review, because the delayed
   gates cannot run on the archive commit.
 
+### Review convergence: materiality, evidence deltas and diagnosis
+
+Protocol section 6.1 is the contract. Every enrollment of this version follows these rules.
+
+- **Reviewer findings carry a `basis`.** The review request lists the references accepted for that round. A
+  blocking finding without a material basis, or a late blocker without a checkable origin, makes the whole result
+  invalid. The controller retries with its reasons and never rewrites the verdict. Follow-ups are recorded and
+  never block.
+- **Resubmitting the same candidate needs new evidence for each disposition.** Add `evidence_delta` items to the
+  report. Each has a `kind` (`gate`, `source`, `contract` or `observation`), a `reference`, the `finding_ids` it
+  bears on and `shows`. Cite a previously uncited tracked file or contract reference, or a newly completed gate
+  outcome. Copy `evidence_reference` from `verify` to preserve exact arguments, including spaces inside one
+  argument. Simple runs also accept `unit` or `focused -- caseA`. The previous review supplies the comparison
+  outcome. A citation in a disposition still counts when moved to another report field.
+  A standalone source item can show a changed file in full or an edit within previously cited lines.
+  Once the edit has been reviewed, extending its citation through unchanged lines earns no review.
+  Use the tracked path itself for an emptied hook. To show an independent trace in a previously cited module, set `support` to a second tracked `path:line-range`
+  that corroborates the finding. The controller compares the lines at the cited commits across both citation
+  fields. Either half of a corroborated trace can supply a new occurrence of a line. A second lock check
+  after a reload can establish a different behavior from the first check. The caller and helper must coexist
+  in each revision contributing evidence for the trace. Each cited block must match contiguously and
+  the blocks must retain their order within each file. Cite the complete script to show that a leading
+  guard or final operation was removed. Swapping the two citation fields,
+  regrouping previously cited lines or padding them with blank lines adds no evidence.
+  Give each observation a distinguishable citation, such as the specific measurement in a run log.
+  Bind a shared measurement to its findings in one row. The reviewer judges what it establishes. A free-form observation used on an
+  unchanged candidate or for diagnosis also needs a distinct result in `shows` and a new supporting range.
+  An owned requirement can first answer a different finding on the same candidate. List the finding
+  IDs it answers. The citation retains its original publication history for judging a verdict's origin.
+- **Diagnose after two unsuccessful repairs of one obligation.** `status` lists them under
+  `repair_diagnoses_required`. Add a `repair_diagnoses` entry naming any finding of the obligation before
+  resubmitting, and bind a new evidence item to a material member of the group. Two material findings citing the same specific
+  exit condition of one checkpoint share an obligation. A rebuttal can establish a distinct attempt through
+  materially changed cited code. Only dispositions the reviewer assessed can contribute failed attempts,
+  including a verified material repair whose obligation continues under a new or reopened material finding.
+  A later accepted link can identify which earlier repair the new example continued. Each material
+  finding keeps its accepted associations with specific requirements across restatements. An accepted
+  rebuttal closes its reported example. An observation counts as a new rebuttal attempt when admission records
+  its citation as new and the report binds it to the rebutted finding. Its supporting lines also enter the
+  obligation's citation history. A report that records an unresolved
+  blocker publishes the disposition and stops.
+- **Direct CLI review.** Use `prompts/direct-review.md`, then judge the result with the same rules:
+
+  ```
+  python $ar check-review --result <result.json> --context <context.json>
+  python $ar check-review --enrollment <id> [--round N] [--result <result.json>]
+  python $ar check-review --build-context --repo <repo> --base <target> --head <H> [--previous-head P] \
+      [--ledger prior.json] [--exit-conditions N] [--acceptance-id ID] [--declared-id ID] [--required-gate G] [--result <result.json>]
+  ```
+
+  Supply the prior ledger with `--previous-head`, including an explicit empty object when appropriate.
+  Set `--transcript-dir` for a custom archive path. Use `--amendment-revision N --deferral FID=amendment:N`
+  for a blocking gap covered by an owner amendment. Without `--result`, the command prints the round's context.
+
 ### Owner transfer to an interactive Codex thread or Claude session
 
 The enrollment belongs to the task; its foreground developer assignment can be replaced. An owner instruction to

@@ -203,6 +203,149 @@ rewrite the mission, or weaken validation to obtain a clean review. A necessary
 material adaptation is recorded with its evidence and left open for owner
 judgment when the original task does not authorize it.
 
+### 6.1 Materiality, origins, obligations and dispatch
+
+One validator applies these rules to controller rounds and to direct CLI
+reviews: `agent_review/review_policy.py`, used by the controller and by the
+read-only `check-review` command. It decides from structured fields, the
+findings ledger, changed-file lists, receipts and configured references. It
+never parses or judges finding prose. Each round freezes its inputs (ledger,
+references, required gates, changed files, new evidence, deferral authority)
+when it is created, so live validation, retries and a later `check-review`
+replay judge it alike. An invalid result is never rewritten. The bounded
+attempts retry with the controller's reasons, and unresolved findings are
+kept.
+
+- **Materiality.** A clean review is valid. Every finding has a `basis`. A
+  blocking finding, and any `defect` that is not a follow-up, establishes:
+  - the governing requirement or protected guarantee:
+    - `requirement`: `mission`, `amendment:<n>`, `exit:<k>` or an
+      acceptance ID the checkpoint owns (a sprint child's IDs, the
+      checkpoint's, and at the final checkpoint every plan ID). A finding's
+      `acceptance_ids` must be owned when the enrollment declares IDs;
+    - `protected_guarantee`: `guarantee:data_loss`, `false_readiness`,
+      `unsafe_restoration`, `untruthful_evidence`, `security` or `safety`, or
+      `instruction:<configured instruction file>`;
+    - `required_evidence`: a requirement or `gate:<id>` of a gate this
+      checkpoint requires (not merely a declared optional gate);
+    - `regression`: `file:<changed path>`, and the affected location may be an
+      unchanged caller of that dependency;
+  - a credible trigger;
+  - the practical consequence;
+  - supporting evidence;
+  - the observation that resolves it.
+
+  Priority labels never decide materiality, and a rare but credible failure of a
+  protected guarantee can block. Preferences, optional refactoring, unsupported
+  constructed cases and unrelated pre-existing issues are `follow_up`. They
+  never block, never become obligations and may be deferred.
+  `optional_polish` is always a follow-up. An existing correctness obligation
+  cannot be relabelled as a follow-up. A finding continuing one through
+  `related_to` must block or remain a non-follow-up defect. Deferring a blocking finding that is not a correctness
+  obligation needs a contract evidence item `amendment:<n>` bound to it.
+  Correctness obligations are never deferrable.
+- **First review.** It examines the complete relevant implementation, affected
+  callers, adjacent paths, failure handling and acceptance evidence. It reports
+  related defects together. No finding count is expected.
+- **Correction review.** In a first review every finding's origin is
+  `first_review`. A correction review starts from the repair diff, previous
+  findings, affected guarantees and new evidence, and credits verified repairs.
+  A new blocker states a checkable `origin`:
+  - `repair_regression`: its `file:` is in the repair diff;
+  - `new_evidence`: it cites `evidence:<kind:reference>` of an item new in this
+    round, compared with everything submitted before;
+  - `scope_change`: it cites `amendment:<n>`, newer than the previous review;
+  - `earlier_omission`: a material defect or gap against a requirement,
+    guarantee or required evidence (not a regression), with the reason it must
+    be corrected now.
+- **Stable obligations.** Reuse the ID for the same unresolved defect.
+  `related_to` links findings that continue one behavioral obligation; it may
+  name only earlier ledger findings. Material findings that cite the same owned
+  acceptance ID, required `gate:<id>` or specific `exit:<n>` of one checkpoint share an obligation too.
+  Validation and persistence use the obligations resulting from the entire verdict. When a parent becomes a
+  defect, its linked child inherits correctness in that verdict. An earlier deferral reopens for disposition.
+  Correctness closes on the reviewer's accepted fix or rebuttal. A later developer entry alone cannot close it. A repair
+  of the obligation counts as unsuccessful when it is rejected, or when a
+  verified material repair is followed by a continuing material finding. Reopening a resolved example
+  under its existing ID can continue the obligation. Accepted verdicts establish the group's history,
+  including specific requirements cited before a finding's basis was restated. When a later verdict
+  links examples, that relationship applies to earlier verified repairs whose verdict opened a
+  material example of the same failure. Reusing a fix commit
+  counts once. Repeating a rebuttal with the same bound evidence on a sibling's repair counts once.
+  Source evidence follows the tracked contents across disposition, primary and supporting citations.
+  After two unsuccessful
+  repairs of an outstanding correctness obligation, the next report needs a
+  `repair_diagnoses` entry, or it is refused before any review. The entry gives
+  why the approaches failed, the property that must hold, and what is
+  materially different. A discriminating observation must come with it: a new
+  `evidence_delta` item bound to a material member of the obligation. That is preferably the test or
+  gate run that distinguishes success for a defect, or decisive source or
+  contract evidence for a rebuttal.
+- **Dispatch.** Every `evidence_delta` item is checked: known findings, a
+  tracked file and in-range lines for a source, a declared gate, and a
+  requirement reference. After a rejected review of the same substantive
+  candidate (same commit, or only transcript records changed) under the same
+  amendments, each fixed, rebutted or deferred disposition of a foreground
+  report needs its own item, bound to its finding, that is new by deterministic
+  comparison with everything submitted before:
+  - a completed gate outcome that differs from the latest review of the checkpoint.
+    Cite the exact `<gate>#<argument list id>` printed by `verify`, or use
+    `<gate>[ -- <space-separated arguments>]`. Reviewers see
+    `gate:<id>#<argument list id>=passed` or `=failed` even when the report omitted the receipt;
+  - a tracked source file or contract reference absent from earlier
+    `evidence_refs`, disposition evidence and `evidence_delta`. Equivalent repository paths
+    have the same identity. A source trace in the same file may cite an independent corroborating
+    range in `support`. Primary and supporting citations share one history, including the subranges of a cited
+    range. A previously uncited primary file qualifies even with familiar supporting lines. With a corroborating
+    range, either citation may supply new nonblank source lines from its file. Comparison tracks occurrences
+    in source order. The complete trace, including a supporting range in another file, must have existed
+    in every revision contributing coverage. Contiguous ranges match contiguous nonblank code. An intact
+    block may move past uncited code, including when repeated lines are identifiable by their context.
+    A range covering every nonblank line also establishes the file boundaries. An earlier longer script
+    cannot establish the absence of its leading guard or final operation. A standalone source citation
+    can establish a changed whole file or an edit within previously cited lines. A tracked file
+    emptied by a repair can be cited by path in either citation field. Blank padding is ignored.
+    Admission and diagnosis measure the novelty of a standalone citation by the edit it establishes.
+    A revision can credit that edit only if the whole submitted trace existed together there.
+    A bounded range can establish a change in the relative order of previously cited statements,
+    including when the enclosing function moves. The function header and return need not be cited.
+    Across revisions, each old occurrence matches at most one new occurrence in the file alignment.
+    An intact block carries its existing lines when moved. Repeated calls can be distinguished
+    by their enclosing declarations, including typed and wrapped signatures and brace-form methods.
+    A bounded citation can establish a new adjacency to a cited operation, including when the
+    intervening operation moved away. Either end of the same relocated block can demonstrate its move.
+    Once that move is reviewed, adding previously cited surrounding text earns no second review,
+    including when the developer supplies the same corroborating caller.
+    A shorter citation of any occurrence in the reviewed intact portion of that move retains its credit. Independent
+    changes to file boundaries or source contents still count. Two previously cited operations
+    can also demonstrate a reversal when the repair inserts another operation between them.
+    Historical coverage uses the same occurrence mapping as the edit comparison. A matching
+    sequence in another handler cannot establish the old order in the cited handler.
+    When occurrences tie inside a declaration, a unique intact sequence in a current
+    or historical citation identifies its lines in both revisions. A shorter citation
+    of the same sequence retains the earlier credit. Correspondence follows brace enclosures
+    across directives and a uniquely named Python function across type hints. Multiple registrations
+    with the same qualified name retain their distinguishing declarations.
+    Disjoint ranges in one file retain their joint review history. A complete file can establish
+    a lost boundary operation. An interior deletion is established at its surviving neighbors.
+    Extending an already reviewed edit through unchanged lines earns no further credit.
+
+  The first use of an owned requirement for another finding can justify dispatch for that finding.
+  Its checkpoint-wide publication history still determines eligibility as a new-evidence origin.
+
+  Each observation in a report needs a distinguishable citation. Use separate run sections for different
+  measurements or put all affected finding IDs on a single measurement. Free-form observations need a distinct observed result and a new corroborating range
+  when used on an unchanged candidate or to satisfy a diagnosis.
+  A report recording an unresolved blocker publishes the disposition and
+  stops even when a diagnosis is due. Headless enrollments keep their
+  previous admission rules.
+
+  Rewording, a repeated assertion or rebuttal, regenerated identical evidence,
+  and a new line number, timestamp or receipt ID alone are refused, with zero
+  reviewer calls. A changed candidate, an amended task and a first review are
+  always admissible. Hard limits are unchanged: the round cap and the
+  no-progress stop remain backstops.
+
 ## 7. GitHub conversation and account identity
 
 Post new messages for requests, reviews, developer dispositions, and final

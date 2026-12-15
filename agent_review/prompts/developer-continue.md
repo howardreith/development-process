@@ -50,7 +50,8 @@ For every pending finding, decide on the evidence:
   when a specific owner amendment withdrew its requirement: cite the
   amendment's label and explain which requirement changed. That is not a fix
   and not a false positive.
-- `deferred_optional`: only for genuinely optional polish, with rationale.
+- `deferred_optional`: only for genuinely optional work (a follow-up or
+  optional polish), with rationale. A correctness obligation cannot be deferred.
 - `unresolved_blocker`: you cannot resolve it; explain precisely.
 Do not silently drop a finding or mark your own rebuttal accepted.
 
