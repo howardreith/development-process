@@ -1700,7 +1700,12 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
             with self.subTest(reversal=reversal):
                 self.same_named_class_methods("Handlers.cs", reversal=reversal, attributed=True, commented=True)
 
-    def same_named_class_methods(self, path, reversal=False, attributed=False, commented=False):
+    def test_regions_inside_csharp_types_preserve_both_handler_identities(self):
+        for reversal in (False, True):
+            with self.subTest(reversal=reversal):
+                self.same_named_class_methods("Handlers.cs", reversal=reversal, attributed=True, region=True)
+
+    def same_named_class_methods(self, path, reversal=False, attributed=False, commented=False, region=False):
         handler, retry, later = self.moved_handlers(False)
         swapped, _, _ = self.moved_handlers(False, reverse=True)
         if attributed:
@@ -1714,7 +1719,10 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
                     suffix = " // Used by Register()" if commented else ""
                     declaration = f'[DisplayName("{label}")]{suffix}\n' + declaration
                 calls = "".join("    " + line + ";\n" for line in code.splitlines()[1:])
-                return declaration + "    Record Handle(Record record)\n    {\n" + calls + "    }\n}\n"
+                method = "    Record Handle(Record record)\n    {\n" + calls + "    }\n"
+                if region:
+                    method = "#region Handlers\n" + method + "#endregion\n"
+                return declaration + method + "}\n"
             declaration = f"class {name}" + ("():" if parentheses else ":")
             code = "def handle(self, record):\n" + code.partition("\n")[2]
             return declaration + "\n" + "".join("    " + line for line in code.splitlines(keepends=True))
@@ -1916,6 +1924,9 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_subrange_of_reviewed_move_with_old_support_across_gap(self):
         self.leading_extension(True, caller=True, header=True, split=True, gap=True)
 
+    def test_first_operation_of_reviewed_moved_block_retains_credit(self):
+        self.leading_extension(True, caller=True, header=True, split=True, gap=True, normalize=True)
+
     def test_an_independent_change_beyond_a_reviewed_move_still_earns_one_call(self):
         handle = "def handle(record):\n    # store the record\n"
         write, finish = "    persist(record)\n", "    finish(record)\n"
@@ -1931,14 +1942,16 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(ar.EXIT_OK, code, out)
         self.assert_new_trace_reviewed_once(env, dict(trace, reference="handler.py:4-8"))
 
-    def leading_extension(self, inspect_first, caller, header=False, shorten=False, split=False, gap=False):
+    def leading_extension(self, inspect_first, caller, header=False, shorten=False, split=False, gap=False,
+                          normalize=False):
         inspect, audit = "def inspect(record):\n", "    audit(record)\n"
         handle = "def handle(record):\n    # store the record\n"
         if gap:
             handle += "    begin(record)\n"
         write, validate = "    persist(record)\n    return record\n", "    validate(record)\n"
-        old_inspect, new_inspect = inspect + validate + audit, inspect + audit
-        old_handle, new_handle = handle + write, handle + validate + write
+        moved = ("    normalize(record)\n" if normalize else "") + validate
+        old_inspect, new_inspect = inspect + moved + audit, inspect + audit
+        old_handle, new_handle = handle + write, handle + moved + write
         old = old_inspect + old_handle if inspect_first else old_handle + old_inspect
         changed = new_inspect + new_handle if inspect_first else new_handle + new_inspect
         env = self.make_env(extra_files={"handler.py": old})
@@ -1956,7 +1969,8 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         fix = self.change(env, "handler.py", changed)
         new_comment = new_lines.index(comment) + 1
         new_validate = new_lines.index(validate.rstrip()) + 1
-        reviewed = f"{new_validate}-{new_validate + 1}"
+        first_moved = new_lines.index(moved.splitlines()[0]) + 1
+        reviewed = f"{first_moved}-{new_validate + 1}"
         widened = f"{new_comment}-{new_validate if shorten else new_validate + 1}"
         trace = dict(item("source", f"handler.py:{reviewed}", "validation precedes persistence", ["R1-F1"]), **support)
         rejected = {"decision": "changes_required", "findings": [finding("R1-F1")],
@@ -1973,12 +1987,13 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertEqual(2, len(env.reviewer.calls))
         if split and gap:
-            subset = dict(extension, reference=f"handler.py:{new_validate}")
+            subset = dict(extension, reference=f"handler.py:{first_moved}")
             code, out = self.review(env, [rebutted("R1-F1")], evidence_delta=[subset])
             self.assertEqual(ar.EXIT_USAGE, code, out)
             self.assertEqual(2, len(env.reviewer.calls))
         if caller:
-            self.assert_new_trace_reviewed_once(env, dict(trace, reference=f"handler.py:{widened}", support="caller.py:2"))
+            fresh_ref = f"handler.py:{first_moved}" if split and gap else f"handler.py:{widened}"
+            self.assert_new_trace_reviewed_once(env, dict(trace, reference=fresh_ref, support="caller.py:2"))
 
     def test_whole_hook_still_establishes_the_removed_guard_after_review_of_the_move(self):
         original = "if not enabled: raise SystemExit\n# store the record\npersist(record)\nvalidate(record)\n"
@@ -2018,6 +2033,16 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_widening_reviewed_condition_edit_preserves_credit_for_same_exit(self):
         body = "validate(record)\npersist(record)\n"
         self.complete_guard_removal("if offline: raise SystemExit\n" + body, "if disabled: raise SystemExit\n" + body,
+                                   "hook.py:1", expect_loss=False)
+
+    def test_integer_division_in_python_guard_preserves_the_exit_witness(self):
+        body = "validate(record)\npersist(record)\n"
+        self.complete_guard_removal("if free_bytes // block_size == 0: raise SystemExit\n" + body,
+                                   "if debug: record_attempt()\n" + body, "hook.py:1")
+
+    def test_widening_coalesced_leading_comments_earns_no_call(self):
+        body = "validate(record)\npersist(record)\n"
+        self.complete_guard_removal("# prepare\n# write\n" + body, "# prepare the write\n" + body,
                                    "hook.py:1", expect_loss=False)
 
     def complete_guard_removal(self, original, repaired, pair="hook.py:2-3", expect_loss=True):
@@ -2115,9 +2140,14 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
     def test_primary_flush_subrange_survives_separation_from_end_of_old_citation(self):
         self.primary_flush_swap("handler.py:6", supported=True, old_ref="handler.py:2-4")
 
-    def primary_flush_swap(self, ref, supported=False, annotation=False, old_ref="handler.py:2-3"):
-        header = "def update():\n"
-        revised_header = "def update() -> None:\n" if annotation else header
+    def test_primary_flush_keeps_its_owner_across_parameter_annotation(self):
+        self.primary_flush_swap("handler.py:6", supported=True, parameter=True)
+
+    def primary_flush_swap(self, ref, supported=False, annotation=False, old_ref="handler.py:2-3", parameter=False):
+        header = "def update(record):\n" if parameter else "def update():\n"
+        revised_header = header.replace("record", "record: object") if parameter else header
+        if annotation:
+            revised_header = revised_header.replace("):", ") -> None:")
         primary = "    save_primary()\n    flush()\n"
         backup = "    prepare_backup()\n    save_backup()\n    flush()\n"
         tail = "    notify()\n    record_metrics()\n    finish()\n"
@@ -2128,6 +2158,38 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         before = self.flush_order("abcd")
         after = self.flush_order("adcb")
         self.intact_flush_pair(before, after, "handler.py:4-5", "handler.py:8-9")
+
+    def test_changed_table_range_admits_once_with_bounded_comparison_work(self):
+        work = []
+        for size in (32, 64, 128):
+            rows = ["  0,"] * size
+            def table():
+                return "\n".join(["[", *rows, "  0", "]"]) + "\n"
+            env = self.make_env(extra_files={"table.json": table()})
+            trace = item("source", f"table.json:2-{size + 1}", "the default rows")
+            self.first_round(env, evidence_delta=[trace])
+            rows[size // 2] = "  7,"
+            fix = self.change(env, "table.json", table())
+            env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")],
+                                    "assessments": [("R1-F1", "fix_rejected")]}]
+            self.assertEqual(ar.EXIT_OK, self.review(env, [fixed("R1-F1", fix)], evidence_delta=[])[0])
+            # Count executed policy lines through foreground admission, independently of the runner's load.
+            count = 0
+            def count_line(frame, event, arg):
+                nonlocal count
+                if event == "line":
+                    count += 1
+                return count_line
+            def select_module(frame, event, arg):
+                return count_line if frame.f_globals.get("__name__") == RP.__name__ else None
+            prior = sys.gettrace()
+            try:
+                sys.settrace(select_module)
+                self.assert_new_trace_reviewed_once(env, trace)
+            finally:
+                sys.settrace(prior)
+            work.append(count)
+        self.assertLessEqual(work[-1], 5 * work[-2], f"policy line events at 32, 64 and 128 rows: {work}")
 
     def test_tied_flush_before_a_named_save_can_also_identify_the_cited_pair(self):
         self.intact_flush_pair(self.flush_order("abcd"), self.flush_order("adcb"), "handler.py:3-4", "handler.py:7-8")

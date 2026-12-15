@@ -635,6 +635,23 @@ def _map_positions(path, document, positions, old, cited, alignment):
     return mapped
 
 
+def _ordered_diff(old, new):
+    """Resolve equal boundaries first. Only the remaining middle needs a sequence comparison."""
+    first, a, b = 0, len(old), len(new)
+    while first < min(a, b) and old[first] == new[first]:
+        first += 1
+    while first < min(a, b) and old[a - 1] == new[b - 1]:
+        a -= 1
+        b -= 1
+    if first:
+        yield "equal", 0, first, 0, first
+    middle = SequenceMatcher(None, old[first:a], new[first:b], autojunk=False)
+    for tag, x, y, u, v in middle.get_opcodes():
+        yield tag, first + x, first + y, first + u, first + v
+    if a < len(old):
+        yield "equal", a, len(old), b, len(new)
+
+
 class SourceCoverage:
     """A prior citation counts only if the entire proposed trace existed in its Git revision."""
     def __init__(self, read):
@@ -643,17 +660,16 @@ class SourceCoverage:
         self.alignments = {}
 
     def alignment(self, path, old, document, positions, cited):
-        python_source = path.lower().endswith((".py", ".pyi", ".pyw"))
+        language = _source_language(path)
         def partial_spans(lines, selected):
             if lines and len(selected) < len(lines):
                 return tuple(_position_ranges(selected))
             return ()
         spans, history = partial_spans(document, positions), partial_spans(old, cited)
-        key = (python_source, old, document, spans, history)
+        key = (language, old, document, spans, history)
         if key not in self.alignments:
-            matcher = SequenceMatcher(None, old, document, autojunk=False)
-            mapped, moves = _matched_occurrences(old, document, python_source, spans, history)
-            self.alignments[key] = matcher, mapped, moves
+            mapped, moves = _matched_occurrences(old, document, language, spans, history)
+            self.alignments[key] = tuple(_ordered_diff(old, document)), mapped, moves
         return self.alignments[key]
 
     def remember(self, head, traces):
@@ -705,8 +721,8 @@ class SourceCoverage:
             for old, cited in versions.items():
                 if old == document:
                     continue
-                matcher, mapped, moves = self.alignment(path, old, document, positions, cited)
-                if any(not missing.isdisjoint(_text_edits(span, old, cited, matcher, mapped)) for span in spans):
+                diff, mapped, moves = self.alignment(path, old, document, positions, cited)
+                if any(not missing.isdisjoint(_text_edits(span, old, cited, diff, mapped)) for span in spans):
                     independent_edit = True
                     break
                 anchors = set(mapped.values()) if len(ordered) == len(document) else cited
@@ -754,24 +770,25 @@ class SourceCoverage:
         return bool(remaining) if support is not None else edited
 
 
-def _text_edits(trace, old, cited, matcher, mapped):
+def _text_edits(trace, old, cited, diff, mapped):
     """Occurrences that establish added/replaced text, a deletion join, or an altered file boundary."""
     start, stop = trace.positions.start, trace.positions.stop
     whole = len(trace.positions) == len(trace.document)
+    if not trace.document and old:
+        yield None  # the complete, now-empty tracked file is itself the new evidence
+        return
     surviving = set(mapped.values())
     if whole and mapped:
         # A moved block at the beginning or end cannot replace a lost boundary
         # operation, even when new explanatory text occurs in the same diff hunk.
         first, last = min(mapped), max(mapped)
         first_old, last_old = min(surviving), max(surviving)
-        prefix_lost = first_old > 0 and (
-            mapped[first] != first_old or _boundary_loss(old[:first_old], trace.document[:first]))
-        suffix_lost = last_old < len(old) - 1 and (
-            mapped[last] != last_old or _boundary_loss(old[last_old + 1:], trace.document[last + 1:]))
+        prefix_lost = _boundary_loss(trace.path, old[:first_old], trace.document[:first])
+        suffix_lost = _boundary_loss(trace.path, old[last_old + 1:], trace.document[last + 1:])
         if prefix_lost or suffix_lost:
             yield from trace.evidence_positions
             return
-    for tag, a, b, c, d in matcher.get_opcodes():
+    for tag, a, b, c, d in diff:
         if tag == "equal":
             continue
         if a < b:
@@ -787,8 +804,10 @@ def _text_edits(trace, old, cited, matcher, mapped):
         # A replacement may simultaneously place existing text and remove old text.
         # A complete script witnesses the absence. A bounded trace must span the join.
         removed = sum(j not in surviving for j in range(a, b))
-        if (whole or start < c <= d < stop) and removed > len(added):
+        if start < c <= d < stop and removed > len(added):
             yield from (range(max(0, c - 1), min(len(trace.document), d + 1)) if trace.document else (None,))
+        elif whole and not mapped and removed > len(added) and _boundary_loss(trace.path, old, trace.document):
+            yield from trace.evidence_positions
     # An intact enclosing block can move and defeat a file-wide diff's hunk boundaries.
     # The submitted range still establishes new text next to a previously cited occurrence.
     for i in trace.positions:
@@ -798,20 +817,53 @@ def _text_edits(trace, old, cited, matcher, mapped):
 
 _CODE_TOKENS = r'''@"(?:""|[^"])*"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\w+|\s+|[^\w\s]'''
 _BRACE_TOKENS = re.compile(r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|" + _CODE_TOKENS)
-_BOUNDARY_TOKENS = re.compile(r"#[^\n]*|" + _BRACE_TOKENS.pattern)
+_HASH_TOKENS = re.compile(r"#[^\n]*|" + _CODE_TOKENS)
+_CSHARP_TOKENS = re.compile(r"#[^\n]*|" + _BRACE_TOKENS.pattern)
 
 
-def _boundary_loss(before, after):
+def _source_language(path):
+    suffix = posixpath.splitext(path.lower())[1]
+    if suffix in (".py", ".pyw", ".pyi"):
+        return "python"
+    if suffix in (".cs", ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".js", ".ts", ".go", ".rs"):
+        return "brace"
+    return "other"
+
+
+def _operation_rows(path, lines):
+    """Collect lexical tokens per source line. The Python tokenizer distinguishes division, strings and comments."""
+    rows = {}
+    language = _source_language(path)
+    if language == "python":
+        try:
+            source = iter(line + "\n" for line in lines)
+            for token in tokenize.generate_tokens(lambda: next(source, "")):
+                if token.type in (tokenize.NAME, tokenize.OP, tokenize.NUMBER, tokenize.STRING):
+                    value = "<literal>" if token.type in (tokenize.NUMBER, tokenize.STRING) else token.string
+                    rows.setdefault(token.start[0], []).append(value)
+            return rows.values()
+        except (SyntaxError, tokenize.TokenError):
+            rows.clear()  # a partial statement can cross the cited boundary; retain its physical token targets
+    scanner = _CSHARP_TOKENS if language == "brace" else _HASH_TOKENS
+    row = 0
+    for match in scanner.finditer("\n".join(lines)):
+        token = match.group()
+        if language == "brace" and token.startswith("#"):
+            directive = token.lstrip("# ").split()
+            if directive and directive[0] not in ("region", "endregion"):
+                rows.setdefault(row, []).append("#" + directive[0])
+        elif not (token.isspace() or token.startswith(("#", "//", "/*"))):
+            rows.setdefault(row, []).append(token)
+        row += token.count("\n")
+    return rows.values()
+
+
+def _boundary_loss(path, before, after):
     """Compare statement targets and explicit transfers at the file boundary, ignoring comments and literal contents."""
+    if not before:
+        return False
     def operations(lines):
-        statements = {}
-        row = 0
-        for match in _BOUNDARY_TOKENS.finditer("\n".join(lines)):
-            token = match.group()
-            if not (token.isspace() or token.startswith(("#", "//", "/*"))):
-                statements.setdefault(row, []).append(token)
-            row += token.count("\n")
-        for tokens in statements.values():
+        for tokens in _operation_rows(path, lines):
             # Preserve assignment targets (including qualified names), independent of a new scalar value.
             end = next((i for i, t in enumerate(tokens) if t in ("=", "(", ":")), None)
             if end is None or tokens[0] in ("if", "elif", "while", "for", "switch"):
@@ -832,6 +884,7 @@ class _ClassHeader(NamedTuple):
 
 
 class _FunctionHeader(NamedTuple):
+    name: str
     parameters: tuple
     declaration: tuple
 
@@ -855,9 +908,11 @@ def _python_statements(document):
                         header = (*decorators, signature)
                         if signature[:1] == ("class",) and len(signature) > 1:
                             header = _ClassHeader(signature[1], header)
-                        elif signature[:1] == ("def",) or signature[:2] == ("async", "def"):
+                        elif ((signature[:1] == ("def",) and len(signature) > 1)
+                              or (signature[:2] == ("async", "def") and len(signature) > 2)):
                             end = signature.index("->") if "->" in signature else len(signature) - 1
-                            header = _FunctionHeader((*decorators, signature[:end]), header)
+                            name = signature[signature.index("def") + 1]
+                            header = _FunctionHeader(name, (*decorators, signature[:end]), header)
                         headers[first - 1] = header
                         decorators.clear()
                     tokens.clear()
@@ -889,31 +944,42 @@ def _brace_header(tokens):
     return tokens
 
 
-def _brace_headers(document):
-    """Read declarations in order. Quotes and comments each form one token, including across lines."""
-    headers, declaration = {}, []
-    line = depth = 0
-    for match in _BRACE_TOKENS.finditer("\n".join(document)):
+def _brace_groups(document):
+    """Brace ownership is independent of indentation, including on preprocessor and comment lines."""
+    stack, statement = [], []
+    contexts = [()] * len(document)
+    bracket_depth = row = 0
+    for match in _CSHARP_TOKENS.finditer("\n".join(document)):
         token = match.group()
-        if not (token.isspace() or token.startswith(("//", "/*"))):
+        if not (token.isspace() or token.startswith(("//", "/*", "#"))):
             if token in ("[", "("):
-                depth += 1
+                bracket_depth += 1
             elif token in ("]", ")"):
-                depth = max(0, depth - 1)
-            if depth == 0 and token in ("{", "}", ";"):
+                bracket_depth = max(0, bracket_depth - 1)
+            if bracket_depth == 0 and token in ("{", "}", ";"):
                 if token == "{":
-                    headers[line] = _brace_header(tuple(declaration))
-                declaration.clear()
+                    stack.append(_brace_header(tuple(statement)))
+                elif token == "}" and stack:
+                    stack.pop()
+                statement.clear()
             else:
-                declaration.append(token)
-        line += token.count("\n")
-    return headers
+                statement.append(token)
+        for _ in range(token.count("\n")):
+            row += 1
+            contexts[row] = tuple(stack)
+    groups = {}
+    for i, context in enumerate(contexts):
+        groups.setdefault(context, []).append(i)
+    return groups
 
 
-def _enclosing_lines(document, python_source):
-    """Group offsets by their less-indented ancestors. This is a correspondence hint for repeated text."""
-    groups, stack = {}, []
-    continued, headers = _python_statements(document) if python_source else (set(), _brace_headers(document))
+def _enclosing_lines(document, language):
+    """Group offsets by their lexical enclosures and count declarations within each named owner."""
+    if language == "brace":
+        return _brace_groups(document), {}
+    groups, stack, declarations = {}, [], Counter()
+    python_source = language == "python"
+    continued, headers = _python_statements(document) if python_source else (set(), {})
     for i, line in enumerate(document):
         if i in continued:
             groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
@@ -925,104 +991,132 @@ def _enclosing_lines(document, python_source):
             continue
         while stack and stack[-1][0] >= indent:
             stack.pop()
-        groups.setdefault(tuple(parent for _, parent in stack), []).append(i)
+        context = tuple(parent for _, parent in stack)
+        groups.setdefault(context, []).append(i)
         key = headers.get(i, line)
+        if isinstance(key, _FunctionHeader):
+            declarations[_qualified_names((*context, key))] += 1
         stack.append((indent, key))
-    return groups
+    return groups, declarations
 
 
-def _owner_context(context):
-    def identity(part):
+def _qualified_names(context):
+    return tuple((type(part), part.name) for part in context if isinstance(part, (_ClassHeader, _FunctionHeader)))
+
+
+def _owner_context(context, ambiguous):
+    owners = []
+    for i, part in enumerate(context):
         if isinstance(part, _ClassHeader):
-            return "class", part.name
-        if isinstance(part, _FunctionHeader):
-            return "function", part.parameters
-        return part
-    return tuple(map(identity, context))
+            part = ("class", part.name)
+        elif isinstance(part, _FunctionHeader):
+            name = _qualified_names(context[:i + 1])
+            part = ("function", part.parameters if name in ambiguous else part.name)
+        owners.append(part)
+    return tuple(owners)
 
 
-def _cited_block_pairs(old, document, previous, current, spans, history):
-    """A cited intact block can identify a repeated line when it is unique inside the corresponding declaration."""
-    if not spans:
+def _unique_shared_runs(earlier, later):
+    """Yield (old offset, new offset, shortest unique length, longest match) in both token sequences.
+
+    A block occurring exactly once in each file has exactly two adjacent suffixes in their combined
+    suffix array. Its common prefix must be longer than the common prefix with either outside neighbor.
+    Prefix doubling builds the suffix order without materializing suffix strings. The subsequent
+    longest-common-prefix pass reuses the preceding suffix's match length (Kasai's algorithm).
+    """
+    split = len(earlier)
+    values = [*earlier, -1, *later]
+    count = len(values)
+    order = list(range(count))
+    ranks = values
+    width = 1
+    while width < count:
+        keys = [(rank, ranks[i + width] if i + width < count else -2) for i, rank in enumerate(ranks)]
+        order.sort(key=keys.__getitem__)
+        ranks = [0] * count
+        for i in range(1, count):
+            left, right = order[i - 1:i + 1]
+            ranks[right] = ranks[left] + (keys[left] != keys[right])
+        if ranks[order[-1]] == count - 1:
+            break
+        width *= 2
+    prefix = [0] * (count + 1)
+    matched = 0
+    for start, rank in enumerate(ranks):
+        if not rank:
+            matched = 0
+            continue
+        other = order[rank - 1]
+        while (start + matched < count and other + matched < count
+               and values[start + matched] == values[other + matched]):
+            matched += 1
+        prefix[rank] = matched
+        matched = max(0, matched - 1)
+    for rank in range(1, count):
+        a, b = sorted(order[rank - 1:rank + 1])
+        minimum = max(2, prefix[rank - 1] + 1, prefix[rank + 1] + 1)
+        if a < split < b and minimum <= prefix[rank]:
+            yield a, b - split - 1, minimum, prefix[rank]
+
+
+def _cited_block_pairs(old, document, previous, current, ambiguous, spans, history):
+    """Bind unique contiguous evidence from either revision. Competing claims cannot anchor the same occurrence."""
+    if not spans or not any(len(s) > 1 for s in (*spans, *history)):
         return {}
-
+    vocabulary = {}
     def occurrences(lines, groups):
-        keys = [None] * len(lines)
-        starts = {}
+        keys = [0] * len(lines)
         for context, offsets in groups.items():
-            owner = _owner_context(context)
+            owner = _owner_context(context, ambiguous)
             for i in offsets:
-                keys[i] = (owner, lines[i])
-                starts.setdefault(keys[i], []).append(i)
-        return keys, starts
+                keys[i] = vocabulary.setdefault((owner, lines[i]), len(vocabulary))
+        return keys
 
-    def unique_start(keys, starts, block):
-        found = None
-        for i in starts.get(block[0], ()):
-            if keys[i:i + len(block)] == block:
-                if found is not None:
-                    return None
-                found = i
-        return found
+    def ends(size, ranges):
+        result = [0] * size
+        for span in ranges:
+            for i in span:
+                result[i] = span.stop
+        return result
 
-    earlier, earlier_starts = occurrences(old, previous)
-    later, later_starts = occurrences(document, current)
-    pairs, inverse = {}, {}
+    old_ends, new_ends = ends(len(old), history), ends(len(document), spans)
+    requested = [0]
+    for end in new_ends:
+        requested.append(requested[-1] + bool(end))
+    claims = []
+    earlier, later = occurrences(old, previous), occurrences(document, current)
+    for j, i, minimum, longest in _unique_shared_runs(earlier, later):
+        current_length = min(longest, new_ends[i] - i)
+        past_length = min(longest, old_ends[j] - j)
+        if past_length >= minimum and requested[i + past_length] != requested[i]:
+            current_length = max(current_length, past_length)
+        if current_length >= minimum:
+            claims.append((i, i + current_length, j - i))
 
-    def bind(current_start, old_start, length):
-        for offset in range(length):
-            i, j = current_start + offset, old_start + offset
-            if pairs.setdefault(i, j) != j or inverse.setdefault(j, i) != i:
-                return False
-        return True
-
-    for span in spans:
-        if len(span) < 2:
-            continue
-        block = later[span.start:span.stop]
-        start = unique_start(earlier, earlier_starts, block)
-        if start is None or unique_start(later, later_starts, block) != span.start:
-            continue
-        if not bind(span.start, start, len(span)):
-            return {}
-    # A previously cited range can identify a shorter current citation. Find the intact
-    # part around the submitted occurrence, even if the ends of the historical range changed.
-    proposed = {i for span in spans for i in span}
-    for span in history:
-        if len(span) < 2:
-            continue
-        block = earlier[span.start:span.stop]
-        start = unique_start(later, later_starts, block)
-        if start is not None and unique_start(earlier, earlier_starts, block) == span.start:
-            if not proposed.isdisjoint(range(start, start + len(span))) and not bind(start, span.start, len(span)):
+    # Merge agreeing overlaps before expanding offsets. Many unique substrings may describe one intact run.
+    merged = []
+    for start, stop, shift in sorted(claims):
+        if merged and start < merged[-1][1]:
+            first, end, offset = merged[-1]
+            if shift != offset:
                 return {}
-            continue
-        for i in proposed:
-            for j in earlier_starts.get(later[i], ()):
-                if j not in span:
-                    continue
-                left = right = 0
-                while i > left and j - left > span.start and later[i - left - 1] == earlier[j - left - 1]:
-                    left += 1
-                while (i + right + 1 < len(later) and j + right + 1 < span.stop
-                       and later[i + right + 1] == earlier[j + right + 1]):
-                    right += 1
-                if not (left or right):
-                    continue
-                block = later[i - left:i + right + 1]
-                if (unique_start(earlier, earlier_starts, block) == j - left
-                        and unique_start(later, later_starts, block) == i - left
-                        and not bind(i - left, j - left, len(block))):
-                    return {}
-    return pairs
+            merged[-1] = (first, max(end, stop), offset)
+        else:
+            merged.append((start, stop, shift))
+    historical = sorted((a + shift, b + shift) for a, b, shift in merged)
+    if any(left[1] > right[0] for left, right in zip(historical, historical[1:])):
+        return {}
+    return {i: i + shift for a, b, shift in merged for i in range(a, b)}
 
 
-def _matched_occurrences(old, document, python_source, spans, history):
+def _matched_occurrences(old, document, language, spans, history):
     """Bind identifiable cited blocks, then match remaining occurrences within their enclosing declarations."""
     mapped, used, stationary = {}, set(), set()
-    previous = _enclosing_lines(old, python_source)
-    current = _enclosing_lines(document, python_source)
-    pins = _cited_block_pairs(old, document, previous, current, spans, history)
+    previous, old_declarations = _enclosing_lines(old, language)
+    current, new_declarations = _enclosing_lines(document, language)
+    ambiguous = {key for declarations in (old_declarations, new_declarations)
+                 for key, count in declarations.items() if count > 1}
+    pins = _cited_block_pairs(old, document, previous, current, ambiguous, spans, history)
     pinned_old = set(pins.values())
 
     def match(before, after, same_context=False):
@@ -1031,9 +1125,11 @@ def _matched_occurrences(old, document, python_source, spans, history):
         # An integer denotes the identified old occurrence. Other lines compare by their text.
         old_keys = {j: j if j in pinned_old else old[j] for j in before}
         new_keys = {i: pins.get(i, document[i]) for i in after}
-        blocks = SequenceMatcher(None, [old_keys[j] for j in before], [new_keys[i] for i in after], autojunk=False)
-        for a, b, length in blocks.get_matching_blocks():
-            for j, i in zip(before[a:a + length], after[b:b + length]):
+        blocks = _ordered_diff([old_keys[j] for j in before], [new_keys[i] for i in after])
+        for tag, a, b, c, d in blocks:
+            if tag != "equal":
+                continue
+            for j, i in zip(before[a:b], after[c:d]):
                 mapped[i] = j
                 used.add(j)
                 if same_context:
@@ -1059,7 +1155,7 @@ def _matched_occurrences(old, document, python_source, spans, history):
                 if remaining:
                     # Keep the named owner when a base list or decoration changes.
                     # The complete declaration already had first choice above.
-                    key = _owner_context(context[-depth:])
+                    key = _owner_context(context, ambiguous)[-depth:]
                     result.setdefault(key, []).extend(remaining)
         return result
 
@@ -1083,12 +1179,21 @@ def _arrangement_edits(positions, mapped, moves, cited, known, reviewed_joins):
         return {moves[i] for i in (left, right) if i in moves} or {("join", mapped[left], mapped[right])}
 
     shown, eligible, reviewed = set(), set(), set()
+    # Every occurrence in an already reviewed intact run carries its move, wherever the new citation starts.
+    intact = sorted(i for i in reviewed_joins if i in mapped and mapped.get(i + 1) == mapped[i] + 1)
+    witnessed = set(known)
+    for i in intact:
+        if i in witnessed:
+            witnessed.add(i + 1)
+    for i in reversed(intact):
+        if i + 1 in witnessed:
+            witnessed.add(i)
     for left in reviewed_joins:
         right = left + 1
         if left in mapped and right in mapped and mapped[right] != mapped[left] + 1:
             keys = edit_keys(left, right)
             reviewed.update(keys)
-            if left in known or right in known:
+            if left in witnessed or right in witnessed:
                 shown.update(keys)
     previous_end, previous_cited, last_anchor = None, False, None
     ordered = [i for i in positions if i in mapped]

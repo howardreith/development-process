@@ -316,14 +316,16 @@ kept.
     intervening operation moved away. Either end of the same relocated block can demonstrate its move.
     Once that move is reviewed, adding previously cited surrounding text earns no second review,
     including when the developer supplies the same corroborating caller.
-    A shorter citation of the other end of that move retains the earlier credit. Independent
+    A shorter citation of any occurrence in the reviewed intact portion of that move retains its credit. Independent
     changes to file boundaries or source contents still count. Two previously cited operations
     can also demonstrate a reversal when the repair inserts another operation between them.
     Historical coverage uses the same occurrence mapping as the edit comparison. A matching
     sequence in another handler cannot establish the old order in the cited handler.
     When occurrences tie inside a declaration, a unique intact sequence in a current
     or historical citation identifies its lines in both revisions. A shorter citation
-    of the same sequence retains the earlier credit.
+    of the same sequence retains the earlier credit. Correspondence follows brace enclosures
+    across directives and a uniquely named Python function across type hints. Multiple registrations
+    with the same qualified name retain their distinguishing declarations.
     Disjoint ranges in one file retain their joint review history. A complete file can establish
     a lost boundary operation. An interior deletion is established at its surviving neighbors.
     Extending an already reviewed edit through unchanged lines earns no further credit.
