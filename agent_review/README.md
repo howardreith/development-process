@@ -664,6 +664,74 @@ for the developing session, with no additional reviewer call or approval step.
 The brief `summary` note makes the work visible; the controller does not verify
 that the reasoning occurred or introduce a new report field or acceptance gate.
 
+### Staged validation of a single final checkpoint (opt-in pilot)
+
+A project can let an expensive mechanical gate run once, after the independent review, instead of once per
+corrected candidate. Protocol Section 11.1 is the contract; this section is the operator sequence. The opt-in is
+off by default. No shipped project enables it.
+
+```json
+"required_gates": ["quick", "full"],
+"staged_validation": {"mode": "review_then_qualify", "deferred_gates": ["full"],
+                      "reason": "full is a deterministic offline suite; its output needs no reviewer judgment"}
+```
+
+- Keep every gate in `required_gates`: an older controller then still demands all of them.
+- List only project-required, fixed-command gates (a non-empty `argv`, no `extra_args_pattern`) whose result
+  needs no review. Gate IDs must use letters, digits, `-` and `_`.
+- Projects with `runtime_lock_paths` (game, runtime or restoration work) cannot opt in during this pilot.
+- The policy is pinned at enrollment. It applies only to an ordinary foreground enrollment with a single
+  final checkpoint. Other enrollments of an opted-in project are refused, and nothing is created.
+- A plan's checkpoint `required_gates` keeps a gate early.
+
+**The cycle:**
+
+1. Develop, commit and push as usual. Run only the review gates with `verify --enrollment <id> --gate <id>`.
+   `status` lists each gate under `staged_validation.gates` with its stage and result. A delayed gate is
+   shown as due and not run, never as passed or optional. A delayed gate can also be run early: a pass is
+   credited, but a completed failure is sticky. That H can never be submitted, even after a green rerun.
+2. Submit `review --report <file>`. The request comment shows the controller's gate plan. Corrections repeat as
+   usual and the delayed gate does not run.
+3. When the review is otherwise complete, the reviewer decides `review_passed_qualification_pending`. The phase
+   becomes `qualify`. The PR comment says the review passed and qualification is pending, which is not readiness.
+   `finalize`, manual `archive`, `verify` and `push` are refused in this phase.
+4. Run `qualify --enrollment <id>`. It rechecks the review's inputs and every delayed gate's evidence on exactly
+   the reviewed H, then runs only the outstanding gates. It checks for a `stop` before each launch. It records
+   the mechanical qualification, then continues into the normal `finalize`: archive, readiness, hosted checks and
+   the owner handoff. The first archive is pushed only after the review binding, comparison and proof are checked
+   again. A fresh manual `archive` is refused throughout staged qualification and finalization. If the early
+   proof behind an ordinary ready decision is lost before the archive, the decision is retired to development.
+5. If a delayed gate fails, `qualify` exits 2. The work returns to development with a PR comment and a durable
+   failure record, and the same H cannot be submitted again. Commit a correction, run the review gates and
+   submit it. The next review is told about the failure. Qualification then runs again on the new H.
+6. Holds exit 3 and keep the enrollment ACTIVE in `qualify`:
+   - A gate proven never started is retried alone by the next `qualify`.
+   - A run that produced no test result (timeout, lost output) is retried by the next `qualify` once its process
+     has ended and its output is closed.
+   - A run whose output a descendant still held open waits until `qualify --rerun-unknown`. A gate that exited
+     non-zero by itself has failed, even if its output stayed open or its log was later lost.
+   - A run still in progress waits.
+   - A run whose outcome cannot be established waits until `qualify --rerun-unknown`. That includes lost evidence
+     for a gate that passed before the review. The flag records the decision and starts one fresh run.
+
+   An owner `stop` during qualification pauses before the next gate. After `resume`, `qualify` runs only what is
+   still outstanding.
+
+   If the head, merge base, instructions, workflow, gate plan, review result or review evidence changed, the
+   provisional review is retired (PAUSED). The current candidate then needs a fresh report and review.
+
+`status --remote` reports `staged_validation.ready_for_owner_review` as `true` only for a handoff confirmed
+current. It is `false` when the check finds the handoff stale, and `null` when not checked. Gate results are read
+on the reviewed H. `transfer-foreground` is refused while a provisional review is outstanding.
+
+Limits of this pilot:
+- There are no multi-checkpoint, headless, sprint or runtime gates.
+- There is no reuse across commits.
+- If a required hosted check is still pending after the archive, the existing `finalize` rule applies: BLOCKED
+  until a `resume`. No reviewer call is made.
+- Qualification evidence that becomes invalid after the archive commit needs a fresh review, because the delayed
+  gates cannot run on the archive commit.
+
 ### Owner transfer to an interactive Codex thread or Claude session
 
 The enrollment belongs to the task; its foreground developer assignment can be replaced. An owner instruction to

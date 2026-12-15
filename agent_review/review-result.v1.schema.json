@@ -10,7 +10,7 @@
     "checkpoint_id": {"type": "string"},
     "checkpoint_type": {"type": "string", "enum": ["intermediate", "final"]},
     "candidate_commit": {"type": "string"},
-    "decision": {"type": "string", "enum": ["changes_required", "checkpoint_passed", "ready_for_owner_review", "blocked"]},
+    "decision": {"type": "string", "enum": ["changes_required", "checkpoint_passed", "ready_for_owner_review", "review_passed_qualification_pending", "blocked"]},
     "decision_rationale": {"type": "string"},
     "findings": {
       "type": "array",

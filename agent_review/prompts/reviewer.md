@@ -33,6 +33,7 @@ the change.
   (pending: $pending_findings)
 $amendments
 $guidance
+$staged_validation
 
 Applicable repository instructions (read them in the snapshot):
 $instructions
@@ -115,6 +116,11 @@ Those choices are outside the review criteria.
    - `ready_for_owner_review`: only for the **final** checkpoint, when the
      complete required mission is implemented with appropriate evidence and no
      finding blocks readiness.
+   - `review_passed_qualification_pending`: only when the staged validation
+     section above says delayed gates are outstanding. The same bar as
+     `ready_for_owner_review` applies to everything else. It is not readiness:
+     the controller runs the delayed gates on this exact candidate before any
+     handoff, and never asks you again for green results.
    - `blocked`: you cannot complete a valid review (missing inputs, a genuine
      impediment). Explain precisely in `decision_rationale`.
    Never relabel a final checkpoint as intermediate, and never treat agreement
