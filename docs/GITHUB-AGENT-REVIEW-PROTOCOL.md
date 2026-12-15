@@ -321,6 +321,9 @@ kept.
     can also demonstrate a reversal when the repair inserts another operation between them.
     Historical coverage uses the same occurrence mapping as the edit comparison. A matching
     sequence in another handler cannot establish the old order in the cited handler.
+    Within one declaration, neighboring identifiable statements can distinguish repeated calls.
+    Disjoint ranges in one file retain their joint review history. A complete file can establish
+    a lost boundary operation. An interior deletion is established at its surviving neighbors.
     Extending an already reviewed edit through unchanged lines earns no further credit.
 
   The first use of an owned requirement for another finding can justify dispatch for that finding.

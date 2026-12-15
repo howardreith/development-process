@@ -99,7 +99,16 @@ class FakeGitHub:
         return self.pr_overrides.get("viewer", "owner")
 
     def pr(self, number):
-        head = git(self.env.origin, "rev-parse", f"refs/heads/{self.env.branch}")
+        # The simulated provider reads the live bare origin on every request.
+        # A loose branch ref is already its object ID. Let Git resolve other
+        # ref storage formats and symbolic refs.
+        ref = f"refs/heads/{self.env.branch}"
+        try:
+            head = (self.env.origin / ref).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            head = ""
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head):
+            head = git(self.env.origin, "rev-parse", ref)
         data = {"number": number, "url": f"https://github.com/owner/repo/pull/{number}", "state": "OPEN",
                 "isDraft": True, "headRefName": self.env.branch, "headRefOid": head, "baseRefName": "master",
                 "author": {"login": "owner"}, "reviewRequests": [], "body": self.body, "isCrossRepository": False,
@@ -342,13 +351,17 @@ class Env:
         os.environ["CLAUDE_CODE_SESSION_ID"] = FOREGROUND_SESSION
         self.origin, self.work, self.branch = root / "origin.git", root / "work", "codex/feature"
         subprocess.run(["git", "init", "--quiet", "--bare", "-b", "master", str(self.origin)], check=True)
-        subprocess.run(["git", "clone", "--quiet", str(self.origin), str(self.work)], check=True, capture_output=True)
-        for key, value in (("user.name", "Test"), ("user.email", "test@example.invalid"), ("core.autocrlf", "false")):
-            git(self.work, "config", key, value)
+        subprocess.run(["git", "clone", "--quiet", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "-c", "core.autocrlf=false", str(self.origin), str(self.work)], check=True, capture_output=True)
         git(self.work, "checkout", "--quiet", "-b", "master")
         self.base_root = self.commit("README.md", "base\n", "base")
-        for name, text in (extra_files or {}).items():
-            self.commit(name, text, f"add {name}")
+        if extra_files:
+            for name, text in extra_files.items():
+                path = self.work / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            git(self.work, "add", "--", *extra_files)
+            git(self.work, "commit", "--quiet", "-m", "add fixture files")
         git(self.work, "push", "--quiet", "origin", "master")
         git(self.work, "checkout", "--quiet", "-b", self.branch)
         self.commit("feature.txt", "v1\n", "feature v1")
@@ -660,6 +673,17 @@ class ArchiveRecoveryTests(Base):
         self.assertEqual(len(names), len({n[4:] for n in names}))  # no record archived twice
 
 class StaleCandidateTests(Base):
+    def test_simulated_pr_tracks_the_bare_origin_before_and_after_ref_packing(self):
+        env = self.env
+        original = git(env.work, "rev-parse", "HEAD")
+        self.assertEqual(original, env.gh.pr(7)["headRefOid"])
+        git(env.origin, "pack-refs", "--all")
+        self.assertEqual(original, env.gh.pr(7)["headRefOid"])
+        updated = env.commit("feature.txt", "changed\n", "change the candidate")
+        self.assertEqual(original, env.gh.pr(7)["headRefOid"])
+        env.push()
+        self.assertEqual(updated, env.gh.pr(7)["headRefOid"])
+
     def test_head_moving_during_review_makes_result_historical(self):
         """WF04: a moved material head cannot reuse the result."""
         env = self.env

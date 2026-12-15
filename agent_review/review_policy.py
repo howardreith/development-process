@@ -682,30 +682,30 @@ class SourceCoverage:
                 compatible.append(files)
                 unseen.difference_update(covered)
         independent_edit = False
-        # Compare the actual coverage once, independent of how adjacent lines were
-        # divided between the primary and supporting citation.
-        ranges = (SourceRange(path, document, span) for (path, document), positions in requested.items()
-                  for span in (_position_ranges(positions) if document else (range(0),)))
-        for trace in ranges:
-            missing = {i for i in trace.evidence_positions if (trace.path, i) in unseen}
+        # Compare order and corroboration over the submitted positions in each file.
+        # A content or deletion witness must still lie in a contiguous submitted span.
+        for (path, document), positions in requested.items():
+            missing = {i for i in positions if (path, i) in unseen}
             if not missing:
                 continue
-            versions = self.cited_versions(trace.path)
+            versions = self.cited_versions(path)
             if not versions:
                 independent_edit = True
                 continue
-            known = set(trace.positions) - missing
-            joins = self.reviewed_joins(trace, compatible)
+            known = positions - missing
+            joins = self.reviewed_joins(path, document, compatible)
+            spans = [SourceRange(path, document, s) for s in (_position_ranges(positions) if document else (range(0),))]
+            ordered = sorted(positions) if document else ()
             padding = set()
             for old, cited in versions.items():
-                if old == trace.document:
+                if old == document:
                     continue
-                matcher, mapped, moves = self.alignment(trace.path, old, trace.document)
-                if not missing.isdisjoint(_text_edits(trace, old, cited, matcher, mapped)):
+                matcher, mapped, moves = self.alignment(path, old, document)
+                if any(not missing.isdisjoint(_text_edits(span, old, cited, matcher, mapped)) for span in spans):
                     independent_edit = True
                     break
-                anchors = set(mapped.values()) if len(trace.positions) == len(trace.document) else cited
-                shown, reviewed = _arrangement_edits(trace.positions, mapped, moves, anchors, known, joins)
+                anchors = set(mapped.values()) if len(ordered) == len(document) else cited
+                shown, reviewed = _arrangement_edits(ordered, mapped, moves, anchors, known, joins)
                 if shown - reviewed:
                     independent_edit = True
                     break
@@ -713,20 +713,20 @@ class SourceCoverage:
                     padding.update(i for i in missing if mapped.get(i) in cited)
             else:
                 # All cited versions were checked for independent content and boundary changes.
-                unseen.difference_update((trace.path, i) for i in padding)
+                unseen.difference_update((path, i) for i in padding)
         return unseen, independent_edit
 
-    def reviewed_joins(self, trace, compatible):
+    def reviewed_joins(self, path, document, compatible):
         """A reviewed edge can establish a move even when a later citation shows only its other end."""
         joins = set()
         for files in compatible:
-            old, cited = files[trace.path]
+            old, cited = files[path]
             if not cited or not old:
                 continue
-            if old == trace.document:
+            if old == document:
                 joins.update(i for i in cited if i + 1 in cited)
             else:
-                _, mapped, _ = self.alignment(trace.path, old, trace.document)
+                _, mapped, _ = self.alignment(path, old, document)
                 joins.update(i for i, j in mapped.items()
                              if j in cited and j + 1 in cited and mapped.get(i + 1) == j + 1)
         return joins
@@ -754,6 +754,17 @@ def _text_edits(trace, old, cited, matcher, mapped):
     start, stop = trace.positions.start, trace.positions.stop
     whole = len(trace.positions) == len(trace.document)
     surviving = set(mapped.values())
+    if whole and mapped:
+        # A moved block at the beginning or end cannot replace a lost boundary
+        # operation, even when new explanatory text occurs in the same diff hunk.
+        first, last = min(mapped), max(mapped)
+        first_old, last_old = min(surviving), max(surviving)
+        prefix_lost = first_old > 0 and (first_old > first or mapped[first] != first_old)
+        suffix_lost = last_old < len(old) - 1 and (
+            len(old) - last_old > len(trace.document) - last or mapped[last] != last_old)
+        if prefix_lost or suffix_lost:
+            yield from trace.evidence_positions
+            return
     for tag, a, b, c, d in matcher.get_opcodes():
         if tag == "equal":
             continue
@@ -771,10 +782,7 @@ def _text_edits(trace, old, cited, matcher, mapped):
         # A complete script witnesses the absence. A bounded trace must span the join.
         removed = sum(j not in surviving for j in range(a, b))
         if (whole or start < c <= d < stop) and removed > len(added):
-            if whole:
-                yield from trace.evidence_positions
-            else:
-                yield from range(c - 1, d + 1)
+            yield from (range(max(0, c - 1), min(len(trace.document), d + 1)) if trace.document else (None,))
     # An intact enclosing block can move and defeat a file-wide diff's hunk boundaries.
     # The submitted range still establishes new text next to a previously cited occurrence.
     for i in trace.positions:
@@ -833,7 +841,14 @@ def _brace_header(document, i):
         if part.partition("//")[0].rstrip().endswith(("{", "}", ";")):
             break
         parts.append(part)
-    return tuple(re.findall(r"\w+|[^\w\s]", " ".join(reversed(parts))))
+    tokens = tuple(re.findall(r"\w+|[^\w\s]", " ".join(reversed(parts))))
+    for keyword, name in zip(tokens, tokens[1:]):
+        if keyword in ("(", "where"):
+            break
+        if keyword in ("class", "struct", "interface", "enum", "record") and name.isidentifier():
+            if name not in ("class", "struct"):
+                return _ClassHeader(name, tokens)
+    return tokens
 
 
 def _enclosing_lines(document, python_source):
@@ -857,6 +872,45 @@ def _enclosing_lines(document, python_source):
     return groups
 
 
+def _occurrence_keys(old, document, before, after):
+    """Distinguish repeated lines by their adjacent identified occurrences in the same context."""
+    def by_text(lines, offsets):
+        groups = {}
+        for i in offsets:
+            groups.setdefault(lines[i], []).append(i)
+        return groups
+
+    earlier, later = by_text(old, before), by_text(document, after)
+    pairs = [(js[0], later[line][0]) for line, js in earlier.items()
+             if len(js) == 1 and len(later.get(line, ())) == 1]
+    old_keys = {j: old[j] for j in before}
+    new_keys = {i: document[i] for i in after}
+    while pairs:
+        for j, i in pairs:
+            old_keys[j] = new_keys[i] = j
+        # A long common suffix cannot take a flush from its distinct save when
+        # both save/flush pairs can retain their immediately adjacent anchors.
+        support = Counter()
+        for j, i in pairs:
+            for step in (-1, 1):
+                a, b = j + step, i + step
+                if a in old_keys and b in new_keys and isinstance(old_keys[a], str) and old_keys[a] == new_keys[b]:
+                    support[a, b] += 1
+        old_degree = Counter(j for j, _ in support)
+        new_degree = Counter(i for _, i in support)
+        def preference(pair):
+            a, b = pair
+            return -support[pair], min(old_degree[a], new_degree[b]), old_degree[a] + new_degree[b], a, b
+
+        pairs, used_old, used_new = [], set(), set()
+        for j, i in sorted(support, key=preference):
+            if j not in used_old and i not in used_new:
+                pairs.append((j, i))
+                used_old.add(j)
+                used_new.add(i)
+    return old_keys, new_keys
+
+
 def _matched_occurrences(old, document, python_source):
     """Prefer an occurrence in the same enclosing block, then match text that changed context."""
     mapped, used, stationary = {}, set(), set()
@@ -864,7 +918,8 @@ def _matched_occurrences(old, document, python_source):
     def match(before, after, same_context=False):
         if not before or not after:
             return
-        blocks = SequenceMatcher(None, [old[i] for i in before], [document[i] for i in after], autojunk=False)
+        old_keys, new_keys = _occurrence_keys(old, document, before, after)
+        blocks = SequenceMatcher(None, [old_keys[j] for j in before], [new_keys[i] for i in after], autojunk=False)
         for a, b, length in blocks.get_matching_blocks():
             for j, i in zip(before[a:a + length], after[b:b + length]):
                 mapped[i] = j
@@ -874,10 +929,10 @@ def _matched_occurrences(old, document, python_source):
         by_line = {}
         for j in reversed(before):
             if j not in used:
-                by_line.setdefault(old[j], []).append(j)
+                by_line.setdefault(old_keys[j], []).append(j)
         for i in after:
-            if i not in mapped and by_line.get(document[i]):
-                mapped[i] = by_line[document[i]].pop()
+            if i not in mapped and by_line.get(new_keys[i]):
+                mapped[i] = by_line[new_keys[i]].pop()
                 used.add(mapped[i])
 
     previous = _enclosing_lines(old, python_source)
