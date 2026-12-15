@@ -1,8 +1,8 @@
-# agent-review: Claude or Codex develops, Codex GPT-6.2 Astra reviews
+# agent-review: Claude or Codex develops, Codex GPT-6.3 Astra reviews
 
 A machine-level development workflow for the GitHub repositories under
-`C:\Dev`. Claude Code or interactive Codex implements a mission. Codex with GPT-6.2
-Astra (`gpt-6.2-astra`, max reasoning effort) independently reviews each
+`C:\Dev`. Claude Code or interactive Codex implements a mission. Codex with GPT-6.3
+Astra (`gpt-6.3-astra`, max reasoning effort) independently reviews each
 checkpoint; a small local controller runs both, verifies every result and
 keeps the whole exchange on a GitHub **draft PR**. The owner is involved only
 for a human decision, a precise blocker, or the final review. Nothing merges,
@@ -64,7 +64,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
           ┌─────────────────────┼──────────────────────────────┐
           ▼                     ▼                              ▼
   Claude Code -p          Codex exec (read-only)          gh (owner's auth)
-  project defaults        gpt-6.2-astra / max             draft PR comments,
+  project defaults        gpt-6.3-astra / max             draft PR comments,
   developer worktree      detached snapshot of H          PR body status
   push + verify helpers   structured review JSON          (controller only)
 ```
@@ -83,7 +83,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   `--resume <uuid>` (never `--continue`), with `--permission-mode dontAsk`, the
   enrollment's hash-pinned permission file, no MCP servers and a required
   structured report.
-- **Reviewer**: `codex -a never exec --ignore-user-config -m gpt-6.2-astra
+- **Reviewer**: `codex -a never exec --ignore-user-config -m gpt-6.3-astra
   -c model_reasoning_effort="max" -c windows.sandbox="elevated"
   -c approval_policy="never" --sandbox read-only
   --disable <connectors/agents/browser/...> -C <snapshot>
@@ -180,7 +180,7 @@ GitHub afterwards.
    digest and workflow version.
 5. Before and after publishing, the controller re-checks PR head, branch head
    and merge base; a move makes the review HISTORICAL with a visible
-   correction. Otherwise **Codex GPT-6.2 Astra — review** is posted and the
+   correction. Otherwise **Codex GPT-6.3 Astra — review** is posted and the
    round, findings ledger, counters, next phase and any stop are saved in one
    write.
 6. `changes_required` → the developer disposes every pending finding; the
@@ -290,6 +290,15 @@ prefix (a bash shell):
 ```bash
 CODEX_HOME="$HOME/.codex" codex login
 ```
+
+For ChatGPT sign-in, use [Codex CLI 0.177.1 or later](https://help.openai.com/en/articles/20001354-choosing-a-model-in-chatgpt).
+Check `codex --version` and confirm that `/model` offers GPT-6.3 Astra with Max in the reviewer's
+Codex home. A different model or effort blocks review. The developer's model is independent.
+
+For new enrollments, set `reviewer.model` to `gpt-6.3-astra` and `reviewer.effort` to `max` in
+any locally maintained project configuration. Existing enrollments retain their pinned versions.
+Only ordinary enrollments can migrate with an owner-approved `activate --refresh-project`
+between runs. A sprint that pinned 6.2 Astra must keep its original controller and project.
 
 Then, from a reviewed checkout (see the install section below):
 
@@ -608,7 +617,7 @@ For Codex, pass `--developer codex` to preflight and enrollment. The controller 
 `CODEX_THREAD_ID` and the developer's rollout home. Choose and change the model, reasoning effort and
 personality in the same session. Model and effort observations, when supplied by the CLI, are descriptive.
 Preflight, enrollment, report admission and reviewer retries verify the interactive session and its permissions.
-The independent reviewer runs separately at `gpt-6.2-astra` with max effort in a detached read-only worktree.
+The independent reviewer runs separately at `gpt-6.3-astra` with max effort in a detached read-only worktree.
 Codex uses the same push, gate, report and finalize
 commands as Claude. For owner amendments, display each requested instruction
 part through the shell tool. In Codex code mode, return the complete shell
@@ -731,6 +740,60 @@ Limits of this pilot:
   until a `resume`. No reviewer call is made.
 - Qualification evidence that becomes invalid after the archive commit needs a fresh review, because the delayed
   gates cannot run on the archive commit.
+
+### Review convergence: materiality, evidence deltas and diagnosis
+
+Protocol section 6.1 is the contract. Every enrollment of this version follows these rules.
+
+- **Reviewer findings carry a `basis`.** The review request lists the references accepted for that round. A
+  blocking finding without a material basis, or a late blocker without a checkable origin, makes the whole result
+  invalid. The controller retries with its reasons and never rewrites the verdict. Follow-ups are recorded and
+  never block.
+- **Resubmitting the same candidate needs new evidence for each disposition.** Add `evidence_delta` items to the
+  report. Each has a `kind` (`gate`, `source`, `contract` or `observation`), a `reference`, the `finding_ids` it
+  bears on and `shows`. Cite a previously uncited tracked file or contract reference, or a newly completed gate
+  outcome. Copy `evidence_reference` from `verify` to preserve exact arguments, including spaces inside one
+  argument. Simple runs also accept `unit` or `focused -- caseA`. The previous review supplies the comparison
+  outcome. A citation in a disposition still counts when moved to another report field.
+  A standalone source item can show a changed file in full or an edit within previously cited lines.
+  Once the edit has been reviewed, extending its citation through unchanged lines earns no review.
+  Use the tracked path itself for an emptied hook. To show an independent trace in a previously cited module, set `support` to a second tracked `path:line-range`
+  that corroborates the finding. The controller compares the lines at the cited commits across both citation
+  fields. Either half of a corroborated trace can supply a new occurrence of a line. A second lock check
+  after a reload can establish a different behavior from the first check. The caller and helper must coexist
+  in each revision contributing evidence for the trace. Each cited block must match contiguously and
+  the blocks must retain their order within each file. Cite the complete script to show that a leading
+  guard or final operation was removed. Swapping the two citation fields,
+  regrouping previously cited lines or padding them with blank lines adds no evidence.
+  Give each observation a distinguishable citation, such as the specific measurement in a run log.
+  Bind a shared measurement to its findings in one row. The reviewer judges what it establishes. A free-form observation used on an
+  unchanged candidate or for diagnosis also needs a distinct result in `shows` and a new supporting range.
+  An owned requirement can first answer a different finding on the same candidate. List the finding
+  IDs it answers. The citation retains its original publication history for judging a verdict's origin.
+- **Diagnose after two unsuccessful repairs of one obligation.** `status` lists them under
+  `repair_diagnoses_required`. Add a `repair_diagnoses` entry naming any finding of the obligation before
+  resubmitting, and bind a new evidence item to a material member of the group. Two material findings citing the same specific
+  exit condition of one checkpoint share an obligation. A rebuttal can establish a distinct attempt through
+  materially changed cited code. Only dispositions the reviewer assessed can contribute failed attempts,
+  including a verified material repair whose obligation continues under a new or reopened material finding.
+  A later accepted link can identify which earlier repair the new example continued. Each material
+  finding keeps its accepted associations with specific requirements across restatements. An accepted
+  rebuttal closes its reported example. An observation counts as a new rebuttal attempt when admission records
+  its citation as new and the report binds it to the rebutted finding. Its supporting lines also enter the
+  obligation's citation history. A report that records an unresolved
+  blocker publishes the disposition and stops.
+- **Direct CLI review.** Use `prompts/direct-review.md`, then judge the result with the same rules:
+
+  ```
+  python $ar check-review --result <result.json> --context <context.json>
+  python $ar check-review --enrollment <id> [--round N] [--result <result.json>]
+  python $ar check-review --build-context --repo <repo> --base <target> --head <H> [--previous-head P] \
+      [--ledger prior.json] [--exit-conditions N] [--acceptance-id ID] [--declared-id ID] [--required-gate G] [--result <result.json>]
+  ```
+
+  Supply the prior ledger with `--previous-head`, including an explicit empty object when appropriate.
+  Set `--transcript-dir` for a custom archive path. Use `--amendment-revision N --deferral FID=amendment:N`
+  for a blocking gap covered by an owner amendment. Without `--result`, the command prints the round's context.
 
 ### Owner transfer to an interactive Codex thread or Claude session
 
@@ -936,7 +999,7 @@ separate:
 2. **Claude develops (controller).** Claude develops on the draft
    PR and returns a report with its explanation, validation and evidence; the
    controller publishes it and requests the review.
-3. **Codex reviews the actual change (controller).** Codex `gpt-6.2-astra`/max
+3. **Codex reviews the actual change (controller).** Codex `gpt-6.3-astra`/max
    receives, in its read-only snapshot of the exact candidate: the PR URL and
    number, candidate H/B/M and the feature diff, the original mission, the
    owner amendments and guidance in force, Claude's report (explanation and

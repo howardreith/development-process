@@ -1,4 +1,4 @@
-"""Live headless smoke: REAL Claude developer and REAL Codex GPT-6.2 Astra reviewer.
+"""Live headless smoke: REAL Claude developer and REAL Codex GPT-6.3 Astra reviewer.
 
 Skipped unless AGENT_REVIEW_LIVE=1. It exercises the exact `run` continuation
 path used for feature missions (headless Claude launch with explicit session,
