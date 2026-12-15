@@ -2045,6 +2045,16 @@ class DiagnosisTests(ConvergenceFixture, unittest.TestCase):
         self.complete_guard_removal("# prepare\n# write\n" + body, "# prepare the write\n" + body,
                                    "hook.py:1", expect_loss=False)
 
+    def test_leading_module_comment_preserves_removed_guard_witness(self):
+        body = "validate(record)\npersist(record)\n"
+        self.complete_guard_removal("# module comment\nif not enabled: raise SystemExit\n" + body,
+                                    "# module comment\nif debug: record_attempt()\n" + body, "hook.py:2", expect_loss=True)
+
+    def test_coalesced_comments_after_shebang_earn_no_call(self):
+        body = "validate(record)\npersist(record)\n"
+        self.complete_guard_removal("#!/usr/bin/env python3\n# prepare\n# write\n" + body,
+                                    "#!/usr/bin/env python3\n# prepare the write\n" + body, "hook.py:2", expect_loss=False)
+
     def complete_guard_removal(self, original, repaired, pair="hook.py:2-3", expect_loss=True):
         env = self.make_env(extra_files={"hook.py": original})
         trace = item("source", "hook.py", "the complete execution path")

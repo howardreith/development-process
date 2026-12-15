@@ -804,7 +804,14 @@ def _text_edits(trace, old, cited, diff, mapped):
         # A replacement may simultaneously place existing text and remove old text.
         # A complete script witnesses the absence. A bounded trace must span the join.
         removed = sum(j not in surviving for j in range(a, b))
-        if start < c <= d < stop and removed > len(added):
+        lost = removed > len(added)
+        if whole and start < c <= d < stop and removed:
+            # An unchanged comment-only prefix or suffix is still a script boundary.
+            if ((diff[0][0] == "equal" and diff[0][4] == c and not _operation_rows(trace.path, trace.document[:c]))
+                    or (diff[-1][0] == "equal" and diff[-1][3] == d and not _operation_rows(trace.path, trace.document[d:]))):
+                lost = _boundary_loss(trace.path, [old[j] for j in range(a, b) if j not in surviving],
+                                      [trace.document[i] for i in added])
+        if start < c <= d < stop and lost:
             yield from (range(max(0, c - 1), min(len(trace.document), d + 1)) if trace.document else (None,))
         elif whole and not mapped and removed > len(added) and _boundary_loss(trace.path, old, trace.document):
             yield from trace.evidence_positions
