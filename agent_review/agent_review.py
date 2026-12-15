@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agent-review controller: Claude or interactive Codex develops, Codex GPT-6.2 Astra reviews.
+"""agent-review controller: Claude or interactive Codex develops, Codex GPT-6.3 Astra reviews.
 
 The controller is the deterministic party. It owns enrollment, candidate
 identity (H/B/M), model launch settings and provenance checks, reviewer-output
@@ -70,7 +70,7 @@ EXIT_OK, EXIT_BLOCKED, EXIT_PAUSED, EXIT_USAGE = 0, 2, 3, 4
 # Projects can select their headless developer launch preferences. Only the independent reviewer is pinned.
 DEVELOPER_DEFAULTS = {"model": "opus", "effort": "high"}
 POLICY = {
-    "reviewer": {"model": "gpt-6.2-astra", "effort": "max"},
+    "reviewer": {"model": "gpt-6.3-astra", "effort": "max"},
 }
 CODEX_DEVELOPER_MODEL = "gpt-6.2-sol"
 CODEX_DEVELOPER_EFFORT = "high"
@@ -5778,7 +5778,9 @@ class Controller:
     def review_body(self, rnd, envelope, stale=None):
         result = envelope["result"]
         prov = envelope["invocation"]["observed"]
-        heading = (f"### Codex GPT-6.2 Astra — review — round {rnd['round']} — candidate `{short(rnd['H'])}`"
+        # A retired verdict may have been recorded by an earlier controller.
+        model = prov["observed_model"].replace("gpt-", "GPT-", 1).replace("-astra", " Astra")
+        heading = (f"### Codex {model} — review — round {rnd['round']} — candidate `{short(rnd['H'])}`"
                    + (" — HISTORICAL" if stale else ""))
         lines = [heading, ""]
         if stale:

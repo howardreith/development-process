@@ -1,8 +1,8 @@
-# agent-review: Claude or Codex develops, Codex GPT-6.2 Astra reviews
+# agent-review: Claude or Codex develops, Codex GPT-6.3 Astra reviews
 
 A machine-level development workflow for the GitHub repositories under
-`C:\Dev`. Claude Code or interactive Codex implements a mission. Codex with GPT-6.2
-Astra (`gpt-6.2-astra`, max reasoning effort) independently reviews each
+`C:\Dev`. Claude Code or interactive Codex implements a mission. Codex with GPT-6.3
+Astra (`gpt-6.3-astra`, max reasoning effort) independently reviews each
 checkpoint; a small local controller runs both, verifies every result and
 keeps the whole exchange on a GitHub **draft PR**. The owner is involved only
 for a human decision, a precise blocker, or the final review. Nothing merges,
@@ -64,7 +64,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
           ┌─────────────────────┼──────────────────────────────┐
           ▼                     ▼                              ▼
   Claude Code -p          Codex exec (read-only)          gh (owner's auth)
-  project defaults        gpt-6.2-astra / max             draft PR comments,
+  project defaults        gpt-6.3-astra / max             draft PR comments,
   developer worktree      detached snapshot of H          PR body status
   push + verify helpers   structured review JSON          (controller only)
 ```
@@ -83,7 +83,7 @@ project. Plans: `single` (any mission), `black-tentacles`, `agent-review-setup`.
   `--resume <uuid>` (never `--continue`), with `--permission-mode dontAsk`, the
   enrollment's hash-pinned permission file, no MCP servers and a required
   structured report.
-- **Reviewer**: `codex -a never exec --ignore-user-config -m gpt-6.2-astra
+- **Reviewer**: `codex -a never exec --ignore-user-config -m gpt-6.3-astra
   -c model_reasoning_effort="max" -c windows.sandbox="elevated"
   -c approval_policy="never" --sandbox read-only
   --disable <connectors/agents/browser/...> -C <snapshot>
@@ -180,7 +180,7 @@ GitHub afterwards.
    digest and workflow version.
 5. Before and after publishing, the controller re-checks PR head, branch head
    and merge base; a move makes the review HISTORICAL with a visible
-   correction. Otherwise **Codex GPT-6.2 Astra — review** is posted and the
+   correction. Otherwise **Codex GPT-6.3 Astra — review** is posted and the
    round, findings ledger, counters, next phase and any stop are saved in one
    write.
 6. `changes_required` → the developer disposes every pending finding; the
@@ -290,6 +290,15 @@ prefix (a bash shell):
 ```bash
 CODEX_HOME="$HOME/.codex" codex login
 ```
+
+For ChatGPT sign-in, use [Codex CLI 0.177.1 or later](https://help.openai.com/en/articles/20001354-choosing-a-model-in-chatgpt).
+Check `codex --version` and confirm that `/model` offers GPT-6.3 Astra with Max in the reviewer's
+Codex home. A different model or effort blocks review. The developer's model is independent.
+
+For new enrollments, set `reviewer.model` to `gpt-6.3-astra` and `reviewer.effort` to `max` in
+any locally maintained project configuration. Existing enrollments retain their pinned versions.
+Only ordinary enrollments can migrate with an owner-approved `activate --refresh-project`
+between runs. A sprint that pinned 6.2 Astra must keep its original controller and project.
 
 Then, from a reviewed checkout (see the install section below):
 
@@ -608,7 +617,7 @@ For Codex, pass `--developer codex` to preflight and enrollment. The controller 
 `CODEX_THREAD_ID` and the developer's rollout home. Choose and change the model, reasoning effort and
 personality in the same session. Model and effort observations, when supplied by the CLI, are descriptive.
 Preflight, enrollment, report admission and reviewer retries verify the interactive session and its permissions.
-The independent reviewer runs separately at `gpt-6.2-astra` with max effort in a detached read-only worktree.
+The independent reviewer runs separately at `gpt-6.3-astra` with max effort in a detached read-only worktree.
 Codex uses the same push, gate, report and finalize
 commands as Claude. For owner amendments, display each requested instruction
 part through the shell tool. In Codex code mode, return the complete shell
@@ -990,7 +999,7 @@ separate:
 2. **Claude develops (controller).** Claude develops on the draft
    PR and returns a report with its explanation, validation and evidence; the
    controller publishes it and requests the review.
-3. **Codex reviews the actual change (controller).** Codex `gpt-6.2-astra`/max
+3. **Codex reviews the actual change (controller).** Codex `gpt-6.3-astra`/max
    receives, in its read-only snapshot of the exact candidate: the PR URL and
    number, candidate H/B/M and the feature diff, the original mission, the
    owner amendments and guidance in force, Claude's report (explanation and

@@ -160,7 +160,7 @@ class FakeReviewer:
 
     @property
     def requested(self):
-        return {"model": "gpt-6.2-astra", "effort": self.effort, "sandbox": "read-only"}
+        return {"model": "gpt-6.3-astra", "effort": self.effort, "sandbox": "read-only"}
 
     def run(self, prompt, workdir, schema, result_path, events_path, stderr_path, timeout_s, skip_git=False,
             on_start=None, on_cleanup=None):
@@ -185,9 +185,9 @@ class FakeReviewer:
         if self.during_run:
             self.during_run()
         thread = item.get("thread_id", f"thread-{len(self.calls)}")
-        self.prov[thread] = {"rollout_found": True, "observed_model": item.get("model", "gpt-6.2-astra"),
+        self.prov[thread] = {"rollout_found": True, "observed_model": item.get("model", "gpt-6.3-astra"),
                              "observed_effort": item.get("effort", self.effort),
-                             "turn_models": [item.get("model", "gpt-6.2-astra")],
+                             "turn_models": [item.get("model", "gpt-6.3-astra")],
                              "turn_efforts": item.get("turn_efforts", [self.effort]), "sandbox": "read-only",
                              "approval_policy": "never", "network": "restricted", "cli_version": "simulated",
                              "usage": None, "plan_type": None, "subagent_suspected": False, "source": "SIMULATED"}
@@ -512,10 +512,10 @@ class HeadlessCycleTests(Base):
         self.assertIn("R2-F1", env.developer.calls[2]["prompt"])
         self.assertTrue(all(r["status"] == "accepted" for r in s["rounds"]))
         headings = env.gh.headings()
-        expected = ["Claude — review request — round 1", "Codex GPT-6.2 Astra — review — round 1",
-                    "Claude — review request — round 2", "Codex GPT-6.2 Astra — review — round 2",
+        expected = ["Claude — review request — round 1", "Codex GPT-6.3 Astra — review — round 1",
+                    "Claude — review request — round 2", "Codex GPT-6.3 Astra — review — round 2",
                     "Claude — finding dispositions — round 2", "Claude — review request — round 3",
-                    "Codex GPT-6.2 Astra — review — round 3", "Workflow — awaiting owner review"]
+                    "Codex GPT-6.3 Astra — review — round 3", "Workflow — awaiting owner review"]
         self.assertEqual(len(expected), len(headings))
         for want, got in zip(expected, headings):
             self.assertIn(want, got)
@@ -782,7 +782,9 @@ class InvalidReviewTests(unittest.TestCase):
     """WF05: no failure shape produces a decision or readiness."""
 
     CASES = {
-        "wrong model (fatal, no retry)": ([{"decision": "checkpoint_passed", "model": "gpt-6.1-sol"}], "not affirmatively gpt-6.2-astra", 1),
+        "wrong model (fatal, no retry)": ([{"decision": "checkpoint_passed", "model": "gpt-6.1-sol"}], "not affirmatively gpt-6.3-astra", 1),
+        "previous Astra (fatal, no retry)": ([{"decision": "checkpoint_passed", "model": "gpt-6.2-astra"}],
+                                             "not affirmatively gpt-6.3-astra", 1),
         "wrong effort (fatal)": ([{"decision": "checkpoint_passed", "effort": "low"}], "effort", 1),
         "contradictory turn effort (fatal)": ([{"decision": "checkpoint_passed", "turn_efforts": ["high", "low"]}], "effort", 1),
         "usage limit (fatal)": ([{"decision": "checkpoint_passed", "stderr": "You've hit your usage limit", "exit_code": 1}], "usage limit", 1),
@@ -825,8 +827,26 @@ class InvalidReviewTests(unittest.TestCase):
                     self.assertEqual(attempts, len(rnd["attempts"]))
                     self.assertEqual({}, ctl.state["rounds_completed"])
                     self.assertNotIn("decision", rnd)
-                    self.assertFalse(any("Codex GPT-6.2 Astra — review" in h for h in env.gh.headings()))
+                    self.assertFalse(any("Codex GPT-6.3 Astra — review" in h for h in env.gh.headings()))
                 run_env("foreground", check)
+
+    def test_historical_review_heading_keeps_the_recorded_model(self):
+        env = Env("foreground")
+        self.addCleanup(env.cleanup)
+        env.reviewer.script = [{"decision": "checkpoint_passed"}]
+        ctl = env.controller()
+        ctl.accept_report(report(env, "phase-1"))
+        ctl.transition("review", "test")
+        self.assertEqual("checkpoint_passed", ctl.review_round())
+        rnd = ctl.state["rounds"][-1]
+        # Simulate an older saved envelope being rendered after an upgrade.
+        envelope = ar.read_json(rnd["envelope_path"])
+        invocation = envelope["invocation"]
+        invocation["requested"]["model"] = "gpt-6.2-astra"
+        invocation["observed"].update(observed_model="gpt-6.2-astra", turn_models=["gpt-6.2-astra"])
+        heading = ctl.review_body(rnd, envelope, stale=["target advanced"]).splitlines()[0]
+        self.assertIn("Codex GPT-6.2 Astra — review", heading)
+        self.assertIn("HISTORICAL", heading)
 
     def test_transient_failure_then_valid_review_counts_once_with_monotonic_attempts(self):
         env = Env("foreground")
@@ -3362,7 +3382,7 @@ class RoundTwoRegressionTests(Base):
         ctl = env.controller()
 
         def push_during_review_publication(record):
-            if "Codex GPT-6.2 Astra — review" in record["body"]:
+            if "Codex GPT-6.3 Astra — review" in record["body"]:
                 env.gh.on_post = None
                 env.commit("feature.txt", "racing\n", "push while the review was being posted")
                 env.push()
@@ -3639,7 +3659,7 @@ class RoundFourRegressionTests(Base):
         ctl = env.controller()
 
         def push_then_fail(record):
-            if "Codex GPT-6.2 Astra — review" in record["body"]:
+            if "Codex GPT-6.3 Astra — review" in record["body"]:
                 env.gh.on_post = None
                 env.commit("feature.txt", "racing\n", "racing push")
                 env.push()
@@ -3907,9 +3927,9 @@ class DevProcRoundOneTests(CrashFixture, Base):
 
     def test_reviewer_provenance_must_be_affirmative(self):
         """F6."""
-        req = {"model": "gpt-6.2-astra", "effort": "high"}
-        good = {"rollout_found": True, "observed_model": "gpt-6.2-astra", "observed_effort": "high",
-                "turn_models": ["gpt-6.2-astra"], "turn_efforts": ["high"], "sandbox": "read-only",
+        req = {"model": "gpt-6.3-astra", "effort": "high"}
+        good = {"rollout_found": True, "observed_model": "gpt-6.3-astra", "observed_effort": "high",
+                "turn_models": ["gpt-6.3-astra"], "turn_efforts": ["high"], "sandbox": "read-only",
                 "approval_policy": "never", "network": "restricted", "subagent_suspected": False}
         info = {"completed": True, "failed": False}
         self.assertEqual(([], False), ar.invocation_problems(info, good, req))
@@ -5209,7 +5229,7 @@ class DevProcRoundFiveTests(CrashFixture, Base):
         ar.atomic_write_json(path, {"result": {"summary": "<round 7>"}})
         ctl.state["rounds"].append({"round": 7, "status": "historical", "envelope_path": str(path),
                                     "envelope_sha256": ar.sha256_file(path), "published": None})
-        long_body = "### Codex GPT-6.2 Astra — review — round 7\n\n" + ("y" * 50 + "\n") * 2000
+        long_body = "### Codex GPT-6.3 Astra — review — round 7\n\n" + ("y" * 50 + "\n") * 2000
         ctl.queue("r07-review", long_body)
         normal = ctl.state["publications"]["r07-review"]
         ctl.send("r07-review", normal)
@@ -5462,7 +5482,7 @@ class DevProcRoundSixTests(CrashFixture, Base):
         env = self.env
         ctl = env.controller()
         head = git(env.work, "rev-parse", "HEAD")
-        ctl.queue("r05-review", "### Codex GPT-6.2 Astra — review — round 5\n\nverdict")
+        ctl.queue("r05-review", "### Codex GPT-6.3 Astra — review — round 5\n\nverdict")
         pub = ctl.state["publications"]["r05-review"]
         pub["parts"][0]["posting_since"] = ar.now_iso()  # a POST whose outcome is unknown; not yet listed
         ctl.retire_verdict({"round": 5, "H": head}, "test retirement")
@@ -5661,7 +5681,7 @@ class DevProcRoundSevenTests(CrashFixture, Base):
         """R6-F1."""
         env = self.env
         ctl = env.controller()
-        long_body = "### Codex GPT-6.2 Astra — review — round 6\n\n" + ("z" * 50 + "\n") * 2000
+        long_body = "### Codex GPT-6.3 Astra — review — round 6\n\n" + ("z" * 50 + "\n") * 2000
         ctl.queue("r06-review", long_body)
         pub = ctl.state["publications"]["r06-review"]
         ctl.send("r06-review", pub)
@@ -5864,7 +5884,7 @@ class DevProcRoundEightTests(CrashFixture, Base):
         """R6-F1: a key archived with part of its inventory gets an append-only supplement."""
         env = self.env
         ctl = env.controller()
-        long_body = "### Codex GPT-6.2 Astra — review — round 6\n\n" + ("q" * 50 + "\n") * 2000
+        long_body = "### Codex GPT-6.3 Astra — review — round 6\n\n" + ("q" * 50 + "\n") * 2000
         ctl.queue("r06-review", long_body)
         pub = ctl.state["publications"]["r06-review"]
         ctl.send("r06-review", pub)
@@ -8542,7 +8562,7 @@ class StaleGuidanceResultTests(Base):
         state = ar.read_json(env.dir / "state.json")
         self.assertEqual(("invalidated", None, {"phase-1": 1}),
                          (state["rounds"][-1]["status"], state.get("ready_review"), state["rounds_completed"]))
-        self.assertFalse(any("Codex GPT-6.2 Astra — review — round 2" in h for h in env.gh.headings()))
+        self.assertFalse(any("Codex GPT-6.3 Astra — review — round 2" in h for h in env.gh.headings()))
 
         env.reviewer.script += [{"decision": "ready_for_owner_review"}]  # a genuine ready result under B
         self.assertEqual("ready_for_owner_review", self.develop_and_review(ctl, "final", "final-b"))
@@ -8685,7 +8705,7 @@ class ReviewerContinuationTests(OwnerFlowFixture, Base):
         self.assertTrue(nxt["resume"])  # an ordinary continuation of the same session
         self.assertIn(f"----- BEGIN REVIEWER CONTINUATION (round 1, response sha256 {r1['response_sha256']}) -----\n"
                       f"{self.CONTINUATION}\n----- END REVIEWER CONTINUATION -----", nxt["prompt"])  # unchanged text
-        self.assertIn(f"## Continuation from the reviewer — Codex `gpt-6.2-astra`, review round 1, reviewed commit "
+        self.assertIn(f"## Continuation from the reviewer — Codex `gpt-6.3-astra`, review round 1, reviewed commit "
                       f"`{r1['H']}`", nxt["prompt"])
         self.assertIn(f"Review comment: {r1['published'][0]['url']}", nxt["prompt"])
         self.assertIn(f"Full structured review: `{r1['envelope_path']}`", nxt["prompt"])  # pointer kept
@@ -8697,7 +8717,7 @@ class ReviewerContinuationTests(OwnerFlowFixture, Base):
         self.assertIn("draft PR #7 (https://github.com/owner/repo/pull/7)", env.reviewer.calls[0]["prompt"])
         self.assertIn("`Continuation for Claude`", env.reviewer.calls[0]["prompt"])
         self.assertEqual("https://github.com/owner/repo/pull/7", env.reviewer.calls[0]["request"]["pr_url"])
-        review = next(c["body"] for c in env.gh.comments_list if "Codex GPT-6.2 Astra — review — round 1" in c["body"])
+        review = next(c["body"] for c in env.gh.comments_list if "Codex GPT-6.3 Astra — review — round 1" in c["body"])
         self.assertIn("Continuation for Claude", review)  # published on the simulated PR
         self.assertIn("DISTINCTIVE-CONTINUATION-5c1e", review)
         records = env.work / "docs" / "agent-reviews" / "pr-7"
@@ -8924,7 +8944,7 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
             self.assertIn("owner amendment 1", after["superseded_ready"][-1]["why"])
             self.assertFalse(self.headings_with(env, "awaiting owner review"))
             # the accepted ready verdict was already public: it gets a visible supersession before any handoff exists
-            self.assertTrue(self.headings_with(env, "Codex GPT-6.2 Astra — review — round 2"))
+            self.assertTrue(self.headings_with(env, "Codex GPT-6.3 Astra — review — round 2"))
             self.assertEqual(1, len(self.headings_with(env, "round 2 ready verdict is not current")))
 
         with self.subTest("review: a validated result whose publication failed"):
@@ -8942,7 +8962,7 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
             after = check(env, "review-validated")
             self.assertEqual(("invalidated", "superseded"), (after["rounds"][-1]["status"],
                                                              after["publications"]["r02-review"]["state"]))
-            self.assertFalse(self.headings_with(env, "Codex GPT-6.2 Astra — review — round 2"))  # never accepted
+            self.assertFalse(self.headings_with(env, "Codex GPT-6.3 Astra — review — round 2"))  # never accepted
 
         with self.subTest("review: a requested round whose request was never delivered"):
             env = Env("headless")
@@ -9148,7 +9168,7 @@ class OwnerAmendmentTests(OwnerFlowFixture, Base):
                          (f1["status"], f1["assessments"][-1]["assessment"], f1["finding"]["title"], f1["first_round"]))
         self.assertEqual(["rebutted"], [d["disposition"] for d in f1["dispositions"]])  # never recorded as fixed
         self.assertEqual(self.ASSESSMENT, f1["assessments"][-1]["rationale"])  # retained: names the amendment
-        review2 = next(c["body"] for c in env.gh.comments_list if "Codex GPT-6.2 Astra — review — round 2" in c["body"])
+        review2 = next(c["body"] for c in env.gh.comments_list if "Codex GPT-6.3 Astra — review — round 2" in c["body"])
         self.assertIn(f"- **R1-F1** — `rebuttal_accepted` — {self.ASSESSMENT}", review2)  # published and archived
         records = env.work / "docs" / "agent-reviews" / "pr-7"
         self.assertIn(self.ASSESSMENT, next(records.glob("*-r02-review.md")).read_text(encoding="utf-8"))
@@ -9325,7 +9345,7 @@ class ContinuationCrlfTests(OwnerFlowFixture, Base):
         private = json.loads(Path(state["rounds"][0]["envelope_path"]).read_bytes())
         self.assertEqual(crlf, private["result"]["decision_rationale"])  # the private rationale is exact
         self.assertIn(crlf, env.developer.calls[1]["prompt"])  # given unchanged to the developer
-        review = next(c["body"] for c in env.gh.comments_list if "Codex GPT-6.2 Astra — review — round 1" in c["body"])
+        review = next(c["body"] for c in env.gh.comments_list if "Codex GPT-6.3 Astra — review — round 1" in c["body"])
         self.assertNotIn("\r", review)  # the public rendering uses LF and passed its integrity check
         self.assertIn(crlf.replace("\r\n", "\n").strip(), review)
         records = env.work / "docs" / "agent-reviews" / "pr-7"
@@ -9513,7 +9533,7 @@ class AmendmentBoundaryTests(OwnerFlowFixture, Base):
         self.assertEqual(("invalidated", "superseded", "posted"),
                          (state["rounds"][-1]["status"], state["publications"]["r01-review"]["state"],
                           state["publications"]["r01-request"]["state"]))  # complete, so still verified as posted
-        self.assertFalse(self.headings_with(env, "Codex GPT-6.2 Astra — review — round 1"))
+        self.assertFalse(self.headings_with(env, "Codex GPT-6.3 Astra — review — round 1"))
         self.assertEqual(reviews, len(env.reviewer.calls))  # no obsolete reviewer launch
 
     def test_a_failed_first_receipt_post_corrects_the_ready_verdict_and_claims_no_handoff(self):
@@ -9522,7 +9542,7 @@ class AmendmentBoundaryTests(OwnerFlowFixture, Base):
         env.reviewer.script += [{"decision": "checkpoint_passed"}, {"decision": "ready_for_owner_review"}]
         # simulated outage right after the ready verdict is posted: the handoff receipt is definitively rejected
         env.gh.on_post = lambda rec: setattr(env.gh, "fail_next", 99) \
-            if "Codex GPT-6.2 Astra — review — round 2" in rec["body"] else None
+            if "Codex GPT-6.3 Astra — review — round 2" in rec["body"] else None
         code, out = self.run_command(env.controller())
         env.gh.on_post, env.gh.fail_next = None, 0
         self.assertEqual(ar.EXIT_PAUSED, code)
@@ -9785,12 +9805,17 @@ class UnitTests(unittest.TestCase):
 
     def test_project_and_plans_load_under_owner_policy(self):
         cfg = ar.load_project("kingmaker-gunslinger")
-        self.assertEqual(("gpt-6.2-astra", "max"), (cfg["reviewer"]["model"], cfg["reviewer"]["effort"]))
+        self.assertEqual(("gpt-6.3-astra", "max"), (cfg["reviewer"]["model"], cfg["reviewer"]["effort"]))
         cfg["developer"].update(model="another-model", effort="low", allowed_model_pattern="^obsolete$")
         ar.check_policy(cfg)
         for path in sorted((ar.HERE / "projects").glob("*.json")):  # every shipped profile meets the policy
             shipped = ar.load_project(path.stem)
-            self.assertEqual("max", shipped["reviewer"]["effort"], path.name)
+            self.assertEqual(("gpt-6.3-astra", "max"),
+                             (shipped["reviewer"]["model"], shipped["reviewer"]["effort"]), path.name)
+        previous = json.loads(json.dumps(cfg))
+        previous["reviewer"]["model"] = "gpt-6.2-astra"
+        with self.assertRaisesRegex(ar.UsageError, "reviewer.model"):
+            ar.check_policy(previous)
         stale = json.loads(json.dumps(cfg))
         stale["reviewer"]["effort"] = "high"  # a snapshot pinned before the policy change is refused, not run
         with self.assertRaisesRegex(ar.UsageError, "reviewer.effort"):
@@ -10005,11 +10030,11 @@ class CodexForegroundTests(CodexRolloutFixture, ForegroundFixture, unittest.Test
         self.assertEqual("AWAITING_OWNER_REVIEW", self.finalize_cmd(self.env)[1]["status"])
         final = self.state(self.env)
         invocation = ar.read_json(final["rounds"][-1]["envelope_path"])["invocation"]
-        self.assertEqual(("gpt-6.2-astra", "max", "never"),
+        self.assertEqual(("gpt-6.3-astra", "max", "never"),
                          (invocation["observed"]["observed_model"], invocation["observed"]["observed_effort"],
                           invocation["observed"]["approval_policy"]))
         receipt = self.env.gh.comments_list[-1]["body"]
-        self.assertIn("Codex `gpt-6.2-astra` / `max`", receipt)
+        self.assertIn("Codex `gpt-6.3-astra` / `max`", receipt)
         archive = self.env.work / ctl.transcript_folder()
         request = next(archive.glob("*r01-request.md")).read_text(encoding="utf-8")
         self.assertIn("0.172.0-fixture", request)
@@ -10097,17 +10122,17 @@ class CodexForegroundTests(CodexRolloutFixture, ForegroundFixture, unittest.Test
 
     def test_real_reviewer_rollout_reader_rejects_reroute_and_contradictory_turn_settings(self):
         reviewer = ar.CodexReviewer({"executable": sys.executable, "codex_home": str(self.rollout.parent.parent),
-                                     "model": "gpt-6.2-astra", "effort": "max"})
+                                     "model": "gpt-6.3-astra", "effort": "max"})
         self.record("event_msg", type="thread_settings_applied", thread_settings={
-            "model": "gpt-6.2-astra", "reasoning_effort": "max", "approval_policy": "never",
+            "model": "gpt-6.3-astra", "reasoning_effort": "max", "approval_policy": "never",
             "permission_profile": {"type": "managed", "network": "restricted", "file_system": {"type": "restricted"}}})
-        self.turn("gpt-6.2-astra", "max", "read-only", approval="never")
+        self.turn("gpt-6.3-astra", "max", "read-only", approval="never")
         def reasons():
             return ar.invocation_problems({"completed": True}, reviewer.provenance(TID), reviewer.requested)[0]
         self.assertEqual([], reasons())
         self.record("token_usage_record", thread_id=TID, turn_id="b", response_id="response-b")
         self.assertIn("context", " ".join(reasons()))
-        self.turn("gpt-6.2-astra", "max", "read-only", turn_id="b", approval="never")
+        self.turn("gpt-6.3-astra", "max", "read-only", turn_id="b", approval="never")
         self.assertEqual([], reasons())
         original = self.rollout.read_bytes()
         for outer, inner in (("", "model_reroute"), ("event_msg ", "model_reroute"), ("event_msg", "model_reroute ")):
@@ -10116,11 +10141,11 @@ class CodexForegroundTests(CodexRolloutFixture, ForegroundFixture, unittest.Test
                 self.assertTrue(reasons())
                 self.rollout.write_bytes(original)
         self.record("event_msg", type="thread_settings_applied", thread_settings={
-            "model": "gpt-6.2-astra", "reasoning_effort": "max", "approval_policy": "never",
+            "model": "gpt-6.3-astra", "reasoning_effort": "max", "approval_policy": "never",
             "permission_profile": {"network": "restricted"}, "sandbox_policy": {"type": "workspace-write"}})
         self.assertIn("permissions", " ".join(reasons()))
         self.rollout.write_bytes(original)
-        self.turn("gpt-6.2-astra", "max", "read-only", turn_id="unsafe",
+        self.turn("gpt-6.3-astra", "max", "read-only", turn_id="unsafe",
                   permission_profile={"type": "managed", "file_system": {"type": "unrestricted"}})
         self.assertIn("sandbox/approval", " ".join(reasons()))
         self.assertIn("permissions", " ".join(reasons()))
@@ -12058,9 +12083,9 @@ class ForegroundDevelopmentTests(ForegroundFixture, Base):
         code, out = self.finalize_cmd(env)
         self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["status"]))
         self.assertEqual({"final": 2}, self.state(env)["rounds_completed"])
-        expected = ["Claude — review request — round 1", "Codex GPT-6.2 Astra — review — round 1",
+        expected = ["Claude — review request — round 1", "Codex GPT-6.3 Astra — review — round 1",
                     "Claude — finding dispositions — round 1", "Claude — review request — round 2",
-                    "Codex GPT-6.2 Astra — review — round 2", "Workflow — awaiting owner review"]
+                    "Codex GPT-6.3 Astra — review — round 2", "Workflow — awaiting owner review"]
         headings = env.gh.headings()
         self.assertEqual(len(expected), len(headings), headings)
         for want, got in zip(expected, headings):
@@ -12427,7 +12452,7 @@ class ForegroundCorrectionTests(ForegroundFixture, Base):
 
             def flaky(number, body_file):
                 calls["n"] += 1
-                if "Codex GPT-6.2 Astra — review" in Path(body_file).read_text(encoding="utf-8") and calls["n"] < 50:
+                if "Codex GPT-6.3 Astra — review" in Path(body_file).read_text(encoding="utf-8") and calls["n"] < 50:
                     raise ar.NotDelivered("simulated transient GitHub failure (request rejected; nothing stored)")
                 return original(number, body_file)
             env.gh.post_comment = flaky
@@ -12637,7 +12662,7 @@ class ForegroundRoundTwoTests(ForegroundFixture, Base):
         original, gate = env.gh.post_comment, type("Gate", (), {"on": True})()
 
         def post(number, body_file):
-            if gate.on and "Codex GPT-6.2 Astra — review" in Path(body_file).read_text(encoding="utf-8"):
+            if gate.on and "Codex GPT-6.3 Astra — review" in Path(body_file).read_text(encoding="utf-8"):
                 raise ar.NotDelivered("simulated transient GitHub failure (request rejected; nothing stored)")
             return original(number, body_file)
         env.gh.post_comment = post

@@ -24,7 +24,7 @@ Read `agent_review/README.md` (operating guide) and
 - Developers choose their model, reasoning effort and personality and can change
   them during a task. Record observations when available. Scope review findings
   to the candidate and its evidence. The independent reviewer uses
-  `gpt-6.2-astra`/max.
+  `gpt-6.3-astra`/max.
 - Never weaken a safeguard to make a test or a review pass; fix the cause.
 
 ## Git and handoff

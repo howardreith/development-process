@@ -7,7 +7,7 @@ Version 1 · November 20, 2026 · Owner: Howie Reith
 > text; wording is unchanged. The implementation and its operating guide are in
 > [AGENT-REVIEW-WORKFLOW.md](AGENT-REVIEW-WORKFLOW.md).
 
-**Purpose:** Let Claude Code or interactive Codex implement a mission and GPT-6.2 Astra
+**Purpose:** Let Claude Code or interactive Codex implement a mission and GPT-6.3 Astra
 independently review it, with the full substantive exchange preserved on a
 GitHub draft PR and in committed review records. The owner reviews the
 completed candidate or receives a precise blocker. This is a specification for
@@ -18,7 +18,7 @@ the setup agent, not installed automation.
 | Role | Required behavior |
 |---|---|
 | Developer | The assigned developer owns implementation, focused validation, evidence collection, and finding dispositions. Developers choose their model, reasoning effort and personality. |
-| Reviewer | Codex with explicit model ID `gpt-6.2-astra` independently evaluates the candidate against the mission and evidence. Max reasoning effort is the owner-selected setting (raised from the initial high default on 2026-11-21). |
+| Reviewer | Codex with explicit model ID `gpt-6.3-astra` independently evaluates the candidate against the mission and evidence. Max reasoning effort is the owner-selected setting (raised from the initial high default on 2026-11-21). |
 | Controller | A small deterministic program owns request IDs, candidate snapshots, subprocesses, model settings, schema validation, locks, publication, retries, and readiness checks. |
 | Owner | Howie performs final product/visual review and separately controls merging and release. |
 
@@ -66,7 +66,7 @@ mixed or absent model metadata. The controller records available observations fo
 gates and review eligibility depend on the session, permissions, candidate and required evidence.
 Project model and effort settings for headless development are preferences for launching the CLI.
 
-Use the exact supported `gpt-6.2-astra` identifier for the independent
+Use the exact supported `gpt-6.3-astra` identifier for the independent
 reviewer. Record requested and observed values separately. Capture relevant
 runtime metadata, not a model-authored assertion about its identity. Pin the
 allowed reviewer model; disable or detect fallback/remapping through the
@@ -355,7 +355,7 @@ headings:
 
 ```text
 Claude — review request — round 2 — candidate <H>
-Codex GPT-6.2 Astra — review — round 2 — candidate <H>
+Codex GPT-6.3 Astra — review — round 2 — candidate <H>
 Claude — finding dispositions — round 2
 Workflow — awaiting owner review — source <H>, archive <A>
 ```
@@ -878,7 +878,7 @@ later feature run may use only already authorized native procedures.
 - Claude goals and evaluator limits
 - Claude permission configuration
 - Codex scripted execution, schemas, and authentication reuse
-- GPT-6.2 Astra identifier
+- GPT-6.3 Astra identifier
 - GitHub comment CLI
 - GitHub author self-approval limitation
 
