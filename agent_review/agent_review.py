@@ -4122,6 +4122,11 @@ class Controller(CorrectionEvidence):
                 problem = self.guidance_target_problem(expected_id)
                 if problem:
                     raise UsageError(f"{option} refused: {problem}")
+                launch = self.state["developer"].get("launch") or {}
+                if self.restoration_hold():
+                    raise UsageError(f"{option} refused: runtime restoration still pending")
+                if launch.get("pending_report") is not None and not launch.get("settled"):
+                    raise UsageError(f"{option} refused: settle the returned developer report first")
                 if kind == "guidance":
                     self.guidance_refusal(guidance, max_rounds, resend_undelivered)
                 else:
@@ -4318,7 +4323,7 @@ class Controller(CorrectionEvidence):
                              f"{s['status']} in phase {s['phase']}. Request `stop`, wait until `status` shows it stopped "
                              "(after an activation: `run`, which pauses at once on the stop file), then retry. Nothing "
                              "was captured or changed")
-        if (s.get("last_report") or {}).get("runtime_restoration") == "pending":
+        if self.restoration_hold():
             raise UsageError(f"{option} refused: the last developer report declares a runtime restoration still "
                              "pending; it must finish (and be reported) first. Nothing was captured or changed")
         if max_rounds is not None:
@@ -5036,6 +5041,7 @@ class Controller(CorrectionEvidence):
     # -- review round ----------------------------------------------------------
     def review_round(self):
         """Run (or resume) one review round. Returns the decision, or 'needs_report'."""
+        self.require_restored()
         self.check_stop_request()
         self.settle_publications()
         cp = self.checkpoint
@@ -6390,6 +6396,7 @@ class Controller(CorrectionEvidence):
             hold = self.qualification_blocker(gate, head, kind, name, rerun_unknown)
             if hold:
                 return hold
+            self.require_restored()
             self.check_stop_request()  # an owner stop is honored before every launch; earlier results are kept
             if kind in ("unknown", "unsettled"):
                 with self.txn():
@@ -6629,6 +6636,7 @@ class Controller(CorrectionEvidence):
     def run_gate(self, gate_id, extra=()):
         """Run a project-declared validation gate on the clean candidate and write a receipt bound to it."""
         try:
+            self.require_restored()
             self.check_stop_request()
             self.require_sprint_time()
             if self.state.get("phase") == "develop" and self.budget_exhausted():
@@ -6726,6 +6734,70 @@ class Controller(CorrectionEvidence):
     def runtime_active(self, cfg=None):
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
 
+    def remember_restoration(self, report):
+        """Record the warning in the return save, independently of schema, checkpoint or outcome."""
+        if isinstance(report, dict) and report.get("runtime_restoration") == "pending":
+            self.state.setdefault("restoration_hold", {
+                "id": uuid.uuid4().hex, "at": now_iso(), "invocation": self.state["developer"].get("invocations"),
+                "checkpoint": self.checkpoint["id"], "report_sha256": sha256_text(json.dumps(report, sort_keys=True))})
+
+    def restoration_hold(self):
+        s = self.state
+        if s.get("restoration_hold"):
+            return s["restoration_hold"]
+        # Preserve warnings saved by a controller predating separate obligations.
+        launch = s["developer"].get("launch") or {}
+        if (launch.get("restoration") == "pending"
+                or (s.get("last_report") or {}).get("runtime_restoration") == "pending"):
+            return {"id": sha256_text(json.dumps([s["enrollment_id"], launch, s.get("last_report")], sort_keys=True)),
+                    "invocation": launch.get("n"), "checkpoint": self.checkpoint["id"]}
+
+    def require_restored(self):
+        if self.restoration_hold():
+            raise Stop("PAUSED", "runtime restoration still pending; verify and reconcile the recorded hold first")
+
+    def confirm_restoration(self, enrollment, hold_id, before, after, reason):
+        """Owner settlement only. Compare the operation's trusted baseline and independent observation.
+        No developer report can attest to its own restoration, grant a retry or clear STOP.
+        """
+        s = self.state
+        with self.helper_lock("confirm-restoration"):
+            hold = self.restoration_hold()
+            if (not hold or hold["id"] != hold_id or s["enrollment_id"] != enrollment
+                    or not reason.strip() or s["phase"] != "develop"):
+                raise RefusedUnchanged("identify the pending restoration and its verification")
+            self.assert_no_active_developer()
+            launch = s["developer"].get("launch") or {}
+            if (self.active() or self.unresolved_legacy_round() or s.get("archive_pending")
+                    or self.pending_publications() or s.get("public_ops") or self.unfinished_gate_runs()
+                    or self.runtime_active() or pid_alive(launch.get("pid"))
+                    or (launch and not launch.get("returned"))):
+                raise RefusedUnchanged("the operation or its settlement is still outstanding")
+            try:
+                baseline, observed = Path(before), Path(after)
+                if (not baseline.is_file() or not observed.is_file() or baseline.samefile(observed)
+                        or not baseline.stat().st_size or sha256_file(baseline) != (digest := sha256_file(observed))):
+                    raise RefusedUnchanged("need separate, nonempty, matching baseline and restored snapshots")
+            except OSError as exc:
+                raise RefusedUnchanged("restoration evidence unavailable") from exc
+            if self.runtime_active():
+                raise RefusedUnchanged("runtime transaction still active")
+            record = dict(hold, verified_at=now_iso(), snapshot_sha256=digest, reason=reason)
+            if (s.get("last_report") or {}).get("runtime_restoration") == "pending":
+                record["last_report"] = s.pop("last_report")
+            if launch.get("restoration") == "pending":
+                record["warning"] = launch.pop("restoration")
+                # A report interrupted before admission can never be promoted by this command.
+                # Retire it as a failed return, preserving the normal recovery checks and charges.
+                if launch.get("pending_report") is not None:
+                    record["interrupted_report"] = launch.pop("pending_report")
+                    launch["outcome"] = "failed"
+            s.setdefault("restorations", []).append(record)
+            s.pop("restoration_hold", None)
+            s.update(status="PAUSED", status_reason="restoration verified; fresh report required")
+            self.save()
+            return "restoration verified"
+
     def recovery_basis(self, invocation):
         """Read-only under the writer and helper locks. Never infer a return from a dead PID."""
         s, dev = self.state, self.state["developer"]
@@ -6744,8 +6816,7 @@ class Controller(CorrectionEvidence):
         self.check_stop_request()
         if (self.active() or self.unresolved_legacy_round() or self.pending_publications()
                 or s.get("public_ops") or s.get("archive_pending") or self.unfinished_gate_runs()
-                or self.runtime_active() or (s.get("last_report") or {}).get("runtime_restoration") == "pending"
-                or launch.get("restoration") == "pending"):
+                or self.runtime_active() or self.restoration_hold()):
             raise RefusedUnchanged("resolve pending reviews, transactions, receipts and restoration first")
         if self.budget_exhausted():
             raise RefusedUnchanged("no review round remains")
@@ -6804,6 +6875,7 @@ class Controller(CorrectionEvidence):
 
     def develop_step(self, correction=None):
         dev = self.state["developer"]
+        self.require_restored()
         self.assert_no_active_developer()
         self.settle_publications()
         self.require_sprint_time()
@@ -6940,6 +7012,7 @@ class Controller(CorrectionEvidence):
             "init_model", "main_models", "observed_effort", "api_key_source", "cost_usd", "model_usage",
             "permission_denials", "exit_code", "duration_s", "deadline_exceeded", "terminated", "subtype",
             "session_id")})
+        self.remember_restoration(out.get("structured_output"))
         if self.progress_policy:
             dev["log"][-1]["invocation"] = n
             stderr = (log_dir / f"stderr-{n:03d}.txt").read_text(encoding="utf-8", errors="replace")
@@ -6991,6 +7064,8 @@ class Controller(CorrectionEvidence):
         """Developer helpers (push, verify) act only for a live enrollment in development, on its own open draft
         PR. Read-only: usable while the owning controller holds the writer lock."""
         s, problems = self.state, []
+        if self.restoration_hold():
+            problems.append("runtime restoration still pending")
         if self.stop_path.exists():
             problems.append("owner STOP is pending")
         if self.budget_exhausted():
@@ -7053,6 +7128,11 @@ class Controller(CorrectionEvidence):
     def admit_report(self, report, why):
         """Accept a developer report and leave develop under the helper lock: no push/verify helper can be between
         its authority check and its run marker while the controller decides on gate evidence and changes phase."""
+        if self.state["mode"] == "foreground":
+            self.require_restored()
+            self.remember_restoration(report)
+            if self.restoration_hold():
+                self.save()
         with self.helper_lock("report-admission"):
             return self._admit_report(report, why)
 
@@ -7065,20 +7145,25 @@ class Controller(CorrectionEvidence):
         try:
             error = self.accept_report(report)
         except Stop:
-            # A terminal blocker/owner decision is settled, but never an automatic continuation.
-            if self.progress_policy and self.state["mode"] == "headless" and report.get("status") in (
-                    "blocked", "paused", "needs_owner_decision") and report.get("runtime_restoration") != "pending":
-                self.state["developer"]["launch"].pop("pending_report", None)
-                self.state["developer"]["launch"]["settled"] = True
+            # Only a validated, recorded terminal return breaks the consecutive failure streak.
+            if (self.progress_policy and self.state["mode"] == "headless"
+                    and self.state.get("last_report") is report):
+                self.settle_report()
                 self.save()
             raise
         if not error:
             if self.progress_policy and self.state["mode"] == "headless":
-                self.state["developer"]["launch"].pop("pending_report", None)
-                self.state["developer"]["launch"]["settled"] = True
-                self.state["developer"]["invalid_reports"] = 0
+                self.settle_report()
             self.transition("review", why)
+        elif self.state["mode"] == "foreground":
+            self.require_restored()
         return error
+
+    def settle_report(self):
+        dev = self.state["developer"]
+        dev["launch"].pop("pending_report", None)
+        dev["launch"]["settled"] = True
+        dev["invalid_reports"] = 0
 
     def assert_claims(self):
         """This enrollment must still hold both the host branch claim and the worktree's own marker (only the host
@@ -7253,7 +7338,7 @@ class Controller(CorrectionEvidence):
                 self.verify_inputs(rebind=False)
                 if not self.git.clean():
                     raise UsageError("transfer requires a clean enrolled worktree")
-                if (state.get("last_report") or {}).get("runtime_restoration") == "pending":
+                if self.restoration_hold():
                     raise UsageError("the last developer report declares a runtime restoration still pending")
 
                 previous_codex = state.get("codex_developer")
@@ -7361,7 +7446,7 @@ class Controller(CorrectionEvidence):
         this enrollment last recorded anything AND no gate run of this enrollment is unfinished (a gate interrupted
         with its helper can still be running and create its lock later). Such a lock is noted, not a reason to
         refuse."""
-        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+        if self.restoration_hold():
             return "the last developer report declares a runtime restoration still pending; let it restore first"
         unfinished = self.unfinished_gate_runs()
         running = [name for name, live in unfinished if live]
@@ -7526,7 +7611,7 @@ class Controller(CorrectionEvidence):
             holds.append("requires separate owner-approved activation of this reviewed package")
         if self.active() or self.unresolved_legacy_round() or self.pending_publications() or s.get("public_ops") or (
                 s.get("archive_pending") or self.unfinished_gate_runs() or self.runtime_active() or self.stop_path.exists()
-                or (s.get("last_report") or {}).get("runtime_restoration") == "pending"):
+                or self.restoration_hold()):
             holds.append("unresolved review, publication, transaction, helper or STOP")
         launch = s["developer"].get("launch")
         if launch and (not launch.get("returned") or not launch.get("settled")):
@@ -7647,7 +7732,7 @@ class Controller(CorrectionEvidence):
             return problem
         if self.state.get("mode") == "foreground" and not self.state.get("foreground_session"):
             return "the foreground enrollment has no bound developer session"
-        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+        if self.restoration_hold():
             return ("the last developer report declares a runtime restoration still pending; the enrollment keeps its "
                     "pinned workflow until it is complete")
         rnd = self.active()
@@ -7782,7 +7867,7 @@ class Controller(CorrectionEvidence):
         except UsageError as exc:
             raise UsageError(f"this sprint child's state is not one this version can transition ({exc}); nothing "
                              "was changed") from exc
-        if (self.state.get("last_report") or {}).get("runtime_restoration") == "pending":
+        if self.restoration_hold():
             raise UsageError("the last developer report declares a runtime restoration still pending; the child keeps "
                              "its pinned workflow until it is complete. Nothing was changed")
         dependents = self.enrolled_sprint_dependents(sprint)
@@ -8015,6 +8100,7 @@ class Controller(CorrectionEvidence):
             return self._resume_with_amendment(reason, max_rounds, resend_undelivered, amendment, observed)
         if guidance is not None:
             return self._resume_with_guidance(reason, max_rounds, resend_undelivered, guidance, observed)
+        self.require_restored()
         if resend_undelivered:  # the owner checked the PR: parts still absent may be sent again
             for key, pub in self.state.get("publications", {}).items():
                 for part in pub["parts"]:
@@ -8514,7 +8600,7 @@ class Controller(CorrectionEvidence):
         if unresolved:
             reasons.append("blocking findings without reviewer-accepted dispositions: " + ", ".join(unresolved))
         report = self.state.get("last_report") or {}
-        if report.get("runtime_restoration") == "pending":
+        if self.restoration_hold():
             reasons.append("runtime restoration is pending")
         if self.runtime_active():
             reasons.append("a runtime transaction lock is present (" + ", ".join(self.cfg.get("runtime_lock_paths", []))
@@ -8728,6 +8814,7 @@ class Controller(CorrectionEvidence):
                              "report and a fresh review")
 
     def finalize(self):
+        self.require_restored()
         self.check_stop_request()
         self.settle_publications()
         ready = self.state.get("ready_review")
@@ -9074,6 +9161,7 @@ class Controller(CorrectionEvidence):
             fp_ok = False
         out = {
             "enrollment": s["enrollment_id"], "status": s["status"], "status_reason": s.get("status_reason"),
+            "restoration_hold": self.restoration_hold(),
             "phase": s["phase"], "mode": s["mode"], "pr": s["pr"]["url"], "branch": s["branch"],
             "checkpoint": self.checkpoint["id"], "checkpoint_type": self.checkpoint["type"],
             "rounds_completed": s["rounds_completed"], "round_limit": self.limits["max_review_rounds_per_checkpoint"],
@@ -11293,7 +11381,8 @@ def check_pr_states(rows, github=None):
 
 # the commands an enrollment whose worktree folder is gone still accepts
 WORKTREELESS_COMMANDS = frozenset({"status", "cancel"})
-COMMAND_STATUSES = {"recover-developer": {"ACTIVE", "PAUSED", "BLOCKED"},
+COMMAND_STATUSES = {"confirm-restoration": {"ACTIVE", "PAUSED", "BLOCKED"},
+                    "recover-developer": {"ACTIVE", "PAUSED", "BLOCKED"},
                     "run": {"ACTIVE"}, "review": {"ACTIVE"}, "finalize": {"ACTIVE"}, "qualify": {"ACTIVE"},
                     "archive": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
                     "resume": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
@@ -11817,6 +11906,7 @@ def build_parser():
     p.add_argument("--sprint-developer-reason",
                    help="sprint child only: optional note for the transfer history")
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
+                            ("confirm-restoration", "record owner-verified restoration without dispatching work"),
                             ("recover-developer", "settle one interrupted headless return or authorize one retry"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),
                             ("status", "show enrollment status"), ("stop", "request a safe stop at the next boundary"),
@@ -11850,6 +11940,9 @@ def build_parser():
                                 "withdrawn record is cleared (such records are never sent again)")
         if name == "stop":
             p.add_argument("--reason", default="owner request")
+        if name == "confirm-restoration":
+            for key in ("hold", "before", "after", "reason"):
+                p.add_argument("--" + key, required=True)
         if name == "recover-developer":
             p.add_argument("--invocation", type=int, required=True)
             p.add_argument("--reason", required=True, help="record the incident and the owner's repair decision")
@@ -12060,6 +12153,9 @@ def dispatch(args, root=HERE):
                 return EXIT_OK
             print(json.dumps(controller.status(remote=args.remote), indent=2))
             return EXIT_OK
+        if args.command == "confirm-restoration":
+            return guarded(controller, args.command, lambda: controller.confirm_restoration(
+                args.enrollment, args.hold, args.before, args.after, args.reason))
         if args.command == "recover-developer":
             return guarded(controller, args.command, lambda: controller.recover_developer(
                 args.enrollment, args.invocation, args.reason), honor_stop=True)

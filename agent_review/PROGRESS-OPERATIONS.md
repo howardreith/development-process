@@ -42,6 +42,31 @@ missing session, failed or unresolved receipts, or pending restoration prevents
 recovery. Keep the enrollment and its charges, failures and evidence intact.
 Guidance and ordinary resume do not refresh an exhausted reporting allowance.
 
+Settle a saved return before changing guidance or amending the mission.
+A valid pause, blocker or owner decision breaks the consecutive failure streak.
+It preserves the pause, charges and failure history.
+
+## Reconcile a restoration warning
+
+Even a rejected report can declare an outstanding restoration. The warning
+survives a restart, process exit, disappearing lock or replacement report.
+Allow the owning operation to finish its protected restoration. As owner,
+check its journal and independently capture the restored state using the same
+complete deterministic snapshot method used for its trusted pre-operation
+baseline. Identify the operation and verification in the reason. Use the
+current `restoration_hold.id` from `status`.
+
+```powershell
+python $ar confirm-restoration --enrollment <id> --hold <id> --before <baseline> --after <observation> --reason "<operation and independent verification>"
+```
+
+This owner decision verifies equality of two distinct nonempty files and
+records their digest against that hold. The owner is responsible for provenance
+and coverage. Never substitute a copy, an unrelated pair or a developer
+assertion. With incomplete evidence keep the job parked. This command does
+not consume STOP, accept a report or launch work. Inspect the job again before
+resume or recovery. An interrupted pending report requires fresh work.
+
 ## Submit a correction
 
 Record every finding's disposition. A genuinely optional deferral needs a
