@@ -12,8 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_continuation as tc
-from test_continuation import FINAL, LANDMARKS, ar
-from test_agent_review import Env, report, run_cli
+from test_continuation import CapacityDeveloper, FINAL, LANDMARKS, ar
+from test_agent_review import Env, FakeDeveloper, report, run_cli
 from test_staged_validation import STAGED, StagedFixture
 
 
@@ -89,6 +89,111 @@ class Recovery(unittest.TestCase):
         self.assertEqual(ar.EXIT_OK, code, out)
         self.assertEqual((2, 1), (len(env.developer.calls), len(env.reviewer.calls)))
 
+    def recover(self, invocation):
+        return self.cli("recover-developer", "--invocation", str(invocation),
+                        "--reason", "owner confirmed the service and report generator are repaired")
+
+    def capacity_stop(self, action=None):
+        env = self.env
+        env.developer = CapacityDeveloper(env)
+        env.developer.script = [action or (lambda e: report(e, "final"))]
+        self.assertEqual(ar.EXIT_BLOCKED, self.cli("run")[0])
+        sessions = env.developer.sessions
+        env.developer = FakeDeveloper(env)  # simulated service is healthy, same session
+        env.developer.sessions = sessions
+        env.developer.script = [lambda e: report(e, "final")]
+
+    def test_known_capacity_return_can_recover_once_with_original_session(self):
+        self.capacity_stop()
+        self.assertEqual(ar.EXIT_PAUSED, self.cli("resume", "--reason", "check plain resume")[0])
+        self.assertEqual(ar.EXIT_USAGE, self.recover(2)[0])
+        before = self.env.controller().state["developer"]
+        code, out = self.recover(1)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        after = self.env.controller().state["developer"]
+        self.assertEqual(before["session_id"], after["session_id"])
+        self.assertEqual(before["log"], after["log"][:1])
+        self.assertEqual("capacity", after["recoveries"][0]["action"])
+        self.assertEqual(2, after["invocations"])
+        self.assertEqual(ar.EXIT_USAGE, self.recover(1)[0])
+        self.assertTrue(self.env.developer.calls[0]["resume"])
+        self.assertEqual((1, 1), (len(self.env.developer.calls), len(self.env.reviewer.calls)))
+
+    def test_exhausted_report_allowance_requires_repair_and_preserves_failures(self):
+        env = self.env
+        env.developer.script = [lambda e: {}] * 3 + [lambda e: report(e, "final")]
+        self.assertEqual(ar.EXIT_BLOCKED, self.cli("run")[0])
+        self.assertEqual(ar.EXIT_BLOCKED, self.cli("resume", "--reason", "check ordinary resume")[0])
+        before = env.controller().state["developer"]
+        self.assertEqual(3, len(before["report_failures"]))
+        code, out = self.recover(3)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        dev = env.controller().state["developer"]
+        self.assertEqual(4, dev["invocations"])
+        self.assertEqual(before["report_failures"], dev["report_failures"])
+        self.assertEqual(3, dev["recoveries"][0]["invalid_reports"])
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_one_failed_repair_does_not_refresh_automatic_retries(self):
+        self.capacity_stop()
+        self.env.developer.script = [lambda e: {}]
+        self.assertEqual(ar.EXIT_BLOCKED, self.recover(1)[0])
+        self.assertEqual(ar.EXIT_BLOCKED, self.cli("resume", "--reason", "inspect again")[0])
+        self.assertEqual(ar.EXIT_USAGE, self.recover(1)[0])
+        self.assertEqual(2, self.env.controller().state["developer"]["invocations"])
+
+    def test_restart_between_return_and_settlement_reuses_the_durable_report(self):
+        env = self.env
+        env.developer.script = [lambda e: report(e, "final")]
+        # Another real helper owns the admission lock when the process returns. Reopen
+        # the on-disk job from the same boundary as a controller exit before settlement.
+        with env.controller().helper_lock("busy-helper"):
+            self.assertNotEqual(ar.EXIT_OK, self.cli("run")[0])
+        launch = env.controller().state["developer"]["launch"]
+        self.assertTrue(launch["returned"])
+        self.assertFalse(launch.get("settled"))
+        code, out = self.recover(1)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual((1, 1), (len(env.developer.calls), len(env.reviewer.calls)))
+        self.assertEqual("settled", env.controller().state["developer"]["recoveries"][0]["action"])
+
+    def test_unconfirmed_session_dirty_tree_and_stop_each_hold_recovery(self):
+        self.capacity_stop()
+        env = self.env
+        session = env.developer.sessions.pop()
+        self.assertEqual(ar.EXIT_USAGE, self.recover(1)[0])
+        env.developer.sessions.add(session)
+        dirty = env.work / "dirty.txt"
+        dirty.write_text("still working", encoding="utf8")
+        self.assertEqual(ar.EXIT_PAUSED, self.recover(1)[0])
+        dirty.unlink()
+        self.assertEqual(ar.EXIT_OK, self.cli("stop")[0])
+        self.assertEqual(ar.EXIT_PAUSED, self.recover(1)[0])
+        self.assertTrue((env.dir / "STOP").exists())
+        self.assertFalse(env.developer.calls)
+
+    def test_unrecorded_return_cannot_be_relaunched(self):
+        def interrupted(e):
+            raise KeyboardInterrupt
+        self.env.developer.script = [interrupted]
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli("run")
+        self.assertEqual(ar.EXIT_USAGE, self.recover(1)[0])
+        self.assertEqual(1, len(self.env.developer.calls))
+
+    def test_live_process_cannot_be_relaunched(self):
+        def worker(e):
+            return report(e, "final")
+        worker.start_pid = os.getpid()
+        self.capacity_stop(worker)
+        self.assertEqual(ar.EXIT_USAGE, self.recover(1)[0])
+        self.assertFalse(self.env.developer.calls)
+
+    def test_unresolved_restoration_holds_even_without_lock(self):
+        self.capacity_stop(lambda e: report(e, "final", restoration="pending"))
+        self.assertEqual(ar.EXIT_USAGE, self.recover(1)[0])
+        self.assertFalse(self.env.developer.calls)
+
 
 class LimitRegressions(unittest.TestCase):
     def setUp(self):
@@ -162,7 +267,9 @@ class ReceiptRegression(StagedFixture, unittest.TestCase):
             os.environ["PATH"] = saved
             quick.unlink()
             code, out = self.cli(env, "resume", "--reason", "check missing early producer")
-            self.assertNotEqual(ar.EXIT_OK, code, out)
+            self.assertEqual(ar.EXIT_OK, code, out)
+            code, out = self.cli(env, "qualify")
+            self.assertEqual(ar.EXIT_BLOCKED, code, out)
             self.assertFalse(self.handoffs(env))
             return
         if change_input:

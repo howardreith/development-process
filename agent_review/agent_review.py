@@ -6722,6 +6722,82 @@ class Controller(CorrectionEvidence):
     def runtime_active(self, cfg=None):
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
 
+    def recovery_basis(self, invocation):
+        """Read-only under the writer and helper locks. Never infer a return from a dead PID."""
+        s, dev = self.state, self.state["developer"]
+        launch = dev.get("launch") or {}
+        log = (dev.get("log") or [{}])[-1]
+        if (not self.progress_policy or s["mode"] != "headless" or s["phase"] != "develop"
+                or invocation != dev["invocations"] or invocation != launch.get("n")
+                or log.get("invocation") != invocation or not launch.get("returned")
+                or log.get("terminated") is not False or log.get("permission_denials") != []
+                or log.get("session_id") != dev["session_id"] or dev.get("active_pid") is not None
+                or pid_alive(launch.get("pid"))):
+            raise RefusedUnchanged("no matching completed developer process with intact session and permission evidence")
+        if not self.developer.session_exists(dev["session_id"]):
+            raise RefusedUnchanged("the enrolled developer session is unavailable")
+        self.require_sprint_time()
+        self.check_stop_request()
+        if (self.active() or self.unresolved_legacy_round() or self.pending_publications()
+                or s.get("public_ops") or s.get("archive_pending") or self.unfinished_gate_runs()
+                or self.runtime_active() or (s.get("last_report") or {}).get("runtime_restoration") == "pending"
+                or launch.get("restoration") == "pending"):
+            raise RefusedUnchanged("resolve pending reviews, transactions, receipts and restoration first")
+        if self.budget_exhausted():
+            raise RefusedUnchanged("no review round remains")
+        self.require_guidance(self.current_binding())
+        self.require_guidance(self.current_binding("amendments"), "amendments")
+        head = self.capture_candidate()
+        if any(not passed for passed, _ in self.gate_status(head["H"]).values()):
+            raise RefusedUnchanged("a recorded gate result is failing or cannot be established")
+        self.check_stop_request()
+        return {**head, "gates": self.gate_runs(head["H"]), "invocation": invocation,
+                "session_id": dev["session_id"], "invalid_reports": dev.get("invalid_reports", 0)}
+
+    def recover_developer(self, enrollment, invocation, reason):
+        """One owner decision for one returned invocation. A new charge consumes the decision atomically."""
+        if enrollment != self.state["enrollment_id"] or not reason.strip():
+            raise RefusedUnchanged("identify the enrolled job and record what was reconciled")
+        dev = self.state["developer"]
+        with self.helper_lock("developer-recovery"):
+            basis = self.recovery_basis(invocation)
+            launch = dev["launch"]
+            rejected = (launch.get("settled") and launch.get("rejected")
+                        and (launch.get("recovery_of") or basis["invalid_reports"] >= self.limits["no_progress_rounds"]))
+            fault = launch.get("outcome")
+            if rejected:
+                fault = "rejected report"
+            elif launch.get("settled") or fault not in ("capacity", "failed", "report", "malformed"):
+                raise RefusedUnchanged("the invocation has no recoverable failure or interrupted report")
+            if fault == "report":
+                # A durable report awaiting settlement gets its original admission checks. Never pay
+                # for a second developer just because the controller stopped between those saves.
+                if any(self.binding_of(launch, k) != self.current_binding(k) for k in ("guidance", "amendments")):
+                    raise RefusedUnchanged("instructions have changed since the interrupted report")
+                report = launch["pending_report"]
+                dev.setdefault("recoveries", []).append(dict(basis, at=now_iso(), reason=reason, action="settled"))
+                self.state.update(status="ACTIVE", status_reason="settling returned report")
+                error = self._admit_report(report, "recovered developer report")
+                if error:
+                    self.reject_return(error)
+                    raise Stop("BLOCKED", "recovered developer report was rejected: " + error)
+            else:
+                if self.invocations_exhausted():
+                    raise RefusedUnchanged("no developer invocation remains")
+                self.recovery = dict(basis, at=now_iso(), reason=reason, action=fault)
+        try:
+            return self.run_loop()
+        finally:
+            self.recovery = None  # never leave unused authorization on a reused Controller
+
+    def reject_return(self, error):
+        dev = self.state["developer"]
+        dev["invalid_reports"] = dev.get("invalid_reports", 0) + 1
+        dev["launch"].pop("pending_report", None)
+        dev["launch"].update(settled=True, rejected=error)
+        dev.setdefault("report_failures", []).append({"invocation": dev["invocations"], "error": error})
+        self.save()
+
     def develop_step(self, correction=None):
         dev = self.state["developer"]
         self.assert_no_active_developer()
@@ -6730,12 +6806,14 @@ class Controller(CorrectionEvidence):
         if self.budget_exhausted():
             raise Stop("BLOCKED", f"review-round budget for {self.checkpoint['id']} is exhausted; no further development "
                                   "is dispatched without an owner-authorized extension")
+        recovery = getattr(self, "recovery", None)
         if self.progress_policy:
             prior = dev.get("launch") or {}
-            if prior and not prior.get("settled"):
+            if prior and not prior.get("settled") and not recovery:
                 raise Stop("PAUSED", "previous developer launch has no settled terminal report; reconcile its "
                            "process, worktree, approvals, receipts and restoration before any new launch")
-            if dev.get("invalid_reports", 0) >= self.limits["no_progress_rounds"]:
+            if not recovery and (dev.get("invalid_reports", 0) >= self.limits["no_progress_rounds"]
+                                 or (prior.get("recovery_of") and prior.get("rejected"))):
                 raise Stop("BLOCKED", "developer report retries exhausted; inspect the rejected reports and repair "
                            "the reporting fault before another dispatch")
             if self.runtime_active() or self.unfinished_gate_runs():
@@ -6815,11 +6893,21 @@ class Controller(CorrectionEvidence):
         # Charge the budget and record launch intent before dispatch.
         # active_pid is cleared in the same save: assert_no_active_developer established that any earlier process is
         # gone, and a start is attributed to this invocation only by its own callback (launch["pid"])
-        dev.update(invocations=n, active_pid=None,
-                   launch={"n": n, "at": now_iso(), "resume": resume, "returned": False,
-                           **(self.guidance_binding() if guidance_rec else {}),
-                           **(self.guidance_binding("amendments") if amend_rec else {})})
-        self.save()
+        with self.helper_lock("recovery-charge") if recovery else contextlib.nullcontext():
+            if recovery:
+                basis = self.recovery_basis(n - 1)
+                if not resume or any(recovery.get(k) != v for k, v in basis.items()):
+                    raise RefusedUnchanged("developer recovery inputs changed before dispatch")
+                self.check_stop_request()
+                dev.setdefault("recoveries", []).append(dict(recovery, retry=n, launch=dev["launch"]))
+                self.state.update(status="ACTIVE", status_reason=f"owner reconciled invocation {n - 1}")
+                self.recovery = None
+            dev.update(invocations=n, active_pid=None,
+                       launch={"n": n, "at": now_iso(), "resume": resume, "returned": False,
+                               **({"recovery_of": n - 1} if recovery else {}),
+                               **(self.guidance_binding() if guidance_rec else {}),
+                               **(self.guidance_binding("amendments") if amend_rec else {})})
+            self.save()
 
         def on_start(pid):
             dev["active_pid"] = pid
@@ -6847,6 +6935,21 @@ class Controller(CorrectionEvidence):
             "init_model", "main_models", "observed_effort", "api_key_source", "cost_usd", "model_usage",
             "permission_denials", "exit_code", "duration_s", "deadline_exceeded", "terminated", "subtype",
             "session_id")})
+        if self.progress_policy:
+            dev["log"][-1]["invocation"] = n
+            stderr = (log_dir / f"stderr-{n:03d}.txt").read_text(encoding="utf-8", errors="replace")
+            report = out.get("structured_output")
+            if USAGE_LIMIT_RE.search(stderr) or (out.get("is_error") and USAGE_LIMIT_RE.search(str(out.get("result")))):
+                outcome = "capacity"
+            elif out["exit_code"] or out["is_error"]:
+                outcome = "failed"
+            elif out["subtype"] == "success" and isinstance(report, dict):
+                outcome = "report"
+                dev["launch"]["pending_report"] = report
+            else:
+                outcome = "malformed"
+            dev["launch"].update(outcome=outcome, restoration=report.get("runtime_restoration")
+                                 if isinstance(report, dict) else None)
         self.save()
         if out.get("terminated"):
             raise Stop("PAUSED", f"developer invocation {n} exceeded its deadline and grace period without an active "
@@ -6856,10 +6959,8 @@ class Controller(CorrectionEvidence):
             raise Stop("BLOCKED", f"developer invocation {n} did not start a session (exit {out['exit_code']}): {tail}")
         if out["session_id"] != dev["session_id"]:
             raise Stop("BLOCKED", f"developer ran in session {out['session_id']}, not the enrolled {dev['session_id']}")
-        if self.progress_policy:
-            stderr = (log_dir / f"stderr-{n:03d}.txt").read_text(encoding="utf-8", errors="replace")
-            if USAGE_LIMIT_RE.search(stderr) or (out.get("is_error") and USAGE_LIMIT_RE.search(str(out.get("result")))):
-                raise Stop("BLOCKED", "developer capacity or model unavailable; reconcile before any new dispatch")
+        if self.progress_policy and dev["launch"]["outcome"] == "capacity":
+            raise Stop("BLOCKED", "developer capacity or model unavailable; reconcile before any new dispatch")
         if out.get("permission_denials") and self.progress_policy:
             raise Stop("BLOCKED", "developer permissions denied; inspect the recorded invocation before continuing")
         if out["exit_code"] != 0 or out["is_error"] or out["subtype"] != "success" or not isinstance(
@@ -6871,10 +6972,9 @@ class Controller(CorrectionEvidence):
         else:
             error = self.admit_report(out["structured_output"], "developer reported a checkpoint")
         if self.progress_policy and error:
-            dev["invalid_reports"] = dev.get("invalid_reports", 0) + 1
-            dev["launch"].update(settled=True, rejected=error)
-            dev.setdefault("report_failures", []).append({"invocation": n, "error": error})
-            self.save()
+            self.reject_return(error)
+            if recovery:
+                raise Stop("BLOCKED", "recovered invocation returned another invalid report: " + error)
         self.check_stop_request()
         if out["deadline_exceeded"] or dev["launch"].get("yield_requested_at"):
             if not self.progress_policy or error or self.runtime_active() or self.unfinished_gate_runs():
@@ -6949,25 +7049,31 @@ class Controller(CorrectionEvidence):
         """Accept a developer report and leave develop under the helper lock: no push/verify helper can be between
         its authority check and its run marker while the controller decides on gate evidence and changes phase."""
         with self.helper_lock("report-admission"):
-            if self.state["mode"] == "foreground" and isinstance(report, dict) and report.get("status") == "checkpoint_ready":
-                self.require_sprint_time()
-                if self.budget_exhausted():
-                    raise Stop("BLOCKED", "review-round cap reached before report admission")
-            try:
-                error = self.accept_report(report)
-            except Stop:
-                # A terminal blocker/owner decision is settled, but never an automatic continuation.
-                if self.progress_policy and self.state["mode"] == "headless" and report.get("status") in (
-                        "blocked", "paused", "needs_owner_decision") and report.get("runtime_restoration") != "pending":
-                    self.state["developer"]["launch"]["settled"] = True
-                    self.save()
-                raise
-            if not error:
-                if self.progress_policy and self.state["mode"] == "headless":
-                    self.state["developer"]["launch"]["settled"] = True
-                    self.state["developer"]["invalid_reports"] = 0
-                self.transition("review", why)
-            return error
+            return self._admit_report(report, why)
+
+    def _admit_report(self, report, why):
+        """Caller holds the helper lock throughout settlement."""
+        if self.state["mode"] == "foreground" and isinstance(report, dict) and report.get("status") == "checkpoint_ready":
+            self.require_sprint_time()
+            if self.budget_exhausted():
+                raise Stop("BLOCKED", "review-round cap reached before report admission")
+        try:
+            error = self.accept_report(report)
+        except Stop:
+            # A terminal blocker/owner decision is settled, but never an automatic continuation.
+            if self.progress_policy and self.state["mode"] == "headless" and report.get("status") in (
+                    "blocked", "paused", "needs_owner_decision") and report.get("runtime_restoration") != "pending":
+                self.state["developer"]["launch"].pop("pending_report", None)
+                self.state["developer"]["launch"]["settled"] = True
+                self.save()
+            raise
+        if not error:
+            if self.progress_policy and self.state["mode"] == "headless":
+                self.state["developer"]["launch"].pop("pending_report", None)
+                self.state["developer"]["launch"]["settled"] = True
+                self.state["developer"]["invalid_reports"] = 0
+            self.transition("review", why)
+        return error
 
     def assert_claims(self):
         """This enrollment must still hold both the host branch claim and the worktree's own marker (only the host
@@ -8983,6 +9089,7 @@ class Controller(CorrectionEvidence):
             out["round_limit"] = None
         out["developer_limit"] = None if advisory(s, CALL_CAP) else self.limits[CALL_CAP]
         out["invalid_reports"] = s["developer"].get("invalid_reports", 0)
+        out["developer_recoveries"] = len(s["developer"].get("recoveries", []))
         out["failed_review_attempts"] = sum(a.get("ok") is False for r in s["rounds"]
                                              for a in r.get("earlier_attempts", []) + r.get("attempts", []))
         out["machine_profile"] = self.machine_profile_status()
@@ -11176,7 +11283,8 @@ def check_pr_states(rows, github=None):
 
 # the commands an enrollment whose worktree folder is gone still accepts
 WORKTREELESS_COMMANDS = frozenset({"status", "cancel"})
-COMMAND_STATUSES = {"run": {"ACTIVE"}, "review": {"ACTIVE"}, "finalize": {"ACTIVE"}, "qualify": {"ACTIVE"},
+COMMAND_STATUSES = {"recover-developer": {"ACTIVE", "PAUSED", "BLOCKED"},
+                    "run": {"ACTIVE"}, "review": {"ACTIVE"}, "finalize": {"ACTIVE"}, "qualify": {"ACTIVE"},
                     "archive": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
                     "resume": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
                     "cancel": {"ACTIVE", "PAUSED", "BLOCKED", "AWAITING_OWNER_REVIEW"},
@@ -11681,6 +11789,7 @@ def build_parser():
     p.add_argument("--sprint-developer-reason",
                    help="sprint child only: optional note for the transfer history")
     for name, help_text in (("run", "headless loop: develop, review, correct, finalize"),
+                            ("recover-developer", "settle one interrupted headless return or authorize one retry"),
                             ("resume", "continue after a stop or a superseded handoff, after owner action"),
                             ("status", "show enrollment status"), ("stop", "request a safe stop at the next boundary"),
                             ("activate", "accept a reviewed new workflow version for this enrollment"),
@@ -11713,6 +11822,9 @@ def build_parser():
                                 "withdrawn record is cleared (such records are never sent again)")
         if name == "stop":
             p.add_argument("--reason", default="owner request")
+        if name == "recover-developer":
+            p.add_argument("--invocation", type=int, required=True)
+            p.add_argument("--reason", required=True, help="record the incident and the owner's repair decision")
         if name == "cancel":
             p.add_argument("--reason", required=True)
         if name == "status":
@@ -11920,6 +12032,9 @@ def dispatch(args, root=HERE):
                 return EXIT_OK
             print(json.dumps(controller.status(remote=args.remote), indent=2))
             return EXIT_OK
+        if args.command == "recover-developer":
+            return guarded(controller, args.command, lambda: controller.recover_developer(
+                args.enrollment, args.invocation, args.reason), honor_stop=True)
         if args.command == "stop":
             request_id = controller.request_stop(args.enrollment, args.reason)
             print(json.dumps({"stop_requested": True, "request_id": request_id, "note": "the controller pauses at the next safe boundary; an "
