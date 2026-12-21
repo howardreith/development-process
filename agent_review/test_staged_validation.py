@@ -74,6 +74,9 @@ class StagedFixture:
         overrides = {"gates": {g: {"argv": [sys.executable, str(script), g, str(log)], "timeout_minutes": 5}
                                for g in gates},
                      "required_gates": list(required), "runtime_lock_paths": []}
+        if ((cfg or {}).get("staged_validation") or {}).get("mode") == "guarded_offline":
+            for gate in overrides["gates"].values():
+                gate["offline_inputs"] = {"files": [str(script)], "environment": ["PATH"]}
         overrides["gates"].update(extra_gates or {})
         if staged:
             overrides["staged_validation"] = {"mode": "review_then_qualify", "deferred_gates": list(deferred)}

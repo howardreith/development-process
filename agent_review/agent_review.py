@@ -2906,6 +2906,42 @@ def read_guidance(path, kind="guidance"):
 
 # --------------------------------------------------------------------------- controller
 
+@contextlib.contextmanager
+def stop_interlock(folder):
+    """Only serialize STOP publication and acknowledgement. Never wait on the mission writer."""
+    with (folder / "stop.lock").open("a+b") as handle:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                _os_lock(handle)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise UsageError("STOP interlock unavailable; request not acknowledged") from exc
+                time.sleep(0.025)
+        try:
+            yield
+        finally:
+            _os_unlock(handle)
+
+
+def stop_snapshot(folder):
+    """Read before resume admission. Include file identity for legacy requests without UUIDs."""
+    path = folder / "STOP"
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or path.is_symlink():
+            raise UsageError("ambiguous STOP path; reconcile before resuming")
+        with path.open("rb") as stream:
+            data = stream.read()
+            observed = os.fstat(stream.fileno())
+    except FileNotFoundError:
+        return ()
+    if not os.path.samestat(info, observed) or not data.strip():
+        raise UsageError("ambiguous STOP record; reconcile before resuming")
+    return observed.st_dev, observed.st_ino, observed.st_mtime_ns, sha256_bytes(data)
+
+
 class CorrectionEvidence:
     """Shared admission and diagnosis over committed blobs, evidence and accepted review history."""
 
@@ -4283,7 +4319,7 @@ class Controller(CorrectionEvidence):
         if (s.get("last_report") or {}).get("runtime_restoration") == "pending":
             raise UsageError(f"{option} refused: the last developer report declares a runtime restoration still "
                              "pending; it must finish (and be reported) first. Nothing was captured or changed")
-        if max_rounds is not None and int(max_rounds) != int(self.limits["max_review_rounds_per_checkpoint"]):
+        if max_rounds is not None:
             raise UsageError(f"{option} cannot be combined with a budget change (--max-rounds); an amendment never "
                              "changes a budget. Change it with an ordinary `resume --max-rounds` as a separate owner "
                              "decision. Nothing was captured or changed")
@@ -6136,7 +6172,7 @@ class Controller(CorrectionEvidence):
             problems.append("bound to another commit")
         if (self.state.get("staged_validation") or {}).get("mode") == OFFLINE_PILOT:
             try:
-                if not data.get("producer") or data["producer"] != offline_identity(self.cfg):
+                if not data.get("producer") or data["producer"] != offline_identity(self.cfg, data.get("gate")):
                     problems.append("offline inputs changed")
             except UsageError:
                 problems.append("offline inputs unavailable")
@@ -6195,7 +6231,7 @@ class Controller(CorrectionEvidence):
             return {"required": full, "review": full, "deferred": []}
         try:
             plan = staged_gate_plan(self.cfg, cp)
-            digest = staged_policy_digest(self.cfg)
+            digest = staged_policy_digest(self.cfg, plan["required"])
         except (UsageError, KeyError, TypeError) as exc:
             raise Stop("BLOCKED", f"the staged validation policy pinned at enrollment cannot be established "
                                   f"({exc}); nothing is delayed or handed off") from exc
@@ -6600,7 +6636,7 @@ class Controller(CorrectionEvidence):
             self.gate_plan()
             if self.runtime_active():
                 raise UsageError("runtime transaction active; offline pilot waits for verified release")
-            producer = offline_identity(self.cfg)
+            producer = offline_identity(self.cfg, gate_id)
         gate = (self.cfg.get("gates") or {}).get(gate_id)
         if not gate:
             raise UsageError(f"project {self.cfg['project_id']} declares no gate '{gate_id}'")
@@ -6659,7 +6695,7 @@ class Controller(CorrectionEvidence):
         if producer is not None:
             receipt["producer"] = producer
             try:
-                intact = not self.runtime_active() and producer == offline_identity(self.cfg)
+                intact = not self.runtime_active() and producer == offline_identity(self.cfg, gate_id)
             except UsageError:
                 intact = False
             if not intact:
@@ -7408,8 +7444,35 @@ class Controller(CorrectionEvidence):
         limit = limit or self.limits[ROUND_CAP]
         return self.state["rounds_completed"].get(self.checkpoint["id"], 0) >= limit
 
+    def request_stop(self, enrollment, reason):
+        if enrollment != self.state["enrollment_id"]:
+            raise UsageError("STOP target and enrollment differ")
+        request = {"id": uuid.uuid4().hex, "enrollment": enrollment, "at": now_iso(), "reason": reason}
+        with stop_interlock(self.dir):
+            atomic_write_json(self.stop_path, request)
+        return request["id"]
+
+    def acknowledge_stop(self, observed):
+        # A crash before acknowledgement leaves the request pending. A later writer creates a
+        # separate request even when owner, timestamp and reason are identical.
+        with stop_interlock(self.dir):
+            current = stop_snapshot(self.dir)
+            if current != observed:
+                raise Stop("PAUSED", "STOP changed during resume; reconcile the latest request")
+            if current:
+                message = self.stop_path.read_text(encoding="utf-8")
+                if message.lstrip().startswith("{"):
+                    request = json.loads(message, object_pairs_hook=_no_duplicate_keys)
+                    if (request.get("enrollment") != self.state["enrollment_id"]
+                            or not re.fullmatch("[0-9a-f]{32}", str(request.get("id", "")))
+                            or not isinstance(request.get("reason"), str) or not parse_iso(request.get("at"))):
+                        raise Stop("PAUSED", "ambiguous STOP identity; reconcile before resuming")
+                elif self.progress_policy:
+                    raise Stop("PAUSED", "unidentified STOP; confirm it with the stop command before resuming")
+                self.stop_path.unlink()
+
     def check_stop_request(self):
-        if self.stop_path.exists():
+        if self.stop_path.exists() or self.stop_path.is_symlink():
             raise Stop("PAUSED", "stop requested: " + self.stop_path.read_text(encoding="utf-8").strip())
 
     def run_loop(self):
@@ -7634,6 +7697,14 @@ class Controller(CorrectionEvidence):
                       if new_cfg.get(k) != self.cfg.get(k)]
             if frozen:
                 raise UsageError(f"refreshing the project may not change its identity fields: {frozen}")
+            # Refreshing gates or tooling cannot renegotiate either count, even at the same value.
+            for key in (ROUND_CAP, CALL_CAP):
+                for section in ("limits", "planning_landmarks"):
+                    prior, fresh = self.cfg.get(section, {}), new_cfg.get(section, {})
+                    if ((key in prior) != (key in fresh) or prior.get(key) != fresh.get(key)
+                            or type(prior.get(key)) is not type(fresh.get(key))):
+                        raise UsageError(f"refreshing {section}.{key} changes the pinned count agreement; "
+                                         "preserve the existing terms on refresh")
             self.state.setdefault("project_history", []).append(
                 {"replaced_at": now_iso(), "sha256": sha256_text(json.dumps(self.cfg, sort_keys=True)),
                  "by_sha256": sha256_text(json.dumps(new_cfg, sort_keys=True))})
@@ -7818,17 +7889,21 @@ class Controller(CorrectionEvidence):
             known.update(self.state["archived"])
             atomic_write_json(ledger, known)
 
-    def resume(self, reason, max_rounds=None, resend_undelivered=False, guidance=None, amendment=None):
+    def resume(self, reason, max_rounds=None, resend_undelivered=False, guidance=None, amendment=None,
+               stop_at_start=None):
         """Owner-initiated continuation after a stop; counters and session persist. With guidance (a document read by
         read_guidance) or an owner amendment message, every eligibility check runs before anything changes, and the
         captured snapshot and its selection persist in the same transaction as the resume itself."""
         if guidance is not None and amendment is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
+        observed = stop_snapshot(self.dir) if stop_at_start is None else stop_at_start
+        if observed != stop_snapshot(self.dir):
+            raise Stop("PAUSED", "STOP changed during admission; inspect the latest owner request")
         if amendment is not None:
             self.require_sprint_time()
-            return self._resume_with_amendment(reason, max_rounds, resend_undelivered, amendment)
+            return self._resume_with_amendment(reason, max_rounds, resend_undelivered, amendment, observed)
         if guidance is not None:
-            return self._resume_with_guidance(reason, max_rounds, resend_undelivered, guidance)
+            return self._resume_with_guidance(reason, max_rounds, resend_undelivered, guidance, observed)
         if resend_undelivered:  # the owner checked the PR: parts still absent may be sent again
             for key, pub in self.state.get("publications", {}).items():
                 for part in pub["parts"]:
@@ -7872,11 +7947,11 @@ class Controller(CorrectionEvidence):
                              + ("Queued corrections were sent and the capped amendment's budget blocker was restored "
                                 "after its interrupted recovery." if restored else
                                 "Queued corrections, if any, were sent; the enrollment's status was not changed."))
-        self.stop_path.unlink(missing_ok=True)
         self._resume_updates(reason, max_rounds)
+        self.acknowledge_stop(observed)
         return self._continue_after_resume()
 
-    def _resume_with_guidance(self, reason, max_rounds, resend_undelivered, guidance):
+    def _resume_with_guidance(self, reason, max_rounds, resend_undelivered, guidance, observed):
         """Admission (read-only, holding the helper lock) unless the command path already admitted this document; then
         the content file is written (unreferenced), the stop request is consumed exactly as by an ordinary resume, and
         the selection, any due permission rebinding and the resume persist in one state save. A new revision clears
@@ -7886,9 +7961,7 @@ class Controller(CorrectionEvidence):
             self.admit_guidance(guidance, max_rounds, resend_undelivered)
         try:
             self.stage_guidance(guidance)
-            if getattr(self, "guidance_grant", None) is None:
-                self.stop_path.unlink(missing_ok=True)
-            else:
+            if getattr(self, "guidance_grant", None) is not None:
                 self.check_stop_request()
             with self.txn():
                 self.rebind_settings_if_needed()
@@ -7897,11 +7970,12 @@ class Controller(CorrectionEvidence):
                     self.state.update(last_report_for=None, ready_review=None)
                 self._resume_updates(reason, max_rounds, f"; owner guidance revision {rec['revision']} sha256 "
                                      f"{short(rec['sha256'])} " + ("captured" if new else "unchanged (identical content)"))
+            self.acknowledge_stop(observed)
         finally:
             self.release_guidance_admission()
         return self._continue_after_resume()
 
-    def _resume_with_amendment(self, reason, max_rounds, resend_undelivered, message):
+    def _resume_with_amendment(self, reason, max_rounds, resend_undelivered, message, observed):
         """Apply one owner amendment at a safe boundary in the same enrollment. Admission (read-only, holding the
         helper lock) builds the next cumulative document; it is written unreferenced, the stop request is consumed
         exactly as by an ordinary resume, and the new revision, the superseding of obsolete work (apply_amendment), any
@@ -7942,7 +8016,7 @@ class Controller(CorrectionEvidence):
                                                       "restore_needed": False, "notice_key": notice}
                 else:
                     self.state.pop("capped_amendment", None)  # a later amendment not at the cap supersedes it
-            self.stop_path.unlink(missing_ok=True)  # consumed only once the application is committed
+            self.acknowledge_stop(observed)
         finally:
             self.release_guidance_admission()
         return self._continue_after_resume()
@@ -8033,6 +8107,7 @@ class Controller(CorrectionEvidence):
                 "development is authorized without an explicit owner extension (`resume --max-rounds N`)")
 
     def _continue_after_resume(self):
+        self.check_stop_request()
         if self.state["mode"] == "headless":
             return self.run_loop()
         # foreground has no loop: queued public work (for example an amendment's handoff-superseded corrections) is
@@ -9213,13 +9288,8 @@ def staged_policy_problems(cfg):
             gate = declared.get(name)
             if not isinstance(gate, dict):
                 continue
-            inputs = gate.get("offline_inputs")
-            if gate.get("qualification") != "deterministic_offline" or not isinstance(inputs, dict) or set(
-                    inputs) != {"files", "environment"} or any(
-                    not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values)
-                    for values in inputs.values()) or not all(Path(v).is_absolute() for v in inputs["files"]):
-                problems.append(f"{name}: requires deterministic_offline classification and explicit offline_inputs "
-                                "(absolute external files and environment keys)")
+            if gate.get("qualification") != "deterministic_offline":
+                problems.append(f"{name}: requires deterministic_offline classification")
     elif cfg.get("runtime_lock_paths"):
         problems.append("staged_validation is not available to a project with runtime lock paths: game, runtime and "
                         "restoration gates are outside this pilot")
@@ -9238,6 +9308,9 @@ def staged_gate_plan(cfg, checkpoint):
     problems = staged_policy_problems(cfg)
     if problems:
         raise UsageError("; ".join(problems))
+    if cfg["staged_validation"].get("mode") == OFFLINE_PILOT:
+        for name in full:
+            offline_inputs(cfg, name)
     early = set(checkpoint.get("required_gates", []))
     delayed = set(cfg["staged_validation"]["deferred_gates"]) - early
     review = sorted(set(full) - delayed)
@@ -9247,32 +9320,42 @@ def staged_gate_plan(cfg, checkpoint):
     return {"required": full, "review": review, "deferred": sorted(delayed)}
 
 
-def offline_identity(cfg):
-    """External inputs for the isolated pilot. Repository inputs are already bound by H.
-    Store only a digest, never environment contents. Missing producers cannot authorize staging."""
-    policy = cfg.get("staged_validation") or {}
-    if policy.get("mode") != OFFLINE_PILOT:
-        return None
-    values = [cfg["runtime_lock_paths"]]
-    for name in sorted(policy["deferred_gates"]):
-        gate = cfg["gates"][name]
-        inputs = gate["offline_inputs"]
+def offline_inputs(cfg, name):
+    gate = (cfg.get("gates") or {}).get(name)
+    inputs = gate.get("offline_inputs") if isinstance(gate, dict) else None
+    if (not isinstance(inputs, dict) or set(inputs) != {"files", "environment"}
+            or any(not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values)
+                   for values in inputs.values())
+            or not all(Path(v).is_absolute() for v in inputs["files"])
+            or not isinstance(gate.get("argv"), list) or not gate["argv"]
+            or not all(isinstance(a, str) and a.strip() for a in gate["argv"])):
+        raise UsageError(f"{name}: guarded_offline requires a command and explicit offline_inputs "
+                         "(absolute external files and environment keys) for every relied-on gate")
+    return inputs
+
+
+def offline_identity(cfg, name):
+    """Bind one receipt to its producer. H already identifies repository inputs.
+    Only the digest is persisted. An absent environment key differs from an empty value."""
+    inputs = offline_inputs(cfg, name)
+    gate = cfg["gates"][name]
+    try:
         files = [resolve_exe(gate["argv"][0]), *inputs["files"]]
-        try:
-            values.append([gate, [(str(Path(f).resolve()), sha256_file(Path(f))) for f in files],
-                           [(k, os.environ.get(k)) for k in inputs["environment"]]])
-        except OSError as exc:
-            raise UsageError(f"cannot identify external inputs for offline gate {name}") from exc
+        values = [name, gate, cfg["runtime_lock_paths"],
+                  [(str(Path(f).resolve(strict=True)), sha256_file(Path(f))) for f in files],
+                  [(key, os.environ.get(key)) for key in inputs["environment"]]]
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise UsageError(f"cannot identify external inputs for offline gate {name}") from exc
     return sha256_text(json.dumps(values, sort_keys=True))
 
 
-def staged_policy_digest(cfg):
+def staged_policy_digest(cfg, required):
     """Identity of the staged policy an enrollment pinned: the opt-in, the complete requirement and the definitions of
     the gates it names."""
     gates = cfg.get("gates") or {}
     deferred = (cfg.get("staged_validation") or {}).get("deferred_gates") or []
     named = sorted(set(project_required_gates(cfg)) | set(deferred if isinstance(deferred, list) else []))
-    return sha256_text(json.dumps({**({"producer": offline_identity(cfg)} if
+    return sha256_text(json.dumps({**({"producers": {g: offline_identity(cfg, g) for g in required}} if
                                       (cfg.get("staged_validation") or {}).get("mode") == OFFLINE_PILOT else {}),
                                    "staged_validation": cfg.get("staged_validation"),
                                    "required_gates": project_required_gates(cfg),
@@ -10150,7 +10233,7 @@ def enrollment_staged_policy(cfg, plan, mode, sprint):
         raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
     if not gates["deferred"]:
         return None
-    return {"mode": cfg["staged_validation"]["mode"], **gates, "policy_sha256": staged_policy_digest(cfg),
+    return {"mode": cfg["staged_validation"]["mode"], **gates, "policy_sha256": staged_policy_digest(cfg, gates["required"]),
             "pinned_at": now_iso()}
 
 
@@ -11165,10 +11248,12 @@ def guarded(controller, command, fn, mutate=True, honor_stop=False, precheck=Non
 
 
 def resume_command(controller, reason, max_rounds=None, resend_undelivered=False, guidance_file=None,
-                   enrollment_id=None, guidance=None, amendment_file=None, amendment=None):
+                   enrollment_id=None, guidance=None, amendment_file=None, amendment=None, stop_at_start=None):
     """The owner's `resume`. With --guidance or --amend-mission, the document is read, decoded and hashed before the
     lock is taken; under the lock, the owner-selected enrollment ID, eligibility and the identity/workflow/mission
     guard are checked read-only before anything may change: a refusal (exit 4) changes nothing."""
+    if stop_at_start is None:
+        stop_at_start = stop_snapshot(controller.dir)
     if guidance is None and guidance_file is not None:
         guidance = read_guidance(guidance_file)
     if amendment is None and amendment_file is not None:
@@ -11188,7 +11273,8 @@ def resume_command(controller, reason, max_rounds=None, resend_undelivered=False
     before = {}
 
     def _resume():
-        return controller.resume(reason, max_rounds, resend_undelivered, guidance=guidance, amendment=amendment)
+        return controller.resume(reason, max_rounds, resend_undelivered, guidance=guidance, amendment=amendment,
+                                 stop_at_start=stop_at_start)
 
     def _extra(_result):
         out = controller.newly_accepted_review(before.get("accepted")) if foreground else {}
@@ -11781,6 +11867,8 @@ def dispatch(args, root=HERE):
                               **({"sprint": state["sprint"]} if "sprint" in state else {}),
                               "mode": state["mode"], "developer_self_review": DEVELOPER_SELF_REVIEW}, indent=2))
             return EXIT_OK
+        if args.command == "resume":
+            stop_at_start = stop_snapshot(find_enrollment(args.enrollment))
         if args.command == "resume" and args.guidance_grant is not None:
             if not args.guidance or args.max_rounds is None or not args.reason.strip():
                 raise UsageError("--guidance-grant requires --guidance, --max-rounds and the owner's reason")
@@ -11805,7 +11893,7 @@ def dispatch(args, root=HERE):
                     raise UsageError("expected a guidance grant object")
                 controller.guidance_grant = grant
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
-                                  enrollment_id=args.enrollment,
+                                  enrollment_id=args.enrollment, stop_at_start=stop_at_start,
                                   **({"guidance": document} if kind == "guidance" else {"amendment": document}))
         if args.command == "migrate-continuation":
             controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
@@ -11833,8 +11921,8 @@ def dispatch(args, root=HERE):
             print(json.dumps(controller.status(remote=args.remote), indent=2))
             return EXIT_OK
         if args.command == "stop":
-            write_text(controller.stop_path, f"{args.reason} ({now_iso()})\n")
-            print(json.dumps({"stop_requested": True, "note": "the controller pauses at the next safe boundary; an "
+            request_id = controller.request_stop(args.enrollment, args.reason)
+            print(json.dumps({"stop_requested": True, "request_id": request_id, "note": "the controller pauses at the next safe boundary; an "
                               "active developer invocation finishes its own transaction first"}, indent=2))
             return EXIT_OK
         if args.command == "activate":
@@ -11877,7 +11965,8 @@ def dispatch(args, root=HERE):
             print(json.dumps(outcome, indent=2))
             return EXIT_OK if outcome["result"] == "settled" else EXIT_PAUSED
         if args.command == "resume":
-            return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered)
+            return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
+                                  stop_at_start=stop_at_start)
         if controller.state["status"] in ("BLOCKED", "PAUSED", "AWAITING_OWNER_REVIEW") and \
                 args.command not in ("archive", "cancel"):
             raise UsageError(f"enrollment is {controller.state['status']}: {controller.state.get('status_reason')}; "
