@@ -1,0 +1,79 @@
+# Operating guide addendum for progress-based missions
+
+Use this with the [operating guide](README.md) and the
+[review protocol](../docs/GITHUB-AGENT-REVIEW-PROTOCOL.md). These instructions
+update the sections on recovery, correction admission and guarded qualification.
+Check the version pinned to the enrollment before using a new command.
+
+## Resume and STOP
+
+A STOP has its own request ID. Ordinary resume, guidance and amendment
+acknowledge only the STOP present when the command began, after saving the
+resume decision. Another STOP with the same reason still pauses the job.
+Inspect the latest request before resuming. Keep authorized restoration
+running and never remove the STOP file manually.
+
+Keep amendments and maximum changes separate, even when a maximum equals
+a planning estimate. A project refresh must preserve the values and origins
+of the review and developer counts. Check `status` for the effective limits.
+Explicit owner limits continue to apply after a restart.
+
+## Recover a returned headless invocation
+
+1. Inspect `status`, the private invocation log and the original session. Confirm
+   that the worker returned, the capacity or reporting fault was repaired,
+   and any publication, helper or restoration transaction finished.
+2. Confirm the clean pushed worktree and the matching draft head. Check
+   permissions, gate receipts, STOP and remaining limits. Recovery never
+   acknowledges a STOP. An owner can use ordinary resume to acknowledge it.
+3. Give the number of the last charged invocation and record the owner decision.
+
+```powershell
+python $ar recover-developer --enrollment <id> --invocation <number> --reason "<incident and repair>"
+```
+
+A known returned failure or exhausted reporting allowance can authorize
+one retry in the original session. The retry records the decision alongside
+the new charge. A further malformed report parks the job again. After an
+interruption between return and settlement, a saved report goes through
+normal admission without another developer call. The normal loop continues
+after success. A stale invocation, uncertain or live worker, denied permissions,
+missing session, failed or unresolved receipts, or pending restoration prevents
+recovery. Keep the enrollment and its charges, failures and evidence intact.
+Guidance and ordinary resume do not refresh an exhausted reporting allowance.
+
+## Submit a correction
+
+Record every finding's disposition. A genuinely optional deferral needs a
+rationale. It requires no fresh evidence and cannot earn another review.
+Correctness obligations cannot be deferred. Deferring a blocking gap requires
+the authorizing owner amendment.
+
+The controller tracks the cited line through the Git diff. A unique replacement
+with new code can supply evidence for that fix. An insertion above intact code
+does not qualify. Inferred and explicit citations share one history. Supply
+fresh `evidence_delta` for ambiguous edits, repairs elsewhere, rebuttals and
+material deferrals. For example, an uncited independent caller in `support`
+can corroborate a previously reviewed source line on the same commit.
+
+For [direct preflight](prompts/direct-review.md), provide the full ledger and
+one `--prior-context` per accepted round in chronological order. Repeat the
+current `--amendment-revision` once set. Only a newer revision changes the
+task. A prior `--max-rounds` carries forward automatically and may be tightened.
+Save the successful context for validation and the next round.
+
+## Guarded offline qualification
+
+Keep all runtime guards. For **every required gate**, including early checks
+and checkpoint additions, declare the complete set of external files and
+relevant environment keys. For example, a gate definition might include
+`"offline_inputs": {"files": ["/absolute/harness"], "environment": ["PATH"]}`.
+Each deferred fixed command also needs `"qualification": "deterministic_offline"`.
+
+Enrollment pins each producer. Each receipt identifies its own command,
+executable, external file contents and environment through a digest. Missing
+files and changed inputs hold qualification through restart and finalization.
+Resolve the drift before relying on any affected evidence. A successful
+foreground resume can return control to `qualify`. Only completed qualification
+and finalization establish a handoff. Keep live observations and evidence
+requiring reviewer judgment early.

@@ -1,7 +1,8 @@
 # Workflow efficiency review guide
 
 This candidate targets new personal work after independent review and adoption.
-The operating sequence lives in [the guide](../agent_review/README.md#work-authority-for-new-missions).
+Read the [operating guide](../agent_review/README.md#work-authority-for-new-missions)
+with the [updated recovery and review procedures](../agent_review/PROGRESS-OPERATIONS.md).
 The [protocol](../docs/GITHUB-AGENT-REVIEW-PROTOCOL.md) remains the decision contract.
 An old enrollment's controller, limits and project configuration stay pinned.
 
@@ -17,11 +18,26 @@ An old enrollment's controller, limits and project configuration stay pinned.
 | Delayed gate | The pilot excluded all runtime-guarded projects. | Separate declaration for fixed deterministic offline checks with explicit external inputs. No bundled profile opts in. | `GuardedOffline` and `test_staged_validation.py` |
 | Migration | Existing limits have uncertain origins. | A preview binds the exact inactive state. The migration retains every old maximum and refuses a stale decision. | `Progress.test_legacy_migration_checks_exact_inactive_record_and_keeps_caps` |
 
+## Review corrections
+
+The PR 46 regressions in `agent_review/test_pr46.py` exercise the following boundaries.
+
+| Finding | Check |
+| --- | --- |
+| F1 | A second STOP survives resume, guidance, amendment and restart, even with the same reason. |
+| F2 | Refuse combined amendment and cap decisions and incompatible count origins on refresh. |
+| F3 | Changing or losing the early producer holds qualification. Unchanged inputs allow one handoff. |
+| F4 | A recorded failure can recover once. Interrupted admission reuses the report. Unknown and live workers stay parked. |
+| F5 | Follow the reported line through the diff. Remember inferred citations and admit independent supporting evidence. |
+| F6 | Retain optional dispositions without requiring them to supply new proof or allowing them to earn review. |
+| F7 | Fold direct ceilings in chronological order and require the current amendment revision. |
+
 ## Reproduction
 
 From the repository root use the standard Python interpreter.
 
 ```powershell
+python agent_review/run_tests.py -k test_pr46.
 python agent_review/run_tests.py -k test_continuation. -k test_open_sprint_activity -k test_headless_continuation_after_two_rejected_repairs
 python agent_review/run_tests.py -k SixCandidateComparisonTests -k GuardedOffline
 python agent_review/run_tests.py

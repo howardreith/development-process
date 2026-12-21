@@ -5,12 +5,18 @@ rules as the controller. Fill in the bracketed values and run the reviewer read-
 candidate. Run admission before each independent call. Keep every accepted context and verdict.
 For the first round, omit the history options. For corrections, include the previous head and ledger,
 then repeat --prior-context once per earlier accepted round in chronological order.
+Repeat the current amendment revision once set. A previous maximum carries forward
+automatically and may only be tightened. Record optional deferrals with rationale.
+They need no fresh evidence and cannot trigger review. Keep material obligations
+and their deferral authority checks. Cite explicit evidence for ambiguous moves.
+An inferred correction and an explicit citation share one source history.
 
     python agent_review/agent_review.py check-review --build-context --repo <repo> --base <target> --head <H> \
         --round <n> --dispatch-report <developer-report.json> \
         [--previous-head <P> --ledger <ledger.json> --prior-context <round-1.json> ...] \
         [--exit-conditions N] [--acceptance-id ID ...] [--required-gate G ...] \
-        [--qualification-due G ...] [--max-rounds <explicit-owner-ceiling>]
+        [--qualification-due G ...] [--amendment-revision N] [--deferral FID=amendment:N] \
+        [--max-rounds <explicit-owner-ceiling>]
 
 Save successful JSON as the current context. A refusal means investigate locally. Do not dispatch.
 The direct route relies on operator-supplied history and has no enrollment, controller receipts or

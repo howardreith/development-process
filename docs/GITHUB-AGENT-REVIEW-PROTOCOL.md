@@ -285,10 +285,14 @@ kept.
   tracked file and in-range lines for a source, a declared gate, and a
   requirement reference. Under progress-based continuation, apply this comparison
   after a rejected review under the same amendments in foreground, headless and
-  direct admission, including a changed SHA. A fresh fix with distinct code at the
-  cited line can establish an ordinary correction. Otherwise each fixed, rebutted
-  or deferred disposition needs an item bound to its finding that is new by
-  comparison with earlier submissions. Retain legacy foreground comparison on
+  direct admission, including a changed SHA. Map the cited line through each diff.
+  An unambiguous one-for-one replacement with new code can establish an ordinary
+  correction. Count the inferred citation in source identity and coverage history.
+  An intact move earns nothing. Ambiguous changes need explicit evidence.
+  Each other fixed, rebutted or material deferred disposition needs new evidence
+  bound to the finding. Require the disposition and validate deferral authority
+  even for optional follow-ups. A genuinely optional deferral needs no new proof
+  and cannot trigger review. Retain legacy foreground comparison on
   unchanged candidates. Evidence can include
   - a completed gate outcome that differs from the latest review of the checkpoint.
     Cite the exact `<gate>#<argument list id>` printed by `verify`, or use
@@ -352,7 +356,9 @@ kept.
   the full ledger and prior contexts forward and validate the new result
   against the saved context. No direct step publishes or substitutes for
   controller review. A new amendment changes the applicable task. Keep the
-  old decisions and all explicit ceilings.
+  old decisions and all explicit ceilings. Fold accepted limits in order, then
+  apply any tighter current request. Require the current amendment revision
+  once set and reject omissions or decreases.
 
 ## 7. GitHub conversation and account identity
 
@@ -619,7 +625,9 @@ value at enrollment with source, scope and mission authorization. Explicit
 maxima, strict mode, deadlines, restricted windows, spending ceilings and
 STOP remain binding. A plan grants no additional spending authority.
 Reopening, amending, transferring or restarting work preserves the cumulative
-history and its limits. Installation does not change existing assignments.
+history and its limits. Refuse a simultaneous mission amendment and round
+limit, even at the planning value. A project refresh preserves both the
+value and origin of each count. Installation leaves existing assignments intact.
 A previewed migration on an eligible inactive enrollment preserves every
 unclassified legacy maximum as hard and records the owner's decision.
 
@@ -630,6 +638,23 @@ before continuing. Never duplicate an uncertain child. Stop at a pending
 owner request. Settlement and authorized restoration can finish at a real
 cutoff. Invalid reports consume a bounded retry allowance. Startup failures
 remain separate from completed verdicts. Keep foreground work interactive.
+
+See the [operating guide addendum](../agent_review/PROGRESS-OPERATIONS.md)
+for the recovery command and correction procedure.
+
+Give every STOP a unique ID. Serialize its publication with acknowledgement.
+After saving an ordinary, guidance or amendment resume, acknowledge only
+the request observed at entry. Preserve new and ambiguous requests on disk.
+
+For progress-based headless jobs, `recover-developer` requires an explicit
+owner decision naming the charged invocation. Verify a recorded process
+return, the original session, permissions, worktree, draft head, receipts,
+limits, STOP, publication state and restoration under the controller and
+helper locks. Never retry an unknown or live process. Re-admit an interrupted
+report under its original instructions. For a returned failure or exhausted
+report allowance, charge one retry together with the decision and prior
+failure record. Another invalid return stops again. Preserve session, gates,
+failure history and all charges across restart.
 
 Provide inspect/status, pause/stop, and resume entry points. Surface progress
 without continual polling or duplicate subprocess launches. A canceled or
@@ -783,8 +808,10 @@ the opt-in still demands every gate.
   `-` and `_`. Standard `review_then_qualify` refuses runtime lock paths.
   The separately selected `guarded_offline` pilot requires retained lock
   paths, a `deterministic_offline` declaration for each deferred check and
-  an explicit list of external file and environment inputs. Bind those
-  inputs, the executable and policy to the candidate. Drift blocks reuse.
+  explicit external file and environment inputs for every required gate,
+  including early and checkpoint checks. Pin each producer and bind its
+  receipt to the command, executable, inputs, policy and candidate.
+  Missing or changed inputs block reuse through restart and finalization.
   Guards, live evidence, early checkpoint requirements and checks needing
   reviewer judgment stay early. Both modes refuse an empty review set and
   any enrollment other than ordinary foreground with one final checkpoint. With
