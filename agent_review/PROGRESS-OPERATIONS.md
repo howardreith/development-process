@@ -188,6 +188,13 @@ appears. A confirmed absent comment needs none. If the description
 edit already began, check its correction too, even when delivery of
 the earlier comment is known.
 
+After an authorized version change, a withdrawn, never-sent receipt
+stays withdrawn and cannot block a fresh review. A dispatched receipt
+still awaiting confirmation keeps its correction pending across that
+change. If activation reports `committed_settlement_failed`, the new
+version is already recorded. Use `settle-publications` to reconcile
+delivery. A late receipt still needs its own subsequent correction.
+
 If the timeout record lacks a reliable exit observation or a definite
 answer about open output streams, check that no descendant is still
 running. Only then use `qualify --rerun-unknown`. An intact timeout with

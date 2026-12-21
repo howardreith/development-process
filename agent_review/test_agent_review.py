@@ -11645,6 +11645,23 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         env.controller().settle_publications()  # recovery sends nothing twice
         self.assertEqual(1, sum("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
         self.assertFalse(any(" key=final-status-" in c["body"] for c in env.gh.comments_list))
+        # A fresh review after activation can finish without revisiting the rejected POST.
+        previous = git(env.work, "rev-parse", "HEAD")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.resume(env.controller(), "owner resumes under the activated rules")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        if self.state(env)["phase"] == "develop":
+            code, out, _ = self.review_cmd(env)
+            self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
+        code, out = self.finalize_cmd(env)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        current = self.state(env)
+        self.assertNotEqual(previous, current["handoff"]["A"])
+        self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+        self.assertEqual({"withdrawn"}, {current["publications"][k]["state"] for k in receipts})
+        self.assertFalse(any(f" key={key}" in c["body"] for key in receipts for c in env.gh.comments_list))
+        self.assertEqual(1, sum(" key=final-status-" in c["body"] for c in env.gh.comments_list))
 
     def test_incoming_report_reuses_the_required_receipt_for_an_unchanged_candidate(self):
         developer = dict(ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"],
@@ -11725,18 +11742,27 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         return result
 
     def test_activation_corrects_a_ready_verdict_when_the_first_receipt_outcome_is_unknown(self):
+        self.activation_with_unlisted_receipt(late=False)
+
+    def test_activation_corrects_a_ready_verdict_before_late_receipt_delivery(self):
+        self.activation_with_unlisted_receipt(late=True)
+
+    def activation_with_unlisted_receipt(self, *, late):
         """R1-F6. Finalization saves the first receipt's send marker and the connection drops before GitHub stores
         it. Activation does not treat that marker as delivery: the posted ready decision gets one correction naming
         its round and candidate (and the possible receipt), the PR body is not told of a handoff, and the receipt is
-        kept for reconciliation. The owner then confirms it absent without resuming the task; recovery is idempotent."""
+        kept for reconciliation. Late arrival and owner-confirmed absence both settle idempotently."""
         env = self.env
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
         head = self.state(env)["ready_review"]["H"]
         real_post = env.gh.post_comment
 
+        delayed = []
+
         def dropped_before_storage(number, body_file):
             if " key=final-status-" in Path(body_file).read_text(encoding="utf-8").splitlines()[0]:
+                delayed.append((number, body_file))
                 raise TimeoutError("SIMULATED: the connection dropped before GitHub stored the receipt")
             return real_post(number, body_file)
 
@@ -11749,7 +11775,11 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
                             for k in receipts))
         paused = self.state(env)
         body = env.gh.body
-        self.activate_new_rules(env)
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        code, result = run_cli(env, ["activate", "--enrollment", paused["enrollment_id"]])
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, result["result"]), result)
+        self.assertIn("remains uncertain", result["error"])
         state = self.state(env)
         corrections = [c["body"] for c in env.gh.comments_list if "round 1 ready decision is superseded" in c["body"]]
         self.assertEqual(1, len(corrections))
@@ -11763,13 +11793,24 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         code, out = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"]])
         self.assertEqual((ar.EXIT_PAUSED, "incomplete"), (code, out["result"]), out)
         self.assertTrue(out["unresolved"])  # still absent and not yet confirmed by the owner
-        code, out = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"], "--confirm-absent"])
+        self.assertEqual(1, len(delayed))
+        if late:
+            real_post(*delayed[0])
+        code, out = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"]]
+                            + ([] if late else ["--confirm-absent"]))
         self.assertEqual((ar.EXIT_OK, [], []), (code, out["unresolved"], out["pending_publications"]), out)
-        self.assertTrue(out["cleared_absent"])
+        self.assertTrue(out["recorded"] if late else out["cleared_absent"])
         code, again = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"]])
         self.assertEqual((ar.EXIT_OK, [], [], []), (code, again["recorded"], again["cleared_absent"], again["sent"]))
         self.assertEqual(1, sum("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
-        self.assertFalse(any(" key=final-status-" in c["body"] for c in env.gh.comments_list))
+        received = [c for c in env.gh.comments_list if " key=final-status-" in c["body"]]
+        if late:
+            self.assertEqual(2, len(received))
+            self.assertIn("awaiting owner review", received[0]["body"])
+            self.assertIn("handoff above is not current", received[1]["body"])
+        else:
+            self.assertFalse(received)
+        self.assertEqual(body, env.gh.body)
         recovered = self.state(env)
         self.assertEqual((paused["status"], paused["status_reason"]), (recovered["status"], recovered["status_reason"]))
         self.assertEqual(1, len(env.reviewer.calls))

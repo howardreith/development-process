@@ -171,7 +171,7 @@ class HandoffFixture:
         env.gh.body = "Owner's draft"
         return t, env, head
 
-    def direct_retry(self, delivered, *, producer=False, outage=False):
+    def direct_retry(self, delivered, *, producer=False, outage=False, activate=False):
         t, env, head = self.fixture()
         post, comments = env.gh.post_comment, env.gh.comments
         log = env.controller().gate_status(head)["quick"][1][0].with_suffix(".log")
@@ -210,6 +210,16 @@ class HandoffFixture:
         self.assertFalse(t.handoffs(env))
         self.assertFalse(any("handoff above is not current" in h for h in env.gh.headings()))
         self.assertEqual(owner, env.gh.body)
+        if activate:
+            prompt = env.wf / "prompts" / "reviewer.md"
+            prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+            old = ctl.state["workflow"]["fingerprint"]
+            code, result = t.cli(env, "activate")
+            self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, result["result"]), result)
+            self.assertIn("remains uncertain", result["error"])
+            self.assertNotEqual(old, result["workflow_fingerprint"])
+            self.assertIsNone(env.controller().state["ready_review"])
+            self.assertEqual(owner, env.gh.body)
         code, out = t.cli(env, "settle-publications")
         self.assertEqual(ar.EXIT_PAUSED, code, out)
         self.assertTrue(out["unresolved"])
@@ -316,6 +326,12 @@ class FinalRead(HandoffFixture, unittest.TestCase):
 
     def test_direct_retry_listing_unavailable(self):
         self.direct_retry(True, outage=True)
+
+    def test_direct_retry_activation_then_delivery(self):
+        self.direct_retry(True, activate=True)
+
+    def test_direct_retry_activation_then_absence(self):
+        self.direct_retry(False, activate=True)
 
     def test_direct_retry_after_stored_edit(self):
         t, env, head = self.fixture()

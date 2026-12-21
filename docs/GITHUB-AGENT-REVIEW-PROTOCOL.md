@@ -932,6 +932,11 @@ the opt-in still demands every gate.
   the pending dispatch identity even during a GitHub outage. Retire a
   delivered receipt only after reconciling all dispatched parts. Keep
   the description intact when the affirmative edit never started.
+  Withdrawal of a never-sent receipt is terminal. Exclude it from later
+  finalization. An authorized workflow change can supersede a dispatched
+  receipt without ending its outstanding correction. Preserve its key
+  until delivery is reconciled, even if local readiness was already
+  withdrawn. Correct late delivery once after it appears.
   Extend recovery to both public claims before sending
   an affirmative description edit. Clear the corrections only with the saved handoff
   or replace them atomically with more specific corrections. An ambiguous

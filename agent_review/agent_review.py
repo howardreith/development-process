@@ -4536,8 +4536,7 @@ class Controller(CorrectionEvidence):
                 invalidated.append(f"round {active['round']} request")
                 self.retire_request(active, why)
             s["active_round"] = None
-        receipts = [k for k, p in pubs.items()
-                    if k.startswith("final-status-") and VERDICT_KEY_RE.match(k) and p["state"] != "superseded"]
+        receipts = [k for k, p in pubs.items() if self.outstanding_receipt(k, p)]
         handoff = s.get("handoff")
         public_handoff = bool(handoff) or any(delivered(pubs[k]) for k in receipts)  # a receipt that reached the PR
         if receipts or handoff:  # every unsuperseded receipt is retired; only visible ones get a correction
@@ -8209,14 +8208,20 @@ class Controller(CorrectionEvidence):
             self.state.update(provisional_review=None, qualification=None, ready_review=None)
             invalidated.append("provisional review (qualification pending)")
             self.state["phase"] = "review"
+        # Activation may take place after proof loss already cleared ready_review.
+        # Retire the right to send under the old rules without erasing the duty to
+        # correct a previously dispatched comment once its delivery is known.
+        keyed = {op["receipt_key"] for op in self.state.get("public_ops", []) if op.get("receipt_key")}
         for key, pub in self.state.get("publications", {}).items():
-            if (changed and key.startswith("final-status-") and VERDICT_KEY_RE.match(key)
-                    and pub["state"] not in ("superseded", "withdrawn") and key not in confirmed):
+            if changed and self.outstanding_receipt(key, pub) and key not in confirmed:
                 if key in uncertain:  # kept for reconciliation (settle-publications); never sent again
                     pub.update(state="superseded", visible_parts=0)
+                    if key not in keyed:
+                        self.queue_public_op("retire_receipts", receipt_key=key,
+                                             why="A new workflow version superseded the handoff.")
                 else:
                     pub.update(state="withdrawn", visible_parts=0)  # a receipt never sent is never sent for old rules
-        if changed and confirmed:
+        if changed and set(confirmed) - keyed:
             # every receipt from the previous version stops being current; these public updates are durable
             self.queue_public_op("retire_receipts", why="A new workflow version was activated; the candidate will "
                                                         "be reviewed again.")
@@ -8226,14 +8231,19 @@ class Controller(CorrectionEvidence):
         self.seed_records_ledger()
         return {"activated": new, "previous": old, "invalidated": invalidated}
 
+    @staticmethod
+    def outstanding_receipt(key, pub):
+        """A receipt still eligible for normal retirement. Neither terminal state permits another send."""
+        return (key.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(key) is not None
+                and pub["state"] not in ("superseded", "withdrawn"))
+
     def classify_receipts(self):
         """(confirmed, uncertain) unsuperseded handoff receipt keys. Confirmed: a part is recorded on the PR, or an
         authenticated read finds a part whose POST outcome was unknown. Uncertain: a POST may have been stored but no
         part is visible. A receipt with neither was never sent."""
         confirmed, uncertain = [], []
         for key, pub in self.state.get("publications", {}).items():
-            if not (key.startswith("final-status-") and VERDICT_KEY_RE.match(key)) or \
-                    pub["state"] in ("superseded", "withdrawn"):
+            if not self.outstanding_receipt(key, pub):
                 continue
             pending = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
             if pending:
@@ -8968,9 +8978,11 @@ class Controller(CorrectionEvidence):
         before the receipt is marked superseded, so an interruption can never lose it; queued corrections are sent
         by settle_publications."""
         for key, pub in list(self.state.get("publications", {}).items()):
-            if (not key.startswith("final-status-") or not VERDICT_KEY_RE.fullmatch(key)
-                    or pub["state"] in ("superseded", "withdrawn") or key == keep
-                    or (receipt_key is not None and key != receipt_key)):
+            if key == keep or (receipt_key is not None and key != receipt_key):
+                continue
+            # An explicit retirement survives activation marking the receipt
+            # superseded. Only the correction can be sent, never the old receipt.
+            if not self.outstanding_receipt(key, pub) and not (key == receipt_key and pub["state"] == "superseded"):
                 continue
             # Never send the only correction ahead of a delayed POST. Check every
             # dispatched part, including an unacknowledged tail of a multipart receipt.
@@ -8982,7 +8994,7 @@ class Controller(CorrectionEvidence):
                                              f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
             elif key == receipt_key and self.state.get("ready_review"):
                 continue  # confirmed absent: only a revalidated finalize may send it
-            pub["state"] = "superseded"
+            pub.update(state="superseded", visible_parts=visible)
             self.save()
         self.settle_publications()
 
@@ -9097,7 +9109,7 @@ class Controller(CorrectionEvidence):
         self.queue_public_op("pr_body", text=text, **fields)
 
     def handoff_may_be_visible(self):
-        return any(k.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(k)
+        return any(self.outstanding_receipt(k, p)
                    and any(part.get("comment_id") or part.get("posting_since") for part in p["parts"])
                    for k, p in self.state.get("publications", {}).items())
 
@@ -9194,8 +9206,7 @@ class Controller(CorrectionEvidence):
                 archive_head = self.archive("final")
                 keep = f"final-status-{short(archive_head)}"
                 stale = [k for k, p in self.state.get("publications", {}).items()
-                         if k.startswith("final-status-") and VERDICT_KEY_RE.match(k) and p["state"] != "superseded"
-                         and k != keep]
+                         if self.outstanding_receipt(k, p) and k != keep]
                 if not stale:
                     break
                 self.retire_receipts(f"Superseded by the handoff being prepared after `{short(archive_head)}`.",
