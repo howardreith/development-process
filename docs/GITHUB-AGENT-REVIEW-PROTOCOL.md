@@ -659,11 +659,16 @@ returns. Retain all charges, dispositions and failures.
 If a verified restoration leaves an interrupted archive, plain owner resume
 can acknowledge the observed STOP and retry only that intent. Check STOP
 again before push and keep development paused for separate authorization.
-Save an unresolved disposition with the blocking status before publication.
-Only review admission may send a pending request. Reconcile uncertain parts
-and withdraw obsolete requests. Recheck live runtime locks at guarded gate
-release and at handoff publication and completion. Withdraw public readiness
-during a hold and retain the review for revalidation after release.
+Save the terminal status, reason, dispositions and notices together with
+launch settlement before publication. Preserve explicit pauses, blockers
+and owner decisions across interrupted delivery. Only review admission may
+send a pending request. Reconcile uncertain parts and withdraw obsolete
+requests. Before sending a guarded request or launching each review attempt,
+verify the pinned producers and required proof again, even with no delay.
+Recheck live runtime locks at guarded gate release and at handoff publication
+and completion. Withdraw public readiness during a hold and retain the
+review for revalidation after release. Correct the PR description even if
+a lost edit response outlives the corresponding receipt.
 
 For progress-based headless jobs, `recover-developer` requires an explicit
 owner decision naming the charged invocation. Verify a recorded process

@@ -162,6 +162,52 @@ class Boundaries(ConvergenceFixture, unittest.TestCase):
         self.assertEqual(1, sum("finding dispositions" in h for h in env.gh.headings()))
         self.assertEqual((2, 1), (len(env.developer.calls), len(env.reviewer.calls)))
 
+    def terminal_return(self, status, expected, interrupt):
+        env = self.t.fixture("headless")
+
+        def terminal(e):
+            original = env.gh.comments
+
+            def outage(number):
+                if interrupt:
+                    env.gh.comments = original
+                    raise KeyboardInterrupt
+                raise OSError("simulated publication outage")
+
+            env.gh.comments = outage
+            env.restore_listing = original
+            return dict(report(e, "final", [unresolved("R1-F1")], status=status),
+                        **{"blocker" if status == "blocked" else "owner_decision_needed": "owner input necessary"})
+
+        env.developer.script = [lambda e: report(e, "final"), terminal]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]}]
+        if interrupt:
+            with self.assertRaises(KeyboardInterrupt):
+                self.cli(env, "run")
+        else:
+            self.assertEqual(ar.EXIT_BLOCKED, self.cli(env, "run")[0])
+        env.gh.comments = env.restore_listing
+        state = self.state(env)
+        self.assertEqual(expected, state["status"])
+        self.assertIn("owner input necessary", state["status_reason"])
+        self.assertTrue(state["developer"]["launch"]["settled"])
+        for _ in range(2):
+            self.assertEqual(ar.EXIT_OK, self.cli(env, "settle-publications")[0])
+            self.assertEqual(ar.EXIT_USAGE, self.cli(env, "run")[0])
+        self.assertEqual(expected, self.state(env)["status"])
+        self.assertEqual(1, sum("finding dispositions" in h for h in env.gh.headings()))
+        self.assertEqual(1, sum("owner input necessary" in c["body"] for c in env.gh.comments_list))
+        self.assertEqual((2, 1), (len(env.developer.calls), len(env.reviewer.calls)))
+
+    def test_terminal_blocker_survives_interrupted_send(self):
+        self.terminal_return("blocked", "BLOCKED", True)
+
+    def test_terminal_owner_decision_survives_interrupted_send(self):
+        self.terminal_return("needs_owner_decision", "PAUSED", True)
+
+    def test_terminal_blocker_survives_github_outage(self):
+        self.terminal_return("blocked", "BLOCKED", False)
+
     def settlement(self, crash):
         env = self.t.fixture("headless")
         ctl = env.controller()
@@ -469,6 +515,41 @@ class Boundaries(ConvergenceFixture, unittest.TestCase):
         self.assertTrue(env.controller().status(remote=True)["handoff_current"])
         self.assertEqual(1, len(env.reviewer.calls))
 
+    def test_retired_receipt_cannot_hide_an_ambiguous_body_edit(self):
+        env = self.t.fixture()
+        env.gh.body = "Owner's draft\n"
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual(ar.EXIT_OK, self.review(env)[0])
+        lock = env.root / "runtime.lock"
+        original = env.gh.edit_body
+
+        def stored(number, body):
+            original(number, body)
+            env.gh.edit_body = original
+            raise TimeoutError("simulated lost edit response")
+
+        env.gh.edit_body = stored
+        self.assertEqual(ar.EXIT_PAUSED, self.cli(env, "finalize")[0])
+        self.assertIn("awaiting owner review", env.gh.body)
+        first = env.controller().git.head()
+        lock.touch()
+        code, out = self.cli(env, "resume", "--reason", "inspect missing edit response")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertNotEqual(first, env.controller().git.head())
+        for _ in range(2):
+            self.assertEqual(ar.EXIT_OK, self.cli(env, "settle-publications")[0])
+            self.assertFalse(self.state(env).get("handoff"))
+            self.assertNotIn("awaiting owner review", env.gh.body)
+            self.assertTrue(env.gh.body.startswith("Owner's draft\n"))
+            self.assertEqual(1, sum(f"key=final-status-{ar.short(first)}-retired " in c["body"]
+                                    for c in env.gh.comments_list))
+        lock.unlink()
+        code, out = self.cli(env, "resume", "--reason", "verified release")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+        self.assertIn("awaiting owner review", env.gh.body)
+        self.assertEqual(1, len(env.reviewer.calls))
+
     def test_push_rechecks_deadline_after_remote_reads(self):
         env = self.t.fixture(push_command=None)
         old = env.gh.pr(7)["headRefOid"]
@@ -495,6 +576,71 @@ class GuardedResults(unittest.TestCase):
         self.t = r2.GateProof()
         self.t.setUp()
         self.addCleanup(self.t.doCleanups)
+
+    def guarded_request(self, *, early=False, delivered=False, damage_log=False, last_read=False):
+        t = self.t
+        env = t.fixture(all_early=early)
+        t.verify(env, "quick")
+        if early:
+            t.verify(env, "full")
+        ctl = env.controller()
+        head = ctl.git.head()
+        proof = t.quick
+        if damage_log:
+            path = ctl.gate_status(head)["quick"][1][0]
+            proof = path.with_name(ar.read_json(path)["log"])
+        original = proof.read_bytes()
+        env.reviewer.script = [{"decision": "ready_for_owner_review" if early else r2.STAGED}]
+        pr = env.gh.pr
+
+        def interrupt(number):
+            if "r01-request" in env.controller().state["publications"]:
+                env.gh.pr = pr
+                if last_read:
+                    proof.write_bytes(b"drift")
+                else:
+                    ctl.request_stop(t.eid(env), "before request delivery")
+            return pr(number)
+
+        if delivered:
+            def change_during_attempt():
+                env.reviewer.during_run = None
+                proof.write_bytes(b"drift")
+            env.reviewer.script.insert(0, {"raw": "simulated invalid response"})
+            env.reviewer.during_run = change_during_attempt
+        else:
+            env.gh.pr = interrupt
+        code, out = t.review(env)
+        if not delivered and not last_read:
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            proof.write_bytes(b"drift")
+            code, out = t.cli(env, "resume", "--reason", "inspect proof before retry")
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(int(delivered), len(env.reviewer.calls))
+        self.assertEqual(int(delivered), sum("key=r01-request " in c["body"] for c in env.gh.comments_list))
+        self.assertEqual(0, env.controller().state["rounds_completed"].get("final", 0))
+        proof.write_bytes(original)
+        code, out = t.cli(env, "resume", "--reason", "verified original evidence")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(int(delivered) + 1, len(env.reviewer.calls))
+        self.assertEqual(1, sum("key=r01-request " in c["body"] for c in env.gh.comments_list))
+        self.assertEqual(1, env.controller().state["rounds_completed"]["final"])
+        self.assertEqual(head, env.controller().git.head())
+
+    def test_guarded_request_after_stop_requires_pinned_inputs(self):
+        self.guarded_request()
+
+    def test_guarded_request_all_early_requires_pinned_inputs(self):
+        self.guarded_request(early=True)
+
+    def test_guarded_request_requires_intact_log(self):
+        self.guarded_request(damage_log=True)
+
+    def test_guarded_request_rechecks_last_pr_read(self):
+        self.guarded_request(last_read=True)
+
+    def test_guarded_request_checks_each_attempt(self):
+        self.guarded_request(delivered=True)
 
     def runtime_overlap(self, code):
         t = self.t

@@ -85,7 +85,10 @@ before authorizing development in a separate resume.
 An accepted correction can finish publishing without another developer
 charge. An unresolved disposition persists its blocker in the same save.
 Use `settle-publications` to reconcile a delivery interruption while keeping
-development blocked.
+development blocked. Explicit pauses, blockers and owner decisions also save
+the outcome and publication work together with the returned invocation.
+After a reporting repair, a valid pause clears only the consecutive invalid
+count. Check the saved reason and resume explicitly after resolving it.
 
 ## Submit a correction
 
@@ -118,6 +121,9 @@ Each deferred fixed command also needs `"qualification": "deterministic_offline"
 Enrollment pins each producer. Each receipt identifies its own command,
 executable, external file contents and environment through a digest. Missing
 files and changed inputs hold qualification through restart and finalization.
+The controller checks the pinned inputs and passing receipts again before
+sending an unsent request and before each new reviewer attempt. This includes
+projects where every gate runs early. A stored request grants no exception.
 Resolve the drift before relying on any affected evidence. A successful
 foreground resume can return control to `qualify`. Only completed qualification
 and finalization establish a handoff. Keep live observations and evidence
@@ -126,6 +132,9 @@ requiring reviewer judgment early.
 A guarded gate checks the declared runtime locks again before its launcher
 can run the command. A withheld launch records that it never started. A lock
 that appears during handoff withholds readiness and queues corrections to
-any visible receipt and status. Verify restoration and release before retrying.
+any visible receipt and status. An edit can reach GitHub even when the
+response is lost. Check the PR description as well as the receipt and run
+`settle-publications` to complete any pending correction. Verify restoration
+and release before retrying.
 A temporary hold preserves an otherwise valid review. An actual gate failure
 still requires a correction.

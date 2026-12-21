@@ -4737,8 +4737,10 @@ class Controller(CorrectionEvidence):
                         pr = self.pr_view()  # re-read the enrolled open draft immediately before the write
                         handoff = key.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(key)
                         request = re.fullmatch(r"r\d+-request", key)
-                        if request and (rnd := self.active()) and pr["headRefOid"] != rnd["H"]:
-                            raise Stop("PAUSED", "PR head changed before review request publication")
+                        if request and (rnd := self.active()):
+                            if pr["headRefOid"] != rnd["H"]:
+                                raise Stop("PAUSED", "PR head changed before review request publication")
+                            self.require_review_proof(rnd)
                         with stop_interlock(self.dir) if handoff or request else contextlib.nullcontext():
                             if handoff or request:
                                 self.require_restored()
@@ -4950,21 +4952,25 @@ class Controller(CorrectionEvidence):
                     "amendment_revision": report_amendments[0], "amendment_sha256": report_amendments[1]}
         self.state.setdefault("reports", []).append({"at": now_iso(), "report": report, **bindings})
         if report["status"] != "checkpoint_ready" or report["runtime_restoration"] == "pending":
-            self.state["last_report"] = report  # stops are remembered; ready reports only once accepted
-            self.state["last_report_for"] = None
-            self.state["last_report_fix_commits"] = None  # resolved only for an accepted report
-            self.state["last_report_instructions"] = bindings  # always the bindings of the report last_report names
+            status = "PAUSED"
+            if report["runtime_restoration"] == "pending":
+                reason = "developer reports a runtime restoration still pending; it must finish first"
+            elif report["status"] == "blocked":
+                status, reason = "BLOCKED", f"developer blocker: {report['blocker'] or report['summary']}"
+            elif report["status"] == "needs_owner_decision":
+                reason = f"owner decision required: {report['owner_decision_needed'] or report['summary']}"
+            else:
+                reason = f"developer paused: {report['summary']}"
+            with self.txn():
+                self.state.update(last_report=report, last_report_for=None, last_report_fix_commits=None,
+                                  last_report_instructions=bindings)
+                if advance is not None and self.progress_policy and self.state["mode"] == "headless":
+                    self.settle_report()
+                if report["status"] in ("blocked", "needs_owner_decision"):
+                    self.queue_dispositions(report)
+                self.queue_report_stop(status, reason)
+            self.finish_report_stop(status, reason)
         self.save()
-        if report["runtime_restoration"] == "pending":
-            raise Stop("PAUSED", "developer reports a runtime restoration still pending; it must finish first")
-        if report["status"] == "blocked":
-            self.publish_dispositions(report)
-            raise Stop("BLOCKED", f"developer blocker: {report['blocker'] or report['summary']}")
-        if report["status"] == "needs_owner_decision":
-            self.publish_dispositions(report)
-            raise Stop("PAUSED", f"owner decision required: {report['owner_decision_needed'] or report['summary']}")
-        if report["status"] == "paused":
-            raise Stop("PAUSED", f"developer paused: {report['summary']}")
         head = self.git.head()
         if report["candidate_commit"] != head:
             return f"candidate_commit {report['candidate_commit']} is not the worktree HEAD {head}"
@@ -5050,19 +5056,26 @@ class Controller(CorrectionEvidence):
                     self.transition("review", advance)
             if blocked:
                 reason = "developer recorded an unresolved blocker; see the disposition comment"
-                self.state.update(status="BLOCKED", status_reason=reason)
-                self.transition(self.state["phase"], "BLOCKED: " + reason, save=False)
-                self.queue_status("BLOCKED", reason)
+                self.queue_report_stop("BLOCKED", reason)
         if blocked:
-            # Neither a failed publication nor a crash may reopen development.
-            try:
-                self.settle_publications()
-            except (Stop, OSError, CommandError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
-                raise Stop("BLOCKED", reason + " (publication pending)", persisted=True) from exc
-            raise Stop("BLOCKED", reason, persisted=True)
+            self.finish_report_stop("BLOCKED", reason)
         if key:
             self.send(key, self.state["publications"][key])
         return None
+
+    def queue_report_stop(self, status, reason):
+        """Inside the report transaction, commit the outcome with the launch and all publication work."""
+        self.state.update(status=status, status_reason=reason)
+        self.transition(self.state["phase"], f"{status}: {reason}", save=False)
+        self.queue_status(status, reason)
+
+    def finish_report_stop(self, status, reason):
+        """Publication may be retried, but cannot change the underlying developer decision."""
+        try:
+            self.settle_publications()
+        except (Stop, OSError, CommandError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+            raise Stop(status, reason + " (publication pending)", persisted=True) from exc
+        raise Stop(status, reason, persisted=True)
 
     def publish_dispositions(self, report):
         key = self.queue_dispositions(report)
@@ -5186,6 +5199,7 @@ class Controller(CorrectionEvidence):
         # (with its public renderings) is frozen in the outbox and retries send exactly that
         _, guidance_text = self.require_guidance(self.binding_of(rnd))
         _, amendments_text = self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")
+        self.require_review_proof(rnd)
         self.publish(f"r{rnd['round']:02d}-request", self.request_body(rnd, guidance_text, amendments_text))
         rnd_dir = self.dir / "rounds" / f"r{rnd['round']:02d}"
         rnd_dir.mkdir(parents=True, exist_ok=True)
@@ -5248,6 +5262,7 @@ class Controller(CorrectionEvidence):
         # before anything is recorded or launched: the round's owner guidance and amendments must be current and intact
         guidance_rec, _ = self.require_guidance(self.binding_of(rnd))
         self.require_guidance(self.binding_of(rnd, "amendments"), "amendments")
+        self.require_review_proof(rnd)
         try:  # resolves the configured executable: a lookup failure opens no attempt and launches nothing
             reviewer = self.reviewer
         except UsageError as exc:
@@ -5284,6 +5299,7 @@ class Controller(CorrectionEvidence):
                 result_path = rnd_dir / f"result-{n}.json"
                 prompt = self.render("reviewer.md", self.reviewer_fields(rnd, inputs, snapshot))
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
+                self.require_review_proof(rnd)
                 self.check_stop_request()
                 self.require_sprint_time()
             except (Stop, CommandError, subprocess.TimeoutExpired, OSError) as exc:
@@ -5477,7 +5493,9 @@ class Controller(CorrectionEvidence):
             (rnd_dir / "owner-amendments.md").write_bytes(data)
             names.append("owner-amendments.md")
         receipts = []
-        for gate, (_, paths) in self.gate_status(rnd["H"]).items():  # latest receipts under the shared rule
+        status = self.gate_status(rnd["H"])
+        self.require_review_proof(rnd, status)
+        for gate, (_, paths) in status.items():  # retain genuine failure evidence alongside valid passes
             for path in paths:
                 data = read_json(path)
                 log = path.with_name(str(data.get("log")))
@@ -6411,6 +6429,26 @@ class Controller(CorrectionEvidence):
         return {"gate_plan": {"review": plan["review"], "deferred": plan["deferred"]},
                 "qualification_due": [g for g in plan["deferred"] if self.gate_run_state(head, g)[0] != "passed"]}
 
+    def require_review_proof(self, rnd, status=None):
+        """A frozen request is not proof. Revalidate the guarded pilot even when all gates ran early."""
+        if (self.state.get("staged_validation") or {}).get("mode") != OFFLINE_PILOT:
+            return
+        plan = self.gate_plan()
+        expected = {key: plan[key] for key in ("review", "deferred")}
+        if rnd.get("gate_plan", {}) != (expected if plan["deferred"] else {}):
+            raise Stop("BLOCKED", "review request no longer matches the pinned gate plan")
+        head = rnd["H"]
+        if status is None:
+            status = self.gate_status(head)
+        # Include delayed gates already credited as passing in this request.
+        due = set(rnd.get("qualification_due") or [])
+        missing = [g for g in plan["required"] if (g in plan["review"] or g not in due)
+                   and not status.get(g, (False, []))[0]]
+        if missing:
+            raise Stop("BLOCKED", "review needs intact controller receipts on the candidate: " + ", ".join(missing))
+        if self.known_failures(head, plan["deferred"]):
+            raise Stop("BLOCKED", "a delayed gate failed on this candidate before review")
+
     def decision_gate_gaps(self, rnd, decision, checkpoint):
         """Gates a passing decision still needs on its candidate: the complete requirement for a ready or passed
         checkpoint; the round's review gates for a provisional staged decision (its delayed gates are due later)."""
@@ -7232,16 +7270,7 @@ class Controller(CorrectionEvidence):
             self.require_sprint_time()
             if self.budget_exhausted():
                 raise Stop("BLOCKED", "review-round cap reached before report admission")
-        try:
-            error = self.accept_report(report, advance=why)
-        except Stop:
-            # Only a validated, recorded terminal return breaks the consecutive failure streak.
-            if (self.progress_policy and self.state["mode"] == "headless"
-                    and self.state.get("last_report") is report
-                    and (report["status"] != "checkpoint_ready" or report["runtime_restoration"] == "pending")):
-                self.settle_report()
-                self.save()
-            raise
+        error = self.accept_report(report, advance=why)
         if error and self.state["mode"] == "foreground":
             self.require_restored()
         return error
@@ -8959,13 +8988,12 @@ class Controller(CorrectionEvidence):
                 self.gate_plan()
             return self._finalize(ready)
         except RuntimeHeld as stop:
-            # The review remains valid, but any published handoff must be corrected even after a restart.
-            if any(k.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(k) and p["state"] != "superseded"
-                   for k, p in self.state.get("publications", {}).items()):
-                with self.txn():
-                    self.queue_public_op("retire_receipts", why=stop.reason)
-                    self.queue_public_op("pr_body", text="handoff withheld until verified runtime restoration")
-                self.settle_publications()
+            # A lost edit acknowledgement can outlive its receipt. Repair both public surfaces
+            # independently and durably, retaining the review for revalidation after release.
+            with self.txn():
+                self.queue_public_op("retire_receipts", why=stop.reason)
+                self.queue_public_op("pr_body", text="handoff withheld until verified runtime restoration")
+            self.settle_publications()
             raise
         except PinnedPolicyChanged:
             # Save both corrections and revoke readiness together, even if GitHub goes away.
