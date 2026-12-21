@@ -5139,7 +5139,10 @@ class Controller(CorrectionEvidence):
             if rnd:
                 # Settlement above confirmed any uncertain parts without sending the rest.
                 with self.txn():
-                    self.retire_request(rnd, "the candidate or review instructions changed before review")
+                    # Once reviewing, the delivered request is already a historical record of its attempts.
+                    # Only a request still awaiting dispatch or acknowledgement needs withdrawal.
+                    if rnd["status"] == "requested":
+                        self.retire_request(rnd, "the candidate or review instructions changed before review")
                     rnd["status"] = "superseded"
                     self.state["active_round"] = None
                 self.settle_publications()
