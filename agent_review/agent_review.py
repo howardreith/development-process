@@ -163,6 +163,10 @@ class Stop(Exception):
         self.status, self.reason, self.persisted = status, reason, persisted
 
 
+class PinnedPolicyChanged(Stop):
+    """A producer or gate plan no longer matches enrollment."""
+
+
 class UsageError(Exception):
     """Refused: bad input, wrong target or lock held. Nothing is published."""
 
@@ -6187,7 +6191,8 @@ class Controller(CorrectionEvidence):
             problems.append("bound to another commit")
         if (self.state.get("staged_validation") or {}).get("mode") == OFFLINE_PILOT:
             try:
-                if not data.get("producer") or data["producer"] != offline_identity(self.cfg, data.get("gate")):
+                if not data.get("producer") or data["producer"] != offline_producer(
+                        self.cfg, data.get("gate"), self.state["repo_root"])[1]:
                     problems.append("offline inputs changed")
             except UsageError:
                 problems.append("offline inputs unavailable")
@@ -6232,7 +6237,8 @@ class Controller(CorrectionEvidence):
 
     @property
     def staged(self):
-        return bool(self.state.get("staged_validation"))
+        # Scheduling and producer identity are separate. An all-early pilot still pins inputs.
+        return bool((self.state.get("staged_validation") or {}).get("deferred"))
 
     def gate_plan(self, checkpoint=None):
         """The checkpoint's gate sets ({required, review, deferred}). Legacy enrollments, and enrollments whose policy
@@ -6246,13 +6252,13 @@ class Controller(CorrectionEvidence):
             return {"required": full, "review": full, "deferred": []}
         try:
             plan = staged_gate_plan(self.cfg, cp)
-            digest = staged_policy_digest(self.cfg, plan["required"])
+            digest = staged_policy_digest(self.cfg, plan["required"], self.state["repo_root"])
         except (UsageError, KeyError, TypeError) as exc:
-            raise Stop("BLOCKED", f"the staged validation policy pinned at enrollment cannot be established "
+            raise PinnedPolicyChanged("BLOCKED", f"the staged validation policy pinned at enrollment cannot be established "
                                   f"({exc}); nothing is delayed or handed off") from exc
         if not isinstance(pinned, dict) or any(plan[k] != pinned.get(k) for k in ("required", "review", "deferred")) \
                 or digest != pinned.get("policy_sha256") or plan["required"] != full:
-            raise Stop("BLOCKED", "the staged validation policy no longer matches the policy pinned at enrollment; "
+            raise PinnedPolicyChanged("BLOCKED", "the staged validation policy no longer matches the policy pinned at enrollment; "
                                   "nothing is delayed or handed off under a changed policy")
         return plan
 
@@ -6653,7 +6659,7 @@ class Controller(CorrectionEvidence):
             self.gate_plan()
             if self.runtime_active():
                 raise UsageError("runtime transaction active; offline pilot waits for verified release")
-            producer = offline_identity(self.cfg, gate_id)
+            executable, producer = offline_producer(self.cfg, gate_id, self.state["repo_root"])
         gate = (self.cfg.get("gates") or {}).get(gate_id)
         if not gate:
             raise UsageError(f"project {self.cfg['project_id']} declares no gate '{gate_id}'")
@@ -6687,7 +6693,9 @@ class Controller(CorrectionEvidence):
                   + " ".join(argv))
         # each output line is shown as it arrives; the receipt is built exactly as before from stdout then stderr
         observed = {}
-        code, out, err, problem = stream_process(argv, self.state["repo_root"], timeout_s,
+        # Keep the logical declaration in the receipt. Only launch the absolute path we identified.
+        command = [executable, *argv[1:]] if producer is not None else argv
+        code, out, err, problem = stream_process(command, self.state["repo_root"], timeout_s,
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
                                                  may_terminate=lambda: not self.runtime_active(),
                                                  on_start=record_gate_process, observed=observed)
@@ -6712,7 +6720,8 @@ class Controller(CorrectionEvidence):
         if producer is not None:
             receipt["producer"] = producer
             try:
-                intact = not self.runtime_active() and producer == offline_identity(self.cfg, gate_id)
+                intact = not self.runtime_active() and producer == offline_producer(
+                    self.cfg, gate_id, self.state["repo_root"])[1]
             except UsageError:
                 intact = False
             if not intact:
@@ -8571,8 +8580,6 @@ class Controller(CorrectionEvidence):
         reasons, notes = [], []
         if not ready:
             return ["no accepted final review with decision ready_for_owner_review"], notes
-        if self.staged:
-            self.gate_plan()
         if self.state["plan"]["checkpoints"][self.state["checkpoint_index"]]["type"] != "final":
             reasons.append("the active checkpoint is not the final checkpoint")
         ok, why = check_archive_only(self.git, ready["H"], archive_head, self.cfg["transcript_dir"],
@@ -8701,6 +8708,8 @@ class Controller(CorrectionEvidence):
             failed = [c["name"] for c in results if c["conclusion"] in ("failure", "error", "timed_out", "cancelled")]
             if failed:
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
+        if self.state.get("staged_validation"):
+            self.gate_plan()  # after slow remote checks, including after the PR body edit
         return reasons, notes
 
     def retire_receipts(self, why, keep=None):
@@ -8815,8 +8824,7 @@ class Controller(CorrectionEvidence):
         raise Stop("PAUSED", f"qualification proof for {short(ready['H'])} is missing or invalid ({why}); nothing was "
                              "archived or handed off. Run `qualify` to establish it again")
 
-    def invalidate_ready(self, why):
-        self.retire_receipts(f"Ready result invalidated: {why}")
+    def withdraw_ready(self, why):
         ready = self.state.get("ready_review")
         self.state.setdefault("superseded_ready", []).append({**(ready or {}), "why": why, "at": now_iso()})
         if self.state.get("provisional_review"):
@@ -8825,6 +8833,10 @@ class Controller(CorrectionEvidence):
         self.state.update(ready_review=None, last_report_for=None, develop_context="needs_report",
                           provisional_review=None, qualification=None)
         self.transition("develop", "ready result invalidated: " + why)
+
+    def invalidate_ready(self, why):
+        self.retire_receipts(f"Ready result invalidated: {why}")
+        self.withdraw_ready(why)
         raise Stop("PAUSED", f"material change after the ready review ({why}); the new candidate needs a developer "
                              "report and a fresh review")
 
@@ -8835,6 +8847,21 @@ class Controller(CorrectionEvidence):
         ready = self.state.get("ready_review")
         if not ready:
             raise Stop("PAUSED", "no ready review to finalize")
+        try:
+            if self.state.get("staged_validation"):
+                self.gate_plan()
+            return self._finalize(ready)
+        except PinnedPolicyChanged:
+            # Save both corrections and revoke readiness together, even if GitHub goes away.
+            why = "Gate inputs or policy changed since enrollment. The handoff is no longer current."
+            with self.txn():
+                self.queue_public_op("retire_receipts", why=why)
+                self.queue_public_op("pr_body", text=why)
+                self.withdraw_ready(why)
+            self.settle_publications()
+            raise
+
+    def _finalize(self, ready):
         if self.staged:  # nothing is archived or handed off before the complete requirement is proven on H
             if self.first_staged_archive_pending(ready):
                 problems = self.ready_binding_problems(ready)
@@ -9557,28 +9584,34 @@ def offline_inputs(cfg, name):
     return inputs
 
 
-def offline_identity(cfg, name):
+def offline_producer(cfg, name, repo_root):
     """Bind one receipt to its producer. H already identifies repository inputs.
     Only the digest is persisted. An absent environment key differs from an empty value."""
     inputs = offline_inputs(cfg, name)
     gate = cfg["gates"][name]
     try:
-        files = [resolve_exe(gate["argv"][0]), *inputs["files"]]
+        candidate = gate["argv"][0].replace("{repo_root}", repo_root)
+        if not is_command_name(candidate) and not is_fully_qualified(candidate):
+            candidate = os.path.join(repo_root, candidate)
+            if not is_fully_qualified(candidate):
+                raise UsageError(f"ambiguous executable for offline gate {name}")
+        executable = resolve_exe(candidate, literal=True)
+        files = [executable, *inputs["files"]]
         values = [name, gate, cfg["runtime_lock_paths"],
                   [(str(Path(f).resolve(strict=True)), sha256_file(Path(f))) for f in files],
                   [(key, os.environ.get(key)) for key in inputs["environment"]]]
     except (OSError, ValueError, RuntimeError) as exc:
         raise UsageError(f"cannot identify external inputs for offline gate {name}") from exc
-    return sha256_text(json.dumps(values, sort_keys=True))
+    return executable, sha256_text(json.dumps(values, sort_keys=True))
 
 
-def staged_policy_digest(cfg, required):
+def staged_policy_digest(cfg, required, repo_root):
     """Identity of the staged policy an enrollment pinned: the opt-in, the complete requirement and the definitions of
     the gates it names."""
     gates = cfg.get("gates") or {}
     deferred = (cfg.get("staged_validation") or {}).get("deferred_gates") or []
     named = sorted(set(project_required_gates(cfg)) | set(deferred if isinstance(deferred, list) else []))
-    return sha256_text(json.dumps({**({"producers": {g: offline_identity(cfg, g) for g in required}} if
+    return sha256_text(json.dumps({**({"producers": {g: offline_producer(cfg, g, repo_root)[1] for g in required}} if
                                       (cfg.get("staged_validation") or {}).get("mode") == OFFLINE_PILOT else {}),
                                    "staged_validation": cfg.get("staged_validation"),
                                    "required_gates": project_required_gates(cfg),
@@ -10377,9 +10410,9 @@ def enroll(args, github=None, root=HERE, developer=None):
         raise UsageError(f"project {cfg['project_id']} does not allow enrollment: {cfg.get('enrollment_blocked_reason')}")
     continuation_terms(cfg, args)  # refuse invalid owner limits before any side effect
     plan = load_plan(args.plan, root)
-    staged = enrollment_staged_policy(cfg, plan, args.mode, getattr(args, "sprint", None))
     git = Git(args.worktree)
     top = git.toplevel()
+    staged = enrollment_staged_policy(cfg, plan, args.mode, getattr(args, "sprint", None), top)
     branch = git.branch()
     if not re.match(cfg["branch_pattern"], branch):
         raise UsageError(f"branch {branch} is outside the approved pattern {cfg['branch_pattern']}")
@@ -10437,7 +10470,7 @@ def enroll(args, github=None, root=HERE, developer=None):
             raise
 
 
-def enrollment_staged_policy(cfg, plan, mode, sprint):
+def enrollment_staged_policy(cfg, plan, mode, sprint, repo_root):
     """The staged validation policy a new enrollment pins, or None (normal behavior). A project that opts in can be
     enrolled only as an ordinary foreground enrollment with a single final checkpoint; anything else is refused before
     anything is created. A checkpoint that requires every delayed gate early leaves no effective delay, so the
@@ -10454,9 +10487,10 @@ def enrollment_staged_policy(cfg, plan, mode, sprint):
         gates = staged_gate_plan(cfg, plan["checkpoints"][0])
     except UsageError as exc:
         raise UsageError(f"enrollment refused; nothing was created: {exc}") from exc
-    if not gates["deferred"]:
+    pilot = cfg["staged_validation"]["mode"]
+    if not gates["deferred"] and pilot != OFFLINE_PILOT:
         return None
-    return {"mode": cfg["staged_validation"]["mode"], **gates, "policy_sha256": staged_policy_digest(cfg, gates["required"]),
+    return {"mode": pilot, **gates, "policy_sha256": staged_policy_digest(cfg, gates["required"], repo_root),
             "pinned_at": now_iso()}
 
 

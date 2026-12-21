@@ -1370,7 +1370,13 @@ def changed_examples(ledger, dispositions, changed_paths, head, history, read):
         path, line = location.get("file"), location.get("line")
         if item["disposition"] != "fixed" or path not in changed_paths or type(line) is not int or line < 1:
             continue
-        revisions = [commit for n, commit in history if n >= (entry.get("first_round") or 1)] + [head]
+        # A restatement gives coordinates on its own reviewed commit. The complete
+        # history below remains authoritative for rejecting recycled source content.
+        origin = entry.get("finding_round")
+        anchors = [i for i, (n, _) in enumerate(history) if n == origin]
+        if type(origin) is not int or len(anchors) != 1:
+            continue  # ambiguous legacy location: require explicit evidence
+        revisions = [commit for _, commit in history[anchors[0]:]] + [head]
         index = line - 1
         for before, after in zip(revisions, revisions[1:]):
             old, current = rows(before, path), rows(after, path)

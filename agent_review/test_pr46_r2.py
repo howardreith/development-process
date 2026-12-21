@@ -264,3 +264,171 @@ class StopAndPush(unittest.TestCase):
         self.assertTrue((env.dir / "STOP").is_file())
         self.assertNotEqual(old_head, new_head)
         self.assertEqual((True, old_head), (code != tc.ar.EXIT_OK, original_pr(7)["headRefOid"]), out)
+
+
+class GateProof(StagedFixture, unittest.TestCase):
+    def setUp(self):
+        root = self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.quick = root / 'quick.py'
+        self.gates = {}
+        for gate in ['quick', 'full']:
+            script = root / (gate + '.py')
+            script.write_text("print('pass')", encoding="utf8")
+            self.gates[gate] = {"argv": [sys.executable, str(script)], "qualification": "deterministic_offline",
+                                "offline_inputs": {"files": [str(script)], "environment": ["PATH"]}}
+        self.config = {"runtime_lock_paths": [str(root / "lab.lock")], "planning_landmarks": LANDMARKS,
+                       "staged_validation": {"mode": "guarded_offline", "deferred_gates": ["full"]}}
+
+    def fixture(self, all_early=False):
+        return self.make_env(max_rounds=None, cfg=self.config, extra_gates=self.gates,
+                             checkpoint_gates=['full'] if all_early else None)
+
+    def staged_review(self, env):
+        self.verify(env, "quick")
+        env.reviewer.script.append({"decision": STAGED})
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_OK, code, out)
+
+    def test_control_all_early_unchanged_inputs_allow_one_handoff(self):
+        env = self.fixture(all_early=True)
+        self.verify(env, "quick")
+        self.verify(env, "full")
+        env.reviewer.script.append({"decision": "ready_for_owner_review"})
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        code, out = self.cli(env, "finalize")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(1, len(self.handoffs(env)))
+
+    def test_all_early_producers_stay_bound(self):
+        env = self.fixture(all_early=True)
+        self.verify(env, "quick")
+        self.verify(env, "full")
+        self.quick.write_text("raise SystemExit(1)", encoding="utf8")
+        env.reviewer.script.append({'decision': 'ready_for_owner_review'})
+        code, out = self.review(env)
+        if code == ar.EXIT_OK:
+            code, out = self.cli(env, "finalize")
+        self.assertEqual(0, len(self.handoffs(env)), f"stale quick led to {out.get('result')}")
+
+    def test_input_drift_during_status_update_retires_handoff(self):
+        env = self.fixture()
+        self.staged_review(env)
+        original = env.gh.edit_body
+
+        def edit(number, body_file):
+            original(number, body_file)
+            if 'awaiting owner review' in env.gh.body:
+                self.quick.write_text("raise SystemExit(1)", encoding="utf8")
+
+        env.gh.edit_body = edit
+        code, out = self.cli(env, 'qualify')
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertIn('SystemExit', self.quick.read_text(encoding='utf8'))
+        restarted = env.controller().state
+        self.assertIsNone(restarted.get("ready_review"))
+        self.assertIsNone(restarted.get("handoff"))
+        self.assertFalse(restarted.get("public_ops"))
+        self.assertTrue(any(p["state"] == "superseded" for k, p in restarted["publications"].items()
+                            if ar.VERDICT_KEY_RE.fullmatch(k) and k.startswith("final-status-")))
+        self.assertEqual((False, True), ('awaiting owner review' in env.gh.body,
+                                         any('correction' in s for s in env.gh.headings())),
+                         "The body and the receipt must both reflect lost readiness.")
+
+    def test_correction_survives_interruption_after_publication(self):
+        env = self.fixture()
+        self.staged_review(env)
+        original = env.gh.edit_body
+
+        def interrupt(number, body_file):
+            original(number, body_file)
+            if "awaiting owner review" in env.gh.body:
+                self.quick.write_text("raise SystemExit(1)", encoding="utf8")
+                raise KeyboardInterrupt
+
+        env.gh.edit_body = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli(env, "qualify")
+        self.assertIn("awaiting owner review", env.gh.body)
+
+        def unavailable(number, body_file):
+            raise OSError("simulated PR outage during correction")
+
+        env.gh.edit_body = unavailable
+        self.assertNotEqual(ar.EXIT_OK, self.cli(env, "finalize")[0])
+        state = env.controller().state
+        self.assertIsNone(state["ready_review"])
+        self.assertTrue(state["public_ops"])
+        env.gh.edit_body = original
+        code, out = self.cli(env, "settle-publications")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertNotIn("awaiting owner review", env.gh.body)
+        self.assertEqual(1, sum("correction" in h for h in env.gh.headings()))
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertFalse(env.controller().state.get("public_ops"))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX relative executable fixture')
+    def test_gate_executable_is_checked_in_its_launch_directory(self):
+        cwd = self.root / 'controller'
+        cwd.mkdir()
+        self.enterContext(contextlib.chdir(cwd))
+        self.gates['quick'].update(argv=['../quick'], offline_inputs={'files': [], 'environment': ['PATH']})
+        def executable(path, code):
+            path.write_text(f'#!/bin/sh\nexit {code}\n', encoding='utf8')
+            path.chmod(0o755)
+        # Both files exist before enrollment. Only the worktree-relative executable can pass.
+        executable(self.root / 'quick', 1)
+        cfg = dict(self.config, gates=self.gates, required_gates=['quick', 'full'])
+        env = Env('foreground', cfg_overrides=cfg, plan=FINAL, auto_enroll=False)
+        self.addCleanup(env.cleanup)
+        actual = env.work.parent / 'quick'
+        executable(actual, 0)
+        env.dir, _ = ar.enroll(env.args(), github=env.gh, root=env.wf, developer=env.developer)
+        self.staged_review(env)
+        executable(actual, 1)
+        code, out = self.cli(env, 'qualify')
+        self.assertEqual(0, len(self.handoffs(env)), f"stale quick led to {out.get('result')}")
+
+
+class RestatedLocation(ConvergenceFixture, unittest.TestCase):
+    def setUp(self):
+        env = self.env = Env("foreground", max_rounds=None, plan=FINAL,
+                             cfg_overrides={"planning_landmarks": LANDMARKS})
+        self.addCleanup(env.cleanup)
+        self.change(env, text="value = 0\nother = 5\n")
+        self.first_round(env)
+        head = self.change(env, text="DEBUG = False\nvalue = 1\nother = 5\n")
+        self.reject()
+        delta = [{"kind": "source", "reference": "feature.txt:2", "finding_ids": ["R1-F1"],
+                  "shows": "value now equals one"}]
+        code, out = self.review(env, [fixed("R1-F1", head)], delta)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
+        location = self.state(env)["findings"]["R1-F1"]["finding"]["location"]
+        self.assertEqual({"file": "feature.txt", "line": 2}, location)
+
+    def reject(self):
+        updated = dict(finding("R1-F1"), location={"file": "feature.txt", "line": 2})
+        self.env.reviewer.script.append({"decision": "changes_required", "findings": [updated],
+                                         "assessments": [("R1-F1", "fix_rejected")]})
+
+    def test_unrelated_edit_below_restated_finding_cannot_earn_review(self):
+        head = self.change(self.env, text="DEBUG = False\nvalue = 1\nother = 6\n")
+        self.reject()
+        code, out = self.review(self.env, [fixed("R1-F1", head)])
+        self.assertEqual(2, len(self.env.reviewer.calls), "the line below the finding earned another review")
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+
+    def test_replacement_at_restated_line_earns_review(self):
+        head = self.change(self.env, text="DEBUG = False\nvalue = 2\nother = 5\n")
+        self.env.reviewer.script.append({"decision": "ready_for_owner_review",
+                                         "assessments": [("R1-F1", "fix_verified")]})
+        code, out = self.review(self.env, [fixed("R1-F1", head)])
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(3, len(self.env.reviewer.calls))
+
+    def test_recycling_pre_restatement_value_requires_explicit_evidence(self):
+        head = self.change(self.env, text="DEBUG = False\nvalue = 0\nother = 5\n")
+        code, out = self.review(self.env, [fixed("R1-F1", head)])
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertEqual(2, len(self.env.reviewer.calls))
