@@ -152,7 +152,7 @@ class GateHistory(unittest.TestCase):
         self.exercise(guarded=True, truncate=False, fail=False)
 
 
-class FinalRead(unittest.TestCase):
+class HandoffFixture:
     staged = True
 
     def fixture(self):
@@ -171,6 +171,70 @@ class FinalRead(unittest.TestCase):
         env.gh.body = "Owner's draft"
         return t, env, head
 
+    def direct_retry(self, delivered, *, producer=False, outage=False):
+        t, env, head = self.fixture()
+        post, comments = env.gh.post_comment, env.gh.comments
+        log = env.controller().gate_status(head)["quick"][1][0].with_suffix(".log")
+        pending = []
+
+        def defer(number, path):
+            if " key=final-status-" in Path(path).read_text(encoding="utf8").splitlines()[0]:
+                pending.append((number, path))
+                raise KeyboardInterrupt  # neither an acknowledgement nor a visible comment
+            return post(number, path)
+
+        def unavailable(number):
+            raise OSError("simulated outage while checking receipt delivery")
+
+        env.gh.post_comment = defer
+        with self.assertRaises(KeyboardInterrupt):
+            t.cli(env, "qualify" if self.staged else "finalize")
+        env.gh.post_comment = post
+        self.assertEqual(1, len(pending))
+        self.assertEqual("finalize", env.controller().state["phase"])
+        owner = env.gh.body = "Keep this owner edit\n" + env.gh.body
+        if producer:
+            t.quick.write_text("print('different input')", encoding="utf8")
+        else:
+            log.unlink()
+        if outage:
+            env.gh.comments = unavailable
+        command = "qualify" if producer else "finalize"
+        code, out = t.cli(env, command)  # directly retry before settlement
+        env.gh.comments = comments
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        ctl = env.controller()
+        self.assertIsNone(ctl.state["ready_review"])
+        self.assertEqual("develop", ctl.state["phase"])
+        self.assertEqual(head, ctl.state["superseded_ready"][-1]["H"])
+        self.assertFalse(t.handoffs(env))
+        self.assertFalse(any("handoff above is not current" in h for h in env.gh.headings()))
+        self.assertEqual(owner, env.gh.body)
+        code, out = t.cli(env, "settle-publications")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertTrue(out["unresolved"])
+        self.assertFalse(any("handoff above is not current" in h for h in env.gh.headings()))
+        if delivered:
+            post(*pending.pop())  # only now does the original request reach the simulated PR
+        else:
+            code, out = t.cli(env, "settle-publications", "--confirm-absent")
+            self.assertEqual(ar.EXIT_OK, code, out)
+            self.assertTrue(out["cleared_absent"])
+        for _ in range(2):
+            code, out = t.cli(env, "settle-publications")
+            self.assertEqual(ar.EXIT_OK, code, out)
+            self.assertEqual([], out["pending_publications"])
+            self.assertEqual(owner, env.gh.body)
+            receipts = t.handoffs(env)
+            corrections = [c for c in env.gh.comments_list if "handoff above is not current" in c["body"]]
+            self.assertEqual((int(delivered), int(delivered)), (len(receipts), len(corrections)))
+            if delivered:
+                self.assertLess(receipts[0]["id"], corrections[0]["id"])
+            self.assertFalse(env.controller().state.get("handoff"))
+            self.assertEqual(1, len(env.reviewer.calls))
+
+
+class FinalRead(HandoffFixture, unittest.TestCase):
     def interrupted_comment(self, fault):
         t, env, head = self.fixture()
         post = env.gh.post_comment
@@ -243,6 +307,45 @@ class FinalRead(unittest.TestCase):
 
     def test_interrupted_comment_never_stored(self):
         self.interrupted_comment("absent")
+
+    def test_direct_retry_late_receipt(self):
+        self.direct_retry(True)
+
+    def test_direct_retry_confirmed_absence(self):
+        self.direct_retry(False)
+
+    def test_direct_retry_listing_unavailable(self):
+        self.direct_retry(True, outage=True)
+
+    def test_direct_retry_after_stored_edit(self):
+        t, env, head = self.fixture()
+        edit = env.gh.edit_body
+
+        def stored(number, path):
+            edit(number, path)
+            raise KeyboardInterrupt
+
+        def unavailable(number, path):
+            raise OSError("simulated description outage")
+
+        env.gh.edit_body = stored
+        with self.assertRaises(KeyboardInterrupt):
+            t.cli(env, "qualify" if self.staged else "finalize")
+        self.assertIn("awaiting owner review", env.gh.body)
+        env.gh.body = "Keep owner changes\n" + env.gh.body
+        env.controller().gate_status(head)["quick"][1][0].with_suffix(".log").unlink()
+        env.gh.edit_body = unavailable
+        self.assertNotEqual(ar.EXIT_OK, t.cli(env, "finalize")[0])
+        self.assertIsNone(env.controller().state["ready_review"])
+        self.assertTrue(env.controller().state["public_ops"])
+        env.gh.edit_body = edit
+        for _ in range(2):
+            self.assertEqual(ar.EXIT_OK, t.cli(env, "settle-publications")[0])
+            self.assertTrue(env.gh.body.startswith("Keep owner changes\nOwner's draft"))
+            self.assertNotIn("awaiting owner review", env.gh.body)
+            self.assertEqual(1, sum("handoff above is not current" in h for h in env.gh.headings()))
+            self.assertFalse(env.controller().state.get("public_ops"))
+        self.assertEqual(1, len(env.reviewer.calls))
 
     def lost_edit(self, stop):
         t, env, head = self.fixture()
@@ -361,6 +464,14 @@ class FinalRead(unittest.TestCase):
 
     def test_interrupted_correction_after_stop(self):
         self.exercise("stop", interrupt=True)
+
+
+class GuardedDirectRetry(HandoffFixture, unittest.TestCase):
+    def test_direct_retry_producer_changed_late_receipt(self):
+        self.direct_retry(True, producer=True)
+
+    def test_direct_retry_producer_changed_absence(self):
+        self.direct_retry(False, producer=True)
 
 
 class OrdinaryFinalRead(FinalRead):

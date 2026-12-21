@@ -181,6 +181,13 @@ a delivered comment once. If delivery is uncertain, check GitHub and use
 `--confirm-absent` only for an absent comment. Settlement never posts the
 original handoff. Explicit resume rechecks the review and gates.
 
+If a direct retry finds missing proof or a changed gate input before
+GitHub lists the comment, the review is withdrawn locally. Keep the
+dispatch record. A later visible comment needs one correction after it
+appears. A confirmed absent comment needs none. If the description
+edit already began, check its correction too, even when delivery of
+the earlier comment is known.
+
 If the timeout record lacks a reliable exit observation or a definite
 answer about open output streams, check that no descendant is still
 running. Only then use `qualify --rerun-unknown`. An intact timeout with

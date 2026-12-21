@@ -928,7 +928,11 @@ the opt-in still demands every gate.
   revalidate the handoff. Persist receipt recovery with the dispatch
   marker before the first handoff comment POST. Authenticate uncertain
   delivery before correcting a visible receipt. A confirmed absent receipt
-  needs no correction. Extend recovery to both public claims before sending
+  needs no correction. A direct retry that revokes readiness must preserve
+  the pending dispatch identity even during a GitHub outage. Retire a
+  delivered receipt only after reconciling all dispatched parts. Keep
+  the description intact when the affirmative edit never started.
+  Extend recovery to both public claims before sending
   an affirmative description edit. Clear the corrections only with the saved handoff
   or replace them atomically with more specific corrections. An ambiguous
   edit must be recoverable through settlement alone. Missing proof at the

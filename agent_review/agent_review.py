@@ -8963,18 +8963,25 @@ class Controller(CorrectionEvidence):
             reasons.append("a runtime transaction lock appeared during readiness checks")
         return reasons, notes
 
-    def retire_receipts(self, why, keep=None):
+    def retire_receipts(self, why, keep=None, *, receipt_key=None):
         """Any unsuperseded handoff receipt stops being current. The correction for a visible receipt is persisted
         before the receipt is marked superseded, so an interruption can never lose it; queued corrections are sent
         by settle_publications."""
         for key, pub in list(self.state.get("publications", {}).items()):
-            if not key.startswith("final-status-") or not VERDICT_KEY_RE.match(key) or pub["state"] == "superseded" \
-                    or key == keep:
+            if (not key.startswith("final-status-") or not VERDICT_KEY_RE.fullmatch(key)
+                    or pub["state"] in ("superseded", "withdrawn") or key == keep
+                    or (receipt_key is not None and key != receipt_key)):
                 continue
-            uncertain = any(part.get("posting_since") and not part.get("comment_id") for part in pub["parts"])
-            if pub["state"] == "posted" or self.visible_parts(key, pub) or uncertain:  # may still appear
+            # Never send the only correction ahead of a delayed POST. Check every
+            # dispatched part, including an unacknowledged tail of a multipart receipt.
+            visible = self.visible_parts(key, pub)
+            if any(p.get("posting_since") and not p.get("comment_id") for p in pub["parts"]):
+                raise Stop("PAUSED", f"delivery of {key} remains uncertain; settle publications first")
+            if visible:
                 self.queue(f"{key}-retired", f"### Workflow — correction — the owner-review handoff above is not "
                                              f"current\n\n{why}\n\n_Automated workflow status; not a human review._\n")
+            elif key == receipt_key and self.state.get("ready_review"):
+                continue  # confirmed absent: only a revalidated finalize may send it
             pub["state"] = "superseded"
             self.save()
         self.settle_publications()
@@ -9023,18 +9030,8 @@ class Controller(CorrectionEvidence):
         try:
             while self.state.get("public_ops"):
                 item = self.state["public_ops"][0]
-                if item.get("receipt_key"):
-                    # A dispatch marker is not proof of delivery. Reconcile a lost
-                    # acknowledgement before correcting, or wait for confirmed absence.
-                    key = item["receipt_key"]
-                    pub = self.state["publications"][key]
-                    if pub["state"] not in ("withdrawn", "superseded"):
-                        if self.visible_parts(key, pub):
-                            self.retire_receipts(item["why"])
-                        elif any(p.get("posting_since") for p in pub["parts"]):
-                            raise Stop("PAUSED", f"delivery of {key} remains uncertain; settle publications first")
-                elif item["op"] == "retire_receipts":
-                    self.retire_receipts(item["why"])
+                if item["op"] == "retire_receipts":
+                    self.retire_receipts(item["why"], receipt_key=item.get("receipt_key"))
                 elif item["op"] == "pr_body":
                     self.update_pr_body(item["text"])
                 ops = self.state.get("public_ops") or []
@@ -9108,10 +9105,18 @@ class Controller(CorrectionEvidence):
         self.state["public_ops"] = [op for op in self.state.get("public_ops", []) if not op.get("handoff_fallback")]
 
     def correct_handoff(self, why, text, *, withdraw=False):
-        """Persist both corrections before either network write. Temporary holds retain the accepted review."""
+        """Revoke local authority independently of delivery. Temporary holds retain the accepted review."""
         with self.txn():
-            self.clear_handoff_fallback()
-            self.queue_handoff_correction(why, text)
+            receipt = next((op for op in self.state.get("public_ops", [])
+                            if op.get("handoff_fallback") and op.get("receipt_key")), None)
+            if receipt:
+                # The description edit has not started. Keep the dispatch identity
+                # through proof loss, changed policy, STOP and publication outages.
+                receipt.pop("handoff_fallback")
+                receipt["why"] = why
+            else:
+                self.clear_handoff_fallback()
+                self.queue_handoff_correction(why, text)
             if withdraw:
                 self.withdraw_ready(why)
             self.state.update(status="PAUSED", status_reason=why)
