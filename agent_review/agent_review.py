@@ -4763,12 +4763,19 @@ class Controller(CorrectionEvidence):
                                     self.require_sprint_time()
                                 if handoff:
                                     self.require_runtime_idle()
+                                    # Commit recovery intent in the same save as the first dispatch.
+                                    # Even the receipt alone makes a public claim.
+                                    if not any(op.get("receipt_key") == key for op in self.state.get("public_ops", [])):
+                                        self.queue_public_op("retire_receipts", receipt_key=key, handoff_fallback=True,
+                                                             why="Handoff publication did not finish.")
                             part["posting_since"] = now_iso()
                             self.save()  # durable dispatch before POST; reconciliation never dispatches blindly
                         try:
                             tentative = self.gh.post_comment(number, part["body_file"])
                         except NotDelivered:
                             part.pop("posting_since", None)  # definitely not stored: a later POST is safe
+                            if handoff and not any(p.get("comment_id") or p.get("posting_since") for p in record["parts"]):
+                                self.clear_handoff_fallback()
                             self.save()
                             raise
                         if tentative.get("user") not in (None, self.cfg["expected_actor"]):
@@ -6322,8 +6329,8 @@ class Controller(CorrectionEvidence):
         if (type(data.get("exit_code")) is not int or data["exit_code"] != 0
                 or data.get("worktree_unchanged") is not True or data.get("passed") is not True
                 or any(data.get(k) for k in ("inconclusive", "launch_problem", "output_incomplete",
-                                             "output_unresolved", "producer_changed", "runtime_hold"))
-                or data.get("observed_exit") is not None):
+                                             "producer_changed", "runtime_hold"))
+                or "observed_exit" in data or "output_unresolved" in data):
             problems.append("did not pass")
         if self.verified_receipt_log(path, data) is None:
             problems.append("log missing or altered")
@@ -6407,13 +6414,31 @@ class Controller(CorrectionEvidence):
         # observed nonzero exits remain binding through known_failures even if this
         # receipt is later unreadable or inconsistent.
         if (data.get("passed") is not False or type(data.get("worktree_unchanged")) is not bool
-                or "exit_code" not in data or (data["exit_code"] is not None and type(data["exit_code"]) is not int)
-                or (data["exit_code"] is not None and data.get("observed_exit") is not None)):
+                or "exit_code" not in data or (data["exit_code"] is not None and type(data["exit_code"]) is not int)):
             return "unknown"
+        # Only a timeout records the pre-termination poll and whether the readers
+        # settled. Neither observation can be inferred from the other or from a dead PID.
+        timeout = ("observed_exit" in data or "output_unresolved" in data
+                   or data.get("inconclusive") == "timeout" or data.get("output_incomplete") == "timeout")
+        if timeout:
+            observed = data.get("observed_exit")
+            if (data["exit_code"] is not None or "launch_problem" in data or "observed_exit" not in data
+                    or (observed is not None and type(observed) is not int)
+                    or type(data.get("output_unresolved")) is not bool):
+                return "unknown"
+            if observed not in (None, 0):
+                return ("failed" if data.get("output_incomplete") == "timeout" and "inconclusive" not in data
+                        else "unknown")
+            if data.get("inconclusive") != "timeout" or "output_incomplete" in data:
+                return "unknown"
+            return "unknown" if "log missing or altered" in problems else "inconclusive"
         if data.get("launch_problem"):
             return "not_started"
-        natural = data["exit_code"] if data["exit_code"] is not None else data.get("observed_exit")
-        if type(natural) is int and natural != 0:
+        if data["exit_code"] is None:
+            return "unknown"
+        if data["exit_code"] != 0:
+            if "inconclusive" in data:
+                return "unknown"
             return "failed"  # the intact receipt proves the failure even when its log can no longer prove anything
         if "log missing or altered" in problems:
             return "unknown"
@@ -6488,7 +6513,7 @@ class Controller(CorrectionEvidence):
         if kind == "inconclusive":
             if data.get("output_unresolved"):
                 return "unsettled", path.name  # its output was still held open: a descendant may still run
-            if not data.get("gate_pid"):
+            if type(data.get("gate_pid")) is not int or not 0 < data["gate_pid"] <= 0x7fffffff:
                 return "unknown", path.name  # its process was never recorded: cleanup cannot be shown to be settled
             if pid_alive(data["gate_pid"]):
                 return "running", path.name
@@ -8998,7 +9023,17 @@ class Controller(CorrectionEvidence):
         try:
             while self.state.get("public_ops"):
                 item = self.state["public_ops"][0]
-                if item["op"] == "retire_receipts":
+                if item.get("receipt_key"):
+                    # A dispatch marker is not proof of delivery. Reconcile a lost
+                    # acknowledgement before correcting, or wait for confirmed absence.
+                    key = item["receipt_key"]
+                    pub = self.state["publications"][key]
+                    if pub["state"] not in ("withdrawn", "superseded"):
+                        if self.visible_parts(key, pub):
+                            self.retire_receipts(item["why"])
+                        elif any(p.get("posting_since") for p in pub["parts"]):
+                            raise Stop("PAUSED", f"delivery of {key} remains uncertain; settle publications first")
+                elif item["op"] == "retire_receipts":
                     self.retire_receipts(item["why"])
                 elif item["op"] == "pr_body":
                     self.update_pr_body(item["text"])
@@ -9208,6 +9243,7 @@ class Controller(CorrectionEvidence):
         # An affirmative edit may reach GitHub without an acknowledgement. Until the
         # handoff commits, every restart must withdraw both claims before continuing.
         with self.txn():
+            self.clear_handoff_fallback()
             self.queue_handoff_correction("Handoff publication did not finish.",
                                           "handoff interrupted pending revalidation", handoff_fallback=True)
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "

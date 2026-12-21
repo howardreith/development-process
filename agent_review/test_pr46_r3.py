@@ -171,6 +171,79 @@ class FinalRead(unittest.TestCase):
         env.gh.body = "Owner's draft"
         return t, env, head
 
+    def interrupted_comment(self, fault):
+        t, env, head = self.fixture()
+        post = env.gh.post_comment
+        checks = env.gh.commit_checks
+        log = env.controller().gate_status(head)["quick"][1][0].with_suffix(".log")
+        delivered = fault != "absent"
+        stop = fault != "proof"
+
+        def after_ack(sha):
+            env.gh.commit_checks = checks
+            raise KeyboardInterrupt
+
+        def interrupt(number, path):
+            if " key=final-status-" not in Path(path).read_text(encoding="utf8").splitlines()[0]:
+                return post(number, path)
+            env.gh.post_comment = post
+            if delivered:
+                response = post(number, path)
+                if fault == "ack":
+                    env.gh.commit_checks = after_ack
+                    return response
+            raise KeyboardInterrupt
+
+        env.gh.post_comment = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            t.cli(env, "qualify" if self.staged else "finalize")
+        self.assertIs(env.gh.post_comment, post)
+        self.assertEqual(int(delivered), len(t.handoffs(env)))
+        self.assertEqual("Owner's draft", env.gh.body)
+        if stop:
+            env.controller().request_stop(t.eid(env), "STOP after interrupted receipt")
+        else:
+            log.unlink()
+        env.gh.body = "Preserve owner edits\n" + env.gh.body
+        if not delivered:
+            code, out = t.cli(env, "settle-publications")
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            self.assertTrue(out["unresolved"])
+            self.assertFalse(any("correction" in h for h in env.gh.headings()))
+            self.assertEqual(ar.EXIT_OK, t.cli(env, "settle-publications", "--confirm-absent")[0])
+        for _ in range(2):
+            code, out = t.cli(env, "settle-publications")
+            self.assertEqual(ar.EXIT_OK, code, out)
+            self.assertEqual(int(delivered), sum("handoff above is not current" in h for h in env.gh.headings()))
+            self.assertEqual("Preserve owner edits\nOwner's draft", env.gh.body)
+            ctl = env.controller()
+            self.assertFalse(ctl.state.get("handoff"))
+            self.assertFalse(ctl.state.get("public_ops"))
+            self.assertFalse(any(k.startswith("final-status-") and ar.VERDICT_KEY_RE.fullmatch(k)
+                                 and p["state"] == "posted" for k, p in ctl.state["publications"].items()))
+            self.assertEqual(stop, (env.dir / "STOP").is_file())
+        code, out = t.cli(env, "resume", "--reason", "owner checked interruption")
+        if stop:
+            self.assertEqual(ar.EXIT_OK, code, out)
+            self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+            self.assertEqual(int(delivered) + 1, len(t.handoffs(env)))
+        else:
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            self.assertEqual("develop", env.controller().state["phase"])
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_interrupted_comment_then_stop(self):
+        self.interrupted_comment("stop")
+
+    def test_interrupted_comment_then_proof_loss(self):
+        self.interrupted_comment("proof")
+
+    def test_interrupted_comment_after_ack(self):
+        self.interrupted_comment("ack")
+
+    def test_interrupted_comment_never_stored(self):
+        self.interrupted_comment("absent")
+
     def lost_edit(self, stop):
         t, env, head = self.fixture()
         edit = env.gh.edit_body

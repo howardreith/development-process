@@ -860,7 +860,10 @@ the opt-in still demands every gate.
     printing the launcher's words is still a failure;
   - inconclusive: a timeout, lost output, or a 0 exit that changed the
     worktree. An inconclusive run whose output was still held open when the
-    controller stopped reading (`output_unresolved`) is unsettled;
+    controller stopped reading (`output_unresolved`) is unsettled.
+    An automatic timeout retry needs an explicit false value, a consistent
+    pre-termination exit observation and an ended gate process. Missing
+    or conflicting timeout observations are unknown;
   - unknown: a damaged or altered receipt or log, including incomplete
     or contradictory outcome fields. Require an affirmative nonzero exit
     for a known failure. Check for a natural exit after any protected
@@ -922,8 +925,11 @@ the opt-in still demands every gate.
   persist corrections for both the receipt and the PR description together.
   A late STOP also requires both corrections, but preserves a valid review
   and completed gates. Settlement does not consume STOP. Owner resume must
-  revalidate the handoff. Persist the fallback corrections before sending
-  an affirmative description edit. Clear them only with the saved handoff
+  revalidate the handoff. Persist receipt recovery with the dispatch
+  marker before the first handoff comment POST. Authenticate uncertain
+  delivery before correcting a visible receipt. A confirmed absent receipt
+  needs no correction. Extend recovery to both public claims before sending
+  an affirmative description edit. Clear the corrections only with the saved handoff
   or replace them atomically with more specific corrections. An ambiguous
   edit must be recoverable through settlement alone. Missing proof at the
   first hosted read after archiving also returns to development, preserving

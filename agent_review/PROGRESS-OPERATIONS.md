@@ -174,3 +174,15 @@ release and checks for a natural exit before it tries termination. A
 nonzero exit observed during the wait requires a corrected commit. A zero
 exit after the deadline still needs fresh proof. Missing or contradictory
 outcome fields cannot establish either success or a permanent failure.
+
+The handoff comment can reach GitHub before the description changes.
+Run `settle-publications` after an interruption at either step. It corrects
+a delivered comment once. If delivery is uncertain, check GitHub and use
+`--confirm-absent` only for an absent comment. Settlement never posts the
+original handoff. Explicit resume rechecks the review and gates.
+
+If the timeout record lacks a reliable exit observation or a definite
+answer about open output streams, check that no descendant is still
+running. Only then use `qualify --rerun-unknown`. An intact timeout with
+closed output can retry after the gate process exits. An independently
+recorded nonzero exit still requires a corrected candidate.

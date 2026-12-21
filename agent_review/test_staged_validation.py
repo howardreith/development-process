@@ -1000,7 +1000,14 @@ from pathlib import Path
 flag, status, folder = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 if flag.exists():
     # inherits stdout and stderr; it outlives the capture deadline and the controller's grace after it
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], cwd=folder)
+    child = subprocess.Popen([sys.executable, "-c",
+                              "import time, pathlib\n"
+                              "if not pathlib.Path('controlled').exists(): time.sleep(15)\n"
+                              "else:\n"
+                              "    end = time.monotonic() + 60\n"
+                              "    while not pathlib.Path('release').exists() and time.monotonic() < end: time.sleep(.1)"],
+                             cwd=folder)
+    (Path(folder) / "child.pid").write_text(str(child.pid))
     print("parent exits", status, flush=True)
     sys.exit(status)
 print("passed", flush=True)
@@ -1048,6 +1055,13 @@ class OpenOutputTests(ProvisionalFixture, unittest.TestCase):
         self.assertEqual(ar.EXIT_USAGE, code, out)
         self.assertEqual(1, len(self.receipts(env, head)))
         self.assertEqual([], self.handoffs(env))
+        # Damaging the timeout metadata cannot undo the independently recorded exit.
+        path, = (env.dir / "evidence").glob("gate-full-*.json")
+        receipt["inconclusive"] = "timeout"
+        ar.atomic_write_json(path, receipt)
+        ctl = env.controller()
+        self.assertEqual("unknown", ctl.receipt_kind(path, ar.read_json(path), head))
+        self.assertTrue(ctl.known_failures(head, ["full"])[0][1].endswith(".pending"))
 
     def test_an_open_stream_after_a_zero_exit_holds_until_an_explicit_rerun(self):
         env = self.holding_env(0)
@@ -1066,6 +1080,59 @@ class OpenOutputTests(ProvisionalFixture, unittest.TestCase):
         self.assertEqual(["full"], [r["gate"] for r in self.state(env)["qualification_reruns"]])
         self.assertEqual(2, len(self.receipts(env, head)))
         self.assertEqual(1, len(env.reviewer.calls))
+
+    def damaged_timeout(self, *, contradiction):
+        env = self.holding_env(0)
+        head = self.provisional(env)
+        folder = self.flag.parent
+        (folder / "controlled").touch()
+        pid = None
+        try:
+            code, out = self.cli(env, "qualify")
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            self.assertIn("still held open", out["result"])
+            pid = int((folder / "child.pid").read_text())
+            self.flag.unlink()  # a second launch would pass immediately
+            path, = (env.dir / "evidence").glob("gate-full-*.json")
+            receipt = ar.read_json(path)
+            self.assertEqual((None, 0, True), (receipt["exit_code"], receipt["observed_exit"],
+                                               receipt["output_unresolved"]))
+            for field, value in (("output_unresolved", 0), ("output_unresolved", None),
+                                 ("observed_exit", False), ("exit_code", 0), ("launch_problem", "not started")):
+                ar.atomic_write_json(path, {**receipt, field: value})
+                self.assertEqual("unknown", env.controller().gate_run_state(head, "full")[0], field)
+            if contradiction:
+                receipt["observed_exit"] = 1
+            else:
+                receipt.pop("output_unresolved")
+            ar.atomic_write_json(path, receipt)
+            self.assertTrue(ar.pid_alive(pid))
+            code, out = self.cli(env, "qualify")
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            self.assertIn("cannot be established", out["result"])
+            self.assertEqual("evidence invalid or unknown", self.status(env)["staged_validation"]["gates"]["full"]["result"])
+            self.assertFalse(env.controller().known_failures(head, ["full"]))
+            self.assertEqual(1, len(self.receipts(env, head)))
+            self.assertFalse(self.handoffs(env))
+        finally:
+            (folder / "release").touch()
+            deadline = time.monotonic() + 20
+            while ar.pid_alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+        self.assertFalse(ar.pid_alive(pid))
+        self.assertEqual(ar.EXIT_PAUSED, self.cli(env, "qualify")[0])
+        self.assertEqual(1, len(self.receipts(env, head)))
+        code, out = self.cli(env, "qualify", "--rerun-unknown")
+        self.assertEqual((ar.EXIT_OK, "AWAITING_OWNER_REVIEW"), (code, out["result"]))
+        self.assertEqual([path.name], [r["evidence"] for r in self.state(env)["qualification_reruns"]])
+        self.assertEqual(2, len(self.receipts(env, head)))
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_damaged_timeout_missing_output_observation(self):
+        self.damaged_timeout(contradiction=False)
+
+    def test_damaged_timeout_contradicts_inconclusive(self):
+        self.damaged_timeout(contradiction=True)
 
     def test_a_failure_whose_log_is_gone_still_blocks_the_candidate(self):
         env = self.make_env()
