@@ -464,7 +464,7 @@ def material_member(entry):
                            or imposes_obligation(entry.get("finding") or {})))
 
 
-def repair_history(ledger, owned_ids=(), rounds=()):
+def repair_history(ledger, owned_ids=(), rounds=(), *, group_examples=False):
     """Fold accepted verdicts in order. Established material links survive a later restatement of a basis."""
     parent = {fid: fid for fid in ledger}
     accepted = [r for r in rounds if r.get("status") == "accepted"]
@@ -492,6 +492,12 @@ def repair_history(ledger, owned_ids=(), rounds=()):
         for fid in members:
             entry = snapshot[fid]
             finding = entry.get("finding") or {}
+            if group_examples:
+                location = finding.get("location") or {}
+                trigger, expected = (_norm(finding.get(k) or "") for k in ("trigger", "expected"))
+                if location.get("file") and trigger and expected:
+                    example = ("example", location["file"], trigger, expected)
+                    join(fid, by_ref.setdefault(example, fid))
             links = set(entry.get("related_to") or ()) | set(basis_of(finding).get("related_to") or ())
             for other in links:
                 if other in ever_material:
@@ -1334,3 +1340,34 @@ def uncovered_dispositions(dispositions, new_items):
     covered = {fid for item in new_items for fid in item.get("finding_ids") or []}
     return sorted({d["finding_id"] for d in dispositions
                    if d.get("disposition") in ("fixed", "rebutted", "deferred_optional")} - covered)
+
+
+def approach_key(text):
+    """Historical commit spelling, case and punctuation do not define a new repair method."""
+    return tuple(re.findall(r"\w+", re.sub(r"\b[0-9a-f]{7,64}\b", "", text.casefold())))
+
+
+def changed_examples(ledger, dispositions, changed_paths, head, earlier_heads, read):
+    """Infer a routine repair only at the reviewer's actual cited line. Cross-file repairs and
+    repeated versions need explicit evidence. The reviewer still decides correctness."""
+    def signature(path, row):
+        scanner = _CSHARP_TOKENS if _source_language(path) == "brace" else _HASH_TOKENS
+        return tuple(m.group() for m in scanner.finditer(row)
+                     if not m.group().isspace() and not m.group().startswith(("#", "//", "/*")))
+
+    inferred = set()
+    for item in dispositions:
+        fid = item["finding_id"]
+        location = (ledger.get(fid, {}).get("finding") or {}).get("location") or {}
+        path, line = location.get("file"), location.get("line")
+        if item["disposition"] != "fixed" or path not in changed_paths or type(line) is not int or line < 1:
+            continue
+        current = read(head, path) or []
+        if line > len(current):
+            continue
+        value = signature(path, current[line - 1])
+        if not value or value[0] == "*":
+            continue
+        if not any(value == signature(path, row) for old in earlier_heads for row in read(old, path) or []):
+            inferred.add(fid)
+    return inferred

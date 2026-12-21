@@ -373,6 +373,9 @@ class Env:
                    allowed_remote_urls=[git(self.work, "remote", "get-url", "origin")],
                    push_command=["git", "-C", "{repo_root}", "push", "--quiet", "origin", "HEAD:refs/heads/{branch}"],
                    state_root=str(root / "state"), runtime_lock_paths=[str(root / "runtime.lock")])
+        # These fixtures model pre-upgrade agreements. Their recorded maxima stay binding.
+        if "planning_landmarks" not in (cfg_overrides or {}):
+            cfg["limits"].update(cfg.pop("planning_landmarks"))
         cfg["limits"].update(retry_backoff_seconds=[0, 0], uncertain_send_window_seconds=0)
         cfg["required_gates"] = []  # fixtures opt into gates through their plan (or override this explicitly)
         for key, value in (cfg_overrides or {}).items():
@@ -15013,6 +15016,25 @@ class ForegroundSprintTests(unittest.TestCase):
 
     def extend(self, hours, reason="owner authorization (test)", sprint_id="tabletop-sprint"):
         return ar.extend_foreground_sprint(argparse.Namespace(id=sprint_id, hours=hours, reason=reason))
+
+    def test_open_sprint_activity_shared_by_siblings_without_expiry(self):
+        created = self.create(hours=None, prior=999999)
+        self.assertIsNone(created["remaining_seconds"])
+        self.assertEqual(999999, created["active_seconds"])
+        self.enroll()
+        self.env.controller().require_sprint_time()
+        ar.sprint_activity("tabletop-sprint", "waiting")
+        self.assertEqual("waiting", self.env.controller().status()["sprint"]["activity"])
+        self.env.work, self.env.branch = self.second_work, self.second_branch
+        self.enroll("b", pr=8)
+        ar.sprint_activity("tabletop-sprint", "restoration")
+        second = self.env.controller().status()["sprint"]
+        self.assertIsNone(second["remaining_seconds"])
+        self.assertEqual(999999, second["active_seconds"])
+        self.assertEqual("restoration", second["activity"])
+        self.assertEqual(created["sprint_sha256"], second["sha256"])
+        with self.assertRaisesRegex(ar.UsageError, "no elapsed ceiling"):
+            self.extend(1)
 
     def test_an_owner_extension_reopens_an_exhausted_sprint_without_touching_its_plan(self):
         """On the production clock: a sprint with ten seconds left binds a child, then really expires and the child's

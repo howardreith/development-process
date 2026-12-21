@@ -1,5 +1,11 @@
 # Agent-review mission start: $mission_title
 
+Work authority at dispatch (controller record)
+$work_authority
+
+A planning landmark is advisory. Honor every hard ceiling, deadline, STOP and
+capacity limit. Time, review count and an unchanged result cannot settle a finding.
+
 You are the primary developer for draft PR
 #$pr_number ($pr_url) in `$repository`, working in the worktree
 `$worktree` on branch `$branch` (target `$target`). An independent Codex
@@ -70,7 +76,7 @@ $developer_self_review
   and transactional restoration. Never leave a transaction unrestored.
 - If the file `$stop_file` exists (check with the Read tool, not a shell
   command), finish or restore any active runtime
-  transaction, commit and push coherent work, and return status `paused`.
+  transaction and return status `paused`.
 - Shell permissions are an allowlist matched against the start of each
   command. Run one simple command per tool call from the worktree (no `cd`,
   `&&`, `;` or pipes; those never match). Allowed command prefixes:
@@ -88,3 +94,13 @@ the worktree is clean; `candidate_commit` must be the pushed HEAD;
 references; `runtime_restoration` states whether a runtime transaction ran and
 was restored. Use `blocked`, `needs_owner_decision` or `paused` with a precise
 reason otherwise.
+
+## Safe continuation
+
+Check both the owner STOP file and this invocation's yield file ('$yield_file').
+STOP wins. Finish protected restoration, report the exact state and pause.
+When only yield is requested, finish settling the current coherent checkpoint.
+Return checkpoint_ready only with valid receipts on the pushed commit.
+A blocked operation, lost receipt or uncertain restoration must be reported.
+
+$progress_instructions

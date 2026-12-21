@@ -2906,7 +2906,284 @@ def read_guidance(path, kind="guidance"):
 
 # --------------------------------------------------------------------------- controller
 
-class Controller:
+class CorrectionEvidence:
+    """Shared admission and diagnosis over committed blobs, evidence and accepted review history."""
+
+    def repair_history(self):
+        return review_policy.repair_history(self.state.get("findings", {}), self.owned_ids(), self.state["rounds"],
+                                            group_examples=self.progress_policy)
+
+    def required_repair_diagnoses(self, history=None):
+        """{obligation representative: unsuccessful repair rounds} for every outstanding correctness obligation (a
+        blocking finding, or a defect that is not a follow-up) whose repairs failed at
+        least twice. Findings linked by related_to, or citing the same owned acceptance ID, share one obligation, so
+        changing IDs cannot hide repeated failed repairs. A repair fails when it is rejected, or when a verified repair
+        is followed by a finding that continues the same obligation. Discovery and untouched open findings are not
+        repairs. Legacy headless enrollments keep their earlier behavior."""
+        if not self.progress_policy and self.state.get("mode") != "foreground":
+            return {}
+        ledger = self.state.get("findings", {})
+        groups, failures = history or self.repair_history()
+        members = collections.defaultdict(list)
+        for fid, root in groups.items():
+            members[root].append(fid)
+        required = {}
+        for root, fids in members.items():
+            if not any(ledger[f]["status"] == "open" and (ledger[f].get("blocks_readiness")
+                                                          or review_policy.entry_obligation(ledger[f])) for f in fids):
+                continue
+            corrections, cited, rebuttal_evidence = [], set(), set()
+            coverage = review_policy.SourceCoverage(self.source_witness)
+            rebutted_before = False
+            for r in self.state["rounds"]:
+                if r["status"] != "accepted":
+                    continue
+                failed = failures[r["round"]].intersection(fids)
+                if not failed:
+                    continue
+                mine = [d for d in (r.get("report") or {}).get("dispositions", []) if d["finding_id"] in failed]
+                commits = {c for f in failed for c in ((r.get("fix_commits") or {}).get(f) or [])}
+                rebutted = {d["finding_id"] for d in mine if d["disposition"] == "rebutted"}
+                report = r.get("report") or {}
+                runs = (r.get("policy_inputs") or {}).get("gate_runs") or {}
+                bound, traces, observation_support = set(), [], set()
+                ambiguous = review_policy.ambiguous_observations(report.get("evidence_delta"))
+                for disposition in mine:
+                    if disposition["disposition"] != "rebutted":
+                        continue
+                    ref = disposition["evidence"].strip()
+                    if ref in (r.get("policy_inputs") or {}).get("requirement_refs", []):
+                        bound.add(("contract", ref))
+                    elif (trace := self.source_witness(r["H"], ref)) is not None:
+                        traces.append((trace,))
+                for item in report.get("evidence_delta") or []:
+                    if rebutted.isdisjoint(item["finding_ids"]):
+                        continue
+                    if item["kind"] == "gate":
+                        if self.gate_key(item["reference"]) in runs:
+                            bound.add(review_policy.evidence_label(item, self.gate_key, runs))
+                    elif item["kind"] == "source":
+                        pair = [self.source_witness(r["H"], item["reference"])]
+                        if item.get("support"):
+                            pair.append(self.source_witness(r["H"], item["support"]))
+                        traces.append(pair)
+                    elif item["kind"] == "observation":
+                        label = review_policy.evidence_label(item)
+                        if label not in ambiguous and label in (r.get("policy_inputs") or {}).get("new_evidence", []):
+                            bound.add(("observation", label))
+                        if item.get("support"):
+                            observation_support.add(self.source_witness(r["H"], item["support"]))
+                        continue  # the label determines novelty; its support stays in the obligation's history
+                    else:
+                        bound.add(review_policy.evidence_identity(item))
+                new_source = any(coverage.new_source(*pair) for pair in traces)
+                new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or new_source)
+                attempt = bool(commits - cited or new_rebuttal)
+                if attempt:
+                    corrections.append(r)
+                cited |= commits
+                rebuttal_evidence.update(bound)
+                coverage.remember(r["H"], (trace for pair in traces for trace in pair))
+                coverage.remember(r["H"], observation_support)
+                rebutted_before = rebutted_before or bool(rebutted)
+            if len(corrections) >= 2:
+                required[root] = corrections
+        return required
+
+    def repair_diagnosis_problem(self, report, new_items=None):
+        """Why the report's diagnoses do not satisfy the obligations that need one (None: they do). Each diagnosis
+        answers the five questions and comes with a discriminating observation: a new evidence_delta item bound to
+        the obligation (for a repair, typically the test or gate run that fails before and passes after; for a
+        rebuttal, decisive source or contract evidence)."""
+        supplied = report.get("repair_diagnoses", [])
+        history = self.repair_history()
+        ledger = self.state.get("findings", {})
+        groups = {fid: root for fid, root in history[0].items() if review_policy.material_member(ledger[fid])}
+        diagnoses = {groups.get(d["finding_id"], d["finding_id"]): d for d in supplied}
+        required = self.required_repair_diagnoses(history)
+        if len(supplied) != len(diagnoses) or diagnoses.keys() != required.keys():
+            return ("repair_diagnoses must contain one entry for each required finding: " + ", ".join(sorted(required))
+                    + " (one per obligation; any finding of the obligation may carry it)")
+        for root, corrections in required.items():
+            diagnosis = diagnoses[root]
+            if any(not diagnosis[k].strip() for k in DIAGNOSIS_FIELDS):
+                return f"{root}: every diagnosis field needs a specific answer"
+            fids = {f for f, r in groups.items() if r == root}
+            evidence = diagnosis["new_evidence"].strip()
+            previous = {d["evidence"].strip() for r in corrections for d in r["report"]["dispositions"]
+                        if d["finding_id"] in fids}
+            previous.update(d["new_evidence"].strip() for r in corrections for d in r["report"].get("repair_diagnoses", [])
+                            if groups.get(d["finding_id"], d["finding_id"]) == root)
+            if self.progress_policy:
+                tried = {review_policy.approach_key(d["changed_approach"]) for r in corrections
+                         for d in r["report"].get("repair_diagnoses", [])
+                         if groups.get(d["finding_id"]) == root}
+                if review_policy.approach_key(diagnosis["changed_approach"]) in tried:
+                    return (f"{root}: this approach was already rejected. Trace the full path, reduce the example "
+                            "and check its nearest valid neighbor. If none remain, report the exact blocker.")
+            if evidence in previous:
+                return f"{root}: a rejected correction's evidence cannot be resubmitted as new evidence"
+            if new_items is not None and not any(set(i.get("finding_ids") or []) & fids
+                    and not fids.intersection(i.get("prior_requirement_findings", ()))
+                    and (i["kind"] != "observation" or i.get("support_key")) for i in new_items):
+                return (f"{root}: the diagnosis needs a discriminating observation: a new evidence_delta item bound to "
+                        f"a finding of the obligation ({', '.join(sorted(fids))}): for a repair, the test or gate run "
+                        "that distinguishes success; for a rebuttal, decisive source or contract evidence")
+        return None
+
+    def previous_gate_runs(self):
+        return next(((rnd.get("policy_inputs") or {}).get("gate_runs") or {} for rnd in reversed(self.state["rounds"])
+                     if rnd.get("status") == "accepted" and rnd.get("checkpoint_id") == self.checkpoint["id"]), {})
+
+    def source_text(self, head, path):
+        """The lines of a tracked blob at the reviewed commit."""
+        if head not in self.source_paths:
+            names = run(["git", "-C", self.git.root, "ls-tree", "-r", "-z", "--name-only", head]).stdout
+            self.source_paths[head] = set(names.rstrip("\0").split("\0"))
+        path = review_policy.source_path(path)
+        if path not in self.source_paths[head] or self.git("cat-file", "-t", f"{head}:{path}") != "blob":
+            return None
+        blob = run(["git", "-C", self.git.root, "cat-file", "-p", f"{head}:{path}"], check=False).stdout
+        return blob.splitlines()
+
+    def source_witness(self, head, reference, read=None):
+        match = re.fullmatch(r"(.*?):(\d+)(?:-(\d+))?", reference.strip())
+        path = match[1] if match else reference.strip()
+        lines = (read or self.source_text)(head, path)
+        if lines is None:
+            return None
+        document = tuple(line for line in lines if line.strip())
+        positions = range(len(document))
+        if match:
+            start, end = int(match[2]), int(match[3] or match[2])
+            if not 1 <= start <= end <= len(lines):
+                return None
+            if not document and (start != 1 or end != len(lines)):
+                return None
+            offset = sum(1 for line in lines[:start - 1] if line.strip())
+            count = sum(1 for line in lines[start - 1:end] if line.strip())
+            positions = range(offset, offset + count)
+        return review_policy.SourceRange(review_policy.source_path(path), document, positions)
+
+    def dispatch_problem(self, report, head):
+        """(refusal or None, new evidence items) for a checkpoint_ready report on head, after its dispositions were
+        validated.
+        - Every evidence_delta item is well formed (known findings, tracked source files and lines, declared gates,
+          requirement references).
+        - New evidence is computed against everything submitted before on this checkpoint (review_policy).
+        - Foreground, after a rejected review of the same substantive candidate (the same commit, or one whose only
+          differences are transcript records) under the same owner amendments: each fixed, rebutted or deferred
+          disposition needs a new item bound to its finding; otherwise no reviewer is launched. A report recording
+          an unresolved blocker is never held back here: it stops on its own path."""
+        delta = report.get("evidence_delta") or []
+        ledger = self.state.get("findings", {})
+        runs = self.gate_runs(head)
+        cache = {}
+
+        def lines(commit, path):
+            key = commit, path
+            if key not in cache:
+                cache[key] = self.source_text(commit, path)
+            return cache[key]
+
+        problems = review_policy.evidence_delta_problems(delta, {
+            "source_text": lambda path: lines(head, path), "requirement_refs": self.requirement_refs(),
+            "gates": set(self.cfg.get("gates") or {}) | set(runs), "finding_ids": sorted(ledger)})
+        supported = []
+        for item in delta:
+            primary = self.source_witness(head, item["reference"], lines) if item["kind"] == "source" else None
+            if item["kind"] == "source" and (primary is None or not primary.evidence_positions):
+                problems.append("source must cite tracked code or a complete empty file")
+            key = None
+            if "support" in item:
+                key = self.source_witness(head, item["support"], lines)
+                if (not key or not key.evidence_positions or item["kind"] not in ("source", "observation")
+                        or (key.document and not re.search(r":\d+(?:-\d+)?$", item["support"].strip()))
+                        or (primary and (primary.contains(key) or key.contains(primary)))):
+                    problems.append("support must cite an independent tracked line range or a complete empty file "
+                                    "for a source or observation")
+            supported.append(dict(item, support_key=key, primary_trace=primary))
+        problems += [f"evidence_delta: gate {i['reference']!r} names a gate argument list the project does not permit"
+                     for i in delta if i.get("kind") == "gate" and " -- " in (i.get("reference") or "")
+                     and not self.gate_args_permitted(i["reference"])]
+        if problems:
+            return "; ".join(problems), []
+        rounds = [r for r in self.state["rounds"] if r.get("status") == "accepted"
+                  and r.get("checkpoint_id") == self.checkpoint["id"]]
+        earlier = [r.get("report") or {} for r in rounds]
+        previous = rounds[-1] if rounds else None
+        same = bool(previous) and (previous["H"] == head or not self.changed_paths(previous["H"], head))
+        seen = review_policy.earlier_identities([i for rep in earlier for i in rep.get("evidence_delta") or []],
+                                                [ref for rep in earlier for ref in review_policy.report_references(rep)],
+                                                self.gate_key)
+        coverage = review_policy.SourceCoverage(lambda head, path: self.source_witness(head, path, lines))
+        if any(item["support_key"] or item["primary_trace"] for item in supported):
+            for rnd in rounds:
+                prior = rnd.get("report") or {}
+                refs = review_policy.report_references(prior)
+                if self.progress_policy:
+                    for d in prior.get("dispositions", []):
+                        finding = (ledger.get(d["finding_id"]) or {}).get("finding") or {}
+                        location = finding.get("location") or {}
+                        if d["disposition"] == "fixed" and location.get("line") and location.get("file"):
+                            refs.append(f"{location['file']}:{location['line']}")
+                for item in prior.get("evidence_delta") or []:
+                    if item["kind"] == "source":
+                        refs.append(item["reference"])
+                    if "support" in item:
+                        refs.append(item["support"])
+                coverage.remember(rnd["H"], (self.source_witness(rnd["H"], ref, lines) for ref in refs))
+        new = review_policy.novel_evidence(supported, seen, runs, self.previous_gate_runs(), same,
+                                           self.gate_key, coverage)
+        new += review_policy.new_requirement_bindings(supported, earlier, self.owned_ids(), new)
+        if not previous or previous.get("decision") != "changes_required" \
+                or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
+                or self.binding_of(previous, "amendments") != self.current_binding("amendments"):
+            return None, new
+        dispositions = report["dispositions"]
+        if self.progress_policy:
+            # A fresh head alone cannot make an unsupported observation or the same gate result new.
+            past_runs = [(r.get("policy_inputs") or {}).get("gate_runs", {}) for r in rounds]
+            new = [i for i in new if (i["kind"] != "observation" or i.get("support_key"))
+                   and (i["kind"] != "gate" or all(prior.get(self.gate_key(i["reference"])) !=
+                         runs.get(self.gate_key(i["reference"])) for prior in past_runs))]
+            changed = self.changed_paths(previous["H"], head) if not same else []
+            # Resolve the cited fixes, including abbreviated names. A new tip with a recycled fix
+            # reference does not qualify for automatic admission.
+            fresh = [d for d in dispositions if d["disposition"] == "fixed" and any(
+                not self.git.is_ancestor(c, previous["H"]) for c in d["commits"])]
+            automatic = review_policy.changed_examples(ledger, fresh, changed, head,
+                                                       [r["H"] for r in rounds], lines)
+            dispositions = [d for d in dispositions if d["finding_id"] not in automatic]
+            if not dispositions and automatic:
+                return None, new
+        elif self.state.get("mode") != "foreground" or not same:
+            return None, new
+        missing = review_policy.uncovered_dispositions(dispositions, new)
+        disposed = {d["finding_id"] for d in report["dispositions"]}
+        if new and not missing and disposed:
+            return None, new
+        outstanding = missing or sorted(set(self.state.get("pending_findings", [])) | disposed)
+        needed = "; ".join(
+            f"{fid} ({((ledger.get(fid) or {}).get('assessments') or [{}])[-1].get('assessment') or 'raised in round ' + str((ledger.get(fid) or {}).get('first_round'))}"
+            f"; needed: {((ledger.get(fid) or {}).get('finding') or {}).get('requested_evidence') or 'see the finding'})"
+            for fid in outstanding) or "no open findings"
+        return (f"round {previous['round']} already reviewed this candidate ({short(previous['H'])}) and required "
+                f"changes. This report adds no new evidence for: {needed}. Rewording, a repeated assertion or rebuttal, "
+                "and regenerated identical evidence earn no new review. Commit a correction, or add for each finding an "
+                "evidence_delta item bound to it that was not cited before (a changed gate outcome, a source location, "
+                "or a contract reference)"), []
+
+    def changed_paths(self, base, head):
+        """Repository paths that differ between two commits, exactly as stored (NUL-separated, never quoted),
+        transcript records excluded."""
+        exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
+        out = run(["git", "-C", self.git.root, "diff", "--name-only", "-z", "--no-renames", base, head, "--", ".",
+                   exclude]).stdout
+        return sorted(p for p in out.split("\0") if p)
+
+
+class Controller(CorrectionEvidence):
     def __init__(self, enrollment_dir, github=None, reviewer=None, developer=None, sleep=time.sleep,
                  workflow_root: Path = HERE):
         self.dir = Path(enrollment_dir)
@@ -3164,122 +3441,18 @@ class Controller:
 
     def require_sprint_time(self):
         """Admission only. An operation already started may finish and settle safely."""
+        deadline = (self.state.get("continuation") or {}).get("deadline_utc")
+        if deadline is not None and (not parse_iso(deadline) or parse_iso(now_iso()) >= parse_iso(deadline)):
+            raise Stop("BLOCKED", f"owner deadline {deadline} reached; no further work may start")
         if "sprint" not in self.state:
             return
         sprint = self.sprint_record()
-        if sprint_remaining(sprint) <= 0:
+        if sprint_remaining(sprint) == 0:
             raise Stop("BLOCKED", f"foreground sprint {sprint['id']} exhausted its shared work allowance")
 
-    def required_repair_diagnoses(self, history=None):
-        """{obligation representative: unsuccessful repair rounds} for every outstanding correctness obligation (a
-        blocking finding, or a defect that is not a follow-up) of a foreground enrollment whose repairs failed at
-        least twice. Findings linked by related_to, or citing the same owned acceptance ID, share one obligation, so
-        changing IDs cannot hide repeated failed repairs. A repair fails when it is rejected, or when a verified repair
-        is followed by a finding that continues the same obligation. Discovery and untouched open findings are not
-        repairs. Headless enrollments keep their earlier behavior."""
-        if self.state.get("mode") != "foreground":
-            return {}
-        ledger = self.state.get("findings", {})
-        groups, failures = history or review_policy.repair_history(ledger, self.owned_ids(), self.state["rounds"])
-        members = collections.defaultdict(list)
-        for fid, root in groups.items():
-            members[root].append(fid)
-        required = {}
-        for root, fids in members.items():
-            if not any(ledger[f]["status"] == "open" and (ledger[f].get("blocks_readiness")
-                                                          or review_policy.entry_obligation(ledger[f])) for f in fids):
-                continue
-            corrections, cited, rebuttal_evidence = [], set(), set()
-            coverage = review_policy.SourceCoverage(self.source_witness)
-            rebutted_before = False
-            for r in self.state["rounds"]:
-                if r["status"] != "accepted":
-                    continue
-                failed = failures[r["round"]].intersection(fids)
-                if not failed:
-                    continue
-                mine = [d for d in (r.get("report") or {}).get("dispositions", []) if d["finding_id"] in failed]
-                commits = {c for f in failed for c in ((r.get("fix_commits") or {}).get(f) or [])}
-                rebutted = {d["finding_id"] for d in mine if d["disposition"] == "rebutted"}
-                report = r.get("report") or {}
-                runs = (r.get("policy_inputs") or {}).get("gate_runs") or {}
-                bound, traces, observation_support = set(), [], set()
-                ambiguous = review_policy.ambiguous_observations(report.get("evidence_delta"))
-                for disposition in mine:
-                    if disposition["disposition"] != "rebutted":
-                        continue
-                    ref = disposition["evidence"].strip()
-                    if ref in (r.get("policy_inputs") or {}).get("requirement_refs", []):
-                        bound.add(("contract", ref))
-                    elif (trace := self.source_witness(r["H"], ref)) is not None:
-                        traces.append((trace,))
-                for item in report.get("evidence_delta") or []:
-                    if rebutted.isdisjoint(item["finding_ids"]):
-                        continue
-                    if item["kind"] == "gate":
-                        if self.gate_key(item["reference"]) in runs:
-                            bound.add(review_policy.evidence_label(item, self.gate_key, runs))
-                    elif item["kind"] == "source":
-                        pair = [self.source_witness(r["H"], item["reference"])]
-                        if item.get("support"):
-                            pair.append(self.source_witness(r["H"], item["support"]))
-                        traces.append(pair)
-                    elif item["kind"] == "observation":
-                        label = review_policy.evidence_label(item)
-                        if label not in ambiguous and label in (r.get("policy_inputs") or {}).get("new_evidence", []):
-                            bound.add(("observation", label))
-                        if item.get("support"):
-                            observation_support.add(self.source_witness(r["H"], item["support"]))
-                        continue  # the label determines novelty; its support stays in the obligation's history
-                    else:
-                        bound.add(review_policy.evidence_identity(item))
-                new_source = any(coverage.new_source(*pair) for pair in traces)
-                new_rebuttal = rebutted and (not rebutted_before or bound - rebuttal_evidence or new_source)
-                attempt = bool(commits - cited or new_rebuttal)
-                if attempt:
-                    corrections.append(r)
-                cited |= commits
-                rebuttal_evidence.update(bound)
-                coverage.remember(r["H"], (trace for pair in traces for trace in pair))
-                coverage.remember(r["H"], observation_support)
-                rebutted_before = rebutted_before or bool(rebutted)
-            if len(corrections) >= 2:
-                required[root] = corrections
-        return required
-
-    def repair_diagnosis_problem(self, report, new_items=None):
-        """Why the report's diagnoses do not satisfy the obligations that need one (None: they do). Each diagnosis
-        answers the five questions and comes with a discriminating observation: a new evidence_delta item bound to
-        the obligation (for a repair, typically the test or gate run that fails before and passes after; for a
-        rebuttal, decisive source or contract evidence)."""
-        supplied = report.get("repair_diagnoses", [])
-        history = review_policy.repair_history(self.state.get("findings", {}), self.owned_ids(), self.state["rounds"])
-        ledger = self.state.get("findings", {})
-        groups = {fid: root for fid, root in history[0].items() if review_policy.material_member(ledger[fid])}
-        diagnoses = {groups.get(d["finding_id"], d["finding_id"]): d for d in supplied}
-        required = self.required_repair_diagnoses(history)
-        if len(supplied) != len(diagnoses) or diagnoses.keys() != required.keys():
-            return ("repair_diagnoses must contain one entry for each required finding: " + ", ".join(sorted(required))
-                    + " (one per obligation; any finding of the obligation may carry it)")
-        for root, corrections in required.items():
-            diagnosis = diagnoses[root]
-            if any(not diagnosis[k].strip() for k in DIAGNOSIS_FIELDS):
-                return f"{root}: every diagnosis field needs a specific answer"
-            fids = {f for f, r in groups.items() if r == root}
-            evidence = diagnosis["new_evidence"].strip()
-            previous = {d["evidence"].strip() for r in corrections for d in r["report"]["dispositions"]
-                        if d["finding_id"] in fids}
-            previous.update(d["new_evidence"].strip() for r in corrections for d in r["report"].get("repair_diagnoses", [])
-                            if groups.get(d["finding_id"], d["finding_id"]) == root)
-            if evidence in previous:
-                return f"{root}: a rejected correction's evidence cannot be resubmitted as new evidence"
-            if new_items is not None and not any(set(i.get("finding_ids") or []) & fids
-                    and not fids.intersection(i.get("prior_requirement_findings", ()))
-                    and (i["kind"] != "observation" or i.get("support_key")) for i in new_items):
-                return (f"{root}: the diagnosis needs a discriminating observation: a new evidence_delta item bound to "
-                        f"a finding of the obligation ({', '.join(sorted(fids))}): for a repair, the test or gate run "
-                        "that distinguishes success; for a rebuttal, decisive source or contract evidence")
-        return None
+    @property
+    def progress_policy(self):
+        return self.state.get("continuation", {}).get("mode") == "progress"
 
     def gate_runs(self, commit):
         """{"<gate>#<argument list id>": passed|failed} for each completed run of the current gate definitions on
@@ -3315,40 +3488,6 @@ class Controller:
         argv = [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] + args.split()
         return f"{name.strip()}#{argv_id(argv)}"
 
-    def previous_gate_runs(self):
-        return next(((rnd.get("policy_inputs") or {}).get("gate_runs") or {} for rnd in reversed(self.state["rounds"])
-                     if rnd.get("status") == "accepted" and rnd.get("checkpoint_id") == self.checkpoint["id"]), {})
-
-    def source_text(self, head, path):
-        """The lines of a tracked blob at the reviewed commit."""
-        if head not in self.source_paths:
-            names = run(["git", "-C", self.git.root, "ls-tree", "-r", "-z", "--name-only", head]).stdout
-            self.source_paths[head] = set(names.rstrip("\0").split("\0"))
-        path = review_policy.source_path(path)
-        if path not in self.source_paths[head] or self.git("cat-file", "-t", f"{head}:{path}") != "blob":
-            return None
-        blob = run(["git", "-C", self.git.root, "cat-file", "-p", f"{head}:{path}"], check=False).stdout
-        return blob.splitlines()
-
-    def source_witness(self, head, reference, read=None):
-        match = re.fullmatch(r"(.*?):(\d+)(?:-(\d+))?", reference.strip())
-        path = match[1] if match else reference.strip()
-        lines = (read or self.source_text)(head, path)
-        if lines is None:
-            return None
-        document = tuple(line for line in lines if line.strip())
-        positions = range(len(document))
-        if match:
-            start, end = int(match[2]), int(match[3] or match[2])
-            if not 1 <= start <= end <= len(lines):
-                return None
-            if not document and (start != 1 or end != len(lines)):
-                return None
-            offset = sum(1 for line in lines[:start - 1] if line.strip())
-            count = sum(1 for line in lines[start - 1:end] if line.strip())
-            positions = range(offset, offset + count)
-        return review_policy.SourceRange(review_policy.source_path(path), document, positions)
-
     def deferral_authority(self, report, delta):
         """(refusal or None, {finding: amendment reference}). Deferring a blocking finding that is not a correctness
         obligation requires an owner amendment: a contract evidence_delta item `amendment:<n>` bound to the finding.
@@ -3368,90 +3507,6 @@ class Controller:
                         "authorizes it (a contract evidence_delta item amendment:<n> bound to the finding)"), {}
             authority[item["finding_id"]] = cited[0]
         return None, authority
-
-    def dispatch_problem(self, report, head):
-        """(refusal or None, new evidence items) for a checkpoint_ready report on head, after its dispositions were
-        validated.
-        - Every evidence_delta item is well formed (known findings, tracked source files and lines, declared gates,
-          requirement references).
-        - New evidence is computed against everything submitted before on this checkpoint (review_policy).
-        - Foreground, after a rejected review of the same substantive candidate (the same commit, or one whose only
-          differences are transcript records) under the same owner amendments: each fixed, rebutted or deferred
-          disposition needs a new item bound to its finding; otherwise no reviewer is launched. A report recording
-          an unresolved blocker is never held back here: it stops on its own path."""
-        delta = report.get("evidence_delta") or []
-        ledger = self.state.get("findings", {})
-        runs = self.gate_runs(head)
-        cache = {}
-
-        def lines(commit, path):
-            key = commit, path
-            if key not in cache:
-                cache[key] = self.source_text(commit, path)
-            return cache[key]
-
-        problems = review_policy.evidence_delta_problems(delta, {
-            "source_text": lambda path: lines(head, path), "requirement_refs": self.requirement_refs(),
-            "gates": set(self.cfg.get("gates") or {}) | set(runs), "finding_ids": sorted(ledger)})
-        supported = []
-        for item in delta:
-            primary = self.source_witness(head, item["reference"], lines) if item["kind"] == "source" else None
-            if item["kind"] == "source" and (primary is None or not primary.evidence_positions):
-                problems.append("source must cite tracked code or a complete empty file")
-            key = None
-            if "support" in item:
-                key = self.source_witness(head, item["support"], lines)
-                if (not key or not key.evidence_positions or item["kind"] not in ("source", "observation")
-                        or (key.document and not re.search(r":\d+(?:-\d+)?$", item["support"].strip()))
-                        or (primary and (primary.contains(key) or key.contains(primary)))):
-                    problems.append("support must cite an independent tracked line range or a complete empty file "
-                                    "for a source or observation")
-            supported.append(dict(item, support_key=key, primary_trace=primary))
-        problems += [f"evidence_delta: gate {i['reference']!r} names a gate argument list the project does not permit"
-                     for i in delta if i.get("kind") == "gate" and " -- " in (i.get("reference") or "")
-                     and not self.gate_args_permitted(i["reference"])]
-        if problems:
-            return "; ".join(problems), []
-        rounds = [r for r in self.state["rounds"] if r.get("status") == "accepted"
-                  and r.get("checkpoint_id") == self.checkpoint["id"]]
-        earlier = [r.get("report") or {} for r in rounds]
-        previous = rounds[-1] if rounds else None
-        same = bool(previous) and (previous["H"] == head or not self.changed_paths(previous["H"], head))
-        seen = review_policy.earlier_identities([i for rep in earlier for i in rep.get("evidence_delta") or []],
-                                                [ref for rep in earlier for ref in review_policy.report_references(rep)],
-                                                self.gate_key)
-        coverage = review_policy.SourceCoverage(lambda head, path: self.source_witness(head, path, lines))
-        if any(item["support_key"] or item["primary_trace"] for item in supported):
-            for rnd in rounds:
-                prior = rnd.get("report") or {}
-                refs = review_policy.report_references(prior)
-                for item in prior.get("evidence_delta") or []:
-                    if item["kind"] == "source":
-                        refs.append(item["reference"])
-                    if "support" in item:
-                        refs.append(item["support"])
-                coverage.remember(rnd["H"], (self.source_witness(rnd["H"], ref, lines) for ref in refs))
-        new = review_policy.novel_evidence(supported, seen, runs, self.previous_gate_runs(), same,
-                                           self.gate_key, coverage)
-        new += review_policy.new_requirement_bindings(supported, earlier, self.owned_ids(), new)
-        if self.state.get("mode") != "foreground" or not previous or previous.get("decision") != "changes_required" \
-                or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
-                or self.binding_of(previous, "amendments") != self.current_binding("amendments") or not same:
-            return None, new
-        missing = review_policy.uncovered_dispositions(report["dispositions"], new)
-        disposed = {d["finding_id"] for d in report["dispositions"]}
-        if new and not missing and disposed:
-            return None, new
-        outstanding = missing or sorted(set(self.state.get("pending_findings", [])) | disposed)
-        needed = "; ".join(
-            f"{fid} ({((ledger.get(fid) or {}).get('assessments') or [{}])[-1].get('assessment') or 'raised in round ' + str((ledger.get(fid) or {}).get('first_round'))}"
-            f"; needed: {((ledger.get(fid) or {}).get('finding') or {}).get('requested_evidence') or 'see the finding'})"
-            for fid in outstanding) or "no open findings"
-        return (f"round {previous['round']} already reviewed this candidate ({short(previous['H'])}) and required "
-                f"changes. This report adds no new evidence for: {needed}. Rewording, a repeated assertion or rebuttal, "
-                "and regenerated identical evidence earn no new review. Commit a correction, or add for each finding an "
-                "evidence_delta item bound to it that was not cited before (a changed gate outcome, a source location, "
-                "or a contract reference)"), []
 
     def worktree_missing(self):
         """The enrolled worktree folder no longer exists (for example removed after the PR merged)."""
@@ -4110,10 +4165,16 @@ class Controller:
                              f"phase; this enrollment is {s['status']} in phase {s['phase']}. Nothing was captured or "
                              "changed")
         current = self.guidance_record()
-        if max_rounds is not None and int(max_rounds) != int(self.limits["max_review_rounds_per_checkpoint"]):
-            raise UsageError("--guidance cannot be combined with a budget change (--max-rounds); guidance never "
-                             "changes a budget. Change it with an ordinary `resume --max-rounds` as a separate owner "
-                             "decision. Nothing was captured or changed")
+        grant = getattr(self, "guidance_grant", None)
+        if grant is not None:
+            expected = {"enrollment": s["enrollment_id"], "previous_max_rounds": self.limits[ROUND_CAP],
+                        "max_rounds": max_rounds, "guidance_sha256": guidance["sha256"]}
+            if (grant != expected or not strict_int(grant.get("previous_max_rounds"))
+                    or not strict_int(grant.get("max_rounds")) or advisory(s, ROUND_CAP)
+                    or max_rounds <= self.limits[ROUND_CAP] or self.stop_path.exists()):
+                raise UsageError("guidance grant is stale, misbound, incomplete, not an extension, or STOP is pending")
+        elif max_rounds is not None and (self.progress_policy or int(max_rounds) != int(self.limits[ROUND_CAP])):
+            raise UsageError("--guidance cannot be combined with a budget change without --guidance-grant")
         if resend_undelivered:
             raise UsageError("--guidance cannot be combined with --resend-undelivered; settle delivery with an "
                              "ordinary resume first. Nothing was captured or changed")
@@ -4137,12 +4198,12 @@ class Controller:
                                          + (["archive commit"] if s.get("archive_pending") else []))
                              + "). Nothing was captured or changed")
         limit = int(self.limits["max_review_rounds_per_checkpoint"])
-        if self.budget_exhausted(limit):
+        if self.budget_exhausted(max_rounds):
             raise UsageError(f"--guidance refused: the review-round budget for {self.checkpoint['id']} is exhausted "
                              f"({s['rounds_completed'].get(self.checkpoint['id'], 0)}/{limit}); guidance never "
                              "accompanies a budget extension (extend it with an ordinary `resume --max-rounds` as a "
                              "separate owner decision)")
-        if s["developer"]["invocations"] >= self.limits["max_developer_invocations"]:
+        if self.invocations_exhausted():
             raise UsageError(f"--guidance refused: the developer invocation budget is exhausted "
                              f"({s['developer']['invocations']}/{self.limits['max_developer_invocations']})")
         problem = self.guidance_problem(current) if current else None
@@ -4688,7 +4749,8 @@ class Controller:
                 f"- Phase: `{self.state.get('phase')}`; rounds completed for this checkpoint: "
                 f"{self.state['rounds_completed'].get(cp['id'], 0)}"
                 + (" (shared sprint allowance)\n" if "sprint" in self.state
-                   else f"/{self.limits['max_review_rounds_per_checkpoint']}\n") +
+                   else f" (landmark {self.limits[ROUND_CAP]})\n" if advisory(self.state, ROUND_CAP)
+                   else f"/{self.limits[ROUND_CAP]}\n") +
                 f"- Inspect: `python C:/Dev/agent-review/agent_review.py status --enrollment {self.state['enrollment_id']}`\n\n"
                 f"_Posted by the agent-review controller through the owner's GitHub account. Automated status; "
                 f"not a human review._\n")
@@ -4950,6 +5012,10 @@ class Controller:
                                   f"({completed}/{self.limits['max_review_rounds_per_checkpoint']})")
         if rnd and rnd["status"] in ("requested", "reviewing"):
             self.reconcile_reviewer_attempt(rnd, self.dir / "rounds" / f"r{rnd['round']:02d}")  # before any supersession
+        if self.progress_policy and self.state["mode"] == "headless":
+            launch = self.state["developer"].get("launch")
+            if (launch and not launch.get("settled")) or self.runtime_active() or self.unfinished_gate_runs():
+                raise Stop("PAUSED", "reconcile the developer, open transactions and gate runs before review")
         candidate = self.capture_candidate()
         if "sprint" in self.state and candidate["M"] != self.state["sprint"]["base"]:
             raise Stop("BLOCKED", "foreground sprint child no longer has its recorded merge base")
@@ -5104,6 +5170,8 @@ class Controller:
                 result_path = rnd_dir / f"result-{n}.json"
                 prompt = self.render("reviewer.md", self.reviewer_fields(rnd, inputs, snapshot))
                 write_text(rnd_dir / f"prompt-{n}.md", prompt)
+                self.check_stop_request()
+                self.require_sprint_time()
             except (Stop, CommandError, subprocess.TimeoutExpired, OSError) as exc:
                 not_launched(exc, "reviewer input preparation")
 
@@ -5271,6 +5339,7 @@ class Controller:
         atomic_write_json(rnd_dir / "developer-report.json", {"report": rnd["report"],
                                                               "developer_provenance": rnd.get("developer_provenance")})
         atomic_write_json(rnd_dir / "request.json", {
+            "work_authority": self.work_authority(),
             **{k: rnd[k] for k in ("round", "request_id", "checkpoint_id", "checkpoint_type", "H", "B", "M")},
             "pr_url": self.state["pr"]["url"],
             "guidance_revision": rnd.get("guidance_revision"), "guidance_sha256": rnd.get("guidance_sha256") or "none",
@@ -5433,14 +5502,6 @@ class Controller:
         refs.update(self.owned_ids(cp))
         return sorted(refs)
 
-    def changed_paths(self, base, head):
-        """Repository paths that differ between two commits, exactly as stored (NUL-separated, never quoted),
-        transcript records excluded."""
-        exclude = f":(exclude){self.cfg['transcript_dir'].strip('/')}"
-        out = run(["git", "-C", self.git.root, "diff", "--name-only", "-z", "--no-renames", base, head, "--", ".",
-                   exclude]).stdout
-        return sorted(p for p in out.split("\0") if p)
-
     def round_policy_inputs(self, candidate):
         """What a new round's verdict rules depend on, frozen with the round before any verdict, so that live
         validation, retries and a later `check-review` replay judge it in the same context: whether it reviews a
@@ -5593,7 +5654,7 @@ class Controller:
             entry["rounds_open"] = entry.get("rounds_open", 0) + 1 if entry["status"] == "open" else 0
             # a review counts toward "no progress" only when the finding saw no new repair attempt: a newly cited fix
             # that the reviewer rejected on a changed candidate is progress (the round cap still bounds the work)
-            stalled = entry["status"] == "open" and fid not in repaired
+            stalled = entry["status"] == "open" and (fid not in repaired or self.progress_policy)
             entry["stalled_rounds"] = entry.get("stalled_rounds", 0) + 1 if stalled else 0
         open_ids = sorted(fid for fid, e in ledger.items() if e["status"] == "open")
         decision = result["decision"]
@@ -5605,10 +5666,11 @@ class Controller:
         if decision == "changes_required":
             blocking_now = sorted(fid for fid in open_ids if ledger[fid]["blocks_readiness"])
             stuck = [fid for fid in blocking_now if ledger[fid]["stalled_rounds"] >= self.limits["no_progress_rounds"]]
-            if "sprint" not in self.state and previous and previous[-1]["H"] == rnd["H"] and sorted(
+            legacy_stop = not self.progress_policy and "sprint" not in self.state
+            if legacy_stop and previous and previous[-1]["H"] == rnd["H"] and sorted(
                     fid for fid in previous[-1].get("open_findings", []) if ledger[fid]["blocks_readiness"]) == blocking_now:
                 stop = Stop("BLOCKED", "no progress: the same blocking findings remain on an unchanged candidate")
-            elif stuck and "sprint" not in self.state:
+            elif stuck and legacy_stop:
                 stop = Stop("BLOCKED", f"no progress: {', '.join(stuck)} open without a new repair attempt for "
                                        f"{self.limits['no_progress_rounds']} consecutive reviews")
             elif self.budget_exhausted():
@@ -5696,6 +5758,7 @@ class Controller:
         rev = self.cfg["reviewer"]
         sprint = self.state.get("sprint")
         round_budget = (f"Shared foreground sprint `{sprint['id']}`" if sprint else
+                        f"Progress-based (landmark {self.limits[ROUND_CAP]})" if advisory(self.state, ROUND_CAP) else
                         f"{self.state['rounds_completed'].get(rnd['checkpoint_id'], 0) + 1} of "
                         f"{self.limits['max_review_rounds_per_checkpoint']}")
         lines = [f"### {self.developer_name} — review request — round {rnd['round']} — candidate `{short(rnd['H'])}`\n",
@@ -5852,6 +5915,14 @@ class Controller:
         template = self.files[f"prompts/{name}"]
         return string.Template(template).safe_substitute(fields)
 
+    def work_authority(self):
+        if "sprint" in self.state:
+            plan = self.sprint_record()
+            return {"sprint": plan["id"], "start": plan["started_at"],
+                    "prior_active_seconds": plan["prior_active_seconds"], **sprint_accounting(plan)}
+        return {**self.state.get("continuation", {"mode": "legacy"}), "counts": self.state["rounds_completed"],
+                "invocations": self.state["developer"]["invocations"]}
+
     def common_fields(self):
         cp = self.checkpoint
         plan = self.state["plan"]
@@ -5866,6 +5937,7 @@ class Controller:
             "later_checkpoints": "\n".join(f"- {c}" for c in later) or "- none (this is the final checkpoint)",
             "instructions": "\n".join(f"- {p}" for p in self.cfg.get("instructions", [])),
             "developer_self_review": DEVELOPER_SELF_REVIEW,
+            "work_authority": json.dumps(self.work_authority(), sort_keys=True),
             "plan_notes": plan.get("notes", ""),
         }
 
@@ -6062,6 +6134,12 @@ class Controller:
                 problems.append("its extra arguments are not permitted by the current gate declaration")
         if data.get("candidate") != commit:
             problems.append("bound to another commit")
+        if (self.state.get("staged_validation") or {}).get("mode") == OFFLINE_PILOT:
+            try:
+                if not data.get("producer") or data["producer"] != offline_identity(self.cfg):
+                    problems.append("offline inputs changed")
+            except UsageError:
+                problems.append("offline inputs unavailable")
         if data.get("exit_code") != 0 or data.get("worktree_unchanged") is not True or data.get("passed") is not True:
             problems.append("did not pass")
         if not log.is_file() or sha256_file(log) != data.get("log_sha256"):
@@ -6279,6 +6357,8 @@ class Controller:
                         {"H": head, "gate": gate, "evidence": name, "at": now_iso(),
                          "by": self.foreground_caller(), "why": "the earlier run's outcome could not be established"})
             # absent, proven never started, inconclusive with its process ended, or an acknowledged unknown run
+            if self.runtime_active():
+                return self.qualification_hold("runtime transaction active; wait for verified release")
             receipt = self.run_gate(gate)
             kind, name = self.gate_run_state(head, gate)
             if kind == "passed":
@@ -6509,9 +6589,18 @@ class Controller:
     def run_gate(self, gate_id, extra=()):
         """Run a project-declared validation gate on the clean candidate and write a receipt bound to it."""
         try:
+            self.check_stop_request()
             self.require_sprint_time()
+            if self.state.get("phase") == "develop" and self.budget_exhausted():
+                raise Stop("BLOCKED", "review-round cap reached before gate admission")
         except Stop as stop:
             raise UsageError(stop.reason) from stop
+        producer = None
+        if (self.state.get("staged_validation") or {}).get("mode") == OFFLINE_PILOT:
+            self.gate_plan()
+            if self.runtime_active():
+                raise UsageError("runtime transaction active; offline pilot waits for verified release")
+            producer = offline_identity(self.cfg)
         gate = (self.cfg.get("gates") or {}).get(gate_id)
         if not gate:
             raise UsageError(f"project {self.cfg['project_id']} declares no gate '{gate_id}'")
@@ -6567,6 +6656,14 @@ class Controller:
                    "worktree_unchanged": clean_after, "passed": code == 0 and clean_after and not problem,
                    "log": base.with_suffix(".log").name, "log_sha256": sha256_file(base.with_suffix(".log")),
                    "output_tail": text[-3000:], "recorded_by": "agent-review controller (not model-authored)"}
+        if producer is not None:
+            receipt["producer"] = producer
+            try:
+                intact = not self.runtime_active() and producer == offline_identity(self.cfg)
+            except UsageError:
+                intact = False
+            if not intact:
+                receipt.update(passed=False, producer_changed=True)
         receipt["gate_pid"] = gate_pids[-1] if gate_pids else None
         if problem == "timeout":  # exit_code stays None (the receipt contract); what was observed is kept beside it
             receipt.update(observed_exit=observed.get("exit"), output_unresolved=bool(observed.get("output_open")))
@@ -6593,10 +6690,21 @@ class Controller:
         dev = self.state["developer"]
         self.assert_no_active_developer()
         self.settle_publications()
+        self.require_sprint_time()
         if self.budget_exhausted():
             raise Stop("BLOCKED", f"review-round budget for {self.checkpoint['id']} is exhausted; no further development "
                                   "is dispatched without an owner-authorized extension")
-        if dev["invocations"] >= self.limits["max_developer_invocations"]:
+        if self.progress_policy:
+            prior = dev.get("launch") or {}
+            if prior and not prior.get("settled"):
+                raise Stop("PAUSED", "previous developer launch has no settled terminal report; reconcile its "
+                           "process, worktree, approvals, receipts and restoration before any new launch")
+            if dev.get("invalid_reports", 0) >= self.limits["no_progress_rounds"]:
+                raise Stop("BLOCKED", "developer report retries exhausted; inspect the rejected reports and repair "
+                           "the reporting fault before another dispatch")
+            if self.runtime_active() or self.unfinished_gate_runs():
+                raise Stop("PAUSED", "a transaction or gate is unresolved; reconcile it before developer dispatch")
+        if self.invocations_exhausted():
             raise Stop("BLOCKED", f"developer invocation budget exhausted ({dev['invocations']})")
         guidance_rec, guidance_text = self.require_guidance(self.current_binding())  # before any charge or launch
         amend_rec, amend_text = self.require_guidance(self.current_binding("amendments"), "amendments")
@@ -6607,7 +6715,18 @@ class Controller:
             raise Stop("BLOCKED", f"the developer executable could not be resolved ({exc}); no invocation was charged "
                                   "or launched") from exc
         fields = self.common_fields()
-        fields.update({"stop_file": str(self.stop_path), "worktree": self.state["repo_root"],
+        yield_file = self.dir / "developer" / f"yield-{dev['invocations'] + 1:03d}"
+        fields["progress_instructions"] = ""
+        if self.progress_policy:
+            required = ", ".join(sorted(self.required_repair_diagnoses())) or "none"
+            fields["progress_instructions"] = (
+                "Bind new evidence_delta items to each affected finding, especially for cross-file repairs. "
+                "A rejected commit alone earns no review. After two unsuccessful repairs of one obligation, "
+                "supply repair_diagnoses covering the production path, callers, inverse or nearest valid neighbor, "
+                "changed approach and new evidence. Diagnose or simplify again if that fails. Preserve the exact "
+                "counterexample and attempted approaches when no distinct safe check remains. Continue independent "
+                f"work where possible. Diagnoses due now: {required}.")
+        fields.update({"yield_file": str(yield_file), "stop_file": str(self.stop_path), "worktree": self.state["repo_root"],
                        "push_command": " ".join(push_argv(self.cfg, self.wf, self.state["enrollment_id"]))
                        .replace("{repo_root}", self.state["repo_root"]).replace("{branch}", self.state["branch"]),
                        "transcript_dir": self.cfg["transcript_dir"], "correction": "",
@@ -6655,6 +6774,8 @@ class Controller:
         log_dir = self.dir / "developer"
         log_dir.mkdir(parents=True, exist_ok=True)
         write_text(log_dir / f"prompt-{n:03d}.md", prompt)
+        self.require_sprint_time()
+        self.check_stop_request()
         # Charge the budget and record launch intent before dispatch.
         # active_pid is cleared in the same save: assert_no_active_developer established that any earlier process is
         # gone, and a start is attributed to this invocation only by its own callback (launch["pid"])
@@ -6670,7 +6791,10 @@ class Controller:
             self.save()
 
         def on_soft_deadline():
-            write_text(self.stop_path, f"soft deadline reached for developer invocation {n} ({now_iso()})\n")
+            # Never overwrite, interpret or consume STOP. Yield requests belong to one invocation only.
+            dev["launch"]["yield_requested_at"] = now_iso()
+            self.save()
+            write_text(yield_file, f"soft deadline reached for developer invocation {n} ({now_iso()})\n")
 
         out = self.developer.run(prompt, dev["session_id"], resume, self.state["repo_root"],
                                  log_dir / f"stream-{n:03d}.jsonl", log_dir / f"stderr-{n:03d}.txt",
@@ -6696,18 +6820,40 @@ class Controller:
             raise Stop("BLOCKED", f"developer invocation {n} did not start a session (exit {out['exit_code']}): {tail}")
         if out["session_id"] != dev["session_id"]:
             raise Stop("BLOCKED", f"developer ran in session {out['session_id']}, not the enrolled {dev['session_id']}")
-        if out["exit_code"] != 0 or out["is_error"] or out["subtype"] != "success" or                 not isinstance(out["structured_output"], dict):
-            return (f"invocation {n} ended without a valid structured report (exit {out['exit_code']}, "
-                    f"{out['subtype']}); return the report")
-        error = self.admit_report(out["structured_output"], "developer reported a checkpoint")
-        if out["deadline_exceeded"] and not error:
-            raise Stop("PAUSED", f"developer invocation {n} exceeded its soft deadline; review progress before resuming")
+        if self.progress_policy:
+            stderr = (log_dir / f"stderr-{n:03d}.txt").read_text(encoding="utf-8", errors="replace")
+            if USAGE_LIMIT_RE.search(stderr) or (out.get("is_error") and USAGE_LIMIT_RE.search(str(out.get("result")))):
+                raise Stop("BLOCKED", "developer capacity or model unavailable; reconcile before any new dispatch")
+        if out.get("permission_denials") and self.progress_policy:
+            raise Stop("BLOCKED", "developer permissions denied; inspect the recorded invocation before continuing")
+        if out["exit_code"] != 0 or out["is_error"] or out["subtype"] != "success" or not isinstance(
+                out["structured_output"], dict):
+            error = (f"invocation {n} ended without a valid structured report (exit {out['exit_code']}, "
+                     f"{out['subtype']}); return the report")
+            if self.progress_policy and (out["exit_code"] or out["is_error"]):
+                raise Stop("BLOCKED", error)
+        else:
+            error = self.admit_report(out["structured_output"], "developer reported a checkpoint")
+        if self.progress_policy and error:
+            dev["invalid_reports"] = dev.get("invalid_reports", 0) + 1
+            dev["launch"].update(settled=True, rejected=error)
+            dev.setdefault("report_failures", []).append({"invocation": n, "error": error})
+            self.save()
+        self.check_stop_request()
+        if out["deadline_exceeded"] or dev["launch"].get("yield_requested_at"):
+            if not self.progress_policy or error or self.runtime_active() or self.unfinished_gate_runs():
+                raise Stop("PAUSED", f"developer invocation {n} yielded without safe continuation; reconcile first")
+            self.capture_candidate()  # clean, pushed, exact head and matching PR
         return error
 
     def helper_authority_problems(self):
         """Developer helpers (push, verify) act only for a live enrollment in development, on its own open draft
         PR. Read-only: usable while the owning controller holds the writer lock."""
         s, problems = self.state, []
+        if self.stop_path.exists():
+            problems.append("owner STOP is pending")
+        if self.budget_exhausted():
+            problems.append("review-round cap reached")
         if s["mode"] == "foreground":
             if ambiguous_caller():
                 problems.append(AMBIGUOUS_CALLER)
@@ -6767,8 +6913,23 @@ class Controller:
         """Accept a developer report and leave develop under the helper lock: no push/verify helper can be between
         its authority check and its run marker while the controller decides on gate evidence and changes phase."""
         with self.helper_lock("report-admission"):
-            error = self.accept_report(report)
+            if self.state["mode"] == "foreground" and isinstance(report, dict) and report.get("status") == "checkpoint_ready":
+                self.require_sprint_time()
+                if self.budget_exhausted():
+                    raise Stop("BLOCKED", "review-round cap reached before report admission")
+            try:
+                error = self.accept_report(report)
+            except Stop:
+                # A terminal blocker/owner decision is settled, but never an automatic continuation.
+                if self.progress_policy and self.state["mode"] == "headless" and report.get("status") in (
+                        "blocked", "paused", "needs_owner_decision") and report.get("runtime_restoration") != "pending":
+                    self.state["developer"]["launch"]["settled"] = True
+                    self.save()
+                raise
             if not error:
+                if self.progress_policy and self.state["mode"] == "headless":
+                    self.state["developer"]["launch"]["settled"] = True
+                    self.state["developer"]["invalid_reports"] = 0
                 self.transition("review", why)
             return error
 
@@ -7180,10 +7341,71 @@ class Controller:
             return None
         return Path(recorded) / "agent-review-enrollment.json"
 
-    def budget_exhausted(self, limit=None):  # noqa: D401
+    def invocations_exhausted(self):
+        return (not advisory(self.state, CALL_CAP)
+                and self.state["developer"]["invocations"] >= self.limits[CALL_CAP])
+
+    def migrate_continuation(self, enrollment, apply=None, reason=None):
+        """Classify historical terms once. An ambiguous maximum stays hard even after the upgrade."""
+        if apply is not None:
+            with self.lock("migrate-continuation"), self.helper_lock("migrate-continuation"):
+                self.reload()
+                self.assert_claims()
+                problem = self.guidance_target_problem(enrollment)
+                if problem:
+                    raise UsageError(problem)
+                preview = self.migrate_continuation(enrollment)
+                if not (reason or "").strip() or preview["preview"] != apply or preview["holds"]:
+                    raise UsageError("stale or ineligible migration, or missing owner reason; preview again")
+                self.verify_inputs(rebind=False)
+                self.assert_no_active_developer()
+                if self.stop_path.exists() or self.runtime_active() or self.unfinished_gate_runs():
+                    raise UsageError("STOP, runtime or gate settlement is outstanding")
+                with self.txn():
+                    self.state["continuation"] = {**preview["proposed"],
+                        "migration": {"preview": apply, "at": now_iso(), "reason": reason, "enrollment": enrollment}}
+                return {"committed": apply, "continuation": self.state["continuation"]}
+        s = self.state
+        if enrollment != s["enrollment_id"]:
+            raise UsageError("migration target and enrollment differ")
+        current = s.get("continuation", {})
+        proposed = dict(current, mode="progress", history=current.get("history", []))
+        holds = []
+        if current.get("mode") == "progress" or "sprint" in s:
+            holds.append("already classified or bound to a sprint")
+        if s.get("status") not in GUIDANCE_STATUSES or s.get("phase") != "develop":
+            holds.append("requires an inactive ordinary enrollment in development")
+        if s["workflow"]["fingerprint"] != self.snapshot_fp:
+            holds.append("requires separate owner-approved activation of this reviewed package")
+        if self.active() or self.unresolved_legacy_round() or self.pending_publications() or s.get("public_ops") or (
+                s.get("archive_pending") or self.unfinished_gate_runs() or self.runtime_active() or self.stop_path.exists()
+                or (s.get("last_report") or {}).get("runtime_restoration") == "pending"):
+            holds.append("unresolved review, publication, transaction, helper or STOP")
+        launch = s["developer"].get("launch")
+        if launch and (not launch.get("returned") or not launch.get("settled")):
+            holds.append("unaccounted developer or legacy launch without settlement proof")
+        for key, scope in ((ROUND_CAP, "checkpoint"), (CALL_CAP, "enrollment")):
+            proposed[key] = {"value": self.limits[key], "scope": scope, "kind": "hard",
+                             "source": (current.get(key) or {}).get("source", "legacy maximum")}
+        return {"enrollment": enrollment, "pin": s["workflow"]["fingerprint"], "current": current,
+                "proposed": proposed, "holds": holds, "preview": sha256_file(self.state_path)}
+
+    def record_maximum(self, value, reason):
+        terms = self.state.setdefault("continuation", {"mode": "legacy", "history": []})
+        if terms.get(ROUND_CAP, {}).get("kind") == "hard" and value == self.limits[ROUND_CAP]:
+            return
+        terms["history"].append({"at": now_iso(), "before": self.limits[ROUND_CAP], "after": value,
+                                 "reason": reason, "checkpoint": self.checkpoint["id"],
+                                 "guidance": self.current_binding(), "enrollment": self.state["enrollment_id"]})
+        terms[ROUND_CAP] = {"value": value, "kind": "hard", "scope": "checkpoint", "source": "resume --max-rounds"}
+        self.state["limits"][ROUND_CAP] = value
+
+    def budget_exhausted(self, limit=None):
         if "sprint" in self.state:
             return False  # admission for these foreground children uses the shared elapsed allowance
-        limit = limit or self.limits["max_review_rounds_per_checkpoint"]
+        if limit is None and advisory(self.state, ROUND_CAP):
+            return False
+        limit = limit or self.limits[ROUND_CAP]
         return self.state["rounds_completed"].get(self.checkpoint["id"], 0) >= limit
 
     def check_stop_request(self):
@@ -7623,8 +7845,7 @@ class Controller:
                 self.state.update(status="AWAITING_OWNER_REVIEW", status_reason="handoff verified current on resume")
                 self.save()
                 return "AWAITING_OWNER_REVIEW (the handoff is still current)"
-            self.reopen(moved, int(max_rounds) if max_rounds is not None else
-                        int(self.limits["max_review_rounds_per_checkpoint"]), extend_to=max_rounds)
+            self.reopen(moved, max_rounds, extend_to=max_rounds, reason_for_grant=reason)
         if self.state["phase"] == "cancelled":
             raise UsageError("enrollment was cancelled")
         if ("sprint" in self.state and (self.state["phase"] == "develop"
@@ -7635,8 +7856,8 @@ class Controller:
         # the limit this resume proposes (admitted by admit_round_limit), or the authorized one when none is given
         limit = int(max_rounds) if max_rounds is not None else authorized
         cp, spent = self.checkpoint["id"], self.state["rounds_completed"].get(self.checkpoint["id"], 0)
-        if self.state["phase"] in ("develop", "review") and self.budget_exhausted(limit):
-            if not self.budget_exhausted(authorized):
+        if self.state["phase"] in ("develop", "review") and self.budget_exhausted(max_rounds):
+            if not self.budget_exhausted():
                 # a proposed limit at or below the rounds already spent, while the authorized budget is not spent:
                 # refused, and nothing (status, reason, admission, limits, no-progress accounting) changes
                 raise RefusedUnchanged(f"--max-rounds {limit} is not above the {spent} review round(s) already spent "
@@ -7665,7 +7886,10 @@ class Controller:
             self.admit_guidance(guidance, max_rounds, resend_undelivered)
         try:
             self.stage_guidance(guidance)
-            self.stop_path.unlink(missing_ok=True)
+            if getattr(self, "guidance_grant", None) is None:
+                self.stop_path.unlink(missing_ok=True)
+            else:
+                self.check_stop_request()
             with self.txn():
                 self.rebind_settings_if_needed()
                 rec, new = self.select_guidance(guidance, reason)
@@ -7845,7 +8069,7 @@ class Controller:
             active["earlier_attempts"] = active.get("earlier_attempts", []) + active["attempts"]
             active["attempts"] = []
         if max_rounds is not None:
-            self.state["limits"]["max_review_rounds_per_checkpoint"] = int(max_rounds)
+            self.record_maximum(int(max_rounds), reason)
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
@@ -8060,6 +8284,8 @@ class Controller:
         reasons, notes = [], []
         if not ready:
             return ["no accepted final review with decision ready_for_owner_review"], notes
+        if self.staged:
+            self.gate_plan()
         if self.state["plan"]["checkpoints"][self.state["checkpoint_index"]]["type"] != "final":
             reasons.append("the active checkpoint is not the final checkpoint")
         ok, why = check_archive_only(self.git, ready["H"], archive_head, self.cfg["transcript_dir"],
@@ -8512,7 +8738,7 @@ class Controller:
             return stop.reason
         return "; ".join(reasons) or None
 
-    def reopen(self, moved, limit=None, extend_to=None):
+    def reopen(self, moved, limit=None, extend_to=None, reason_for_grant="owner resume"):
         """Retire the handoff. Receipt corrections, the cleared handoff, the develop phase, the resulting status
         (BLOCKED when the round budget is exhausted) and the queued public updates persist in one save."""
         exhausted = self.budget_exhausted(limit)
@@ -8521,7 +8747,7 @@ class Controller:
             if exhausted else ("ACTIVE", f"handoff superseded: {moved}")
         with self.txn():
             if extend_to is not None:  # the owner-authorized limit persists in the same save as the status it justifies
-                self.state["limits"]["max_review_rounds_per_checkpoint"] = int(extend_to)
+                self.record_maximum(int(extend_to), reason_for_grant)
             self.retire_receipts(f"Handoff superseded: {moved}")
             if self.state.get("handoff") or self.state.get("ready_review"):
                 self.state.setdefault("superseded_handoffs", []).append({**(self.state.get("handoff") or {}),
@@ -8677,6 +8903,13 @@ class Controller:
             "archive_pending": bool(s.get("archive_pending")),
             "workflow_fingerprint_matches": fp_ok, "updated_at": s.get("updated_at"),
         }
+        out["continuation"] = s.get("continuation", {"mode": "legacy"})
+        if advisory(s, ROUND_CAP):
+            out["round_limit"] = None
+        out["developer_limit"] = None if advisory(s, CALL_CAP) else self.limits[CALL_CAP]
+        out["invalid_reports"] = s["developer"].get("invalid_reports", 0)
+        out["failed_review_attempts"] = sum(a.get("ok") is False for r in s["rounds"]
+                                             for a in r.get("earlier_attempts", []) + r.get("attempts", []))
         out["machine_profile"] = self.machine_profile_status()
         out["guidance"] = self.guidance_status()
         out["amendments"] = self.guidance_status("amendments")
@@ -8709,7 +8942,17 @@ class Controller:
                     out["handoff_superseded_by"] = moved
             except Exception as exc:
                 out["handoff_current"] = f"unknown: {exc}"
-        out["repair_diagnoses_required"] = sorted(self.required_repair_diagnoses())
+        diagnoses = self.required_repair_diagnoses()
+        out["repair_diagnoses_required"] = sorted(diagnoses)
+        if self.progress_policy:
+            groups, failures = self.repair_history()
+            out["obligations"] = {fid: {
+                "group": groups.get(fid, fid),
+                "failed_rounds": [n for n, ids in failures.items() if any(groups.get(i) == groups.get(fid) for i in ids)],
+                "next_check": (entry.get("finding") or {}).get("requested_evidence"),
+                "action": "change approach and diagnose" if groups.get(fid) in diagnoses else "verify a distinct repair"
+            } for fid, entry in s.get("findings", {}).items() if entry.get("status") == "open"
+                and review_policy.material_member(entry)}
         if self.staged:
             current = out.get("handoff_current")
             out["staged_validation"] = self.staged_status(current if isinstance(current, bool) else None,
@@ -8722,7 +8965,9 @@ class Controller:
             out["sprint"]["developer_policy_changes"] = s.get("sprint_developer_policy") or []
             try:
                 sprint = self.sprint_record()
-                out["sprint"]["remaining_seconds"] = sprint_remaining(sprint)
+                accounting = sprint_accounting(sprint)
+                out["sprint"].update(accounting)
+                out["sprint"].update(activity_totals(sprint, s["sprint"]["sha256"], accounting["elapsed_seconds"]))
                 out["sprint"]["permitted_developers"] = sprint_permitted_roles(sprint, self.sprint_policy_changes())
             except UsageError as exc:
                 out["sprint"]["problem"] = str(exc)
@@ -8918,7 +9163,8 @@ def project_required_gates(cfg):
 # `staged_validation` still demands every gate. The opt-in names project-required, fixed-command gates whose run the
 # approved project policy lets the controller delay until after a provisional independent review of a single final
 # checkpoint. The delayed gates then run on exactly the reviewed candidate before the normal archive and handoff.
-STAGED_MODES = ("review_then_qualify",)
+OFFLINE_PILOT = "guarded_offline"
+STAGED_MODES = ("review_then_qualify", OFFLINE_PILOT)
 STAGED_KEYS = {"mode", "deferred_gates", "reason"}
 STAGED_DECISION = review_policy.STAGED_DECISION
 STAGED_GATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")  # IDs that receipt and marker names carry unambiguously
@@ -8960,7 +9206,21 @@ def staged_policy_problems(cfg):
                   and all(isinstance(a, str) and a.strip() for a in declared[gate]["argv"])):
             problems.append(f"staged_validation cannot defer {gate!r}: its command must be a non-empty list of "
                             "non-empty arguments")
-    if cfg.get("runtime_lock_paths"):
+    if raw.get("mode") == OFFLINE_PILOT:
+        if not cfg.get("runtime_lock_paths"):
+            problems.append("guarded_offline requires the project's runtime lock paths")
+        for name in ids:
+            gate = declared.get(name)
+            if not isinstance(gate, dict):
+                continue
+            inputs = gate.get("offline_inputs")
+            if gate.get("qualification") != "deterministic_offline" or not isinstance(inputs, dict) or set(
+                    inputs) != {"files", "environment"} or any(
+                    not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values)
+                    for values in inputs.values()) or not all(Path(v).is_absolute() for v in inputs["files"]):
+                problems.append(f"{name}: requires deterministic_offline classification and explicit offline_inputs "
+                                "(absolute external files and environment keys)")
+    elif cfg.get("runtime_lock_paths"):
         problems.append("staged_validation is not available to a project with runtime lock paths: game, runtime and "
                         "restoration gates are outside this pilot")
     return problems
@@ -8987,16 +9247,81 @@ def staged_gate_plan(cfg, checkpoint):
     return {"required": full, "review": review, "deferred": sorted(delayed)}
 
 
+def offline_identity(cfg):
+    """External inputs for the isolated pilot. Repository inputs are already bound by H.
+    Store only a digest, never environment contents. Missing producers cannot authorize staging."""
+    policy = cfg.get("staged_validation") or {}
+    if policy.get("mode") != OFFLINE_PILOT:
+        return None
+    values = [cfg["runtime_lock_paths"]]
+    for name in sorted(policy["deferred_gates"]):
+        gate = cfg["gates"][name]
+        inputs = gate["offline_inputs"]
+        files = [resolve_exe(gate["argv"][0]), *inputs["files"]]
+        try:
+            values.append([gate, [(str(Path(f).resolve()), sha256_file(Path(f))) for f in files],
+                           [(k, os.environ.get(k)) for k in inputs["environment"]]])
+        except OSError as exc:
+            raise UsageError(f"cannot identify external inputs for offline gate {name}") from exc
+    return sha256_text(json.dumps(values, sort_keys=True))
+
+
 def staged_policy_digest(cfg):
     """Identity of the staged policy an enrollment pinned: the opt-in, the complete requirement and the definitions of
     the gates it names."""
     gates = cfg.get("gates") or {}
     deferred = (cfg.get("staged_validation") or {}).get("deferred_gates") or []
     named = sorted(set(project_required_gates(cfg)) | set(deferred if isinstance(deferred, list) else []))
-    return sha256_text(json.dumps({"staged_validation": cfg.get("staged_validation"),
+    return sha256_text(json.dumps({**({"producer": offline_identity(cfg)} if
+                                      (cfg.get("staged_validation") or {}).get("mode") == OFFLINE_PILOT else {}),
+                                   "staged_validation": cfg.get("staged_validation"),
                                    "required_gates": project_required_gates(cfg),
                                    "gates": {g: gate_definition_id(gates[g]) for g in named if g in gates}},
                                   sort_keys=True))
+
+
+ROUND_CAP = "max_review_rounds_per_checkpoint"
+CALL_CAP = "max_developer_invocations"
+
+
+def continuation_terms(cfg, args):
+    """Only values explicitly classified at project creation can be advisory. A maximum always wins."""
+    limits = dict(cfg["limits"])
+    estimates = cfg.get("planning_landmarks", {})
+    strict = getattr(args, "strict", False)
+    terms = {"mode": "progress" if estimates else "legacy", "history": []}
+    for key, scope, flag in ((ROUND_CAP, "checkpoint", "max_rounds"), (CALL_CAP, "enrollment", "max_invocations")):
+        value = getattr(args, flag, None)
+        if value is not None:
+            if not strict_int(value) or value <= 0:
+                raise UsageError(f"--{flag.replace('_', '-')} must be a positive whole number")
+            limits[key], source = value, "--" + flag.replace("_", "-")
+        elif key in limits:
+            source = "project.limits"
+        elif key in estimates:
+            limits[key], source = estimates[key], "--strict" if strict else "project.planning_landmarks"
+        else:
+            raise UsageError(f"project must supply a maximum or landmark for {key}")
+        if not strict_int(limits[key]) or limits[key] <= 0:
+            raise UsageError(f"invalid count for {key}")
+        terms[key] = {"value": limits[key], "scope": scope, "source": source,
+                      "kind": "estimate" if source == "project.planning_landmarks" else "hard"}
+    deadline = getattr(args, "deadline_utc", None)
+    if deadline is not None:
+        if not deadline.endswith("Z") or not parse_iso(deadline) or parse_iso(deadline) <= parse_iso(now_iso()):
+            raise UsageError("--deadline-utc must be a future UTC timestamp ending in Z")
+        terms["deadline_utc"] = deadline
+    if getattr(args, "sprint", None) and (strict or deadline or getattr(args, "max_invocations", None)):
+        raise UsageError("sprint children inherit the sprint clock; set --hours at sprint creation")
+    return limits, terms
+
+
+def advisory(state, key):
+    terms = state.get("continuation") or {}
+    term = terms.get(key) or {}
+    return (terms.get("mode") == "progress" and term.get("kind") == "estimate"
+            and term.get("source") == "project.planning_landmarks"
+            and term.get("value") == state["limits"].get(key))
 
 
 def check_policy(cfg):
@@ -9367,10 +9692,20 @@ def sprint_accounting(sprint, plan_sha256=None, instant=None):
     instant = instant or now_iso()
     if entries and parse_iso(entries[-1]["authorized_at"]) > parse_iso(instant):
         raise ValueError("the sprint's latest extension is dated after the current time")
-    allowance = sprint["allowance_seconds"] + sum(e["seconds"] for e in entries)
     elapsed = sprint_elapsed_at(sprint, instant)
+    allowance = sprint["allowance_seconds"]
+    if not strict_int(sprint["prior_active_seconds"]) or sprint["prior_active_seconds"] < 0:
+        raise ValueError("invalid prior work")
+    if allowance is None:
+        if entries or sprint.get("clock") != {"scope": "sprint", "kind": "open", "source": "sprint-create",
+                                              "authorized_hours": None}:
+            raise ValueError("unrecognized open sprint clock")
+    elif not strict_int(allowance) or allowance <= 0:
+        raise ValueError("invalid elapsed allowance")
+    else:
+        allowance += sum(e["seconds"] for e in entries)
     return {"extensions": entries, "effective_allowance_seconds": allowance, "elapsed_seconds": elapsed,
-            "remaining_seconds": max(0, allowance - elapsed)}
+            "remaining_seconds": None if allowance is None else max(0, allowance - elapsed)}
 
 
 def sprint_allowance(sprint):
@@ -9398,7 +9733,9 @@ def extend_foreground_sprint(args):
     committed, problems, interrupted = None, [], False
     try:
         with Lock(path.with_suffix(".lock"), "extend foreground sprint"):
-            sprint, digest = load_foreground_sprint(args.id)  # validates the plan and any existing extension history
+            sprint, digest = load_foreground_sprint(args.id)
+            if sprint["allowance_seconds"] is None:
+                raise UsageError("this sprint has no elapsed ceiling to extend")
             try:
                 entries = load_sprint_extensions(sprint, digest)
                 instant = now_iso()  # one instant for both the authorization time and the elapsed seconds
@@ -9502,7 +9839,8 @@ def create_foreground_sprint(args, root=HERE):
     """Capture an owner-declared, elapsed-only allowance for independent foreground children."""
     started = now_iso()
     path = foreground_sprint_path(args.id)
-    if args.hours <= 0 or not 0 <= args.prior_active_seconds < args.hours * 3600:
+    if (not strict_int(args.prior_active_seconds) or args.prior_active_seconds < 0 or
+            (args.hours is not None and (not strict_int(args.hours) or args.prior_active_seconds >= args.hours * 3600))):
         raise UsageError("the allowance must be positive and prior active seconds must fit inside it")
     cfg = load_project(args.project, root)
     developer = foreground_sprint_role(cfg, codex_developer_selection(args))
@@ -9552,7 +9890,11 @@ def create_foreground_sprint(args, root=HERE):
               "developer": developer, **({"permitted_developers": permitted} if permitted else {}),
               "project_sha256": project_digest(cfg), "workflow": workflow_fingerprint(root),
               "target": target, "base": base, "parent": parent["text"], "parent_sha256": parent["sha256"],
-              "children": children, "started_at": started, "allowance_seconds": args.hours * 3600,
+              "children": children, "started_at": started,
+              "clock": {"scope": "sprint", "kind": "hard" if args.hours is not None else "open",
+                        "source": "--hours" if args.hours is not None else "sprint-create",
+                        "authorized_hours": args.hours},
+              "allowance_seconds": args.hours * 3600 if args.hours is not None else None,
               "prior_active_seconds": args.prior_active_seconds}
     with Lock(path.with_suffix(".lock"), "create foreground sprint"):
         if path.exists() or path.is_symlink():
@@ -9565,10 +9907,43 @@ def create_foreground_sprint(args, root=HERE):
     return foreground_sprint_status(args.id)
 
 
+SPRINT_ACTIVITIES = ("active", "waiting", "restoration", "unclassified")
+
+
+def sprint_activity(sprint_id, activity):
+    """Supervisor observations only. No activity transition adjusts the authoritative elapsed clock."""
+    path = foreground_sprint_path(sprint_id)
+    with Lock(path.with_suffix(".lock"), "record sprint activity"):
+        sprint, digest = load_foreground_sprint(sprint_id)
+        return activity_totals(sprint, digest, sprint_elapsed(sprint), activity)
+
+
+def activity_totals(sprint, digest, elapsed, change=None):
+    path = foreground_sprint_path(sprint["id"]).with_suffix(".activity.json")
+    record = read_json(path) if path.exists() else {"plan_sha256": digest, "events": []}
+    if record["plan_sha256"] != digest:
+        raise UsageError("activity history belongs to a different sprint")
+    totals = {kind: 0 for kind in SPRINT_ACTIVITIES}
+    totals["active"] = start = sprint["prior_active_seconds"]
+    current = "unclassified"
+    for event in record["events"]:
+        when = event["elapsed"]
+        if event["activity"] not in totals or not strict_int(when) or not start <= when <= elapsed:
+            raise UsageError("invalid sprint activity history")
+        totals[current] += when - start
+        start, current = when, event["activity"]
+    totals[current] += elapsed - start
+    if change is not None and current != change:
+        record["events"].append({"elapsed": elapsed, "activity": change})
+        atomic_write_json(path, record)
+    return {"activity": change or current, **{f"{key}_seconds": value for key, value in totals.items()}}
+
+
 def foreground_sprint_status(sprint_id):
     sprint, digest = load_foreground_sprint(sprint_id)
     try:  # one read of the history and one instant: every accounting figure below agrees with the others
         accounting = sprint_accounting(sprint, digest)
+        accounting.update(activity_totals(sprint, digest, accounting["elapsed_seconds"]))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise UsageError(f"foreground sprint {sprint_id} cannot be read: {exc}") from exc
     children = []
@@ -9603,7 +9978,7 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
     sprint, digest = load_foreground_sprint(sprint_id)
     if project_digest(cfg) != sprint["project_sha256"] or workflow_fingerprint(root) != sprint["workflow"]:
         raise UsageError("the sprint was captured for a different project configuration or workflow")
-    if sprint_remaining(sprint) <= 0:
+    if sprint_remaining(sprint) == 0:
         raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
     child = sprint["children"].get(chunk)
     if child is None or child["branch"] != git.branch():
@@ -9632,7 +10007,7 @@ def bind_foreground_sprint(args, cfg, git, root, gh):
                       "pr": prior["pr"]["number"], "enrollment": predecessor_controller.state["enrollment_id"]}
     if not git.is_ancestor(base, git.head()):
         raise UsageError("the child branch does not contain the recorded source base")
-    if sprint_remaining(sprint) <= 0:
+    if sprint_remaining(sprint) == 0:
         raise UsageError(f"foreground sprint {sprint_id} exhausted its shared work allowance")
     binding = {"id": sprint_id, "sha256": digest, "chunk": chunk, "base": base, "target": target,
                "acceptance_ids": child["acceptance_ids"], "contract_sha256": child["contract_sha256"],
@@ -9694,6 +10069,7 @@ def enroll(args, github=None, root=HERE, developer=None):
         raise UsageError("enrollment refused; nothing was created: " + "; ".join(unstable))
     if cfg.get("enrollment_allowed") is False:  # the repository's own instructions forbid this workflow's actions
         raise UsageError(f"project {cfg['project_id']} does not allow enrollment: {cfg.get('enrollment_blocked_reason')}")
+    continuation_terms(cfg, args)  # refuse invalid owner limits before any side effect
     plan = load_plan(args.plan, root)
     staged = enrollment_staged_policy(cfg, plan, args.mode, getattr(args, "sprint", None))
     git = Git(args.worktree)
@@ -9823,9 +10199,8 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         raise UsageError(f"PR #{number} is not an open draft from {branch} into {target}")
     if pr.get("reviewRequests"):
         raise UsageError("PR has requested reviewers; the workflow requires none")
-    limits = dict(cfg["limits"])
-    if args.max_rounds:
-        limits["max_review_rounds_per_checkpoint"] = int(args.max_rounds)
+    limits, terms = continuation_terms(cfg, args)
+    terms["authorization"] = {"enrollment": enrollment_id, "mission_sha256": digest, "at": now_iso()}
     claude_binding = None
     if foreground_session and not codex and getattr(args, "developer_model", None):
         claude_binding = {"config_dir": str(claude_config_dir(cfg["developer"]).resolve()),
@@ -9841,7 +10216,7 @@ def _enroll_into(folder, enrollment_id, cfg, plan, args, git, gh, mission, top, 
         "mission": {"path": str(mission), "sha256": digest, "snapshot": str(snapshot)},
         "workflow": {"fingerprint": workflow_fingerprint(root), "root": str(root), "activated_at": now_iso()},
         "developer_settings_sha256": settings_sha, "developer_settings_file": settings_path.name,
-        "limits": limits, "checkpoint_index": 0, "status": "ACTIVE", "phase": "develop",
+        "limits": limits, "continuation": terms, "checkpoint_index": 0, "status": "ACTIVE", "phase": "develop",
         "developer": {"session_id": str(uuid.uuid4()), "started": False, "invocations": 0, "active_pid": None,
                       "helper_token": uuid.uuid4().hex},
         "rounds": [], "active_round": None, "rounds_completed": {}, "findings": {}, "pending_findings": [],
@@ -10263,8 +10638,10 @@ def init_project(args, root=HERE, github_factory=GitHub):
                       "permissions": {"allow": [r for cmd in args.allow for r in (f"Bash({cmd}*)", f"PowerShell({cmd}*)")],
                                       "deny": []}},
         "reviewer": {**shipped["reviewer"], **(machine.get("reviewer") or {}), **POLICY["reviewer"]},
-        "limits": shipped["limits"], "runtime_lock_paths": [],
+        "limits": shipped["limits"], "planning_landmarks": shipped["planning_landmarks"], "runtime_lock_paths": [],
     }
+    if owner.casefold() != "howardreith":
+        cfg["limits"].update(cfg.pop("planning_landmarks"))
     if args.push_command:
         cfg["push_command"] = json.loads(args.push_command)
     for section, key in (("developer", "executable"), ("developer", "config_dir"), ("reviewer", "codex_home")):
@@ -10452,6 +10829,10 @@ def watch_enrollment(folder, emit=print, once=False, interval=2.0, stall_minutes
         with contextlib.suppress(Exception):
             checkpoint = state["plan"]["checkpoints"][int(state.get("checkpoint_index") or 0)]["id"]
         limit = (state.get("limits") or {}).get("max_review_rounds_per_checkpoint", "?")
+        if "sprint" in state:
+            limit = "shared sprint"
+        elif advisory(state, ROUND_CAP):
+            limit = f"landmark {limit}"
         done = (state.get("rounds_completed") or {}).get(checkpoint, 0) if checkpoint else "?"
         gate_text = ""
         if gate:
@@ -10873,12 +11254,114 @@ def build_review_context(args):
             "previous_amendment_revision": args.previous_amendment_revision, "deferral_authority": authority}
 
 
+class DirectDispatch(CorrectionEvidence):
+    """Read-only direct review. The operator supplies prior contexts. No controller gate or identity is implied."""
+    progress_policy = True
+    @staticmethod
+    def binding_of(record, kind):
+        return record.get("amendment_revision"), None
+
+    def __init__(self, args, ctx):
+        self.git = Git(args.repo)
+        self.source_paths = {}
+        self.cfg = {"transcript_dir": args.transcript_dir}
+        self.context = ctx
+        self.checkpoint = {"id": args.checkpoint_id}
+        self.state = {"rounds": [], "findings": ctx["ledger"], "pending_findings": ctx["pending_findings"]}
+        maximum = args.max_rounds
+        for n, path in enumerate(args.prior_context or [], 1):
+            prior = read_json(path)
+            if review_policy.context_problems(prior) or prior.get("route") != "direct" or (
+                    prior["request"]["round"] != n or prior["request"]["checkpoint_id"] != args.checkpoint_id):
+                raise UsageError("supply all earlier direct contexts in order for this checkpoint")
+            report = prior.get("dispatch_report")
+            if not report or report.get("candidate_commit") != prior["request"]["candidate_commit"]:
+                raise UsageError("direct context has no matching developer report")
+            cap = prior.get("max_rounds")
+            if cap is not None:
+                if not strict_int(cap) or cap < n or (maximum is not None and maximum > cap):
+                    raise UsageError("direct history conflicts with a recorded maximum")
+                maximum = cap if maximum is None else min(cap, maximum)
+            if not self.git.is_ancestor(report["candidate_commit"], ctx["request"]["candidate_commit"]):
+                raise UsageError("the prior candidate does not belong to this history")
+            if not set(prior["ledger"]).issubset(ctx["ledger"]):
+                raise UsageError("the ledger dropped a finding from an earlier direct round")
+            self.state["rounds"].append({"round": n, "status": "accepted", "decision": "changes_required",
+                "fix_commits": prior["fix_commits"],
+                "checkpoint_id": args.checkpoint_id, "H": report["candidate_commit"], "report": report,
+                "policy_inputs": prior, "amendment_revision": prior.get("amendment_revision")})
+        ctx["max_rounds"] = maximum
+        if maximum is not None and ctx["request"]["round"] > maximum:
+            raise UsageError("direct review exceeds the owner's round limit")
+        history = self.state["rounds"]
+        if (len(history) + 1 != ctx["request"]["round"] or bool(history) != bool(args.previous_head)
+                or (history and history[-1]["H"] != self.git("rev-parse", "--verify", f"{args.previous_head}^{{commit}}"))):
+            raise UsageError("the prior direct contexts do not match the requested round and previous head")
+
+    def owned_ids(self):
+        return self.context["owned_ids"]
+
+    def requirement_refs(self):
+        return self.context["requirement_refs"]
+
+    def current_binding(self, kind):
+        return self.context["amendment_revision"], None
+
+    def gate_runs(self, commit):
+        return {}  # a direct review has no controller receipts
+
+    def gate_key(self, reference):
+        return None
+
+    def gate_args_permitted(self, reference):
+        return False
+
+    def admit(self, path, root):
+        report = read_json(path)
+        errors = validate_schema(report, read_json(root / REPORT_SCHEMA_FILE))
+        head = self.context["request"]["candidate_commit"]
+        if errors or report["candidate_commit"] != head or report["checkpoint_id"] != self.checkpoint["id"] or (
+                report["status"] != "checkpoint_ready" or report["runtime_restoration"] == "pending"
+                or any(v["required"] and v["result"] != "pass" for v in report["validation"])):
+            raise UsageError("direct report must be a valid checkpoint_ready report on H with required proof")
+        pending = self.state["pending_findings"]
+        if sorted(d["finding_id"] for d in report["dispositions"]) != pending:
+            raise UsageError("direct report must dispose each pending finding once")
+        for d in report["dispositions"]:
+            if d["disposition"] == "unresolved_blocker":
+                raise UsageError("resolve the reported blocker before dispatch")
+            if d["disposition"] == "deferred_optional":
+                fid = d["finding_id"]
+                entry = self.state["findings"][fid]
+                if review_policy.entry_obligation(entry) or (
+                        entry.get("blocks_readiness") and fid not in self.context["deferral_authority"]):
+                    raise UsageError("direct report cannot defer this obligation")
+            if d["disposition"] == "fixed" and (not d["commits"] or any(
+                    not self.git.is_ancestor(c, head) for c in d["commits"])):
+                raise UsageError("fix commits must belong to the candidate history")
+        problem, new = self.dispatch_problem(report, head)
+        problem = problem or self.repair_diagnosis_problem(report, new)
+        if problem:
+            raise UsageError(problem)
+        fixes = {d["finding_id"]: sorted({self.git("rev-parse", "--verify", f"{c}^{{commit}}")
+                                          for c in d["commits"]})
+                 for d in report["dispositions"] if d["disposition"] == "fixed"}
+        for d in report["dispositions"]:
+            entry = self.state["findings"][d["finding_id"]]
+            entry.setdefault("dispositions", []).append({"round": self.context["request"]["round"] - 1, **d})
+        self.context.update(route="direct", dispatch_report=report, fix_commits=fixes,
+                            new_evidence=[review_policy.evidence_label(i) for i in new])
+
+
 def check_review_command(args, root):
     """Read-only `check-review`: the same verdict rules as a controller round (review_policy), for a direct CLI
     review or a stored result. Never changes state and never turns an invalid result into a valid one."""
     sources = [bool(args.context), bool(args.enrollment), bool(args.build_context)]
     if sum(sources) != 1:
         raise UsageError("give exactly one of --context FILE, --enrollment ID or --build-context")
+    if (args.dispatch_report or args.prior_context or args.max_rounds is not None) and (
+            not args.build_context or not args.dispatch_report or args.result or args.new_evidence):
+        raise UsageError("direct admission needs --build-context and --dispatch-report without a result or claimed evidence")
     if args.enrollment:
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
         rounds = controller.state.get("rounds") or []
@@ -10891,6 +11374,11 @@ def check_review_command(args, root):
         if not (args.repo and args.base and args.head):
             raise UsageError("--build-context needs --repo, --base and --head")
         ctx = build_review_context(args)
+        if args.dispatch_report:
+            try:
+                DirectDispatch(args, ctx).admit(args.dispatch_report, root)
+            except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+                raise UsageError(f"invalid direct review history or report: {exc}") from exc
     else:
         try:
             ctx = read_json(args.context)
@@ -11023,6 +11511,9 @@ def build_parser():
     p.add_argument("--repo", help="--build-context: the repository")
     p.add_argument("--base", help="--build-context: the target revision (the merge base is derived)")
     p.add_argument("--head", help="--build-context: the reviewed candidate")
+    p.add_argument("--dispatch-report", help="admit a direct developer report before paying for review")
+    p.add_argument("--prior-context", action="append", help="earlier direct contexts, one per accepted round in order")
+    p.add_argument("--max-rounds", type=int, help="explicit owner ceiling for the direct checkpoint")
     p.add_argument("--previous-head", help="--build-context: the previously reviewed candidate (a correction)")
     p.add_argument("--ledger", help="--build-context: the prior findings ledger JSON (finding ID -> entry)")
     p.add_argument("--request-id", default="direct-review", help="--build-context: the request ID to echo")
@@ -11051,11 +11542,14 @@ def build_parser():
     p.add_argument("--project", required=True)
     p.add_argument("--repo", required=True)
     p.add_argument("--contracts", required=True)
-    p.add_argument("--hours", required=True, type=int)
+    p.add_argument("--hours", type=int, help="explicit hard elapsed ceiling, omitted for an open sprint")
     p.add_argument("--prior-active-seconds", default=0, type=int)
     p.add_argument("--permit-developer", action="append",
                    help="record an optional historical developer preference (claude, codex or codex:<model>); "
                         "all supported developers may take a sprint child regardless of these entries")
+    p = sub.add_parser("sprint-activity", help="record a shared foreground sprint activity transition")
+    p.add_argument("--id", required=True)
+    p.add_argument("--activity", required=True, choices=SPRINT_ACTIVITIES)
     p = sub.add_parser("sprint-status", help="inspect an existing foreground sprint's allowance and child bindings")
     p.add_argument("--id", required=True)
     p = sub.add_parser("sprint-extend", help="owner: add elapsed hours to an existing sprint (append-only history)")
@@ -11080,7 +11574,14 @@ def build_parser():
     p.add_argument("--title")
     p.add_argument("--target")
     p.add_argument("--max-rounds", type=int)
+    p.add_argument("--max-invocations", type=int)
+    p.add_argument("--strict", action="store_true", help="treat project planning counts as hard ceilings")
+    p.add_argument("--deadline-utc", help="owner deadline for new work, ISO UTC ending in Z")
     p.add_argument("--state-root")
+    p = sub.add_parser("migrate-continuation", help="preview an inactive enrollment's conservative migration")
+    p.add_argument("--enrollment", required=True)
+    p.add_argument("--apply", help="owner authorization bound to the exact state digest from the preview")
+    p.add_argument("--reason")
     p = sub.add_parser("transfer-foreground", help="owner operation: bind an existing foreground enrollment to this verified "
                                                    "Codex thread or Claude session")
     p.add_argument("--enrollment", required=True)
@@ -11136,6 +11637,7 @@ def build_parser():
                                                     "document too long for one display")
         if name == "resume":
             p.add_argument("--max-rounds", type=int)
+            p.add_argument("--guidance-grant", help="owner JSON binding an extension and guidance to this enrollment")
             p.add_argument("--reason", required=True,
                            help="audit note: what the owner changed or decided (recorded in status and the transition "
                                 "log; not an instruction to either agent)")
@@ -11257,6 +11759,9 @@ def dispatch(args, root=HERE):
             problems, facts = check_project(cfg, args.repo, machine)
             print(json.dumps({"project": args.project, "problems": problems, **facts}, indent=2))
             return EXIT_OK if not problems else EXIT_BLOCKED
+        if args.command == "sprint-activity":
+            print(json.dumps(sprint_activity(args.id, args.activity), indent=2))
+            return EXIT_OK
         if args.command in ("sprint-create", "sprint-status", "sprint-extend"):
             result = (create_foreground_sprint(args, root) if args.command == "sprint-create"
                       else extend_foreground_sprint(args) if args.command == "sprint-extend"
@@ -11276,6 +11781,9 @@ def dispatch(args, root=HERE):
                               **({"sprint": state["sprint"]} if "sprint" in state else {}),
                               "mode": state["mode"], "developer_self_review": DEVELOPER_SELF_REVIEW}, indent=2))
             return EXIT_OK
+        if args.command == "resume" and args.guidance_grant is not None:
+            if not args.guidance or args.max_rounds is None or not args.reason.strip():
+                raise UsageError("--guidance-grant requires --guidance, --max-rounds and the owner's reason")
         if args.command == "resume" and args.guidance is not None and args.amend_mission is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
         if args.command == "resume" and (args.guidance is not None or args.amend_mission is not None):
@@ -11288,9 +11796,21 @@ def dispatch(args, root=HERE):
                 raise UsageError(f"{INSTRUCTION_KINDS[kind]['option']} refused before any change: "
                                  f"{getattr(exc, 'reason', exc)}")
             controller.refuse_without_worktree("resume")
+            if args.guidance_grant is not None:
+                try:
+                    grant = json.loads(Path(args.guidance_grant).read_bytes(), object_pairs_hook=_no_duplicate_keys)
+                except (OSError, ValueError) as exc:
+                    raise UsageError(f"cannot read guidance grant: {exc}") from exc
+                if not isinstance(grant, dict):
+                    raise UsageError("expected a guidance grant object")
+                controller.guidance_grant = grant
             return resume_command(controller, args.reason, args.max_rounds, args.resend_undelivered,
                                   enrollment_id=args.enrollment,
                                   **({"guidance": document} if kind == "guidance" else {"amendment": document}))
+        if args.command == "migrate-continuation":
+            controller = Controller(find_enrollment(args.enrollment), workflow_root=root)
+            print(json.dumps(controller.migrate_continuation(args.enrollment, args.apply, args.reason), indent=2))
+            return EXIT_OK
         if args.command == "transfer-foreground":
             return transfer_foreground_command(args, root)
         controller = Controller(find_enrollment(args.enrollment), workflow_root=root)

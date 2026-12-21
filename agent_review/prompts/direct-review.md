@@ -2,19 +2,34 @@
 
 Use this template for a direct Codex CLI review of a candidate. It applies the same decision contract and verdict
 rules as the controller. Fill in the bracketed values and run the reviewer read-only in a clean checkout of the
-candidate. Save its JSON result, then judge it with the same validator:
+candidate. Run admission before each independent call. Keep every accepted context and verdict.
+For the first round, omit the history options. For corrections, include the previous head and ledger,
+then repeat --prior-context once per earlier accepted round in chronological order.
 
-    # outside an enrollment: build the context from the Git range and the prior findings ledger, if any
     python agent_review/agent_review.py check-review --build-context --repo <repo> --base <target> --head <H> \
-        [--previous-head <previous H> --ledger <ledger.json>] [--exit-conditions N] [--acceptance-id ID ...] \
-        [--required-gate G ...] [--qualification-due G ...] [--new-evidence kind:reference ...] \
-        --result <result.json>
-    # an enrolled candidate's round
+        --round <n> --dispatch-report <developer-report.json> \
+        [--previous-head <P> --ledger <ledger.json> --prior-context <round-1.json> ...] \
+        [--exit-conditions N] [--acceptance-id ID ...] [--required-gate G ...] \
+        [--qualification-due G ...] [--max-rounds <explicit-owner-ceiling>]
+
+Save successful JSON as the current context. A refusal means investigate locally. Do not dispatch.
+The direct route relies on operator-supplied history and has no enrollment, controller receipts or
+publication authority. Provide tracked source or corroborated observations for new evidence.
+Honor explicit ceilings, deadlines, spending limits, restricted windows and STOP before every launch.
+With no owner ceiling, continue on distinct evidence past ordinary planning counts. Preserve failed
+attempts. After two unsuccessful repairs of one obligation, diagnose the production path and callers,
+test its inverse or nearest valid neighbor and change the approach. Park an exhausted path with the
+counterexample and attempted approaches. Continue unrelated authorized work.
+
+Judge the independent result against exactly the saved context.
+
+    python agent_review/agent_review.py check-review --context <round-n.json> --result <result.json>
+
+For replay of an enrolled round use the enrollment's recorded inputs.
+
     python agent_review/agent_review.py check-review --enrollment <id> [--round <n>] --result <result.json>
 
-Without `--result`, the command prints the context, which you can save and reuse with `--context <file>`. The
-command refuses an incomplete context. A result it rejects is not a verdict. Correct it with the same inputs, and
-never turn it into an approval by hand.
+A rejected result grants no approval. Retain normal provenance checks and bounded retries.
 
 ---
 

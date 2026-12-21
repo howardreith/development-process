@@ -1,5 +1,11 @@
 # Agent-review continuation: $mission_title
 
+Work authority at dispatch (controller record)
+$work_authority
+
+A planning landmark is advisory. Honor every hard ceiling, deadline, STOP and
+capacity limit. Time, review count and an unchanged result cannot settle a finding.
+
 $situation
 
 $correction
@@ -70,3 +76,13 @@ When done, return the structured report (`agent-review.developer.v1`) with
 `status` `checkpoint_ready`, `candidate_commit` equal to the pushed clean HEAD,
 `checkpoint_id` `$checkpoint_id`, a disposition for every pending finding,
 validation results and `runtime_restoration`.
+
+## Safe continuation
+
+Check both the owner STOP file and this invocation's yield file ('$yield_file').
+STOP wins. Finish protected restoration, report the exact state and pause.
+When only yield is requested, finish settling the current coherent checkpoint.
+Return checkpoint_ready only with valid receipts on the pushed commit.
+A blocked operation, lost receipt or uncertain restoration must be reported.
+
+$progress_instructions
