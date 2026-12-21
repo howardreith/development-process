@@ -5284,8 +5284,11 @@ class DevProcRoundFiveTests(CrashFixture, Base):
         real_comments = env.gh.comments
         env.gh.comments = lambda number: [c for c in real_comments(number) if "r01-request" not in c["body"]]
         env.gh.lose_next_response = 1  # stored, response lost, and the listing keeps omitting it
+        # A request retry needs an actual round, its admitted report and the enrolled launcher.
+        self.assertIsNone(ctl.admit_report(report(env, "phase-1"), "simulated foreground report"))
+        env.reviewer.script = [{"decision": "checkpoint_passed"}]
         with self.assertRaises(ar.Stop) as stop:
-            ctl.publish("r01-request", "### heading\nbody")
+            ctl.review_round()
         self.assertIn("ambiguous", stop.exception.reason)
         with self.assertRaises(ar.Stop):  # window expiry never authorizes another POST by itself
             env.controller().settle_publications()
@@ -5294,9 +5297,12 @@ class DevProcRoundFiveTests(CrashFixture, Base):
         env.gh.comments = real_comments
         owner = env.controller()
         owner.state.update(status="PAUSED")
-        owner.resume("checked the PR; the request comment is absent", resend_undelivered=True)
+        self.assertFalse(env.reviewer.calls)
+        self.assertEqual("checkpoint_passed", owner.resume(
+            "checked the PR; the request comment is absent", resend_undelivered=True))
         owner.settle_publications()
-        self.assertEqual(1, len(env.gh.comments_list))
+        self.assertEqual(1, sum(" key=r01-request " in c["body"] for c in env.gh.comments_list))
+        self.assertEqual(1, len(env.reviewer.calls))
         self.assertFalse(owner.missing_publications())
 
     def test_package_only_install_recomposes_helper_permissions(self):
@@ -8298,23 +8304,25 @@ class ResumeGuidanceTests(Base):
             self.resume(env.controller(), guidance=self.doc(env, "other.md", "different\n"))
         self.assertIn("develop phase", str(refusal.exception))
         self.assertEqual(before, self.state_bytes(env))
-        # the private snapshot is damaged after the body was frozen: the retry sends the frozen body unchanged (no
-        # guidance check inside publication), and integrity-at-use stops the reviewer launch
+        # A definitely unsent request still needs intact guidance for first delivery. Preserve the frozen
+        # rendering during the hold and verify the exact public bytes after supervised restoration.
         self.snapshot(env, self.GUIDANCE).write_bytes(b"simulated damage\n")
         reviews = len(env.reviewer.calls)
         code, out = self.resume(env.controller(), "publication outage over")
         self.assertEqual(ar.EXIT_BLOCKED, code)
         self.assertIn("missing or altered", out["reason"])
         posted = [c["body"] for c in env.gh.comments_list if f"review request — round {n} —" in c["body"]]
-        self.assertEqual(1, len(posted))
-        self.assertEqual(ar.normalize_body(frozen), ar.normalize_body(posted[0]))
+        self.assertEqual([], posted)
+        self.assertEqual(frozen, Path(pub["parts"][0]["body_file"]).read_text(encoding="utf-8"))
         self.assertEqual(reviews, len(env.reviewer.calls))
         self.snapshot(env, self.GUIDANCE).write_bytes(path.read_bytes())  # supervised restore of the same bytes
         env.reviewer.script += [{"decision": "blocked", "assessments": [("R1-F1", "fix_verified")]}]
         code, out = self.resume(env.controller(), "guidance snapshot restored")
         self.assertIn("reviewer blocked", out["reason"])
         self.assertEqual(reviews + 1, len(env.reviewer.calls))
-        self.assertEqual(1, sum(f"review request — round {n} —" in c["body"] for c in env.gh.comments_list))
+        posted = [c["body"] for c in env.gh.comments_list if f"review request — round {n} —" in c["body"]]
+        self.assertEqual(1, len(posted))
+        self.assertEqual(ar.normalize_body(frozen), ar.normalize_body(posted[0]))
 
 
     # -- round-2 corrections of enrollment 57a2 (R1-F2, R1-F4, R1-F6, R1-F7, R1-F8, R2-F1) -------------------------

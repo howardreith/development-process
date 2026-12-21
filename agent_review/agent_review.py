@@ -4705,14 +4705,14 @@ class Controller(CorrectionEvidence):
             self.save()  # persist the outgoing message before sending
         return record
 
-    def send(self, key, record):
+    def send(self, key, record, *, reconcile_only=False):
         if record["state"] in ("posted", "superseded", "withdrawn"):
             return record
         if getattr(self, "_txn_depth", 0):
             raise RuntimeError("publication attempted inside a state transaction")
         number = self.state["pr"]["number"]
         for part in record["parts"]:
-            if part["comment_id"]:
+            if part["comment_id"] or (reconcile_only and not part.get("posting_since")):
                 continue
             body = self.outbox_body(key, part)
             attempts, found, tentative = 0, None, None
@@ -4729,6 +4729,8 @@ class Controller(CorrectionEvidence):
                                              "POST may have been stored but has not appeared. Check the PR; if it is "
                                              "absent, resume with --resend-undelivered (nothing is re-posted blindly)")
                     if not found and tentative is None:
+                        if reconcile_only:
+                            raise Stop("PAUSED", f"delivery of {key} is uncertain; reconcile before review")
                         if self.viewer() != self.cfg["expected_actor"]:  # checked at the mutation itself
                             raise Stop("BLOCKED", f"the gh login is {self._viewer}, not {self.cfg['expected_actor']}; "
                                                   "nothing was posted")
@@ -4770,8 +4772,9 @@ class Controller(CorrectionEvidence):
             part["comment_id"], part["url"] = found["id"], found["url"]
             part.pop("posting_since", None)
             self.save()
-        record["state"], record["posted_at"] = "posted", now_iso()
-        self.save()
+        if all(part.get("comment_id") for part in record["parts"]):
+            record["state"], record["posted_at"] = "posted", now_iso()
+            self.save()
         return record
 
     def outbox_body(self, key, part):
@@ -5134,13 +5137,9 @@ class Controller(CorrectionEvidence):
                  and self.binding_of(rnd, "amendments") == amendments)  # nor under another amended task
         if not reuse:
             if rnd:
-                request = self.state["publications"].get(f"r{rnd['round']:02d}-request")
-                pending = request and request["state"] == "pending"
-                confirmed = self.reconcile_uncertain_deliveries("supersede request") if pending else []
+                # Settlement above confirmed any uncertain parts without sending the rest.
                 with self.txn():
-                    if pending:
-                        self.record_confirmed_deliveries(confirmed)
-                        self.retire_request(rnd, "the candidate or review instructions changed before review")
+                    self.retire_request(rnd, "the candidate or review instructions changed before review")
                     rnd["status"] = "superseded"
                     self.state["active_round"] = None
                 self.settle_publications()
@@ -9152,9 +9151,9 @@ class Controller(CorrectionEvidence):
         # in the persisted numeric order the messages were queued (never the state file's key order, which is
         # lexical after a reload: status-10 would precede status-7)
         for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
-            if (pub["state"] == "pending" and not VERDICT_KEY_RE.match(key)
-                    and not re.fullmatch(r"r\d+-request", key)):
-                self.send(key, pub)
+            if pub["state"] == "pending" and not VERDICT_KEY_RE.match(key):
+                # A lost response still needs an authenticated read. Only review_round may start a POST.
+                self.send(key, pub, reconcile_only=bool(re.fullmatch(r"r\d+-request", key)))
         if self.state.get("public_ops"):
             self.settle_public_ops()
 
