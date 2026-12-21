@@ -2908,7 +2908,7 @@ def read_guidance(path, kind="guidance"):
 
 @contextlib.contextmanager
 def stop_interlock(folder):
-    """Only serialize STOP publication and acknowledgement. Never wait on the mission writer."""
+    """Order STOP publication, acknowledgement and dispatch decisions. Never hold across network I/O."""
     with (folder / "stop.lock").open("a+b") as handle:
         deadline = time.monotonic() + 5
         while True:
@@ -4714,8 +4714,13 @@ class Controller(CorrectionEvidence):
                             raise Stop("BLOCKED", f"the gh login is {self._viewer}, not {self.cfg['expected_actor']}; "
                                                   "nothing was posted")
                         self.pr_view()  # the enrolled open draft PR, re-read immediately before writing to it
-                        part["posting_since"] = now_iso()
-                        self.save()  # an interrupted or lost POST leaves this record of uncertain delivery
+                        handoff = key.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(key)
+                        with stop_interlock(self.dir) if handoff else contextlib.nullcontext():
+                            if handoff:
+                                self.require_restored()
+                                self.check_stop_request()
+                            part["posting_since"] = now_iso()
+                            self.save()  # durable dispatch before POST; reconciliation never dispatches blindly
                         try:
                             tentative = self.gh.post_comment(number, part["body_file"])
                         except NotDelivered:
@@ -7667,6 +7672,12 @@ class Controller(CorrectionEvidence):
                     raise Stop("PAUSED", "unidentified STOP; confirm it with the stop command before resuming")
                 self.stop_path.unlink()
 
+    def admit_push(self):
+        # Linearization point after all slow checks. A subsequent STOP lets this push settle.
+        with stop_interlock(self.dir):
+            self.require_restored()
+            self.check_stop_request()
+
     def check_stop_request(self):
         if self.stop_path.exists() or self.stop_path.is_symlink():
             raise Stop("PAUSED", "stop requested: " + self.stop_path.read_text(encoding="utf-8").strip())
@@ -8114,8 +8125,11 @@ class Controller(CorrectionEvidence):
         if self.state["status"] == "AWAITING_OWNER_REVIEW" or self.state["phase"] == "done":
             moved = self.handoff_superseded()  # completed enrollments are recognized by phase, not only status
             if not moved:
-                self.state.update(status="AWAITING_OWNER_REVIEW", status_reason="handoff verified current on resume")
-                self.save()
+                with self.txn():
+                    if max_rounds is not None:
+                        self.record_maximum(max_rounds, reason)
+                    self.state.update(status="AWAITING_OWNER_REVIEW", status_reason="handoff verified current on resume")
+                self.acknowledge_stop(observed)
                 return "AWAITING_OWNER_REVIEW (the handoff is still current)"
             self.reopen(moved, max_rounds, extend_to=max_rounds, reason_for_grant=reason)
         if self.state["phase"] == "cancelled":
@@ -8527,11 +8541,12 @@ class Controller(CorrectionEvidence):
             if self.cfg.get("push_command"):
                 argv = [a.replace("{repo_root}", self.state["repo_root"]).replace("{branch}", self.state["branch"])
                         for a in self.cfg["push_command"]]
+                self.admit_push()
                 proc = run(argv, cwd=self.state["repo_root"], check=False, timeout=600)
                 detail = (proc.stderr or proc.stdout).strip()[-400:] if proc.returncode else ""
             else:
                 try:
-                    guarded_push(self.state, self.cfg)
+                    guarded_push(self.state, self.cfg, self.admit_push)
                     detail = ""
                 except (UsageError, CommandError) as exc:
                     detail = str(exc)
@@ -8890,6 +8905,7 @@ class Controller(CorrectionEvidence):
                  "_Automated workflow status posted through the owner's GitHub account; not a human approval._"]
         self.retire_receipts(f"Superseded by the handoff for archive `{short(archive_head)}`.",
                              keep=f"final-status-{short(archive_head)}")  # never two current receipts
+        self.check_stop_request()
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
         if after:
@@ -9359,7 +9375,7 @@ def push_argv(cfg, root: Path, enrollment_id: str):
     return ["python", f"{Path(root).resolve().as_posix()}/agent_review.py", "push", "--enrollment", enrollment_id]
 
 
-def guarded_push(state, cfg):
+def guarded_push(state, cfg, admit=None):
     """Built-in guarded push for repositories without their own wrapper: enrolled branch only,
     clean tree, approved origin, fast-forward, no credentials in the feature diff, never force."""
     if cfg.get("push_command"):
@@ -9405,6 +9421,8 @@ def guarded_push(state, cfg):
             raise UsageError(f"possible credential in {path or sha} (an outgoing version); refusing to push")
     if git.head() != head or not git.clean() or git.branch() != branch:
         raise UsageError("the worktree changed during the push checks; nothing was pushed")
+    if admit:
+        admit()
     try:  # the verified object, never symbolic HEAD; tags never follow
         git("-c", "push.followTags=false", "push", "--quiet", "--no-follow-tags", "origin", f"{head}:refs/heads/{branch}")
     except CommandError as exc:
@@ -12052,9 +12070,9 @@ def dispatch(args, root=HERE):
                     raise UsageError("push refused: " + "; ".join(problems))
                 try:
                     controller.require_sprint_time()
+                    head = guarded_push(controller.state, controller.cfg, controller.admit_push)
                 except Stop as stop:
                     raise UsageError(stop.reason) from stop
-                head = guarded_push(controller.state, controller.cfg)
             print(json.dumps({"pushed": head, "branch": controller.state["branch"]}, indent=2))
             return EXIT_OK
         if args.command == "verify":
