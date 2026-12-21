@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,37 @@ def worker(ids_file, result_file, start):
     return 0 if result.wasSuccessful() else 1
 
 
+def worker_environment():
+    """Avoid a wrapper process per Git command in disposable Windows unit tests.
+
+    Only the standard Git for Windows installation is eligible. Keep custom Git
+    selections, the parent's environment and live-model runs untouched.
+    """
+    if os.name != "nt" or os.environ.get("AGENT_REVIEW_LIVE") or os.environ.get("GIT_EXEC_PATH"):
+        return None
+    program_files = os.environ.get("ProgramFiles")
+    if not program_files:
+        return None
+    root = Path(program_files) / "Git"
+    wrapper = root / "cmd" / "git.exe"
+    binary = root / "mingw64" / "bin" / "git.exe"
+    if Path(shutil.which("git") or "") != wrapper or not binary.is_file():
+        return None
+    try:
+        for option in ("--version", "--exec-path"):
+            if subprocess.check_output([wrapper, option], timeout=5) != subprocess.check_output(
+                    [binary, option], timeout=5):
+                return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    paths = os.environ["PATH"].split(os.pathsep)
+    for index, entry in enumerate(paths):
+        if Path(entry) == wrapper.parent:
+            paths.insert(index, str(binary.parent))
+            return dict(os.environ, PATH=os.pathsep.join(paths))
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workers", type=int, default=min(os.cpu_count() or 1, 8))
@@ -70,6 +102,9 @@ def main(argv=None):
     started = time.monotonic()
     start_dir = Path(args.start_dir).resolve()
     ids = discover(start_dir, args.pattern, args.keywords)
+    env = worker_environment() if start_dir == HERE else None
+    if env is not None:
+        print("Windows unit workers use the matching Git for Windows binary directly", flush=True)
     batches = [ids[i:i + BATCH] for i in range(0, len(ids), BATCH)]
     total = {"run": 0, "failures": 0, "errors": 0, "skipped": 0, "expected_failures": 0, "unexpected_successes": 0}
     failed_logs, pending, running = [], list(enumerate(batches)), []
@@ -81,7 +116,7 @@ def main(argv=None):
             log = open(log_file, "w", encoding="utf-8")
             proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", str(ids_file),
                                      str(result_file), str(start_dir)], stdout=log, stderr=subprocess.STDOUT,
-                                    cwd=str(start_dir.parent))
+                                    cwd=str(start_dir.parent), env=env)
             running.append((index, batch, proc, log, result_file, log_file))
 
         while pending or running:

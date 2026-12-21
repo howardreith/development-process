@@ -1,7 +1,10 @@
 """The parallel test runner's own exit-code contract: a gate built on it must never pass a failed run."""
 import contextlib
 import io
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,6 +39,32 @@ class RunnerExitCodeTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             code = run_tests.main(list(argv))
         return code, out.getvalue()
+
+    @unittest.skipUnless(os.name == "nt", "Git for Windows launcher")
+    def test_windows_worker_keeps_the_selected_git_and_real_push(self):
+        original = os.environ["PATH"]
+        env = run_tests.worker_environment()
+        self.assertEqual(original, os.environ["PATH"])
+        binary = Path(os.environ.get("ProgramFiles", "")) / "Git/mingw64/bin/git.exe"
+        if env is None and Path(shutil.which("git") or "") != binary:
+            self.skipTest("no standard Git for Windows launcher or live run")
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.check_output(["git", *args], env=env, cwd=tmp, text=True).strip()
+
+            # Check the actual interpreter selection in a child, including Windows PATH handling.
+            selected = subprocess.check_output(
+                [sys.executable, "-c", "import shutil; print(shutil.which('git'))"],
+                env=env, cwd=tmp, text=True).strip()
+            self.assertEqual(binary, Path(selected))
+            self.assertEqual(subprocess.check_output(["git", "--exec-path"], text=True).strip(), git("--exec-path"))
+            git("init", "-q", "--bare", "origin.git")
+            git("init", "-q", "-b", "main", "work")
+            git("-C", "work", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-qm", "worker fixture")
+            git("-C", "work", "push", "-q", "../origin.git", "main")
+            self.assertEqual(git("-C", "work", "rev-parse", "HEAD"),
+                             git("-C", "origin.git", "rev-parse", "refs/heads/main"))
 
     def test_a_passing_suite_exits_zero(self):
         code, out = self.run_main("--start-dir", str(self.suite_dir(PASSING)), "--workers", "1")

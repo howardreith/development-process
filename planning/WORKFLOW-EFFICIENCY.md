@@ -37,11 +37,19 @@ The PR 46 regressions in `agent_review/test_pr46.py` exercise the following boun
 From the repository root use the standard Python interpreter.
 
 ```powershell
-python agent_review/run_tests.py -k test_pr46.
+python agent_review/run_tests.py -k test_pr46. -k test_pr46_crash. -k test_run_tests.
 python agent_review/run_tests.py -k test_continuation. -k test_open_sprint_activity -k test_headless_continuation_after_two_rejected_repairs
 python agent_review/run_tests.py -k SixCandidateComparisonTests -k GuardedOffline
 python agent_review/run_tests.py
 ```
+
+The crash tests exit a child interpreter before or after recording a return.
+They reopen the original enrollment and check calls, session continuity and
+duplicate refusal. On standard Windows installations, the unit runner checks
+Git version and execution directory before selecting the same installation's
+binary directly for test workers. This saves one launcher process per Git
+command. The normal selection stays in place for custom Git installations
+and live smoke runs. Discovery, coverage and timeouts stay the same.
 
 The fixtures use temporary repositories, controller locks and receipts, a local
 Git remote and real archive commits. The model and GitHub responses are simulated.
