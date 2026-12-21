@@ -167,6 +167,10 @@ class RuntimeHeld(Stop):
     """A live transaction temporarily prevents release or publication."""
 
 
+class ReviewProofLost(Stop):
+    """A pending guarded request needs fresh receipts under the same pinned policy."""
+
+
 class PinnedPolicyChanged(Stop):
     """A producer or gate plan no longer matches enrollment."""
 
@@ -5195,6 +5199,21 @@ class Controller(CorrectionEvidence):
             self.save()
         elif rnd["B"] != candidate["B"]:
             rnd.setdefault("B_observed", []).append({"B": candidate["B"], "at": now_iso()})  # request tuple stays fixed
+        try:
+            return self.dispatch_review(rnd)
+        except ReviewProofLost as stop:
+            # Ordinary settlement has reconciled uncertain POSTs and live attempts above.
+            # Retire this request together with the pause, before publishing any correction.
+            with self.txn():
+                self.retire_request(rnd, stop.reason)
+                rnd["status"] = "invalidated"
+                self.state.update(active_round=None, develop_context="needs_report", last_report_for=None,
+                                  status="PAUSED", status_reason=stop.reason)
+                self.transition("develop", stop.reason, save=False)
+            self.settle_publications()
+            raise Stop("PAUSED", stop.reason) from stop
+
+    def dispatch_review(self, rnd):
         # the round's guidance and amendments are intact before its request is queued; once queued, the rendered body
         # (with its public renderings) is frozen in the outbox and retries send exactly that
         _, guidance_text = self.require_guidance(self.binding_of(rnd))
@@ -6444,10 +6463,14 @@ class Controller(CorrectionEvidence):
         due = set(rnd.get("qualification_due") or [])
         missing = [g for g in plan["required"] if (g in plan["review"] or g not in due)
                    and not status.get(g, (False, []))[0]]
-        if missing:
-            raise Stop("BLOCKED", "review needs intact controller receipts on the candidate: " + ", ".join(missing))
         if self.known_failures(head, plan["deferred"]):
-            raise Stop("BLOCKED", "a delayed gate failed on this candidate before review")
+            raise ReviewProofLost("PAUSED", "a delayed gate failed on this candidate; resume development and "
+                                            "commit a correction before resubmitting")
+        if missing:
+            # A transient producer mismatch stays in review until the pinned inputs return.
+            self.gate_plan()
+            raise ReviewProofLost("PAUSED", "required review evidence unavailable for " + ", ".join(missing)
+                                  + "; resume development, rerun verify for the affected gates and submit a new report")
 
     def decision_gate_gaps(self, rnd, decision, checkpoint):
         """Gates a passing decision still needs on its candidate: the complete requirement for a ready or passed

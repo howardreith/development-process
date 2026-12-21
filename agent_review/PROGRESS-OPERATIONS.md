@@ -124,8 +124,21 @@ files and changed inputs hold qualification through restart and finalization.
 The controller checks the pinned inputs and passing receipts again before
 sending an unsent request and before each new reviewer attempt. This includes
 projects where every gate runs early. A stored request grants no exception.
-Resolve the drift before relying on any affected evidence. A successful
-foreground resume can return control to `qualify`. Only completed qualification
+If a pinned input changed temporarily, restore it and resume the pending
+review. If a required log or receipt is lost, the controller retires the
+request without charging a review and pauses in development. Check the
+reason and any uncertain delivery first. Use the enrolled session to resume,
+rerun the affected gate on the same commit and submit a fresh report.
+
+```powershell
+python $ar resume --enrollment <id> --reason "verified inputs and authorized a fresh gate run"
+python $ar verify --enrollment <id> --gate <affected-gate>
+python $ar review --enrollment <id> --report <fresh-report.json>
+```
+
+Keep existing evidence files intact. A known delayed gate failure still
+requires a correction and a new commit. A successful foreground resume can
+return control to `qualify`. Only completed qualification
 and finalization establish a handoff. Keep live observations and evidence
 requiring reviewer judgment early.
 

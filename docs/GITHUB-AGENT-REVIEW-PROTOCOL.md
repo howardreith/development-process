@@ -665,7 +665,11 @@ and owner decisions across interrupted delivery. Only review admission may
 send a pending request. Reconcile uncertain parts and withdraw obsolete
 requests. Before sending a guarded request or launching each review attempt,
 verify the pinned producers and required proof again, even with no delay.
-Recheck live runtime locks at guarded gate release and at handoff publication
+A temporary producer mismatch holds the request for revalidation. Loss of
+required evidence under an intact policy retires the request and pauses in
+development without charging a round. Correct any visible request, preserve
+all attempts and valid proof, and require owner resume, fresh verification
+and report admission. Recheck live runtime locks at guarded gate release and at handoff publication
 and completion. Withdraw public readiness during a hold and retain the
 review for revalidation after release. Correct the PR description even if
 a lost edit response outlives the corresponding receipt.

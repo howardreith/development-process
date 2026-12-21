@@ -577,7 +577,7 @@ class GuardedResults(unittest.TestCase):
         self.t.setUp()
         self.addCleanup(self.t.doCleanups)
 
-    def guarded_request(self, *, early=False, delivered=False, damage_log=False, last_read=False):
+    def guarded_request(self, *, early=False, delivered=False, last_read=False):
         t = self.t
         env = t.fixture(all_early=early)
         t.verify(env, "quick")
@@ -586,9 +586,6 @@ class GuardedResults(unittest.TestCase):
         ctl = env.controller()
         head = ctl.git.head()
         proof = t.quick
-        if damage_log:
-            path = ctl.gate_status(head)["quick"][1][0]
-            proof = path.with_name(ar.read_json(path)["log"])
         original = proof.read_bytes()
         env.reviewer.script = [{"decision": "ready_for_owner_review" if early else r2.STAGED}]
         pr = env.gh.pr
@@ -633,8 +630,94 @@ class GuardedResults(unittest.TestCase):
     def test_guarded_request_all_early_requires_pinned_inputs(self):
         self.guarded_request(early=True)
 
+    def lost_proof(self, *, early=False, delivered=False, uncertain=False, corrupt=False):
+        t = self.t
+        env = t.fixture(all_early=early)
+        t.verify(env, "quick")
+        if early:
+            t.verify(env, "full")
+        ctl = env.controller()
+        head = ctl.git.head()
+        evidence = ctl.gate_status(head)
+        receipt = evidence["quick"][1][0]
+        log = receipt.with_name(ar.read_json(receipt)["log"])
+        env.reviewer.script = [{"decision": "ready_for_owner_review" if early else r2.STAGED}]
+        pr = env.gh.pr
+
+        def stop_before_post(number):
+            if "r01-request" in env.controller().state["publications"]:
+                env.gh.pr = pr
+                ctl.request_stop(t.eid(env), "pause pending review")
+            return pr(number)
+
+        def lose_response(comment):
+            if "key=r01-request " in comment["body"]:
+                env.gh.on_post = None
+                raise KeyboardInterrupt
+
+        if delivered:
+            # One real attempt record with a simulated rejected response. Its retry needs intact proof.
+            env.reviewer.script.insert(0, {"raw": "simulated invalid response"})
+            env.reviewer.during_run = lambda: log.unlink(missing_ok=True)
+            code, out = t.review(env)
+            env.reviewer.during_run = None
+        else:
+            if uncertain:
+                env.gh.on_post = lose_response
+                with self.assertRaises(KeyboardInterrupt):
+                    t.review(env)
+            else:
+                env.gh.pr = stop_before_post
+                self.assertEqual(ar.EXIT_PAUSED, t.review(env)[0])
+            if corrupt:
+                log.write_bytes(b"truncated")
+            else:
+                log.unlink()
+            code, out = t.cli(env, "resume", "--reason", "inspect review evidence")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        state = env.controller().state
+        self.assertEqual(("develop", None, "invalidated"),
+                         (state["phase"], state["active_round"], state["rounds"][0]["status"]))
+        self.assertEqual(0, state["rounds_completed"].get("final", 0))
+        self.assertEqual(int(delivered), len(env.reviewer.calls))
+        self.assertEqual(int(delivered), len(state["rounds"][0]["attempts"]))
+        self.assertEqual(ar.EXIT_USAGE, t.cli(env, "verify", "--gate", "quick")[0])
+        code, out = t.cli(env, "resume", "--reason", "authorize fresh verification")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(ar.EXIT_USAGE, t.review(env)[0])
+        t.verify(env, "quick")
+        fresh = env.controller().gate_status(head)
+        self.assertTrue(fresh["quick"][0])
+        self.assertNotIn(receipt, fresh["quick"][1])
+        if early:
+            self.assertEqual(evidence["full"], fresh["full"])
+        self.assertEqual(head, ctl.git.head())
+        self.assertEqual(t.eid(env), state["enrollment_id"])
+        self.assertEqual(ar.EXIT_OK, t.review(env)[0])
+        self.assertEqual(1, env.controller().state["rounds_completed"]["final"])
+        self.assertEqual(int(delivered) + 1, len(env.reviewer.calls))
+        code, out = t.cli(env, "finalize" if early else "qualify")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(head, env.controller().state["handoff"]["H"])
+        self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+        for key, expected in [("r01-request", int(delivered or uncertain)),
+                              ("r01-request-withdrawn", int(delivered or uncertain)), ("r02-request", 1)]:
+            self.assertEqual(expected, sum(f"key={key} " in c["body"] for c in env.gh.comments_list), key)
+
     def test_guarded_request_requires_intact_log(self):
-        self.guarded_request(damage_log=True)
+        self.lost_proof(corrupt=True)
+
+    def test_lost_proof_before_first_request(self):
+        self.lost_proof()
+
+    def test_lost_proof_with_all_early_gates(self):
+        self.lost_proof(early=True)
+
+    def test_lost_proof_between_attempts(self):
+        self.lost_proof(delivered=True)
+
+    def test_lost_proof_with_uncertain_delivery(self):
+        self.lost_proof(uncertain=True)
 
     def test_guarded_request_rechecks_last_pr_read(self):
         self.guarded_request(last_read=True)
