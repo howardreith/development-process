@@ -22,13 +22,13 @@ def child(root, enrollment_dir, branch, kind):
     fixture = SimpleNamespace(work=root / "work", origin=root / "origin.git", wf=root / "wf", branch=branch)
     fixture.gh, fixture.reviewer = FakeGitHub(fixture), FakeReviewer()
 
-    if kind in ("verify-quick", "verify-full"):
+    if kind in ("verify-quick", "verify-full", "fail-full"):
         # A damaged receipt leaves its marker unanswered. Let the actual helper exit so
         # the parent can distinguish bad metadata from a still-running gate.
         fixture.developer = FakeDeveloper(fixture)
         code, out = run_cli(fixture, ["verify", "--enrollment", ar.read_json(folder / "state.json")["enrollment_id"],
-                                      "--gate", kind.removeprefix("verify-")])
-        if code != ar.EXIT_OK:
+                                      "--gate", kind.split("-")[1]])
+        if code != (ar.EXIT_BLOCKED if kind == "fail-full" else ar.EXIT_OK):
             raise AssertionError(out)
         return
 

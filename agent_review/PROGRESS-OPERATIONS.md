@@ -139,10 +139,11 @@ python $ar review --enrollment <id> --report <fresh-report.json>
 Keep existing evidence files intact, including truncated receipts. After a
 helper has exited, unreadable metadata is unknown evidence. Check the status
 of any outstanding process or restoration before retrying. A known delayed
-gate failure still requires a correction and a new commit. A successful foreground resume can
-return control to `qualify`. Only completed qualification
-and finalization establish a handoff. Keep live observations and evidence
-requiring reviewer judgment early.
+gate failure still requires a correction and a new commit. A failed exit
+recorded on the run marker remains binding even when the JSON receipt
+is missing. A successful foreground resume can return control to `qualify`.
+Only completed qualification and finalization establish a handoff. Keep
+live observations and evidence requiring reviewer judgment early.
 
 A guarded gate checks the declared runtime locks again before its launcher
 can run the command. A withheld launch records that it never started. A lock
@@ -153,3 +154,10 @@ response is lost. Check the PR description as well as the receipt and run
 and release before retrying.
 A temporary hold preserves an otherwise valid review. An actual gate failure
 still requires a correction.
+
+After the last GitHub read, finalization checks the required receipts and
+logs on the reviewed source again. Loss during handoff withdraws readiness.
+A late STOP keeps the review and valid evidence, but withdraws the public
+handoff. Use `settle-publications` after an interrupted correction. Confirm
+both the receipt correction and the PR description. Settlement leaves STOP
+pending. Explicit owner resume rechecks readiness before any new handoff.

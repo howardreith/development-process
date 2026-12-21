@@ -763,6 +763,8 @@ off by default. No shipped project enables it.
 5. If a delayed gate fails, `qualify` exits 2. The work returns to development with a PR comment and a durable
    failure record, and the same H cannot be submitted again. Commit a correction, run the review gates and
    submit it. The next review is told about the failure. Qualification then runs again on the new H.
+   The run marker also records a delayed gate's observed nonzero exit during pre-review verification.
+   Losing the receipt or obtaining a later pass cannot clear that failure on the same H.
 6. Holds exit 3 and keep the enrollment ACTIVE in `qualify`:
    - A gate proven never started is retried alone by the next `qualify`.
    - A run that produced no test result (timeout, lost output) is retried by the next `qualify` once its process

@@ -137,3 +137,30 @@ reported the following result.
 ```text
 Verified 834 distinct tests across 3 shards on 020db33e096a45eb935dd185b53798e024ca4a03 (7 skipped)
 ```
+
+## Third external review
+
+The R3 reproduction archive has SHA-256
+`feca2db6ca03e2cdd0ee78f98c8ce0d5f68bbd0258c6c98d6573cf291c06bfbc`.
+The tests used temporary Git repositories, real gate helpers and simulated
+GitHub and model responses. On Windows, the original suite passed all 13
+cases on `4065386b`. R2 passed 15 with its POSIX-only case skipped.
+
+| R3 implementation | Passed | Failed assertions | Errors |
+| --- | ---: | ---: | ---: |
+| Published `4065386b` | 5 | 8 | 3 |
+| Receipt repair, tree of `b37f3322` | 8 | 8 | 0 |
+| Combined changes in the development checkout | 16 | 0 | 0 |
+
+Run `python -B ../PR46-R3/run_repros.py` with the unmodified external
+package beside the checkout. The new repository cases can also be run
+with `python -B agent_review/run_tests.py -k test_pr46_r3.`. Before the
+combined repair, 14 of those 15 failed and the lost-success control passed.
+All 15 passed after repair. They include deletion and truncation of a
+failure's own receipt, the corrected-commit control and interruptions
+during public corrections for both ordinary and staged handoffs.
+
+In a separate 67-test selection the sandbox could not release the Windows
+timeout fixture's working directory. All 67 passed on the host, including
+that timeout case. These development runs do not replace the required
+gate on the published commit.

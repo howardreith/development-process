@@ -163,6 +163,10 @@ class Stop(Exception):
         self.status, self.reason, self.persisted = status, reason, persisted
 
 
+class OwnerStop(Stop):
+    """A pending owner STOP must survive correction of an in-flight handoff."""
+
+
 class RuntimeHeld(Stop):
     """A live transaction temporarily prevents release or publication."""
 
@@ -6405,13 +6409,30 @@ class Controller(CorrectionEvidence):
         return [(p, d, i) for p, d, i in self.gate_receipts(commit, gate)
                 if decl and i["definition"] == gate_definition_id(decl)]
 
+    @staticmethod
+    def failed_marker(path, ident, commit):
+        """A delayed gate's own nonzero exit, independent of the log and receipt. The caller
+        already matched the definition and gate in the marker filename to the current policy."""
+        try:
+            marker = read_json(path)
+        except (OSError, ValueError):
+            return False
+        return (isinstance(marker, dict) and marker.get("candidate") == commit
+                and marker.get("gate") == ident["gate"] and isinstance(marker.get("argv"), list)
+                and argv_id(marker["argv"]) == ident["argv"] and bool(marker.get("run_id"))
+                and type(marker.get("exit_code")) is int and marker["exit_code"] != 0)
+
     def known_failures(self, commit, gates):
-        """[(gate, receipt name)] for every gate with a known test failure on commit, at any time: a later passing run
-        of the same commit does not erase it (staged validation; legacy gates keep their newest-run rule)."""
+        """[(gate, evidence name)] for each known failure. Prefer the detailed receipt.
+        A later pass or the loss of that receipt cannot clear a recorded failed exit."""
         out = []
         for gate in gates:
-            failed = [path.name for path, data, _ in self.current_runs(commit, gate)
+            runs = self.current_runs(commit, gate)
+            failed = [path.name for path, data, _ in runs
                       if path.suffix == ".json" and self.receipt_kind(path, data, commit) == "failed"]
+            if not failed:
+                failed = [path.name for path, _, ident in runs
+                          if path.suffix == ".pending" and self.failed_marker(path, ident, commit)]
             if failed:
                 out.append((gate, sorted(failed)[0]))
         return out
@@ -6815,7 +6836,7 @@ class Controller(CorrectionEvidence):
         run_id = uuid.uuid4().hex  # one per invocation: two runs started in the same second never share a receipt
         marker = {"gate": gate_id, "argv": argv, "candidate": head, "started": started, "run_id": run_id,
                   "pid": os.getpid()}
-        # visible to every readiness check until done. Both marker writes are atomic: a write that fails partway
+        # visible to every readiness check until done. Marker writes are atomic: a write that fails partway
         # leaves the previous marker (and its run id, which the receipt answers) intact
         atomic_write_json(pending, marker)
 
@@ -6837,6 +6858,13 @@ class Controller(CorrectionEvidence):
                                                  lambda row: live.line(f"gate {gate_id} | {row}"),
                                                  may_terminate=lambda: not self.runtime_active(),
                                                  on_start=record_gate_process, observed=observed)
+        natural = code if code is not None else observed.get("exit")
+        launch_failed = (problem or "").startswith("not started")
+        if (gate_id in (self.state.get("staged_validation") or {}).get("deferred", [])
+                and not launch_failed and natural not in (None, 0)):
+            # Persist the observed exit before Git checks, log handling or receipt publication can fail.
+            # Keep the original run identity and process guards. The marker can never prove success.
+            atomic_write_json(pending, {**marker, "gate_pid": gate_pids[-1], "exit_code": natural})
         if problem == "timeout":
             output = f"timed out after {timeout_s}s"
         elif problem and problem.startswith("not started"):
@@ -6873,10 +6901,9 @@ class Controller(CorrectionEvidence):
         receipt["gate_pid"] = gate_pids[-1] if gate_pids else None
         if problem == "timeout":  # exit_code stays None (the receipt contract); what was observed is kept beside it
             receipt.update(observed_exit=observed.get("exit"), output_unresolved=bool(observed.get("output_open")))
-        natural = code if code is not None else observed.get("exit")
         # established by the controller, never by the gate's own output: the launcher proved (with its per-run token)
         # that the command never started, or the gate process was never released
-        if (problem or "").startswith("not started"):
+        if launch_failed:
             receipt["launch_problem"] = problem[:500]
         # A gate that ended by itself with a non-zero status failed, whatever happened to its output afterwards.
         # Otherwise there is no test result when the run was cut off, its output was not captured completely, or a run
@@ -7843,7 +7870,7 @@ class Controller(CorrectionEvidence):
 
     def check_stop_request(self):
         if self.stop_path.exists() or self.stop_path.is_symlink():
-            raise Stop("PAUSED", "stop requested: " + self.stop_path.read_text(encoding="utf-8").strip())
+            raise OwnerStop("PAUSED", "stop requested: " + self.stop_path.read_text(encoding="utf-8").strip())
 
     def run_loop(self):
         if self.state["mode"] != "headless":
@@ -8842,10 +8869,6 @@ class Controller(CorrectionEvidence):
         failing = [v["command"] for v in report.get("validation", []) if v.get("required") and v["result"] != "pass"]
         if failing:
             reasons.append("required validation not passing: " + "; ".join(failing))
-        final_cp = self.state["plan"]["checkpoints"][-1]
-        gates = self.missing_gates(ready["H"], final_cp)
-        if gates:
-            reasons.append("required gates without a passing controller receipt on the reviewed source: " + ", ".join(gates))
         problem = self.mission_problem()
         if problem:
             reasons.append(problem)
@@ -8880,8 +8903,16 @@ class Controller(CorrectionEvidence):
             failed = [c["name"] for c in results if c["conclusion"] in ("failure", "error", "timed_out", "cancelled")]
             if failed:
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
-        if self.state.get("staged_validation"):
-            self.gate_plan()  # after slow remote checks, including after the PR body edit
+        # Always check H after the last remote read. Even the final hosted-check lookup
+        # can outlive a receipt, its log or a pinned producer.
+        final_cp = self.state["plan"]["checkpoints"][-1]
+        plan = self.gate_plan(final_cp)
+        failed = self.known_failures(ready["H"], plan["deferred"])
+        if failed:
+            reasons.append("delayed gates failed on the reviewed source: " + ", ".join(g for g, _ in failed))
+        gates = self.missing_gates(ready["H"], final_cp)
+        if gates:
+            reasons.append("required gates without a passing controller receipt on the reviewed source: " + ", ".join(gates))
         if publishing:
             self.require_runtime_idle()
         elif not held and self.runtime_active():
@@ -9010,9 +9041,22 @@ class Controller(CorrectionEvidence):
                           provisional_review=None, qualification=None)
         self.transition("develop", "ready result invalidated: " + why)
 
-    def invalidate_ready(self, why):
-        self.retire_receipts(f"Ready result invalidated: {why}")
-        self.withdraw_ready(why)
+    def correct_handoff(self, why, text, *, withdraw=False):
+        """Persist both corrections before either network write. Temporary holds retain the accepted review."""
+        with self.txn():
+            self.queue_public_op("retire_receipts", why=why)
+            self.queue_public_op("pr_body", text=text)
+            if withdraw:
+                self.withdraw_ready(why)
+            self.state.update(status="PAUSED", status_reason=why)
+        self.settle_publications()
+
+    def invalidate_ready(self, why, *, published=False):
+        if published:
+            self.correct_handoff(why, "handoff superseded during publication. Revalidation required.", withdraw=True)
+        else:
+            self.retire_receipts(f"Ready result invalidated: {why}")
+            self.withdraw_ready(why)
         raise Stop("PAUSED", f"material change after the ready review ({why}); the new candidate needs a developer "
                              "report and a fresh review")
 
@@ -9027,22 +9071,21 @@ class Controller(CorrectionEvidence):
             if self.state.get("staged_validation"):
                 self.gate_plan()
             return self._finalize(ready)
+        except OwnerStop:
+            if any(k.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(k)
+                   and any(part.get("comment_id") or part.get("posting_since") for part in p["parts"])
+                   for k, p in self.state.get("publications", {}).items()):
+                self.correct_handoff("Owner STOP during finalization.", "handoff paused pending owner resume")
+            raise
         except RuntimeHeld as stop:
             # A lost edit acknowledgement can outlive its receipt. Repair both public surfaces
             # independently and durably, retaining the review for revalidation after release.
-            with self.txn():
-                self.queue_public_op("retire_receipts", why=stop.reason)
-                self.queue_public_op("pr_body", text="handoff withheld until verified runtime restoration")
-            self.settle_publications()
+            self.correct_handoff(stop.reason, "handoff withheld until verified runtime restoration")
             raise
         except PinnedPolicyChanged:
             # Save both corrections and revoke readiness together, even if GitHub goes away.
             why = "Gate inputs or policy changed since enrollment. The handoff is no longer current."
-            with self.txn():
-                self.queue_public_op("retire_receipts", why=why)
-                self.queue_public_op("pr_body", text=why)
-                self.withdraw_ready(why)
-            self.settle_publications()
+            self.correct_handoff(why, why, withdraw=True)
             raise
 
     def _finalize(self, ready):
@@ -9120,21 +9163,13 @@ class Controller(CorrectionEvidence):
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
         after, _ = self.readiness(archive_head, publishing=True)  # publication may take minutes; re-check before declaring readiness
         if after:
-            self.publish(f"final-status-{short(archive_head)}-superseded",
-                         f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
-                         f"changed while the handoff above was being posted: {'; '.join(after)}.\n\n"
-                         "_Automated workflow status; not a human review._\n")
-            self.invalidate_ready("; ".join(after))
+            self.invalidate_ready("; ".join(after), published=True)
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}",
                                   status_section=section, publishing=True)
         if final:  # changed during the body edit: correct the index and receipt before recording anything
-            self.update_pr_body(f"handoff for `{short(archive_head)}` superseded during publication ({'; '.join(final)}).")
-            self.publish(f"final-status-{short(archive_head)}-superseded-late",
-                         f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\n"
-                         f"{'; '.join(final)}\n\n_Automated workflow status; not a human review._\n")
-            self.invalidate_ready("; ".join(final))
+            self.invalidate_ready("; ".join(final), published=True)
         with stop_interlock(self.dir):
             self.check_stop_request()
             self.require_runtime_idle()

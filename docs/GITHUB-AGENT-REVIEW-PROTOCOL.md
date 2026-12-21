@@ -864,8 +864,12 @@ the opt-in still demands every gate.
   - unknown: a damaged or altered receipt or log.
 - Admission. Review gates need valid controller receipts on H. A known failure
   of a delayed gate on H refuses the report, whether it came from `verify`
-  before review or from qualification. The failure is read from every receipt
-  of H, so a later green run of the same H does not erase it.
+  before review or from qualification. Persist each observed nonzero exit
+  independently on the original run marker before preparing the log and
+  receipt. Check the candidate, gate, definition and argument identity.
+  A controller-confirmed non-start is exempt. Retain failures from intact
+  receipts, including older versions. Neither receipt loss nor a later green
+  run of H can erase the recorded exit. A marker alone never proves success.
 - Provisional decision. While delayed gates are due, a passing final decision
   is `review_passed_qualification_pending`. The same blocker, evidence-gap and
   correctness-obligation rules as `ready_for_owner_review` apply to it, and
@@ -908,6 +912,13 @@ the opt-in still demands every gate.
   and a fresh review. A fresh manual `archive` is refused throughout staged
   qualification and finalization, including after the head moved. An archive already in progress, and the hosted-check wait after
   it, keep their existing recovery.
+- Handoff. In ordinary and staged finalization, verify all required receipts
+  and logs on H after slow remote reads, including the last check following
+  the PR edit. If proof is lost during publication, revoke readiness and
+  persist corrections for both the receipt and the PR description together.
+  A late STOP also requires both corrections, but preserves a valid review
+  and completed gates. Settlement does not consume STOP. Owner resume must
+  revalidate the handoff.
 - Status. `staged_validation` reads gate proof on the reviewed H, never on A.
   It distinguishes "not run" from failed, inconclusive and invalid or unknown
   evidence. `handoff_recorded` says a handoff exists. `ready_for_owner_review`
