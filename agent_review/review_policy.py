@@ -1336,7 +1336,7 @@ def ambiguous_observations(items):
 
 
 def uncovered_dispositions(dispositions, new_items):
-    """Finding IDs whose fixed, rebutted or deferred disposition no new evidence item addresses."""
+    """Missing proof for fixes, rebuttals and material deferrals after filtering optional follow-ups."""
     covered = {fid for item in new_items for fid in item.get("finding_ids") or []}
     return sorted({d["finding_id"] for d in dispositions
                    if d.get("disposition") in ("fixed", "rebutted", "deferred_optional")} - covered)
@@ -1347,27 +1347,44 @@ def approach_key(text):
     return tuple(re.findall(r"\w+", re.sub(r"\b[0-9a-f]{7,64}\b", "", text.casefold())))
 
 
-def changed_examples(ledger, dispositions, changed_paths, head, earlier_heads, read):
-    """Infer a routine repair only at the reviewer's actual cited line. Cross-file repairs and
-    repeated versions need explicit evidence. The reviewer still decides correctness."""
+def changed_examples(ledger, dispositions, changed_paths, head, history, read):
+    """Follow a cited row from the finding through accepted revisions. Only a unique,
+    one-for-one replacement in this correction earns implicit evidence."""
     def signature(path, row):
         scanner = _CSHARP_TOKENS if _source_language(path) == "brace" else _HASH_TOKENS
         return tuple(m.group() for m in scanner.finditer(row)
                      if not m.group().isspace() and not m.group().startswith(("#", "//", "/*")))
 
-    inferred = set()
+    documents = {}
+
+    def rows(commit, path):
+        if (commit, path) not in documents:
+            documents[commit, path] = [signature(path, row) for row in read(commit, path) or []]
+        return documents[commit, path]
+
+    inferred = {}
     for item in dispositions:
         fid = item["finding_id"]
-        location = (ledger.get(fid, {}).get("finding") or {}).get("location") or {}
+        entry = ledger.get(fid, {})
+        location = (entry.get("finding") or {}).get("location") or {}
         path, line = location.get("file"), location.get("line")
         if item["disposition"] != "fixed" or path not in changed_paths or type(line) is not int or line < 1:
             continue
-        current = read(head, path) or []
-        if line > len(current):
-            continue
-        value = signature(path, current[line - 1])
-        if not value or value[0] == "*":
-            continue
-        if not any(value == signature(path, row) for old in earlier_heads for row in read(old, path) or []):
-            inferred.add(fid)
+        revisions = [commit for n, commit in history if n >= (entry.get("first_round") or 1)] + [head]
+        index = line - 1
+        for before, after in zip(revisions, revisions[1:]):
+            old, current = rows(before, path), rows(after, path)
+            if index >= len(old) or not old[index] or old.count(old[index]) != 1:
+                break
+            tag, a, b, u, v = next(op for op in _ordered_diff(old, current) if op[1] <= index < op[2])
+            if tag == "equal":
+                index = u + index - a
+                continue
+            if tag != "replace" or b - a != 1 or v - u != 1 or old[index] in current:
+                break
+            index = u
+            value = current[index]
+            if (after == head and value and value[0] != "*" and current.count(value) == 1
+                    and not any(value in rows(commit, path) for _, commit in history)):
+                inferred[fid] = f"{path}:{index + 1}"
     return inferred

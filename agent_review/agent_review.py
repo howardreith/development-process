@@ -3108,9 +3108,10 @@ class CorrectionEvidence:
           requirement references).
         - New evidence is computed against everything submitted before on this checkpoint (review_policy).
         - Foreground, after a rejected review of the same substantive candidate (the same commit, or one whose only
-          differences are transcript records) under the same owner amendments: each fixed, rebutted or deferred
+          differences are transcript records) under the same owner amendments: each fixed, rebutted or material deferred
           disposition needs a new item bound to its finding; otherwise no reviewer is launched. A report recording
           an unresolved blocker is never held back here: it stops on its own path."""
+        self.inferred_references = []
         delta = report.get("evidence_delta") or []
         ledger = self.state.get("findings", {})
         runs = self.gate_runs(head)
@@ -3150,19 +3151,15 @@ class CorrectionEvidence:
         previous = rounds[-1] if rounds else None
         same = bool(previous) and (previous["H"] == head or not self.changed_paths(previous["H"], head))
         seen = review_policy.earlier_identities([i for rep in earlier for i in rep.get("evidence_delta") or []],
-                                                [ref for rep in earlier for ref in review_policy.report_references(rep)],
+                                                [ref for rnd in rounds for ref in
+                                                 review_policy.report_references(rnd.get("report") or {})
+                                                 + rnd.get("inferred_references", [])],
                                                 self.gate_key)
         coverage = review_policy.SourceCoverage(lambda head, path: self.source_witness(head, path, lines))
         if any(item["support_key"] or item["primary_trace"] for item in supported):
             for rnd in rounds:
                 prior = rnd.get("report") or {}
-                refs = review_policy.report_references(prior)
-                if self.progress_policy:
-                    for d in prior.get("dispositions", []):
-                        finding = (ledger.get(d["finding_id"]) or {}).get("finding") or {}
-                        location = finding.get("location") or {}
-                        if d["disposition"] == "fixed" and location.get("line") and location.get("file"):
-                            refs.append(f"{location['file']}:{location['line']}")
+                refs = review_policy.report_references(prior) + rnd.get("inferred_references", [])
                 for item in prior.get("evidence_delta") or []:
                     if item["kind"] == "source":
                         refs.append(item["reference"])
@@ -3176,7 +3173,12 @@ class CorrectionEvidence:
                 or any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]) \
                 or self.binding_of(previous, "amendments") != self.current_binding("amendments"):
             return None, new
-        dispositions = report["dispositions"]
+        # Both routes have already validated each disposition and its deferral authority.
+        # An optional follow-up remains in the record but cannot hold or buy another review.
+        dispositions = [d for d in report["dispositions"] if d["disposition"] != "deferred_optional"
+                        or review_policy.material_member(ledger[d["finding_id"]])]
+        disposed = {d["finding_id"] for d in dispositions}
+        new = [i for i in new if disposed.intersection(i["finding_ids"])]
         if self.progress_policy:
             # A fresh head alone cannot make an unsupported observation or the same gate result new.
             past_runs = [(r.get("policy_inputs") or {}).get("gate_runs", {}) for r in rounds]
@@ -3189,17 +3191,17 @@ class CorrectionEvidence:
             fresh = [d for d in dispositions if d["disposition"] == "fixed" and any(
                 not self.git.is_ancestor(c, previous["H"]) for c in d["commits"])]
             automatic = review_policy.changed_examples(ledger, fresh, changed, head,
-                                                       [r["H"] for r in rounds], lines)
+                                                       [(r["round"], r["H"]) for r in rounds], lines)
+            self.inferred_references = sorted(set(automatic.values()))
             dispositions = [d for d in dispositions if d["finding_id"] not in automatic]
             if not dispositions and automatic:
                 return None, new
         elif self.state.get("mode") != "foreground" or not same:
             return None, new
         missing = review_policy.uncovered_dispositions(dispositions, new)
-        disposed = {d["finding_id"] for d in report["dispositions"]}
         if new and not missing and disposed:
             return None, new
-        outstanding = missing or sorted(set(self.state.get("pending_findings", [])) | disposed)
+        outstanding = missing or sorted(disposed)
         needed = "; ".join(
             f"{fid} ({((ledger.get(fid) or {}).get('assessments') or [{}])[-1].get('assessment') or 'raised in round ' + str((ledger.get(fid) or {}).get('first_round'))}"
             f"; needed: {((ledger.get(fid) or {}).get('finding') or {}).get('requested_evidence') or 'see the finding'})"
@@ -4987,6 +4989,7 @@ class Controller(CorrectionEvidence):
             ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
         # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
         self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
+                          last_report_inferred_references=self.inferred_references,
                           last_report_fix_commits=fix_commits, last_report_new_evidence=[
                               review_policy.evidence_label(item) for item in new_items
                               if item["kind"] != "gate" and "prior_requirement_findings" not in item],
@@ -5095,6 +5098,7 @@ class Controller(CorrectionEvidence):
                    "pending_findings": list(self.state.get("pending_findings", [])),
                    "report": self.state["last_report"], "developer_provenance": self.state.get("last_report_provenance"),
                    "fix_commits": self.state.get("last_report_fix_commits"),
+                   "inferred_references": self.state.get("last_report_inferred_references", []),
                    "evidence_since": self.state["rounds"][-1]["created_at"] if self.state["rounds"] else self.state["created_at"],
                    "created_at": now_iso(), "status": "requested", "attempts": [], "attempt_seq": 0,
                    "contract": contract, **self.guidance_binding(), **self.guidance_binding("amendments"),
@@ -6834,7 +6838,8 @@ class Controller(CorrectionEvidence):
         if self.progress_policy:
             required = ", ".join(sorted(self.required_repair_diagnoses())) or "none"
             fields["progress_instructions"] = (
-                "Bind new evidence_delta items to each affected finding, especially for cross-file repairs. "
+                "Bind new evidence_delta items to fixes, rebuttals and material deferrals. Record genuinely "
+                "optional deferrals with a rationale. They need no fresh evidence and earn no review. "
                 "A rejected commit alone earns no review. After two unsuccessful repairs of one obligation, "
                 "supply repair_diagnoses covering the production path, callers, inverse or nearest valid neighbor, "
                 "changed approach and new evidence. Diagnose or simplify again if that fails. Preserve the exact "
@@ -9391,6 +9396,11 @@ def staged_policy_problems(cfg):
     if raw.get("mode") == OFFLINE_PILOT:
         if not cfg.get("runtime_lock_paths"):
             problems.append("guarded_offline requires the project's runtime lock paths")
+        for name in sorted(required):
+            try:
+                offline_inputs(cfg, name)
+            except UsageError as exc:
+                problems.append(str(exc))
         for name in ids:
             gate = declared.get(name)
             if not isinstance(gate, dict):
@@ -9416,7 +9426,7 @@ def staged_gate_plan(cfg, checkpoint):
     if problems:
         raise UsageError("; ".join(problems))
     if cfg["staged_validation"].get("mode") == OFFLINE_PILOT:
-        for name in full:
+        for name in set(full) - set(project_required_gates(cfg)):
             offline_inputs(cfg, name)
     early = set(checkpoint.get("required_gates", []))
     delayed = set(cfg["staged_validation"]["deferred_gates"]) - early
@@ -11462,7 +11472,7 @@ class DirectDispatch(CorrectionEvidence):
         self.context = ctx
         self.checkpoint = {"id": args.checkpoint_id}
         self.state = {"rounds": [], "findings": ctx["ledger"], "pending_findings": ctx["pending_findings"]}
-        maximum = args.max_rounds
+        maximum = revision = None
         for n, path in enumerate(args.prior_context or [], 1):
             prior = read_json(path)
             if review_policy.context_problems(prior) or prior.get("route") != "direct" or (
@@ -11472,18 +11482,35 @@ class DirectDispatch(CorrectionEvidence):
             if not report or report.get("candidate_commit") != prior["request"]["candidate_commit"]:
                 raise UsageError("direct context has no matching developer report")
             cap = prior.get("max_rounds")
-            if cap is not None:
-                if not strict_int(cap) or cap < n or (maximum is not None and maximum > cap):
-                    raise UsageError("direct history conflicts with a recorded maximum")
-                maximum = cap if maximum is None else min(cap, maximum)
+            if ((cap is not None and (not strict_int(cap) or cap < n))
+                    or (maximum is not None and (cap is None or cap > maximum))):
+                raise UsageError("direct history conflicts with a recorded maximum")
+            maximum = cap
+            current = prior["amendment_revision"]
+            if ((current is not None and (not strict_int(current) or current < 1))
+                    or (current or 0) < (revision or 0)
+                    or prior["previous_amendment_revision"] not in (None, revision)):
+                raise UsageError("direct history conflicts with the recorded amendment revision")
+            revision = current
+            refs = prior.get("inferred_references", [])
+            if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
+                raise UsageError("invalid inferred source history")
             if not self.git.is_ancestor(report["candidate_commit"], ctx["request"]["candidate_commit"]):
                 raise UsageError("the prior candidate does not belong to this history")
             if not set(prior["ledger"]).issubset(ctx["ledger"]):
                 raise UsageError("the ledger dropped a finding from an earlier direct round")
             self.state["rounds"].append({"round": n, "status": "accepted", "decision": "changes_required",
-                "fix_commits": prior["fix_commits"],
+                "fix_commits": prior["fix_commits"], "inferred_references": refs,
                 "checkpoint_id": args.checkpoint_id, "H": report["candidate_commit"], "report": report,
                 "policy_inputs": prior, "amendment_revision": prior.get("amendment_revision")})
+        if args.max_rounds is not None:
+            if maximum is not None and args.max_rounds > maximum:
+                raise UsageError("direct review cannot raise a recorded maximum")
+            maximum = args.max_rounds
+        if ((ctx["amendment_revision"] or 0) < (revision or 0)
+                or ctx["previous_amendment_revision"] not in (None, revision)):
+            raise UsageError("repeat the latest amendment revision or supply a newer one")
+        ctx["previous_amendment_revision"] = revision
         ctx["max_rounds"] = maximum
         if maximum is not None and ctx["request"]["round"] > maximum:
             raise UsageError("direct review exceeds the owner's round limit")
@@ -11544,6 +11571,7 @@ class DirectDispatch(CorrectionEvidence):
             entry = self.state["findings"][d["finding_id"]]
             entry.setdefault("dispositions", []).append({"round": self.context["request"]["round"] - 1, **d})
         self.context.update(route="direct", dispatch_report=report, fix_commits=fixes,
+                            inferred_references=self.inferred_references,
                             new_evidence=[review_policy.evidence_label(i) for i in new])
 
 
