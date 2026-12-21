@@ -43,9 +43,22 @@ class RunnerExitCodeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Git for Windows launcher")
     def test_windows_worker_keeps_the_selected_git_and_real_push(self):
         original = os.environ["PATH"]
+        # CI and developer machines can select different launchers in the same installation.
+        # Exercise each installed launcher in its own child with a real PATH lookup.
+        root = Path(os.environ.get("ProgramFiles", "")) / "Git"
+        binary = root / "mingw64/bin/git.exe"
+        if not os.environ.get("AGENT_REVIEW_LIVE") and not os.environ.get("GIT_EXEC_PATH") and binary.is_file():
+            for path in (root / "bin", root / "cmd"):
+                if (path / "git.exe").is_file():
+                    with self.subTest(launcher=path.name):
+                        selected = subprocess.check_output(
+                            [sys.executable, "-c", "import run_tests,shutil; "
+                             "print(shutil.which('git', path=run_tests.worker_environment()['PATH']))"],
+                            cwd=Path(__file__).parent, env=dict(os.environ, PATH=str(path) + os.pathsep + original),
+                            text=True).strip()
+                        self.assertEqual(binary, Path(selected))
         env = run_tests.worker_environment()
         self.assertEqual(original, os.environ["PATH"])
-        binary = Path(os.environ.get("ProgramFiles", "")) / "Git/mingw64/bin/git.exe"
         if env is None and Path(shutil.which("git") or "") != binary:
             self.skipTest("no standard Git for Windows launcher or live run")
         with tempfile.TemporaryDirectory() as tmp:

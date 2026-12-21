@@ -70,9 +70,11 @@ def worker_environment():
     if not program_files:
         return None
     root = Path(program_files) / "Git"
-    wrapper = root / "cmd" / "git.exe"
+    wrapper = Path(shutil.which("git") or "")
+    if wrapper not in (root / "cmd" / "git.exe", root / "bin" / "git.exe"):
+        return None
     binary = root / "mingw64" / "bin" / "git.exe"
-    if Path(shutil.which("git") or "") != wrapper or not binary.is_file():
+    if not binary.is_file():
         return None
     try:
         for option in ("--version", "--exec-path"):
@@ -83,7 +85,7 @@ def worker_environment():
         return None
     paths = os.environ["PATH"].split(os.pathsep)
     for index, entry in enumerate(paths):
-        if Path(entry) == wrapper.parent:
+        if Path(entry.strip('"')) == wrapper.parent:
             paths.insert(index, str(binary.parent))
             return dict(os.environ, PATH=os.pathsep.join(paths))
     return None
