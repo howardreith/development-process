@@ -688,8 +688,10 @@ any launch. A no-progress stop and an exhausted budget are distinct. After a
 no-progress stop the supervisor reads the outstanding findings and, if the
 approach must change, supplies concrete guidance. An owner can explicitly
 bind a real round extension to guidance using `--guidance-grant`, the enrollment,
-the exact old and new maxima and the guidance digest. Validate both authorities,
-then commit them together before any launch. A stale grant cannot be replayed. Model, permission, gate, budget or project-policy
+the authorization revision from `status`, the exact old and new maxima and the
+guidance digest. Validate both authorities and commit them with the consumed
+grant in one transaction before launch. Each maximum change advances the
+revision. Only the initial revision permits omission of this field. Model, permission, gate, budget or project-policy
 changes use their existing explicit operations (re-enrollment, between-run
 activation, `--max-rounds`). See `agent_review/README.md`.
 

@@ -1,0 +1,389 @@
+"""Independent PR 46 review. Real locks, subprocesses, receipts and Git remotes.
+Only model responses and the GitHub boundary are simulated.
+"""
+import contextlib
+import datetime as dt
+import io
+import json
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_continuation as tc
+import test_pr46_r2 as r2
+from test_agent_review import finding, fixed, report, review_result, run_cli
+from test_continuation import ar
+from test_review_convergence import ConvergenceFixture, item, rebutted
+
+
+class Boundaries(ConvergenceFixture, unittest.TestCase):
+    def setUp(self):
+        self.t = tc.Progress()
+        self.addCleanup(self.t.doCleanups)
+
+    def confirm(self, env):
+        before, after = env.root / "before", env.root / "after"
+        before.write_bytes(b"unchanged")
+        after.write_bytes(b"unchanged")
+        hold = self.state(env)["restoration_hold"]["id"]
+        code, out = self.cli(env, "confirm-restoration", "--hold", hold, "--before", str(before),
+                             "--after", str(after), "--reason", "verified fixture")
+        self.assertEqual(ar.EXIT_OK, code, out)
+
+    def warning_during_preflight(self, push):
+        env = self.t.fixture(push_command=None, gates={"quick": {"argv": [
+            sys.executable, "-c", "from pathlib import Path; Path('../ran').touch()"]}}, required_gates=[])
+        old = env.gh.pr(7)["headRefOid"]
+        args = ("verify", "--gate", "quick")
+        if push:
+            args = ("push",)
+            head = env.commit("feature.txt", "incoming\n", "pending push")
+        path = env.root / "warning.json"
+        ar.atomic_write_json(path, {"runtime_restoration": "pending"})
+        original = env.gh.pr
+
+        def preflight(number):
+            env.gh.pr = original
+            # The first invocation holds helper.lock. A second controller records
+            # the warning under its writer lock before it encounters the busy helper.
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ar.UsageError):
+                ar.review_command(env.controller(), path)
+            return original(number)
+
+        env.gh.pr = preflight
+        code, out = self.cli(env, *args)
+        self.assertNotEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(old, original(7)["headRefOid"])
+        self.assertFalse((env.root / "ran").exists())
+        self.assertTrue(self.state(env)["restoration_hold"])
+        self.confirm(env)
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "restored")[0])
+        self.assertEqual(ar.EXIT_OK, self.cli(env, *args)[0])
+        if push:
+            self.assertEqual(head, original(7)["headRefOid"])
+        else:
+            self.assertTrue((env.root / "ran").exists())
+
+    def test_push_reads_concurrent_restoration_before_dispatch(self):
+        self.warning_during_preflight(True)
+
+    def test_verify_reads_concurrent_restoration_before_release(self):
+        self.warning_during_preflight(False)
+
+    def test_manual_archive_cannot_strand_a_restoration(self):
+        env = self.t.fixture("headless")
+        env.developer.script = [lambda e: {"runtime_restoration": "pending"}, lambda e: report(e, "final")]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual(ar.EXIT_PAUSED, self.cli(env, "run")[0])
+        head = env.controller().git.head()
+        self.assertTrue(env.gh.comments_list)
+        self.assertNotEqual(ar.EXIT_OK, self.cli(env, "archive")[0])
+        self.assertIsNone(self.state(env).get("archive_pending"))
+        self.assertTrue(env.controller().git.clean())
+        self.assertEqual(head, env.controller().git.head())
+        self.confirm(env)
+        code, out = self.cli(env, "resume", "--reason", "restored")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", out["status"])
+
+    def settlement(self, crash):
+        env = self.t.fixture("headless")
+        ctl = env.controller()
+        ctl.state["limits"][ar.CALL_CAP] = 2
+        ctl.state["continuation"][ar.CALL_CAP].update(kind="hard", value=2, source="--max-invocations")
+        ctl.save()
+
+        def correction(e):
+            head = self.change(e, text="fixed the failure\n")
+            original = env.gh.comments
+
+            def offline(number):
+                if crash:
+                    raise KeyboardInterrupt
+                raise OSError("simulated GitHub outage")
+            env.gh.comments = offline
+            env.restore_comments = original
+            return report(e, "final", [fixed("R1-F1", head)])
+
+        env.developer.script = [lambda e: report(e, "final"), correction]
+        env.reviewer.script = [{"decision": "changes_required", "findings": [finding("R1-F1")]},
+                               {"decision": "ready_for_owner_review", "assessments": [("R1-F1", "fix_verified")]}]
+        if crash:
+            with self.assertRaises(KeyboardInterrupt):
+                self.cli(env, "run")
+        else:
+            self.assertEqual(ar.EXIT_PAUSED, self.cli(env, "run")[0])
+        env.gh.comments = env.restore_comments
+        self.assertEqual("review", self.state(env)["phase"])
+        code, out = self.cli(env, "resume", "--reason", "service restored")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(2, self.state(env)["developer"]["invocations"])
+        self.assertEqual((2, 2), (len(env.developer.calls), len(env.reviewer.calls)))
+        self.assertEqual(1, len(self.state(env)["findings"]["R1-F1"]["dispositions"]))
+        self.assertEqual(1, sum("finding dispositions" in h for h in env.gh.headings()))
+
+    def test_accepted_correction_survives_github_outage(self):
+        self.settlement(False)
+
+    def test_accepted_correction_survives_exit_before_disposition_post(self):
+        self.settlement(True)
+
+    def test_grant_is_consumed_even_when_old_cap_is_restored(self):
+        env = self.t.fixture("headless", maximum=5)
+        env.developer.script = [lambda e: report(e, "final", status="paused")] * 4
+        self.assertEqual(ar.EXIT_PAUSED, self.cli(env, "run")[0])
+        guidance, path = env.root / "guidance.md", env.root / "grant.json"
+        guidance.write_text("Exercise the nearby case.", encoding="utf8")
+        terms = dict(enrollment=self.eid(env), previous_max_rounds=5, max_rounds=7,
+                     guidance_sha256=ar.sha256_file(guidance))
+        ar.atomic_write_json(path, terms)
+        cmd = ["resume", "--guidance", str(guidance), "--guidance-grant", str(path),
+               "--max-rounds", "7", "--reason", "owner decision"]
+        self.assertEqual(ar.EXIT_PAUSED, self.cli(env, *cmd)[0])
+        code, out = self.cli(env, "resume", "--max-rounds", "5", "--reason", "tighten")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        before = self.state(env)
+        self.assertEqual(ar.EXIT_USAGE, self.cli(env, *cmd)[0])
+        self.assertEqual(before, self.state(env))
+        self.assertEqual(3, len(env.developer.calls))
+        ar.atomic_write_json(path, dict(terms, authorization_revision=out["authorization_revision"]))
+        code, out = self.cli(env, *cmd)
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertEqual(7, out["round_limit"])
+        self.assertEqual(3, out["authorization_revision"])
+        self.assertEqual(2, self.state(env)["continuation"]["history"][-1]["grant"]["authorization_revision"])
+
+    def stop_during_body(self, at_last_read):
+        env = self.t.fixture()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual(ar.EXIT_OK, self.review(env)[0])
+        owner = env.controller()
+        calls = []
+        checks, pr = env.gh.required_checks, env.gh.pr
+
+        def stop_before_edit(number):
+            env.gh.pr = pr
+            owner.request_stop(self.eid(env), "before awaiting-owner body")
+            return pr(number)
+
+        def required(target):
+            calls.append(target)
+            if len(calls) == 2:
+                if at_last_read:
+                    env.gh.pr = stop_before_edit
+                else:
+                    owner.request_stop(self.eid(env), "during readiness")
+            return checks(target)
+
+        env.gh.required_checks = required
+        code, out = self.cli(env, "finalize")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertNotIn("awaiting owner review", env.gh.body)
+        self.assertFalse(self.state(env).get("handoff"))
+        code, out = self.cli(env, "resume", "--reason", "confirmed")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual("AWAITING_OWNER_REVIEW", out["status"])
+        self.assertIn("awaiting owner review", env.gh.body)
+        self.assertEqual(1, len(env.reviewer.calls))
+        # The pause notice must itself be archived. Any older receipt must have a
+        # public correction, with exactly one delivered current receipt on the new A.
+        state = self.state(env)
+        current = "final-status-" + ar.short(state["handoff"]["A"])
+        receipts = {k: p for k, p in state["publications"].items()
+                    if k.startswith("final-status-") and ar.VERDICT_KEY_RE.fullmatch(k)}
+        self.assertEqual([current], [k for k, p in receipts.items() if p["state"] == "posted"])
+        for key in receipts.keys() - {current}:
+            self.assertEqual("superseded", receipts[key]["state"])
+            self.assertEqual("posted", state["publications"][key + "-retired"]["state"])
+        self.assertEqual(1, sum(f"key={current} " in c["body"] for c in env.gh.comments_list))
+        self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+
+    def test_stop_during_second_readiness(self):
+        self.stop_during_body(False)
+
+    def test_stop_during_last_body_preflight(self):
+        self.stop_during_body(True)
+
+    def test_stop_before_first_review_request(self):
+        env = self.t.fixture()
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        owner, original = env.controller(), env.gh.pr
+
+        def preflight(number):
+            if "r01-request" in self.state(env)["publications"]:
+                env.gh.pr = original
+                owner.request_stop(self.eid(env), "before request")
+            return original(number)
+
+        env.gh.pr = preflight
+        code, out = self.review(env)
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertFalse(env.reviewer.calls)
+        self.assertFalse(any("key=r01-request " in c["body"] for c in env.gh.comments_list))
+        code, out = self.cli(env, "resume", "--reason", "confirmed")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertEqual(1, sum("key=r01-request " in c["body"] for c in env.gh.comments_list))
+
+    @contextlib.contextmanager
+    def during_process_creation(self, action):
+        # Observe a real subprocess launch synchronously. No command is replaced.
+        pending = [action]
+
+        def observe(event, args):
+            if pending and event == "subprocess.Popen" and pending[0](args[1]):
+                pending.clear()
+
+        sys.addaudithook(observe)
+        try:
+            yield
+            self.assertFalse(pending, "the intended process boundary was not reached")
+        finally:
+            pending.clear()
+
+    def test_stop_before_gate_release_produces_nonstart(self):
+        env = self.t.fixture(gates={"quick": {"argv": [
+            sys.executable, "-c", "from pathlib import Path; Path('../ran').touch()"]}}, required_gates=[])
+        owner = env.controller()
+
+        def stop(argv):
+            if list((env.dir / "evidence").glob("*.pending")):
+                owner.request_stop(self.eid(env), "stop before gate release")
+                return True
+
+        with self.during_process_creation(stop):
+            code, out = self.cli(env, "verify", "--gate", "quick")
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertFalse((env.root / "ran").exists())
+        self.assertEqual("not_started", owner.gate_run_state(owner.git.head(), "quick")[0])
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "resume", "--reason", "confirmed")[0])
+        self.assertEqual(ar.EXIT_OK, self.cli(env, "verify", "--gate", "quick")[0])
+        self.assertTrue((env.root / "ran").exists())
+
+    def test_push_rechecks_deadline_after_remote_reads(self):
+        env = self.t.fixture(push_command=None)
+        old = env.gh.pr(7)["headRefOid"]
+        env.commit("feature.txt", "changed\n", "pending")
+        ctl = env.controller()
+        deadline = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=4)
+        ctl.state["continuation"]["deadline_utc"] = deadline.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ctl.save()
+
+        def cross_deadline(argv):
+            if "ls-remote" in argv:
+                time.sleep(max(0, deadline.timestamp() - time.time()))
+                return True
+
+        with self.during_process_creation(cross_deadline):
+            code, out = self.cli(env, "push")
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("deadline", out["refused"])
+        self.assertEqual(old, env.gh.pr(7)["headRefOid"])
+
+
+class GuardedResults(unittest.TestCase):
+    def setUp(self):
+        self.t = r2.GateProof()
+        self.t.setUp()
+        self.addCleanup(self.t.doCleanups)
+
+    def runtime_overlap(self, code):
+        t = self.t
+        lock = t.root / "lab.lock"
+        script = t.root / "full.py"
+        script.write_text("from pathlib import Path\n"
+                          "lock = Path(__file__).with_name('lab.lock')\n"
+                          "once = lock.with_suffix('.first')\n"
+                          "if not once.exists():\n"
+                          "    once.touch()\n"
+                          "    lock.touch()\n"
+                          f"    raise SystemExit({code})\n", encoding="utf8")
+        env = t.fixture()
+        head = env.controller().git.head()
+        t.staged_review(env)
+        result, out = t.cli(env, "qualify")
+        self.assertTrue(lock.exists())
+        self.assertFalse(t.handoffs(env))
+        self.assertEqual(1, len(env.reviewer.calls))
+        state = env.controller().state
+        kind = env.controller().gate_run_state(head, "full")[0]
+        self.assertEqual("failed" if code else "inconclusive", kind)
+        self.assertEqual(bool(code), bool(state.get("qualification_failures")))
+        lock.unlink()
+        if code:
+            t.verify(env, "full")
+            self.assertTrue(env.controller().known_failures(head, ["full"]))
+            return
+        self.assertEqual(ar.EXIT_PAUSED, result, out)
+        self.assertEqual(ar.EXIT_OK, t.cli(env, "resume", "--reason", "verified release")[0])
+        result, out = t.cli(env, "qualify")
+        self.assertEqual(ar.EXIT_OK, result, out)
+        self.assertEqual(head, env.controller().state["handoff"]["H"])
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_runtime_overlap_with_success_is_recoverable(self):
+        self.runtime_overlap(0)
+
+    def test_runtime_overlap_keeps_a_real_failure(self):
+        self.runtime_overlap(1)
+
+    def test_changed_or_missing_input_refuses_verify_cleanly(self):
+        t = self.t
+        env = t.fixture()
+        t.quick.write_text("raise SystemExit(1)", encoding="utf8")
+        for missing in (False, True):
+            if missing:
+                t.quick.unlink()
+            code, out = t.cli(env, "verify", "--gate", "quick")
+            self.assertEqual(ar.EXIT_USAGE, code, out)
+            self.assertIn("policy", out["refused"])
+            self.assertEqual([], list((env.dir / "evidence").glob("gate-*")))
+
+
+class DirectOrigins(ConvergenceFixture, unittest.TestCase):
+    def test_second_requirement_binding_is_not_a_fresh_verdict_origin(self):
+        env = self.make_env(plan_extra={"acceptance_ids": ["A1", "A2"]})
+        submission, ledger = env.root / "report.json", env.root / "ledger.json"
+        head = env.controller().git.head()
+        args = ["check-review", "--build-context", "--repo", str(env.work), "--base", "master", "--head", head,
+                "--dispatch-report", str(submission), "--acceptance-id", "A1", "--acceptance-id", "A2"]
+
+        def admit(n, dispositions, evidence):
+            ar.atomic_write_json(submission, report(env, "final", dispositions, evidence_delta=evidence))
+            more = []
+            if n > 1:
+                ar.atomic_write_json(ledger, self.state(env)["findings"])
+                more = ["--previous-head", head, "--ledger", str(ledger)]
+            code, ctx = run_cli(env, args + ["--round", str(n)] + more)
+            self.assertEqual(ar.EXIT_OK, code, ctx)
+            path = env.root / f"direct-{n}.json"
+            ar.atomic_write_json(path, ctx)
+            args.extend(["--prior-context", str(path)])
+            return ctx, path
+
+        admit(1, [], [])
+        self.first_round(env)
+        proof = item("contract", "A1", "restart behavior", ["R1-F1"])
+        second = finding("R2-F1", origin="earlier_omission", reference="A2")
+        responses = [rebutted("R1-F1")]
+        ctx, _ = admit(2, responses, [proof])
+        self.assertEqual(["contract:A1"], ctx["new_evidence"])
+        env.reviewer.script = [{"decision": "changes_required", "findings": [second],
+                                "assessments": [("R1-F1", "rebuttal_accepted")]}]
+        self.assertEqual(ar.EXIT_OK, self.review(env, responses, evidence_delta=[proof])[0])
+        ctx, path = admit(3, [rebutted("R2-F1")], [dict(proof, finding_ids=["R2-F1"])])
+        self.assertEqual([], ctx["new_evidence"])
+        verdict = review_result(dict(ctx["request"], H=head), "changes_required", [second],
+                                [("R2-F1", "rebuttal_rejected")])
+        result = env.root / "result.json"
+        check = ["check-review", "--context", str(path), "--result", str(result)]
+        ar.atomic_write_json(result, verdict)
+        code, out = run_cli(env, check)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        verdict["findings"].append(finding("R3-F1", origin="new_evidence", reference="A2, evidence:contract:A1"))
+        ar.atomic_write_json(result, verdict)
+        code, out = run_cli(env, check)
+        self.assertEqual(ar.EXIT_BLOCKED, code, out)
+        self.assertTrue(any("not new evidence" in reason for reason in out["reasons"]), out)

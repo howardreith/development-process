@@ -16,7 +16,9 @@ running and never remove the STOP file manually.
 Keep amendments and maximum changes separate, even when a maximum equals
 a planning estimate. A project refresh must preserve the values and origins
 of the review and developer counts. Check `status` for the effective limits.
-Explicit owner limits continue to apply after a restart.
+Explicit owner limits continue to apply after a restart. Bind joint guidance
+grants to the latest `authorization_revision` in `status`. A grant that was
+already used stays consumed after later changes to the maximum.
 
 ## Recover a returned headless invocation
 
@@ -66,6 +68,10 @@ and coverage. Never substitute a copy, an unrelated pair or a developer
 assertion. With incomplete evidence keep the job parked. This command does
 not consume STOP, accept a report or launch work. Inspect the job again before
 resume or recovery. An interrupted pending report requires fresh work.
+Manual archive waits for restoration. If an older interrupted archive already
+has a recorded intent, verify restoration first and then finish that same
+archive with `archive` before resuming development. After a ready return, a
+pending disposition publication can be settled without repeating the charge.
 
 ## Submit a correction
 

@@ -1107,14 +1107,21 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
         try:
             on_start(proc.pid)  # for example the PID next to the run marker: a gate that outlives us stays visible
         except BaseException as exc:
-            with contextlib.suppress(Exception):
-                kill_tree(proc)  # still waiting for its acknowledgment: the gate itself never started
-                proc.wait(timeout=30)
+            # Withhold the release token. EOF lets the waiting launcher exit directly.
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.stdin.close()
+                proc.wait(timeout=2)
+            if proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    kill_tree(proc)
+                    proc.wait(timeout=30)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 with contextlib.suppress(Exception):
                     stream.close()
             if not isinstance(exc, Exception):
                 raise
+            if isinstance(exc, Stop):
+                return None, "", "", f"not started: release refused: {exc.reason}"
             return None, "", "", f"not started: its process could not be recorded: {type(exc).__name__}: {exc}"
         with contextlib.suppress(OSError):  # a launcher that already ended reports its own exit code below
             proc.stdin.write("go" + nonce)
@@ -4216,7 +4223,11 @@ class Controller(CorrectionEvidence):
         if grant is not None:
             expected = {"enrollment": s["enrollment_id"], "previous_max_rounds": self.limits[ROUND_CAP],
                         "max_rounds": max_rounds, "guidance_sha256": guidance["sha256"]}
-            if (grant != expected or not strict_int(grant.get("previous_max_rounds"))
+            revision = len(s.get("continuation", {}).get("history", []))
+            if revision or "authorization_revision" in grant:
+                expected["authorization_revision"] = revision
+            if (grant != expected or not strict_int(grant.get("authorization_revision", 0))
+                    or not strict_int(grant.get("previous_max_rounds"))
                     or not strict_int(grant.get("max_rounds")) or advisory(s, ROUND_CAP)
                     or max_rounds <= self.limits[ROUND_CAP] or self.stop_path.exists()):
                 raise UsageError("guidance grant is stale, misbound, incomplete, not an extension, or STOP is pending")
@@ -4719,10 +4730,13 @@ class Controller(CorrectionEvidence):
                                                   "nothing was posted")
                         self.pr_view()  # the enrolled open draft PR, re-read immediately before writing to it
                         handoff = key.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(key)
-                        with stop_interlock(self.dir) if handoff else contextlib.nullcontext():
-                            if handoff:
+                        request = re.fullmatch(r"r\d+-request", key)
+                        with stop_interlock(self.dir) if handoff or request else contextlib.nullcontext():
+                            if handoff or request:
                                 self.require_restored()
                                 self.check_stop_request()
+                                if request:
+                                    self.require_sprint_time()
                             part["posting_since"] = now_iso()
                             self.save()  # durable dispatch before POST; reconciliation never dispatches blindly
                         try:
@@ -4865,7 +4879,7 @@ class Controller(CorrectionEvidence):
             raise Stop("BLOCKED", "; ".join(problems) + f" (transcript found: {prov.get('found')})")
         return prov
 
-    def accept_report(self, report):
+    def accept_report(self, report, advance=None):
         """Validate a developer report; returns an error string for the developer, or None."""
         schema = json.loads(self.files[REPORT_SCHEMA_FILE])
         if "sprint" in self.state:
@@ -4999,27 +5013,42 @@ class Controller(CorrectionEvidence):
         fix_commits = {item["finding_id"]: sorted({self.git("rev-parse", "--verify", f"{c}^{{commit}}")
                                                    for c in item["commits"]})
                        for item in report["dispositions"] if item["disposition"] == "fixed"}
-        for item in report["dispositions"]:
-            ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
-        # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
-        self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
-                          last_report_inferred_references=self.inferred_references,
-                          last_report_fix_commits=fix_commits, last_report_new_evidence=[
-                              review_policy.evidence_label(item) for item in new_items
-                              if item["kind"] != "gate" and "prior_requirement_findings" not in item],
-                          last_report_deferral_authority=deferral_authority,
-                          last_report_instructions=bindings,
-                          last_report_guidance={"guidance_revision": report_binding[0],
-                                                "guidance_sha256": report_binding[1]},
-                          last_report_amendments={"amendment_revision": report_amendments[0],
-                                                  "amendment_sha256": report_amendments[1]})
-        self.save()
-        self.publish_dispositions(report)
-        if any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"]):
+        blocked = any(d["disposition"] == "unresolved_blocker" for d in report["dispositions"])
+        # Commit the accepted ledger, outbox and phase together. After this save a
+        # failed or interrupted POST is publication work, never a new developer charge.
+        with self.txn():
+            for item in report["dispositions"]:
+                ledger[item["finding_id"]].setdefault("dispositions", []).append({"round": self.last_round_no(), **item})
+            # the report answers the owner guidance current when it was accepted; a later revision needs a fresh report
+            self.state.update(last_report=report, last_report_for=head, last_report_provenance=provenance,
+                              last_report_inferred_references=self.inferred_references,
+                              last_report_fix_commits=fix_commits, last_report_new_evidence=[
+                                  review_policy.evidence_label(item) for item in new_items
+                                  if item["kind"] != "gate" and "prior_requirement_findings" not in item],
+                              last_report_deferral_authority=deferral_authority,
+                              last_report_instructions=bindings,
+                              last_report_guidance={"guidance_revision": report_binding[0],
+                                                    "guidance_sha256": report_binding[1]},
+                              last_report_amendments={"amendment_revision": report_amendments[0],
+                                                      "amendment_sha256": report_amendments[1]})
+            key = self.queue_dispositions(report)
+            if advance is not None:
+                if self.progress_policy and self.state["mode"] == "headless":
+                    self.settle_report()
+                if not blocked:
+                    self.transition("review", advance)
+        if key:
+            self.send(key, self.state["publications"][key])
+        if blocked:
             raise Stop("BLOCKED", "developer recorded an unresolved blocker; see the disposition comment")
         return None
 
     def publish_dispositions(self, report):
+        key = self.queue_dispositions(report)
+        if key:
+            self.send(key, self.state["publications"][key])
+
+    def queue_dispositions(self, report):
         if not report["dispositions"]:
             return
         n = self.last_round_no()
@@ -5034,7 +5063,9 @@ class Controller(CorrectionEvidence):
         # Keyed by content: replaying the same accepted report is idempotent; a different disposition set
         # for the same round gets its own visible comment.
         body = "\n".join(lines)
-        self.publish(f"r{n:02d}-dispositions-{sha256_text(body)[:10]}", body)
+        key = f"r{n:02d}-dispositions-{sha256_text(body)[:10]}"
+        self.queue(key, body)
+        return key
 
     @staticmethod
     def validation_md(report):
@@ -6283,7 +6314,7 @@ class Controller(CorrectionEvidence):
             return "failed"  # the intact receipt proves the failure even when its log can no longer prove anything
         if "log missing or altered" in problems:
             return "unknown"
-        if data.get("inconclusive") or data.get("exit_code") is None:  # earlier receipts recorded a timeout as None
+        if data.get("inconclusive") or data.get("producer_changed") or data.get("exit_code") is None:
             return "inconclusive"
         return "failed"
 
@@ -6688,6 +6719,7 @@ class Controller(CorrectionEvidence):
             # It starts only after this returns: a failure here (or this helper ending first) means it never runs
             atomic_write_json(pending, {**marker, "gate_pid": pid})
             gate_pids.append(pid)
+            self.admit_dispatch()  # launcher is still waiting for the controller's release token
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
@@ -6720,12 +6752,18 @@ class Controller(CorrectionEvidence):
         if producer is not None:
             receipt["producer"] = producer
             try:
-                intact = not self.runtime_active() and producer == offline_producer(
-                    self.cfg, gate_id, self.state["repo_root"])[1]
+                intact = producer == offline_producer(self.cfg, gate_id, self.state["repo_root"])[1]
             except UsageError:
                 intact = False
             if not intact:
-                receipt.update(passed=False, producer_changed=True)
+                receipt["producer_changed"] = True
+            if self.runtime_active():
+                receipt["runtime_hold"] = True
+            if not intact or receipt.get("runtime_hold"):
+                receipt["passed"] = False
+                if code == 0:
+                    receipt["inconclusive"] = ("runtime transaction active at completion" if receipt.get("runtime_hold")
+                                               else "producer changed during verification")
         receipt["gate_pid"] = gate_pids[-1] if gate_pids else None
         if problem == "timeout":  # exit_code stays None (the receipt contract); what was observed is kept beside it
             receipt.update(observed_exit=observed.get("exit"), output_unresolved=bool(observed.get("output_open")))
@@ -6751,12 +6789,16 @@ class Controller(CorrectionEvidence):
     def remember_restoration(self, report):
         """Record the warning in the return save, independently of schema, checkpoint or outcome."""
         if isinstance(report, dict) and report.get("runtime_restoration") == "pending":
-            self.state.setdefault("restoration_hold", {
-                "id": uuid.uuid4().hex, "at": now_iso(), "invocation": self.state["developer"].get("invocations"),
-                "checkpoint": self.checkpoint["id"], "report_sha256": sha256_text(json.dumps(report, sort_keys=True))})
+            # Helpers do not take the writer lock. Order warning persistence with their final release.
+            with stop_interlock(self.dir):
+                self.state.setdefault("restoration_hold", {
+                    "id": uuid.uuid4().hex, "at": now_iso(), "invocation": self.state["developer"].get("invocations"),
+                    "checkpoint": self.checkpoint["id"],
+                    "report_sha256": sha256_text(json.dumps(report, sort_keys=True))})
+                self.save()
 
-    def restoration_hold(self):
-        s = self.state
+    def restoration_hold(self, state=None):
+        s = self.state if state is None else state
         if s.get("restoration_hold"):
             return s["restoration_hold"]
         # Preserve warnings saved by a controller predating separate obligations.
@@ -6782,7 +6824,9 @@ class Controller(CorrectionEvidence):
                 raise RefusedUnchanged("identify the pending restoration and its verification")
             self.assert_no_active_developer()
             launch = s["developer"].get("launch") or {}
-            if (self.active() or self.unresolved_legacy_round() or s.get("archive_pending")
+            # A pre-existing archive intent remains pinned. Restore first, then finish the
+            # archive explicitly before resuming development. Neither step authorizes the other.
+            if (self.active() or self.unresolved_legacy_round()
                     or self.pending_publications() or s.get("public_ops") or self.unfinished_gate_runs()
                     or self.runtime_active() or pid_alive(launch.get("pid"))
                     or (launch and not launch.get("returned"))):
@@ -6808,6 +6852,8 @@ class Controller(CorrectionEvidence):
                     launch["outcome"] = "failed"
             s.setdefault("restorations", []).append(record)
             s.pop("restoration_hold", None)
+            if s.get("archive_pending"):
+                s["restore_before_archive"] = hold_id
             s.update(status="PAUSED", status_reason="restoration verified; fresh report required")
             self.save()
             return "restoration verified"
@@ -7026,7 +7072,6 @@ class Controller(CorrectionEvidence):
             "init_model", "main_models", "observed_effort", "api_key_source", "cost_usd", "model_usage",
             "permission_denials", "exit_code", "duration_s", "deadline_exceeded", "terminated", "subtype",
             "session_id")})
-        self.remember_restoration(out.get("structured_output"))
         if self.progress_policy:
             dev["log"][-1]["invocation"] = n
             stderr = (log_dir / f"stderr-{n:03d}.txt").read_text(encoding="utf-8", errors="replace")
@@ -7042,6 +7087,7 @@ class Controller(CorrectionEvidence):
                 outcome = "malformed"
             dev["launch"].update(outcome=outcome, restoration=report.get("runtime_restoration")
                                  if isinstance(report, dict) else None)
+        self.remember_restoration(out.get("structured_output"))
         self.save()
         if out.get("terminated"):
             raise Stop("PAUSED", f"developer invocation {n} exceeded its deadline and grace period without an active "
@@ -7145,8 +7191,6 @@ class Controller(CorrectionEvidence):
         if self.state["mode"] == "foreground":
             self.require_restored()
             self.remember_restoration(report)
-            if self.restoration_hold():
-                self.save()
         with self.helper_lock("report-admission"):
             return self._admit_report(report, why)
 
@@ -7157,19 +7201,16 @@ class Controller(CorrectionEvidence):
             if self.budget_exhausted():
                 raise Stop("BLOCKED", "review-round cap reached before report admission")
         try:
-            error = self.accept_report(report)
+            error = self.accept_report(report, advance=why)
         except Stop:
             # Only a validated, recorded terminal return breaks the consecutive failure streak.
             if (self.progress_policy and self.state["mode"] == "headless"
-                    and self.state.get("last_report") is report):
+                    and self.state.get("last_report") is report
+                    and (report["status"] != "checkpoint_ready" or report["runtime_restoration"] == "pending")):
                 self.settle_report()
                 self.save()
             raise
-        if not error:
-            if self.progress_policy and self.state["mode"] == "headless":
-                self.settle_report()
-            self.transition("review", why)
-        elif self.state["mode"] == "foreground":
+        if error and self.state["mode"] == "foreground":
             self.require_restored()
         return error
 
@@ -7681,11 +7722,21 @@ class Controller(CorrectionEvidence):
                     raise Stop("PAUSED", "unidentified STOP; confirm it with the stop command before resuming")
                 self.stop_path.unlink()
 
-    def admit_push(self):
-        # Linearization point after all slow checks. A subsequent STOP lets this push settle.
+    def admit_dispatch(self, administrative=False):
+        """Final release decision, ordered with STOP and warnings persisted by a concurrent writer."""
         with stop_interlock(self.dir):
+            latest = read_json(self.state_path, self.state_directory_fd)
+            if latest.get("enrollment_id") != self.state["enrollment_id"] or self.restoration_hold(latest):
+                raise Stop("PAUSED", "enrollment changed or runtime restoration still pending")
             self.require_restored()
             self.check_stop_request()
+            if not administrative:
+                self.require_sprint_time()
+                if self.state["phase"] == "develop" and self.budget_exhausted():
+                    raise Stop("BLOCKED", "review-round cap reached before dispatch")
+
+    def admit_archive_push(self):
+        self.admit_dispatch(administrative=True)
 
     def check_stop_request(self):
         if self.stop_path.exists() or self.stop_path.is_symlink():
@@ -8113,6 +8164,8 @@ class Controller(CorrectionEvidence):
         if guidance is not None and amendment is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
         observed = stop_snapshot(self.dir) if stop_at_start is None else stop_at_start
+        if self.state.get("restore_before_archive") and self.state.get("archive_pending"):
+            raise RefusedUnchanged("finish the interrupted archive after restoration before resuming")
         if observed != stop_snapshot(self.dir):
             raise Stop("PAUSED", "STOP changed during admission; inspect the latest owner request")
         if amendment is not None:
@@ -8365,6 +8418,8 @@ class Controller(CorrectionEvidence):
             active["attempts"] = []
         if max_rounds is not None:
             self.record_maximum(int(max_rounds), reason)
+            if getattr(self, "guidance_grant", None) is not None:
+                self.state["continuation"]["history"][-1]["grant"] = dict(self.guidance_grant)
             self.state.pop("capped_amendment", None)  # an explicit extension ends the capped state
         if (self.state.get("status_reason") or "").startswith("no progress"):
             for entry in self.state.get("findings", {}).values():
@@ -8387,6 +8442,7 @@ class Controller(CorrectionEvidence):
 
     def archive(self, reason):
         """Commit unarchived records as a transcript-only commit; restartable at every step."""
+        self.require_restored()
         if reason == "manual" and self.staged and self.state.get("phase") in ("qualify", "finalize") \
                 and not self.state.get("archive_pending"):  # only recorded archive work is completed here
             raise UsageError("archive refused: a staged result's first archive is created only by the normal "
@@ -8550,12 +8606,12 @@ class Controller(CorrectionEvidence):
             if self.cfg.get("push_command"):
                 argv = [a.replace("{repo_root}", self.state["repo_root"]).replace("{branch}", self.state["branch"])
                         for a in self.cfg["push_command"]]
-                self.admit_push()
+                self.admit_archive_push()
                 proc = run(argv, cwd=self.state["repo_root"], check=False, timeout=600)
                 detail = (proc.stderr or proc.stdout).strip()[-400:] if proc.returncode else ""
             else:
                 try:
-                    guarded_push(self.state, self.cfg, self.admit_push)
+                    guarded_push(self.state, self.cfg, self.admit_archive_push)
                     detail = ""
                 except (UsageError, CommandError) as exc:
                     detail = str(exc)
@@ -8572,6 +8628,7 @@ class Controller(CorrectionEvidence):
         self.state.setdefault("archive_commits", []).append({"commit": commit, "source": pending["parent"],
                                                              "reason": pending["reason"]})
         self.state["archive_pending"] = None
+        self.state.pop("restore_before_archive", None)
         self.save()
         return commit
 
@@ -8950,9 +9007,11 @@ class Controller(CorrectionEvidence):
                          f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\n"
                          f"{'; '.join(final)}\n\n_Automated workflow status; not a human review._\n")
             self.invalidate_ready("; ".join(final))
-        self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
-                          handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
-        self.transition("done", "owner review handoff posted")
+        with stop_interlock(self.dir):
+            self.check_stop_request()
+            self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
+                              handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
+            self.transition("done", "owner review handoff posted")
         return "AWAITING_OWNER_REVIEW"
 
     def part_identity_problem(self, key, part, listing):
@@ -9103,6 +9162,8 @@ class Controller(CorrectionEvidence):
         write_text(path, body)  # only the generated section was sanitized; other PR text is preserved verbatim
         if self.viewer() != self.cfg["expected_actor"]:
             raise Stop("BLOCKED", f"the gh login is {self._viewer}, not {self.cfg['expected_actor']}; the PR was not edited")
+        if expected_head:
+            self.admit_dispatch(administrative=True)
         self.gh.edit_body(self.state["pr"]["number"], path)
         return section
 
@@ -9221,6 +9282,7 @@ class Controller(CorrectionEvidence):
             "workflow_fingerprint_matches": fp_ok, "updated_at": s.get("updated_at"),
         }
         out["continuation"] = s.get("continuation", {"mode": "legacy"})
+        out["authorization_revision"] = len((s.get("continuation") or {}).get("history", []))
         if advisory(s, ROUND_CAP):
             out["round_limit"] = None
         out["developer_limit"] = None if advisory(s, CALL_CAP) else self.limits[CALL_CAP]
@@ -11713,7 +11775,8 @@ class DirectDispatch(CorrectionEvidence):
             entry.setdefault("dispositions", []).append({"round": self.context["request"]["round"] - 1, **d})
         self.context.update(route="direct", dispatch_report=report, fix_commits=fixes,
                             inferred_references=self.inferred_references,
-                            new_evidence=[review_policy.evidence_label(i) for i in new])
+                            new_evidence=[review_policy.evidence_label(i) for i in new
+                                          if "prior_requirement_findings" not in i])
 
 
 def check_review_command(args, root):
@@ -12104,7 +12167,7 @@ def dispatch(args, root=HERE):
                     raise UsageError("push refused: " + "; ".join(problems))
                 try:
                     controller.require_sprint_time()
-                    head = guarded_push(controller.state, controller.cfg, controller.admit_push)
+                    head = guarded_push(controller.state, controller.cfg, controller.admit_dispatch)
                 except Stop as stop:
                     raise UsageError(stop.reason) from stop
             print(json.dumps({"pushed": head, "branch": controller.state["branch"]}, indent=2))
@@ -12117,7 +12180,10 @@ def dispatch(args, root=HERE):
                 problems = controller.helper_authority_problems()
                 if problems:
                     raise UsageError("verify refused: " + "; ".join(problems))
-                receipt = controller.run_gate(args.gate, args.extra)
+                try:
+                    receipt = controller.run_gate(args.gate, args.extra)
+                except Stop as stop:
+                    raise UsageError(stop.reason) from stop
             output = {k: receipt[k] for k in ("gate", "candidate", "exit_code", "worktree_unchanged",
                                               "passed", "duration_s", "log")}
             output["evidence_reference"] = f"{receipt['gate']}#{argv_id(receipt['argv'])}"

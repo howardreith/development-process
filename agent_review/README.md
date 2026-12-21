@@ -1408,10 +1408,13 @@ work. The rules below cover legacy and explicitly capped work as applicable.
 - Ordinary `resume` continues immediately. When an idle headless job needs **both** new guidance
   and an extension of a real round maximum, submit one owner decision. Save the exact guidance bytes
   and a separate JSON file with exactly these fields. Use the actual former and new limits and the
-  lowercase SHA-256 of the guidance file. The example increases an existing hard five to seven.
+  lowercase SHA-256 of the guidance file. Copy `authorization_revision` from the latest
+  `status`. Each change to the maximum advances this number, even if it restores an older
+  limit. A grant without a revision is valid only before the first recorded change.
+  The example increases an existing hard five to seven at revision zero.
 
   ```json
-  {"enrollment":"<id>","previous_max_rounds":5,"max_rounds":7,"guidance_sha256":"<digest>"}
+  {"enrollment":"<id>","authorization_revision":0,"previous_max_rounds":5,"max_rounds":7,"guidance_sha256":"<digest>"}
   ```
 
   ```powershell
