@@ -136,8 +136,10 @@ python $ar verify --enrollment <id> --gate <affected-gate>
 python $ar review --enrollment <id> --report <fresh-report.json>
 ```
 
-Keep existing evidence files intact. A known delayed gate failure still
-requires a correction and a new commit. A successful foreground resume can
+Keep existing evidence files intact, including truncated receipts. After a
+helper has exited, unreadable metadata is unknown evidence. Check the status
+of any outstanding process or restoration before retrying. A known delayed
+gate failure still requires a correction and a new commit. A successful foreground resume can
 return control to `qualify`. Only completed qualification
 and finalization establish a handoff. Keep live observations and evidence
 requiring reviewer judgment early.

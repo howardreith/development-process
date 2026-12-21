@@ -6,6 +6,7 @@ import datetime as dt
 import io
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -630,6 +631,19 @@ class GuardedResults(unittest.TestCase):
     def test_guarded_request_all_early_requires_pinned_inputs(self):
         self.guarded_request(early=True)
 
+    def pause_before_request(self, env):
+        pr = env.gh.pr
+
+        def stop_before_post(number):
+            ctl = env.controller()
+            if "r01-request" in ctl.state["publications"]:
+                env.gh.pr = pr
+                ctl.request_stop(self.t.eid(env), "pause pending review")
+            return pr(number)
+
+        env.gh.pr = stop_before_post
+        self.assertEqual(ar.EXIT_PAUSED, self.t.review(env)[0])
+
     def lost_proof(self, *, early=False, delivered=False, uncertain=False, corrupt=False):
         t = self.t
         env = t.fixture(all_early=early)
@@ -642,13 +656,6 @@ class GuardedResults(unittest.TestCase):
         receipt = evidence["quick"][1][0]
         log = receipt.with_name(ar.read_json(receipt)["log"])
         env.reviewer.script = [{"decision": "ready_for_owner_review" if early else r2.STAGED}]
-        pr = env.gh.pr
-
-        def stop_before_post(number):
-            if "r01-request" in env.controller().state["publications"]:
-                env.gh.pr = pr
-                ctl.request_stop(t.eid(env), "pause pending review")
-            return pr(number)
 
         def lose_response(comment):
             if "key=r01-request " in comment["body"]:
@@ -667,8 +674,7 @@ class GuardedResults(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     t.review(env)
             else:
-                env.gh.pr = stop_before_post
-                self.assertEqual(ar.EXIT_PAUSED, t.review(env)[0])
+                self.pause_before_request(env)
             if corrupt:
                 log.write_bytes(b"truncated")
             else:
@@ -718,6 +724,98 @@ class GuardedResults(unittest.TestCase):
 
     def test_lost_proof_with_uncertain_delivery(self):
         self.lost_proof(uncertain=True)
+
+    def damaged_receipt(self, gate, *, bad_log_name=False):
+        t = self.t
+        env = t.fixture()
+        other = "full" if gate == "quick" else "quick"
+        t.verify(env, other)
+        child = Path(__file__).with_name("test_pr46_crash.py")
+        subprocess.run([sys.executable, "-B", str(child), "--child", str(env.root), str(env.dir),
+                        env.branch, "verify-" + gate], check=True, timeout=90)
+        ctl = env.controller()
+        head = ctl.git.head()
+        proof = ctl.gate_status(head)
+        receipt = proof[gate][1][0]
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.pause_before_request(env)
+        rnd = env.controller().state["rounds"][0]
+        self.assertEqual(["full"], rnd["gate_plan"]["deferred"])
+        self.assertEqual([], rnd["qualification_due"])
+        damaged = json.dumps({**ar.read_json(receipt), "log": "invalid/path"}).encode() if bad_log_name else b'{"gate":'
+        receipt.write_bytes(damaged)
+        code, out = t.cli(env, "resume", "--reason", "check pending proof")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        record = next(data for path, data, _ in ctl.current_runs(head, gate) if path == receipt)
+        self.assertEqual("unknown", ctl.receipt_kind(receipt, record, head))
+        # Truncation also loses the run ID. A recycled helper or gate PID can temporarily
+        # keep the unanswered marker live. Observe it without resuming or rerunning anything.
+        deadline = time.monotonic() + 10
+        while True:
+            code, status = t.cli(env, "status")
+            self.assertEqual(ar.EXIT_OK, code, status)
+            gates = status["staged_validation"]["gates"]
+            if gates[gate]["result"] != "running" or time.monotonic() >= deadline:
+                break
+            self.assertTrue(gates[gate]["evidence"].endswith(".pending"))
+            time.sleep(0.2)
+        self.assertEqual("evidence invalid or unknown", gates[gate]["result"])
+        self.assertEqual(receipt.name, gates[gate]["evidence"])
+        self.assertEqual("passed", gates[other]["result"])
+        state = env.controller().state
+        self.assertEqual(("PAUSED", "develop", None), (state["status"], state["phase"], state["active_round"]))
+        self.assertEqual(0, state["rounds_completed"].get("final", 0))
+        self.assertEqual([], env.reviewer.calls)
+        self.assertFalse(any("key=r01-request " in c["body"] for c in env.gh.comments_list))
+        self.assertEqual(ar.EXIT_OK, t.cli(env, "resume", "--reason", "obtain fresh evidence")[0])
+        t.verify(env, gate)
+        fresh = env.controller().gate_status(head)
+        self.assertEqual(proof[other], fresh[other])
+        self.assertTrue(fresh[gate][0])
+        self.assertNotIn(receipt, fresh[gate][1])
+        self.assertEqual(ar.EXIT_OK, t.review(env)[0])
+        self.assertEqual(ar.EXIT_OK, t.cli(env, "finalize")[0])
+        self.assertEqual(1, len(env.reviewer.calls))
+        self.assertEqual(1, env.controller().state["rounds_completed"]["final"])
+        self.assertEqual(head, env.controller().state["handoff"]["H"])
+        self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+        self.assertEqual(damaged, receipt.read_bytes())
+
+    def test_damaged_receipt_for_deferred_gate_credited_early(self):
+        self.damaged_receipt("full")
+
+    def test_damaged_receipt_for_required_early_gate(self):
+        self.damaged_receipt("quick")
+
+    def test_damaged_receipt_with_invalid_log_name(self):
+        self.damaged_receipt("full", bad_log_name=True)
+
+    def test_damaged_receipt_does_not_hide_a_prior_failure(self):
+        t = self.t
+        env = t.make_env()
+        head = t.candidate(env, 1)
+        t.verify(env, "quick")
+        flag = env.launch_log.parent / "fail-full"
+        flag.write_text("simulate failure", encoding="utf8")
+        t.verify(env, "full", expect=ar.EXIT_BLOCKED)
+        flag.unlink()
+        failure = env.controller().known_failures(head, ["full"])
+        self.assertEqual(1, len(failure))
+        t.verify(env, "full")
+        damaged = env.controller().gate_status(head)["full"][1][0]
+        record = ar.read_json(damaged)
+        record.pop("argv")  # Keep the run ID so no outstanding marker could explain a review refusal.
+        ar.atomic_write_json(damaged, record)
+        code, status = t.cli(env, "status")
+        self.assertEqual(ar.EXIT_OK, code, status)
+        self.assertTrue(status["staged_validation"]["gates"]["full"]["result"].startswith("failed"))
+        t.verify(env, "full")
+        self.assertEqual(failure, env.controller().known_failures(head, ["full"]))
+        code, out = t.review(env)
+        self.assertEqual(ar.EXIT_USAGE, code, out)
+        self.assertIn("does not erase it", out["refused"])
+        self.assertEqual([], env.reviewer.calls)
+        self.assertEqual([], t.handoffs(env))
 
     def test_guarded_request_rechecks_last_pr_read(self):
         self.guarded_request(last_read=True)

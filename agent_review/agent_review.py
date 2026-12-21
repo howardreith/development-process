@@ -5517,8 +5517,8 @@ class Controller(CorrectionEvidence):
         for gate, (_, paths) in status.items():  # retain genuine failure evidence alongside valid passes
             for path in paths:
                 data = read_json(path)
-                log = path.with_name(str(data.get("log")))
-                if log.is_file() and sha256_file(log) == data.get("log_sha256"):  # pass or fail; never tampered
+                log = self.verified_receipt_log(path, data)
+                if log is not None:  # pass or fail; never tampered
                     receipts += [path, log]
         if self.state["mode"] == "foreground":
             # An interactive session's log mixes unrelated work; only controller-run gate receipts are supplied.
@@ -6253,7 +6253,8 @@ class Controller(CorrectionEvidence):
                 data = None
             valid = isinstance(data, dict) and data.get("schema") == "agent-review.gate-receipt.v1" and \
                 data.get("candidate") == commit and data.get("gate") == named_gate and \
-                isinstance(data.get("argv"), list) and data.get("recorded_at") == identity["stamp"] and \
+                isinstance(data.get("argv"), list) and all(isinstance(a, str) for a in data["argv"]) and \
+                data.get("recorded_at") == identity["stamp"] and \
                 (m is None or argv_id(data["argv"]) == identity["argv"])
             declared = (self.cfg.get("gates") or {}).get(named_gate)
             if declared and m is not None and identity["definition"] == legacy_definition_id(declared):
@@ -6271,10 +6272,26 @@ class Controller(CorrectionEvidence):
                 out.append((path, data, identity))
         return out
 
+    @staticmethod
+    def verified_receipt_log(path, data):
+        """Only an intact sibling log can be counted or supplied to the reviewer."""
+        name = data.get("log")
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name:
+            return None
+        try:
+            log = path.with_name(name)
+            if log.is_file() and sha256_file(log) == data.get("log_sha256"):
+                return log
+        except (OSError, ValueError):
+            pass
+        return None
+
     def receipt_problems(self, path, data, commit):
+        if data.get("damaged"):
+            # Only the filename identity survived. Never interpret the placeholder as a completed run.
+            return ["receipt is damaged or unreadable"]
         gate = (self.cfg.get("gates") or {}).get(data.get("gate"))
-        log = path.with_name(str(data.get("log")))
-        problems = ["receipt is damaged or unreadable"] if data.get("damaged") else []
+        problems = []
         if not gate:
             problems.append("gate is not declared by the project")
         elif [a.replace("{repo_root}", self.state["repo_root"]) for a in gate["argv"]] != data.get("argv", [])[:len(gate["argv"])]:
@@ -6294,7 +6311,7 @@ class Controller(CorrectionEvidence):
                 problems.append("offline inputs unavailable")
         if data.get("exit_code") != 0 or data.get("worktree_unchanged") is not True or data.get("passed") is not True:
             problems.append("did not pass")
-        if not log.is_file() or sha256_file(log) != data.get("log_sha256"):
+        if self.verified_receipt_log(path, data) is None:
             problems.append("log missing or altered")
         return problems
 
@@ -6370,7 +6387,7 @@ class Controller(CorrectionEvidence):
         problems = self.receipt_problems(path, data, commit)
         if not problems:
             return "passed"
-        if data.get("damaged") or [p for p in problems if p not in ("did not pass", "log missing or altered")]:
+        if any(p not in ("did not pass", "log missing or altered") for p in problems):
             return "unknown"  # not an intact receipt of this gate's current command on this commit
         if data.get("launch_problem"):
             return "not_started"
