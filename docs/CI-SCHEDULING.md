@@ -33,6 +33,23 @@ the same suite on the same files and platforms as the push jobs, and attach to t
 commits the head lacks (a moved `main`, or a stacked base whose tip is its predecessor's archive commit), the trees
 differ and the PR run is an integration result.
 
+## Windows coverage
+
+The Windows platform check retains the name used by the scope decision.
+Three Windows jobs sort the complete discovery list and take every third
+ID starting at indices 0, 1 and 2. The aggregate job independently discovers
+the suite on Windows. It requires all three jobs to succeed and verifies
+each manifest against its exact slice, checkout, platform, run and attempt.
+A missing artifact, substituted ID, incomplete worker or failed exit fails
+the platform check. Rerun the whole workflow together when retrying a failed
+shard. A partial retry cannot borrow a manifest from an older attempt.
+
+Each job keeps the 30-minute timeout. The unit runner reports the launch
+selection reason, actual worker Git variant and batch timings without PATH
+or private directories. Successful manifests include test IDs observed by
+unittest and skip counts. Only the small JSON manifests are uploaded. The
+full local gate and Ubuntu job still run the complete suite in one invocation.
+
 ## Recorded evidence (all 27 `unit` runs, 2026-12-05 to 2026-12-07)
 
 Every value below comes from GitHub records. The base each PR run actually tested comes from its checkout log, whose
