@@ -107,3 +107,33 @@ discovery using `--aggregate` in place of `--shard N`. Its result follows.
 ```text
 Verified 819 distinct tests across 3 shards on 89cc4a1fbba7faf1091ef90aaf748239d83dc627 (7 skipped)
 ```
+
+## First independent correction
+
+The same unmodified commands on
+[020db33e](https://github.com/howardreith/development-process/commit/020db33e096a45eb935dd185b53798e024ca4a03)
+returned 13 original passes in 93.990 s and 15 R2 passes with the same
+Windows skip in 142.681 s. The outcomes for each case match the 89cc4a1f
+column above. The new 15-test independent regression selection on the
+prior implementation produced 13 failures, one error and one passing
+nonzero-exit control. All 15 plus two additional controls passed on the
+correction. The pinned Windows unit gate passed with the worktree unchanged
+in 561.3 s. Its 139 batches reported 834 tests, 8 skipped, in 560.950 s
+with direct Git. The verified log SHA-256 was
+`1e421cd4eaadd9e7fd6bfac68ee11ed59c2479354e948e10af6720b0f790b0ca`.
+
+| Hosted job | Runner summary | Skips |
+| --- | --- | --- |
+| [Ubuntu](https://github.com/howardreith/development-process/actions/runs/50857456167/job/156970070857) | 834 tests, 191.991 s, OK | 51 |
+| [Windows 0](https://github.com/howardreith/development-process/actions/runs/50857456167/job/156970071138) | 278 tests, 670.174 s, OK | 3 |
+| [Windows 1](https://github.com/howardreith/development-process/actions/runs/50857456167/job/156970070997) | 278 tests, 696.127 s, OK | 1 |
+| [Windows 2](https://github.com/howardreith/development-process/actions/runs/50857456167/job/156970070692) | 278 tests, 617.073 s, OK | 3 |
+
+Each Windows worker reported the bin wrapper. The direct binary was
+unavailable. The [scope job](https://github.com/howardreith/development-process/actions/runs/50857473847/job/156970129775)
+passed. The [independent manifest check](https://github.com/howardreith/development-process/actions/runs/50857456167/job/156978061545)
+reported the following result.
+
+```text
+Verified 834 distinct tests across 3 shards on 020db33e096a45eb935dd185b53798e024ca4a03 (7 skipped)
+```

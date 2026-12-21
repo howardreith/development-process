@@ -13,6 +13,12 @@ resume decision. Another STOP with the same reason still pauses the job.
 Inspect the latest request before resuming. Keep authorized restoration
 running and never remove the STOP file manually.
 
+After a STOP before the first review request, use the enrolled foreground
+session for resume. The review step checks the current candidate, session,
+instructions and remaining allowance before delivery. An obsolete unsent
+request is withdrawn. If a POST may already have reached GitHub, reconcile
+the exact message with `settle-publications` before deciding it was absent.
+
 Keep amendments and maximum changes separate, even when a maximum equals
 a planning estimate. A project refresh must preserve the values and origins
 of the review and developer counts. Check `status` for the effective limits.
@@ -69,9 +75,17 @@ assertion. With incomplete evidence keep the job parked. This command does
 not consume STOP, accept a report or launch work. Inspect the job again before
 resume or recovery. An interrupted pending report requires fresh work.
 Manual archive waits for restoration. If an older interrupted archive already
-has a recorded intent, verify restoration first and then finish that same
-archive with `archive` before resuming development. After a ready return, a
-pending disposition publication can be settled without repeating the charge.
+has a recorded intent, verify restoration first. With no STOP, finish that
+archive with `archive`. To acknowledge STOP, inspect the request and use
+`resume --enrollment <id> --reason "<owner decision>"` without other options.
+In this state it only retries the existing archive. A new STOP still
+prevents the push. Check for a clean, pushed archive and a paused enrollment
+before authorizing development in a separate resume.
+
+An accepted correction can finish publishing without another developer
+charge. An unresolved disposition persists its blocker in the same save.
+Use `settle-publications` to reconcile a delivery interruption while keeping
+development blocked.
 
 ## Submit a correction
 
@@ -108,3 +122,10 @@ Resolve the drift before relying on any affected evidence. A successful
 foreground resume can return control to `qualify`. Only completed qualification
 and finalization establish a handoff. Keep live observations and evidence
 requiring reviewer judgment early.
+
+A guarded gate checks the declared runtime locks again before its launcher
+can run the command. A withheld launch records that it never started. A lock
+that appears during handoff withholds readiness and queues corrections to
+any visible receipt and status. Verify restoration and release before retrying.
+A temporary hold preserves an otherwise valid review. An actual gate failure
+still requires a correction.

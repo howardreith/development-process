@@ -163,6 +163,10 @@ class Stop(Exception):
         self.status, self.reason, self.persisted = status, reason, persisted
 
 
+class RuntimeHeld(Stop):
+    """A live transaction temporarily prevents release or publication."""
+
+
 class PinnedPolicyChanged(Stop):
     """A producer or gate plan no longer matches enrollment."""
 
@@ -4728,15 +4732,19 @@ class Controller(CorrectionEvidence):
                         if self.viewer() != self.cfg["expected_actor"]:  # checked at the mutation itself
                             raise Stop("BLOCKED", f"the gh login is {self._viewer}, not {self.cfg['expected_actor']}; "
                                                   "nothing was posted")
-                        self.pr_view()  # the enrolled open draft PR, re-read immediately before writing to it
+                        pr = self.pr_view()  # re-read the enrolled open draft immediately before the write
                         handoff = key.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(key)
                         request = re.fullmatch(r"r\d+-request", key)
+                        if request and (rnd := self.active()) and pr["headRefOid"] != rnd["H"]:
+                            raise Stop("PAUSED", "PR head changed before review request publication")
                         with stop_interlock(self.dir) if handoff or request else contextlib.nullcontext():
                             if handoff or request:
                                 self.require_restored()
                                 self.check_stop_request()
                                 if request:
                                     self.require_sprint_time()
+                                if handoff:
+                                    self.require_runtime_idle()
                             part["posting_since"] = now_iso()
                             self.save()  # durable dispatch before POST; reconciliation never dispatches blindly
                         try:
@@ -5037,10 +5045,20 @@ class Controller(CorrectionEvidence):
                     self.settle_report()
                 if not blocked:
                     self.transition("review", advance)
+            if blocked:
+                reason = "developer recorded an unresolved blocker; see the disposition comment"
+                self.state.update(status="BLOCKED", status_reason=reason)
+                self.transition(self.state["phase"], "BLOCKED: " + reason, save=False)
+                self.queue_status("BLOCKED", reason)
+        if blocked:
+            # Neither a failed publication nor a crash may reopen development.
+            try:
+                self.settle_publications()
+            except (Stop, OSError, CommandError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+                raise Stop("BLOCKED", reason + " (publication pending)", persisted=True) from exc
+            raise Stop("BLOCKED", reason, persisted=True)
         if key:
             self.send(key, self.state["publications"][key])
-        if blocked:
-            raise Stop("BLOCKED", "developer recorded an unresolved blocker; see the disposition comment")
         return None
 
     def publish_dispositions(self, report):
@@ -5116,8 +5134,16 @@ class Controller(CorrectionEvidence):
                  and self.binding_of(rnd, "amendments") == amendments)  # nor under another amended task
         if not reuse:
             if rnd:
-                rnd["status"] = "superseded"
-                self.state["active_round"] = None
+                request = self.state["publications"].get(f"r{rnd['round']:02d}-request")
+                pending = request and request["state"] == "pending"
+                confirmed = self.reconcile_uncertain_deliveries("supersede request") if pending else []
+                with self.txn():
+                    if pending:
+                        self.record_confirmed_deliveries(confirmed)
+                        self.retire_request(rnd, "the candidate or review instructions changed before review")
+                    rnd["status"] = "superseded"
+                    self.state["active_round"] = None
+                self.settle_publications()
             if self.state.get("last_report_for") != candidate["H"]:
                 self.state["develop_context"] = "needs_report"
                 self.transition("develop", f"no accepted developer report for candidate {short(candidate['H'])}")
@@ -6719,7 +6745,7 @@ class Controller(CorrectionEvidence):
             # It starts only after this returns: a failure here (or this helper ending first) means it never runs
             atomic_write_json(pending, {**marker, "gate_pid": pid})
             gate_pids.append(pid)
-            self.admit_dispatch()  # launcher is still waiting for the controller's release token
+            self.admit_dispatch(require_idle=producer is not None)  # before the launcher's release token
         live, timeout_s = self.live, gate.get("timeout_minutes", 30) * 60
         live.line(f"gate {gate_id} started on {short(head)} (live output follows; the receipt is the record): "
                   + " ".join(argv))
@@ -6785,6 +6811,10 @@ class Controller(CorrectionEvidence):
 
     def runtime_active(self, cfg=None):
         return any(Path(expand(p)).exists() for p in (cfg or self.cfg).get("runtime_lock_paths", []))
+
+    def require_runtime_idle(self):
+        if self.runtime_active():
+            raise RuntimeHeld("PAUSED", "a runtime transaction lock is present; wait for verified restoration")
 
     def remember_restoration(self, report):
         """Record the warning in the return save, independently of schema, checkpoint or outcome."""
@@ -7722,7 +7752,7 @@ class Controller(CorrectionEvidence):
                     raise Stop("PAUSED", "unidentified STOP; confirm it with the stop command before resuming")
                 self.stop_path.unlink()
 
-    def admit_dispatch(self, administrative=False):
+    def admit_dispatch(self, administrative=False, require_idle=False):
         """Final release decision, ordered with STOP and warnings persisted by a concurrent writer."""
         with stop_interlock(self.dir):
             latest = read_json(self.state_path, self.state_directory_fd)
@@ -7734,9 +7764,11 @@ class Controller(CorrectionEvidence):
                 self.require_sprint_time()
                 if self.state["phase"] == "develop" and self.budget_exhausted():
                     raise Stop("BLOCKED", "review-round cap reached before dispatch")
+            if require_idle:
+                self.require_runtime_idle()
 
     def admit_archive_push(self):
-        self.admit_dispatch(administrative=True)
+        self.admit_dispatch(administrative=True, require_idle=bool(self.state.get("restore_before_archive")))
 
     def check_stop_request(self):
         if self.stop_path.exists() or self.stop_path.is_symlink():
@@ -8164,10 +8196,19 @@ class Controller(CorrectionEvidence):
         if guidance is not None and amendment is not None:
             raise UsageError("--guidance and --amend-mission are applied one at a time; nothing was captured or changed")
         observed = stop_snapshot(self.dir) if stop_at_start is None else stop_at_start
-        if self.state.get("restore_before_archive") and self.state.get("archive_pending"):
-            raise RefusedUnchanged("finish the interrupted archive after restoration before resuming")
         if observed != stop_snapshot(self.dir):
             raise Stop("PAUSED", "STOP changed during admission; inspect the latest owner request")
+        if self.state.get("restore_before_archive") and self.state.get("archive_pending"):
+            if guidance is not None or amendment is not None or max_rounds is not None or resend_undelivered:
+                raise RefusedUnchanged("use plain resume to settle the restored archive first")
+            self.require_restored()
+            self.assert_no_active_developer()
+            self.require_runtime_idle()
+            self.state.update(status="PAUSED", status_reason="restoration verified, separate development resume required")
+            self.transition(self.state["phase"], "owner authorized only the interrupted archive: " + reason)
+            self.acknowledge_stop(observed)
+            # Retry exactly the recorded intent. A replacement STOP still wins at push admission.
+            return self.complete_archive(self.state["archive_pending"])
         if amendment is not None:
             self.require_sprint_time()
             return self._resume_with_amendment(reason, max_rounds, resend_undelivered, amendment, observed)
@@ -8632,7 +8673,7 @@ class Controller(CorrectionEvidence):
         self.save()
         return commit
 
-    def readiness(self, archive_head, receipt=None, status_section=None):
+    def readiness(self, archive_head, receipt=None, status_section=None, *, publishing=False):
         ready = self.state.get("ready_review")
         reasons, notes = [], []
         if not ready:
@@ -8681,7 +8722,10 @@ class Controller(CorrectionEvidence):
         report = self.state.get("last_report") or {}
         if self.restoration_hold():
             reasons.append("runtime restoration is pending")
-        if self.runtime_active():
+        held = self.runtime_active()
+        if held and publishing:
+            raise RuntimeHeld("PAUSED", "a runtime transaction lock is present; wait for verified restoration")
+        if held:
             reasons.append("a runtime transaction lock is present (" + ", ".join(self.cfg.get("runtime_lock_paths", []))
                            + f"); the developer reported restoration '{report.get('runtime_restoration')}'")
         missing = self.missing_publications(include_receipt=receipt)
@@ -8767,6 +8811,10 @@ class Controller(CorrectionEvidence):
                 reasons.append("failing checks on the reviewed source: " + ", ".join(sorted(set(failed))))
         if self.state.get("staged_validation"):
             self.gate_plan()  # after slow remote checks, including after the PR body edit
+        if publishing:
+            self.require_runtime_idle()
+        elif not held and self.runtime_active():
+            reasons.append("a runtime transaction lock appeared during readiness checks")
         return reasons, notes
 
     def retire_receipts(self, why, keep=None):
@@ -8908,6 +8956,15 @@ class Controller(CorrectionEvidence):
             if self.state.get("staged_validation"):
                 self.gate_plan()
             return self._finalize(ready)
+        except RuntimeHeld as stop:
+            # The review remains valid, but any published handoff must be corrected even after a restart.
+            if any(k.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(k) and p["state"] != "superseded"
+                   for k, p in self.state.get("publications", {}).items()):
+                with self.txn():
+                    self.queue_public_op("retire_receipts", why=stop.reason)
+                    self.queue_public_op("pr_body", text="handoff withheld until verified runtime restoration")
+                self.settle_publications()
+            raise
         except PinnedPolicyChanged:
             # Save both corrections and revoke readiness together, even if GitHub goes away.
             why = "Gate inputs or policy changed since enrollment. The handoff is no longer current."
@@ -8954,7 +9011,7 @@ class Controller(CorrectionEvidence):
         except Stop as stop:
             self.retire_receipts(f"Handoff not current: {stop.reason}")
             raise
-        reasons, notes = self.readiness(archive_head)
+        reasons, notes = self.readiness(archive_head, publishing=True)
         if any(r.startswith(("material change", "merge base moved", "owner guidance changed", "owner amendments changed"))
                for r in reasons):
             self.invalidate_ready("; ".join(reasons))
@@ -8991,7 +9048,7 @@ class Controller(CorrectionEvidence):
                              keep=f"final-status-{short(archive_head)}")  # never two current receipts
         self.check_stop_request()
         self.publish(f"final-status-{short(archive_head)}", "\n".join(lines) + "\n")
-        after, _ = self.readiness(archive_head)  # publication may take minutes; re-check before declaring readiness
+        after, _ = self.readiness(archive_head, publishing=True)  # publication may take minutes; re-check before declaring readiness
         if after:
             self.publish(f"final-status-{short(archive_head)}-superseded",
                          f"### Workflow — correction — handoff `{short(archive_head)}` is not current\n\nConditions "
@@ -9000,7 +9057,8 @@ class Controller(CorrectionEvidence):
             self.invalidate_ready("; ".join(after))
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
-        final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}", status_section=section)
+        final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}",
+                                  status_section=section, publishing=True)
         if final:  # changed during the body edit: correct the index and receipt before recording anything
             self.update_pr_body(f"handoff for `{short(archive_head)}` superseded during publication ({'; '.join(final)}).")
             self.publish(f"final-status-{short(archive_head)}-superseded-late",
@@ -9009,6 +9067,7 @@ class Controller(CorrectionEvidence):
             self.invalidate_ready("; ".join(final))
         with stop_interlock(self.dir):
             self.check_stop_request()
+            self.require_runtime_idle()
             self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
                               handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
             self.transition("done", "owner review handoff posted")
@@ -9086,14 +9145,15 @@ class Controller(CorrectionEvidence):
         return missing
 
     def settle_publications(self):
-        """Send preserved, unsent publications and complete queued public operations before advancing. Verdicts
-        and handoff receipts are excluded: finish_round/finalize re-check their prerequisites before sending them."""
+        """Only review_round, finish_round and finalize may send their requests, verdicts and receipts,
+        respectively, after rechecking the prerequisites. Other queued work can settle here."""
         if getattr(self, "_txn_depth", 0):
             return  # deferred to the caller, after the transaction is persisted
         # in the persisted numeric order the messages were queued (never the state file's key order, which is
         # lexical after a reload: status-10 would precede status-7)
         for key, pub in sorted(self.state.get("publications", {}).items(), key=lambda item: item[1].get("seq", 0)):
-            if pub["state"] == "pending" and not VERDICT_KEY_RE.match(key):
+            if (pub["state"] == "pending" and not VERDICT_KEY_RE.match(key)
+                    and not re.fullmatch(r"r\d+-request", key)):
                 self.send(key, pub)
         if self.state.get("public_ops"):
             self.settle_public_ops()
@@ -9163,7 +9223,7 @@ class Controller(CorrectionEvidence):
         if self.viewer() != self.cfg["expected_actor"]:
             raise Stop("BLOCKED", f"the gh login is {self._viewer}, not {self.cfg['expected_actor']}; the PR was not edited")
         if expected_head:
-            self.admit_dispatch(administrative=True)
+            self.admit_dispatch(administrative=True, require_idle=True)
         self.gh.edit_body(self.state["pr"]["number"], path)
         return section
 
