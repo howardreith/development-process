@@ -175,6 +175,10 @@ class ReviewProofLost(Stop):
     """A pending guarded request needs fresh receipts under the same pinned policy."""
 
 
+class HandoffProofLost(Stop):
+    """The archived source lacks required proof and needs a fresh development cycle."""
+
+
 class PinnedPolicyChanged(Stop):
     """A producer or gate plan no longer matches enrollment."""
 
@@ -1178,10 +1182,12 @@ def stream_process(argv, cwd, timeout_s, on_line, may_terminate=lambda: True, on
         if all(eof.values()):
             return proc.returncode, out, err, None
         return proc.returncode, out, err, "capture failed: " + ("; ".join(failures) or "a stream ended without EOF")
-    observed["exit"] = proc.poll()  # observed before any termination: a status here is the gate's own result
     while not may_terminate():  # a protected runtime restoration reaches its safe boundary first
         time.sleep(2)
-    if proc.poll() is None:
+    # A natural exit during that wait is still the gate's own result. Never replace it
+    # with an exit observed after we start terminating the process tree.
+    observed["exit"] = proc.poll()
+    if observed["exit"] is None:
         kill_tree(proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=30)
@@ -6313,7 +6319,11 @@ class Controller(CorrectionEvidence):
                     problems.append("offline inputs changed")
             except UsageError:
                 problems.append("offline inputs unavailable")
-        if data.get("exit_code") != 0 or data.get("worktree_unchanged") is not True or data.get("passed") is not True:
+        if (type(data.get("exit_code")) is not int or data["exit_code"] != 0
+                or data.get("worktree_unchanged") is not True or data.get("passed") is not True
+                or any(data.get(k) for k in ("inconclusive", "launch_problem", "output_incomplete",
+                                             "output_unresolved", "producer_changed", "runtime_hold"))
+                or data.get("observed_exit") is not None):
             problems.append("did not pass")
         if self.verified_receipt_log(path, data) is None:
             problems.append("log missing or altered")
@@ -6393,16 +6403,23 @@ class Controller(CorrectionEvidence):
             return "passed"
         if any(p not in ("did not pass", "log missing or altered") for p in problems):
             return "unknown"  # not an intact receipt of this gate's current command on this commit
+        # A malformed success cannot manufacture a permanent failure. Independently
+        # observed nonzero exits remain binding through known_failures even if this
+        # receipt is later unreadable or inconsistent.
+        if (data.get("passed") is not False or type(data.get("worktree_unchanged")) is not bool
+                or "exit_code" not in data or (data["exit_code"] is not None and type(data["exit_code"]) is not int)
+                or (data["exit_code"] is not None and data.get("observed_exit") is not None)):
+            return "unknown"
         if data.get("launch_problem"):
             return "not_started"
-        natural = data.get("exit_code") if data.get("exit_code") is not None else data.get("observed_exit")
-        if isinstance(natural, int) and not isinstance(natural, bool) and natural != 0:
+        natural = data["exit_code"] if data["exit_code"] is not None else data.get("observed_exit")
+        if type(natural) is int and natural != 0:
             return "failed"  # the intact receipt proves the failure even when its log can no longer prove anything
         if "log missing or altered" in problems:
             return "unknown"
-        if data.get("inconclusive") or data.get("producer_changed") or data.get("exit_code") is None:
+        if data.get("inconclusive") or data.get("producer_changed"):
             return "inconclusive"
-        return "failed"
+        return "unknown"  # an incomplete result cannot establish a failed exit
 
     def current_runs(self, commit, gate):
         decl = (self.cfg.get("gates") or {}).get(gate)
@@ -8913,6 +8930,8 @@ class Controller(CorrectionEvidence):
         gates = self.missing_gates(ready["H"], final_cp)
         if gates:
             reasons.append("required gates without a passing controller receipt on the reviewed source: " + ", ".join(gates))
+        if publishing and (gates or failed):
+            raise HandoffProofLost("PAUSED", "; ".join(reasons))
         if publishing:
             self.require_runtime_idle()
         elif not held and self.runtime_active():
@@ -9041,11 +9060,23 @@ class Controller(CorrectionEvidence):
                           provisional_review=None, qualification=None)
         self.transition("develop", "ready result invalidated: " + why)
 
+    def queue_handoff_correction(self, why, text, **fields):
+        self.queue_public_op("retire_receipts", why=why, **fields)
+        self.queue_public_op("pr_body", text=text, **fields)
+
+    def handoff_may_be_visible(self):
+        return any(k.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(k)
+                   and any(part.get("comment_id") or part.get("posting_since") for part in p["parts"])
+                   for k, p in self.state.get("publications", {}).items())
+
+    def clear_handoff_fallback(self):
+        self.state["public_ops"] = [op for op in self.state.get("public_ops", []) if not op.get("handoff_fallback")]
+
     def correct_handoff(self, why, text, *, withdraw=False):
         """Persist both corrections before either network write. Temporary holds retain the accepted review."""
         with self.txn():
-            self.queue_public_op("retire_receipts", why=why)
-            self.queue_public_op("pr_body", text=text)
+            self.clear_handoff_fallback()
+            self.queue_handoff_correction(why, text)
             if withdraw:
                 self.withdraw_ready(why)
             self.state.update(status="PAUSED", status_reason=why)
@@ -9063,18 +9094,25 @@ class Controller(CorrectionEvidence):
     def finalize(self):
         self.require_restored()
         self.check_stop_request()
-        self.settle_publications()
         ready = self.state.get("ready_review")
         if not ready:
+            self.settle_publications()
             raise Stop("PAUSED", "no ready review to finalize")
         try:
             if self.state.get("staged_validation"):
                 self.gate_plan()
+            # Revoke an unusable review locally even if GitHub is still unavailable
+            # when retrying an interrupted affirmative edit.
+            if any(op.get("handoff_fallback") for op in self.state.get("public_ops", [])):
+                gaps = self.missing_gates(ready["H"], self.state["plan"]["checkpoints"][-1])
+                if gaps:
+                    raise HandoffProofLost("PAUSED", "proof lost during publication: " + ", ".join(gaps))
+            self.settle_publications()
             return self._finalize(ready)
+        except HandoffProofLost as stop:
+            self.invalidate_ready(stop.reason, published=self.handoff_may_be_visible())
         except OwnerStop:
-            if any(k.startswith("final-status-") and VERDICT_KEY_RE.fullmatch(k)
-                   and any(part.get("comment_id") or part.get("posting_since") for part in p["parts"])
-                   for k, p in self.state.get("publications", {}).items()):
+            if self.handoff_may_be_visible():
                 self.correct_handoff("Owner STOP during finalization.", "handoff paused pending owner resume")
             raise
         except RuntimeHeld as stop:
@@ -9090,7 +9128,8 @@ class Controller(CorrectionEvidence):
 
     def _finalize(self, ready):
         if self.staged:  # nothing is archived or handed off before the complete requirement is proven on H
-            if self.first_staged_archive_pending(ready):
+            before_archive = self.first_staged_archive_pending(ready)
+            if before_archive:
                 problems = self.ready_binding_problems(ready)
                 if problems:  # the comparison, review binding or review evidence changed: never publish an archive
                     self.invalidate_ready("; ".join(problems))
@@ -9100,6 +9139,8 @@ class Controller(CorrectionEvidence):
                     not qual or qual.get("H") != ready["H"] or self.state.get("qualification") != qual):
                 gaps = gaps or ["(the qualification record does not match the reviewed candidate)"]
             if gaps:
+                if not before_archive and not self.state.get("archive_pending"):
+                    self.invalidate_ready("qualification evidence lost after archive: " + ", ".join(gaps))
                 self.requalify(ready, gaps)
         if self.state.get("archive_pending"):
             self.complete_archive(self.state["archive_pending"])  # finish an interrupted archive transaction first
@@ -9164,6 +9205,11 @@ class Controller(CorrectionEvidence):
         after, _ = self.readiness(archive_head, publishing=True)  # publication may take minutes; re-check before declaring readiness
         if after:
             self.invalidate_ready("; ".join(after), published=True)
+        # An affirmative edit may reach GitHub without an acknowledgement. Until the
+        # handoff commits, every restart must withdraw both claims before continuing.
+        with self.txn():
+            self.queue_handoff_correction("Handoff publication did not finish.",
+                                          "handoff interrupted pending revalidation", handoff_fallback=True)
         section = self.update_pr_body(f"awaiting owner review. Reviewed source `{ready['H']}`; archive head "
                                       f"`{archive_head}` (transcript-only successor).", expected_head=archive_head)
         final, _ = self.readiness(archive_head, receipt=f"final-status-{short(archive_head)}",
@@ -9173,9 +9219,11 @@ class Controller(CorrectionEvidence):
         with stop_interlock(self.dir):
             self.check_stop_request()
             self.require_runtime_idle()
-            self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
-                              handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
-            self.transition("done", "owner review handoff posted")
+            with self.txn():
+                self.clear_handoff_fallback()
+                self.state.update(status="AWAITING_OWNER_REVIEW", status_reason=f"source {ready['H']}, archive {archive_head}",
+                                  handoff={"H": ready["H"], "A": archive_head, "at": now_iso(), "status_section": section})
+                self.transition("done", "owner review handoff posted", save=False)
         return "AWAITING_OWNER_REVIEW"
 
     def part_identity_problem(self, key, part, listing):

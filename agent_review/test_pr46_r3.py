@@ -1,6 +1,8 @@
 """PR 46 external R3. Real gates, Git, locks and archives. Simulated GitHub and model responses."""
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -10,6 +12,67 @@ from test_continuation import ar
 
 
 class GateHistory(unittest.TestCase):
+    def exit_during_restoration(self, code):
+        t = r2.GateProof()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        lock = t.root / "lab.lock"
+        # The first process crosses the three-second deadline under a real lock.
+        # Let it exit before releasing the protected restoration.
+        (t.root / "full.py").write_text(
+            "from pathlib import Path\nimport time\n"
+            "p = Path(__file__).with_suffix('.first')\n"
+            "if not p.exists():\n"
+            "    p.touch()\n"
+            "    p.with_name('lab.lock').touch()\n"
+            "    time.sleep(3.5)\n"
+            f"    raise SystemExit({code})\n", encoding="utf8")
+        t.gates["full"]["timeout_minutes"] = 0.05
+        env = t.fixture()
+        head = env.controller().git.head()
+        t.verify(env, "quick")
+
+        def release():
+            deadline = time.monotonic() + 30
+            while not lock.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if lock.exists():
+                time.sleep(4.5)
+                lock.unlink()
+
+        holder = threading.Thread(target=release)
+        holder.start()
+        try:
+            child = Path(__file__).with_name("test_pr46_crash.py")
+            subprocess.run([sys.executable, "-B", str(child), "--child", str(env.root), str(env.dir),
+                            env.branch, "fail-full"], check=True, timeout=90)
+        finally:
+            holder.join()
+        receipt, = (env.dir / "evidence").glob("gate-full-*.json")
+        data = ar.read_json(receipt)
+        self.assertEqual((None, code), (data["exit_code"], data["observed_exit"]))
+        ctl = env.controller()
+        self.assertEqual("failed" if code else "inconclusive", ctl.receipt_kind(receipt, data, head))
+        receipt.unlink()
+        t.verify(env, "full")
+        self.assertEqual(bool(code), bool(env.controller().known_failures(head, ["full"])))
+        if code:
+            self.assertEqual(ar.EXIT_USAGE, t.review(env)[0])
+            self.assertEqual([], env.reviewer.calls)
+            t.candidate(env, 2)
+            t.verify(env, "quick")
+            t.verify(env, "full")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual(ar.EXIT_OK, t.review(env)[0])
+        self.assertEqual(ar.EXIT_OK, t.cli(env, "finalize")[0])
+        self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+
+    def test_exit_during_restoration_failure_survives_receipt_loss(self):
+        self.exit_during_restoration(1)
+
+    def test_exit_during_restoration_zero_still_needs_verification(self):
+        self.exit_during_restoration(0)
+
     def exercise(self, *, guarded, truncate, fail=True):
         t = r2.GateProof()
         t.setUp()
@@ -92,7 +155,7 @@ class GateHistory(unittest.TestCase):
 class FinalRead(unittest.TestCase):
     staged = True
 
-    def exercise(self, fault, interrupt=False):
+    def fixture(self):
         t = r2.GateProof()
         t.setUp()
         self.addCleanup(t.doCleanups)
@@ -106,6 +169,51 @@ class FinalRead(unittest.TestCase):
             self.assertEqual(ar.EXIT_OK, t.review(env)[0])
         head = env.controller().git.head()
         env.gh.body = "Owner's draft"
+        return t, env, head
+
+    def lost_edit(self, stop):
+        t, env, head = self.fixture()
+        edit = env.gh.edit_body
+        log = env.controller().gate_status(head)["quick"][1][0].with_suffix(".log")
+
+        def stored(number, path):
+            env.gh.edit_body = edit
+            edit(number, path)
+            if stop:
+                env.controller().request_stop(t.eid(env), "STOP before edit acknowledgement")
+            else:
+                log.unlink()
+            raise TimeoutError("simulated lost edit acknowledgement")
+
+        env.gh.edit_body = stored
+        self.assertEqual(ar.EXIT_PAUSED, t.cli(env, "qualify" if self.staged else "finalize")[0])
+        self.assertIn("awaiting owner review", env.gh.body)
+        env.gh.body = "Preserve this owner edit\n" + env.gh.body
+        for _ in range(2):
+            self.assertEqual(ar.EXIT_OK, t.cli(env, "settle-publications")[0])
+            self.assertTrue(env.gh.body.startswith("Preserve this owner edit\nOwner's draft"))
+            self.assertNotIn("awaiting owner review", env.gh.body)
+            self.assertEqual(1, sum("handoff above is not current" in h for h in env.gh.headings()))
+            self.assertFalse(env.controller().state.get("handoff"))
+        self.assertEqual(stop, (env.dir / "STOP").exists())
+        code, out = t.cli(env, "resume", "--reason", "owner checked the interruption")
+        if stop:
+            self.assertEqual(ar.EXIT_OK, code, out)
+            self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+        else:
+            self.assertEqual(ar.EXIT_PAUSED, code, out)
+            self.assertEqual("develop", env.controller().state["phase"])
+            self.assertNotIn("awaiting owner review", env.gh.body)
+        self.assertEqual(1, len(env.reviewer.calls))
+
+    def test_lost_edit_response_and_stop(self):
+        self.lost_edit(True)
+
+    def test_lost_edit_response_and_lost_proof(self):
+        self.lost_edit(False)
+
+    def exercise(self, fault, interrupt=False):
+        t, env, head = self.fixture()
         checks = env.gh.commit_checks
         edit = env.gh.edit_body
         observed = []
@@ -184,3 +292,34 @@ class FinalRead(unittest.TestCase):
 
 class OrdinaryFinalRead(FinalRead):
     staged = False
+
+    def test_first_hosted_read_loses_ordinary_proof(self):
+        t, env, head = self.fixture()
+        checks = env.gh.commit_checks
+        log = env.controller().gate_status(head)["quick"][1][0].with_suffix(".log")
+
+        def first_read(sha):
+            env.gh.commit_checks = checks
+            log.unlink()
+            return checks(sha)
+
+        env.gh.commit_checks = first_read
+        code, out = t.cli(env, "finalize")
+        self.assertEqual(ar.EXIT_PAUSED, code, out)
+        self.assertFalse(log.exists())
+        ctl = env.controller()
+        archive = ctl.git.head()
+        self.assertNotEqual(head, archive)
+        self.assertEqual("develop", ctl.state["phase"])
+        self.assertEqual(1, ctl.state["rounds_completed"]["final"])
+        self.assertFalse(t.handoffs(env))
+        self.assertEqual(ar.EXIT_OK, t.cli(env, "resume", "--reason", "verify current candidate")[0])
+        for gate in ("quick", "full"):
+            t.verify(env, gate)
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        self.assertEqual(ar.EXIT_OK, t.review(env)[0])
+        self.assertEqual(ar.EXIT_OK, t.cli(env, "finalize")[0])
+        self.assertEqual(archive, env.controller().state["handoff"]["H"])
+        self.assertEqual(2, len(env.reviewer.calls))
+        self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+        self.assertFalse(log.exists())

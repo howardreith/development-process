@@ -861,7 +861,11 @@ the opt-in still demands every gate.
   - inconclusive: a timeout, lost output, or a 0 exit that changed the
     worktree. An inconclusive run whose output was still held open when the
     controller stopped reading (`output_unresolved`) is unsettled;
-  - unknown: a damaged or altered receipt or log.
+  - unknown: a damaged or altered receipt or log, including incomplete
+    or contradictory outcome fields. Require an affirmative nonzero exit
+    for a known failure. Check for a natural exit after any protected
+    restoration wait and before terminating the process. A late zero
+    exit does not turn a timeout into a pass.
 - Admission. Review gates need valid controller receipts on H. A known failure
   of a delayed gate on H refuses the report, whether it came from `verify`
   before review or from qualification. Persist each observed nonzero exit
@@ -918,7 +922,13 @@ the opt-in still demands every gate.
   persist corrections for both the receipt and the PR description together.
   A late STOP also requires both corrections, but preserves a valid review
   and completed gates. Settlement does not consume STOP. Owner resume must
-  revalidate the handoff.
+  revalidate the handoff. Persist the fallback corrections before sending
+  an affirmative description edit. Clear them only with the saved handoff
+  or replace them atomically with more specific corrections. An ambiguous
+  edit must be recoverable through settlement alone. Missing proof at the
+  first hosted read after archiving also returns to development, preserving
+  the archive and all prior charges. A pending hosted check alone can wait
+  in finalization.
 - Status. `staged_validation` reads gate proof on the reviewed H, never on A.
   It distinguishes "not run" from failed, inconclusive and invalid or unknown
   evidence. `handoff_recorded` says a handoff exists. `ready_for_owner_review`

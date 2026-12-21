@@ -161,3 +161,16 @@ A late STOP keeps the review and valid evidence, but withdraws the public
 handoff. Use `settle-publications` after an interrupted correction. Confirm
 both the receipt correction and the PR description. Settlement leaves STOP
 pending. Explicit owner resume rechecks readiness before any new handoff.
+
+An interrupted handoff edit may have reached GitHub even if its response
+never arrived. Both corrections are already queued until the handoff is
+saved. Run `settle-publications` and inspect both records. A temporary
+hosted-check wait can retry finalization. Irrecoverable proof loss after
+archiving returns to development. Preserve the archive and the old review,
+then verify and submit a new report on the current candidate.
+
+A timeout can overlap protected restoration. The controller waits for
+release and checks for a natural exit before it tries termination. A
+nonzero exit observed during the wait requires a corrected commit. A zero
+exit after the deadline still needs fresh proof. Missing or contradictory
+outcome fields cannot establish either success or a permanent failure.

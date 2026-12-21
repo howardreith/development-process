@@ -725,7 +725,7 @@ class GuardedResults(unittest.TestCase):
     def test_lost_proof_with_uncertain_delivery(self):
         self.lost_proof(uncertain=True)
 
-    def damaged_receipt(self, gate, *, bad_log_name=False):
+    def damaged_receipt(self, gate, *, damage="truncate"):
         t = self.t
         env = t.fixture()
         other = "full" if gate == "quick" else "quick"
@@ -742,7 +742,16 @@ class GuardedResults(unittest.TestCase):
         rnd = env.controller().state["rounds"][0]
         self.assertEqual(["full"], rnd["gate_plan"]["deferred"])
         self.assertEqual([], rnd["qualification_due"])
-        damaged = json.dumps({**ar.read_json(receipt), "log": "invalid/path"}).encode() if bad_log_name else b'{"gate":'
+        data = ar.read_json(receipt)
+        if damage == "log":
+            data["log"] = "invalid/path"
+        elif damage == "contradiction":
+            data["inconclusive"] = "output capture incomplete"
+        elif damage == "inconsistent_exit":
+            data["exit_code"] = 1  # conflicts with a recorded pass and has no independent failed marker
+        elif damage != "truncate":
+            data.pop(damage)
+        damaged = b'{"gate":' if damage == "truncate" else json.dumps(data).encode()
         receipt.write_bytes(damaged)
         code, out = t.cli(env, "resume", "--reason", "check pending proof")
         self.assertEqual(ar.EXIT_PAUSED, code, out)
@@ -788,7 +797,19 @@ class GuardedResults(unittest.TestCase):
         self.damaged_receipt("quick")
 
     def test_damaged_receipt_with_invalid_log_name(self):
-        self.damaged_receipt("full", bad_log_name=True)
+        self.damaged_receipt("full", damage="log")
+
+    def test_incomplete_outcome_lost_passed_field(self):
+        self.damaged_receipt("full", damage="passed")
+
+    def test_incomplete_outcome_lost_exit_field(self):
+        self.damaged_receipt("full", damage="exit_code")
+
+    def test_incomplete_outcome_contradicts_passing_claim(self):
+        self.damaged_receipt("full", damage="contradiction")
+
+    def test_incomplete_outcome_conflicting_exit_is_unknown(self):
+        self.damaged_receipt("full", damage="inconsistent_exit")
 
     def test_damaged_receipt_does_not_hide_a_prior_failure(self):
         t = self.t
