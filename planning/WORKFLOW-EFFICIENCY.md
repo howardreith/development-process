@@ -32,12 +32,26 @@ The PR 46 regressions in `agent_review/test_pr46.py` exercise the following boun
 | F6 | Retain optional dispositions without requiring them to supply new proof or allowing them to earn review. |
 | F7 | Fold direct ceilings in chronological order and require the current amendment revision. |
 
+The second review fixtures in `agent_review/test_pr46_r2.py` extend those cases.
+
+- `RecoveryCases` holds a malformed or misdirected warning through restart,
+  compares trusted snapshots and preserves interrupted reports across rejected
+  instruction changes. A recovered valid pause can resume.
+- `StopAndPush` and `StopAndLimits` inject STOP during remote reads and check
+  both outcomes of the last authorized review after a handoff amendment.
+- `GateProof` changes the worktree-relative executable, moves every check
+  early and interrupts a PR status correction. The relative executable
+  fixture uses a POSIX shell.
+- `RestatedLocation` traces the most recently cited row from its own
+  reviewed commit. The neighboring edit and a previously rejected value
+  require explicit evidence. A unique new repair at that row can proceed.
+
 ## Reproduction
 
 From the repository root use the standard Python interpreter.
 
 ```powershell
-python agent_review/run_tests.py -k test_pr46. -k test_pr46_crash. -k test_run_tests.
+python agent_review/run_tests.py -k test_pr46. -k test_pr46_r2. -k test_pr46_crash. -k test_run_tests.
 python agent_review/run_tests.py -k test_continuation. -k test_open_sprint_activity -k test_headless_continuation_after_two_rejected_repairs
 python agent_review/run_tests.py -k SixCandidateComparisonTests -k GuardedOffline
 python agent_review/run_tests.py
@@ -49,7 +63,9 @@ duplicate refusal. On standard Windows installations, the unit runner checks
 Git version and execution directory before selecting the same installation's
 binary directly for test workers. This saves one launcher process per Git
 command. The normal selection stays in place for custom Git installations
-and live smoke runs. Discovery, coverage and timeouts stay the same.
+and live smoke runs. Hosted Windows uses [three disjoint jobs and an
+independent coverage check](../docs/CI-SCHEDULING.md#windows-coverage).
+Discovery, coverage and timeouts stay the same.
 
 The fixtures use temporary repositories, controller locks and receipts, a local
 Git remote and real archive commits. The model and GitHub responses are simulated.

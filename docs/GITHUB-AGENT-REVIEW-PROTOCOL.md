@@ -645,6 +645,16 @@ for the recovery command and correction procedure.
 Give every STOP a unique ID. Serialize its publication with acknowledgement.
 After saving an ordinary, guidance or amendment resume, acknowledge only
 the request observed at entry. Preserve new and ambiguous requests on disk.
+Order push and handoff dispatch with STOP after slow remote checks. Reconcile
+an already dispatched write. Preserve any explicit resume maximum and its
+origin even if the handoff stays current.
+
+Record pending restoration independently of report validity. Before any
+further work require the owner's verification for that exact hold. A newer
+report, a process exit and a missing lock provide no such verification.
+Refuse instruction changes while a saved return awaits settlement. A valid
+terminal pause, blocker or owner decision resets only consecutive invalid
+returns. Retain all charges, dispositions and failures.
 
 For progress-based headless jobs, `recover-developer` requires an explicit
 owner decision naming the charged invocation. Verify a recorded process
@@ -815,7 +825,11 @@ the opt-in still demands every gate.
   Guards, live evidence, early checkpoint requirements and checks needing
   reviewer judgment stay early. Both modes refuse an empty review set and
   any enrollment other than ordinary foreground with one final checkpoint. With
-  no effective delay the enrollment behaves normally. A policy that later
+  no effective delay the normal review schedule applies. Keep the guarded
+  producer checks even then. Resolve relative executables at the worktree
+  and launch the exact absolute path bound to the receipt. If the policy
+  changes during handoff, withdraw readiness and persist the receipt and
+  PR body corrections together before sending them. A policy that later
   differs from the pinned one stops the enrollment.
 - Gate results. A receipt is classified by evidence the controller owns:
   - passed: a valid receipt with an intact log;

@@ -1,6 +1,7 @@
 """The parallel test runner's own exit-code contract: a gate built on it must never pass a failed run."""
 import contextlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -78,6 +79,60 @@ class RunnerExitCodeTests(unittest.TestCase):
             git("-C", "work", "push", "-q", "../origin.git", "main")
             self.assertEqual(git("-C", "work", "rev-parse", "HEAD"),
                              git("-C", "origin.git", "rev-parse", "refs/heads/main"))
+
+    def test_shards_prove_disjoint_coverage_from_real_worker_results(self):
+        source = PASSING + """
+    def test_another(self):
+        pass
+
+    @unittest.skip("platform fixture")
+    def test_skipped(self):
+        pass
+
+    def test_fourth(self):
+        pass
+"""
+        suite = self.suite_dir(source)
+        folder = suite / "observations"
+        common = ["--start-dir", str(suite), "--shards", "3", "--run-id", "17-1",
+                  "--manifests", str(folder)]
+
+        def check():
+            return self.run_main(*common, "--aggregate")
+
+        for index in range(3):
+            code, out = self.run_main(*common, "--shard", str(index))
+            self.assertEqual(0, code, out)
+            self.assertIn("worker-git=", out)
+            self.assertIn("duration=", out)
+            if index < 2:
+                self.assertEqual(1, check()[0])
+        code, out = check()
+        self.assertEqual(0, code, out)
+        self.assertIn("4 distinct tests", out)
+        self.assertIn("1 skipped", out)
+        path = folder / "unit-win-0" / "coverage.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        first, last = saved["ids"]
+        neighbor = json.loads((folder / "unit-win-1" / "coverage.json").read_text(encoding="utf-8"))["ids"][0]
+        for change in ({"ids": [first, first]}, {"ids": [first, neighbor]}, {"ids": [last]},
+                       {"ids": [first, last, "extra"]}, {"index": 1}, {"run_id": "17-0"},
+                       {"head": "0" * 40}, {"platform": "other"}, {"result": "failed"}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps({**saved, **change}), encoding="utf-8")
+                self.assertEqual(1, check()[0])
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        self.assertEqual(0, check()[0])
+        (folder / "part-3.json").write_text(json.dumps(saved), encoding="utf-8")
+        self.assertEqual(1, check()[0])
+
+    def test_failed_worker_never_certifies_a_shard(self):
+        suite = self.suite_dir(DIES_AT_EXIT)
+        folder = suite / "coverage"
+        code, out = self.run_main("--start-dir", str(suite), "--shards", "1", "--shard", "0",
+                                  "--run-id", "17-1", "--manifests", str(folder))
+        self.assertEqual(1, code, out)
+        self.assertFalse(folder.exists())
 
     def test_a_passing_suite_exits_zero(self):
         code, out = self.run_main("--start-dir", str(self.suite_dir(PASSING)), "--workers", "1")
