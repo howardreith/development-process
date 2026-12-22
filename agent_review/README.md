@@ -466,6 +466,44 @@ enrollment, or cannot be removed, the enrollment is still `CANCELLED`, the
 claim is left in place, and the result's `cleanup_incomplete` says what to
 remove by hand before that worktree is enrolled again.
 
+### Work authority for new missions
+
+Shipped personal profiles and `init-project` for the personal account place five reviews per checkpoint
+and 30 developer calls per enrollment in `planning_landmarks`. A new ordinary enrollment records their
+classification, source, scope and mission binding. Follow `status` or `watch` for the counters. A null
+round limit means no count ceiling. Keep working through productive corrections without requesting
+routine extensions. A foreground developer stays interactive.
+
+- `enroll --strict` makes the planning counts hard. Explicit `--max-rounds N`, `--max-invocations N` and
+  project `limits` are binding, including 5 and 30. `--deadline-utc 2027-01-31T22:00:00Z` is a hard
+  cutoff for starting work. Supply only dates the owner actually specified. Sprint children inherit the
+  parent clock. Preserve any separately imposed execution window, spending controls, provider quotas,
+  per-operation timeouts, gate requirements and permissions. Do not run autonomously under an external
+  constraint you cannot enforce. Usage estimates confer no spending authority.
+- Organization profiles and unclassified local overrides retain their existing ceilings. Inspect the
+  effective profile, including local overrides, before creating work. Never copy a planning profile over
+  an existing host definition. Keep its locks, launcher, paths, required gates and explicit limits.
+- After two unsuccessful corrections of an obligation, trace the affected callers and give the failing
+  example, its nearest passing neighbor, the changed approach and a discriminating check. Use the
+  review ledger and `repair_diagnoses_required`. Investigate a refused submission locally. If the
+  available approaches are exhausted, preserve the counterexample and attempts, park that path and
+  continue independent work. Reserve owner questions for a concrete decision or missing resource.
+- While waiting, keep one job identity and use notification or bounded backoff. Recheck authority,
+  dependencies and restoration before resuming. Never use a reviewer invocation to poll for availability.
+
+An existing pin keeps its recorded agreement. To inspect a possible migration with the reviewed package,
+run `python $ar migrate-continuation --enrollment <id>`. Read `holds`, `current`, `proposed` and `preview`.
+Only a separately authorized, stopped ordinary enrollment in development on that workflow, with
+no outstanding work or ambiguous launch, can apply the exact preview. Keep legacy maxima hard.
+Installation, activation and migration are separate decisions.
+
+```powershell
+python $ar migrate-continuation --enrollment <id> --apply <preview> --reason "<owner decision>"
+```
+
+If interrupted, inspect the state and preview again. A stale preview or an already classified enrollment
+cannot be applied twice. Never recreate a campaign to reset its counts.
+
 ### Foreground sprints with complete child contracts
 
 A foreground sprint is an explicit owner selection for several independently
@@ -500,7 +538,7 @@ launching substantive work. The example carries forward 180 seconds of
 already recorded work:
 
 ```powershell
-python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --hours 12 --prior-active-seconds 180 --developer codex
+python $ar sprint-create --id <sprint-id> --project kingmaker-gunslinger --repo $repo --contracts $contracts --prior-active-seconds 180 --developer codex
 python $ar sprint-status --id <sprint-id>
 # From the selected foreground session, after preparing/pushing the chosen child branch:
 python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan single --mode foreground --sprint <sprint-id> --chunk <child-id> --developer codex
@@ -512,10 +550,15 @@ contract, review budget and shared clock continue to apply across transfers.
 The controller captures the documents, developer role, project configuration digest, workflow
 fingerprint and launch base. Each review receives the child's contract as its
 governing acceptance scope and the parent document as context. The sprint ID
-cannot be recreated. The shared allowance charges continuous elapsed time
+cannot be recreated. Omitting `--hours` creates an open clock with null allowance and remaining time.
+At each observed activity change the supervisor records
+`python $ar sprint-activity --id <sprint-id> --activity waiting` (also `active`, `restoration`,
+`unclassified`). One activity applies to the whole sprint until changed. Gaps before the first
+observation stay unclassified. Use `sprint-status` for totals. Activity labels never adjust elapsed
+time. When the owner specifies a duration, add `--hours N` at creation. This charges continuous elapsed time
 from capture, plus prior active seconds, through tool waits, retries, idle time
 and controller restarts.
-An owner can authorize more elapsed time without changing the frozen plan:
+Only a bounded sprint can receive an owner-authorized extension to its frozen plan.
 
 ```powershell
 python $ar sprint-extend --id <sprint-id> --hours 72 --reason "<the owner's authorization>"
@@ -688,7 +731,14 @@ off by default. No shipped project enables it.
 - Keep every gate in `required_gates`: an older controller then still demands all of them.
 - List only project-required, fixed-command gates (a non-empty `argv`, no `extra_args_pattern`) whose result
   needs no review. Gate IDs must use letters, digits, `-` and `_`.
-- Projects with `runtime_lock_paths` (game, runtime or restoration work) cannot opt in during this pilot.
+- `review_then_qualify` excludes projects with `runtime_lock_paths`. A separate, isolated pilot for
+  projects retaining those guards uses `"mode": "guarded_offline"`. For each deferred fixed gate add
+  `"qualification": "deterministic_offline"` and `"offline_inputs": {"files": ["/absolute/harness"], "environment": ["PATH"]}`
+  to its gate definition. List every external build, stack, observer and evidence input and every relevant
+  environment key. The controller hashes those inputs and the resolved executable. Missing files or
+  changed inputs invalidate that policy. The reviewer must check the declaration for completeness.
+  Leave guards, live observations, reviewer-dependent evidence and uncertain dependencies early.
+  Never remove a runtime lock to gain eligibility.
 - The policy is pinned at enrollment. It applies only to an ordinary foreground enrollment with a single
   final checkpoint. Other enrollments of an opted-in project are refused, and nothing is created.
 - A plan's checkpoint `required_gates` keeps a gate early.
@@ -713,6 +763,8 @@ off by default. No shipped project enables it.
 5. If a delayed gate fails, `qualify` exits 2. The work returns to development with a PR comment and a durable
    failure record, and the same H cannot be submitted again. Commit a correction, run the review gates and
    submit it. The next review is told about the failure. Qualification then runs again on the new H.
+   The run marker also records a delayed gate's observed nonzero exit during pre-review verification.
+   Losing the receipt or obtaining a later pass cannot clear that failure on the same H.
 6. Holds exit 3 and keep the enrollment ACTIVE in `qualify`:
    - A gate proven never started is retried alone by the next `qualify`.
    - A run that produced no test result (timeout, lost output) is retried by the next `qualify` once its process
@@ -749,6 +801,10 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   blocking finding without a material basis, or a late blocker without a checkable origin, makes the whole result
   invalid. The controller retries with its reasons and never rewrites the verdict. Follow-ups are recorded and
   never block.
+- **Progress-based admission applies across commits in both modes.** A routine fix citing a fresh
+  commit with new code at the reported line can proceed directly. A renamed finding, new tip or
+  repeated line alone is insufficient. A repair elsewhere needs explicit evidence. Reviewers still
+  judge relevance and correctness. A repeated diagnosis needs a different approach and new evidence.
 - **Resubmitting the same candidate needs new evidence for each disposition.** Add `evidence_delta` items to the
   report. Each has a `kind` (`gate`, `source`, `contract` or `observation`), a `reference`, the `finding_ids` it
   bears on and `shows`. Cite a previously uncited tracked file or contract reference, or a newly completed gate
@@ -782,7 +838,12 @@ Protocol section 6.1 is the contract. Every enrollment of this version follows t
   its citation as new and the report binds it to the rebutted finding. Its supporting lines also enter the
   obligation's citation history. A report that records an unresolved
   blocker publishes the disposition and stops.
-- **Direct CLI review.** Use `prompts/direct-review.md`, then judge the result with the same rules:
+- **Direct CLI review.** Before dispatch use `prompts/direct-review.md`. Add `--dispatch-report FILE` to
+  `--build-context` and supply `--round N`, the previous head, updated ledger and one `--prior-context FILE`
+  per preceding accepted round in order. Pass any explicit `--max-rounds N`. Save the admitted context.
+  A refusal costs zero reviewer calls. Check the independent result against that exact context. Building
+  a context alone is for inspection and replay. Direct history is supplied by the operator and cannot
+  substitute for an enrolled review, gate receipt or publication.
 
   ```
   python $ar check-review --result <result.json> --context <context.json>
@@ -1321,13 +1382,11 @@ either agent.
 | The background run exits | Inspect its result. At `AWAITING_OWNER_REVIEW`, verify with `status --remote` and notify the owner here (item 6 above); otherwise report the exact stop and the next decision. |
 | A budget is exhausted, or the same approach has repeatedly failed | Report the concrete blocker, the actual counters, and the specific owner decision that can advance the run (below). No automatic resume or cap increase. |
 
-**No-progress stop versus exhausted budget.** These are different stops, but
-they can coincide, so always check the counters in `status`:
-`rounds_completed[<checkpoint>]` against `round_limit`, and
-`developer_invocations` against the enrollment's limit (`limits.max_developer_invocations`
-in its `state.json`; default 30). The stop reason names whichever cap was hit.
+**No-progress stop versus exhausted budget.** Check the recorded classification before interpreting
+any counter. Only hard limits can be exhausted. Five and 30 are ordinary estimates for new personal
+work. The rules below cover legacy and explicitly capped work as applicable.
 
-- A no-progress stop (`status_reason` starts with `no progress`) means a
+- A legacy no-progress stop (`status_reason` starts with `no progress`) means a
   blocking finding stayed open without a new repair attempt for
   `no_progress_rounds` consecutive reviews, or the same blocking findings
   remain on an unchanged candidate. A repair attempt is a fix commit the report
@@ -1335,8 +1394,7 @@ in its `state.json`; default 30). The stop reason names whichever cap was hit.
   reviewer assessed (`fix_rejected`); resubmitting an earlier fix beside
   unrelated commits is not one. Citations are resolved to full commit IDs
   when the report is accepted (`HEAD` then names that candidate), so an
-  abbreviation of an earlier fix is the same fix. A developer still working on a hard finding is
-  bounded by the round cap, not stopped. The no-progress check runs before the
+  abbreviation of an earlier fix is the same fix. A binding round cap still applies. The no-progress check runs before the
   round-cap check, so this reason can also be recorded on the last permitted
   round, with no budget left. An owner `resume` restarts the no-progress
   counting. If the approach must change, the supervising Claude reads the
@@ -1349,13 +1407,24 @@ in its `state.json`; default 30). The stop reason names whichever cap was hit.
   (`developer invocation budget exhausted`) is a separate owner decision. No
   `resume` option raises it, and `--max-rounds` does not help. Report it and
   use the existing re-enrollment procedure.
-- Every ordinary `resume`, including one with `--max-rounds`, continues the
-  run immediately: the developer is launched under the current guidance
-  selection. Guidance is refused while a budget is exhausted and never
-  accompanies a budget change. If both are needed, the owner extends the
-  budget first and accepts that the run continues under the current approach.
-  The supervisor then requests `stop`, waits for the stopped state and
-  resumes with `--guidance`.
+- Ordinary `resume` continues immediately. When an idle headless job needs **both** new guidance
+  and an extension of a real round maximum, submit one owner decision. Save the exact guidance bytes
+  and a separate JSON file with exactly these fields. Use the actual former and new limits and the
+  lowercase SHA-256 of the guidance file. Copy `authorization_revision` from the latest
+  `status`. Each change to the maximum advances this number, even if it restores an older
+  limit. A grant without a revision is valid only before the first recorded change.
+  The example increases an existing hard five to seven at revision zero.
+
+  ```json
+  {"enrollment":"<id>","authorization_revision":0,"previous_max_rounds":5,"max_rounds":7,"guidance_sha256":"<digest>"}
+  ```
+
+  ```powershell
+  python $ar resume --enrollment <id> --reason "<owner decision>" --guidance guide.md --max-rounds 7 --guidance-grant grant.json
+  ```
+
+  Both admissions must succeed before the selection and limit history are committed together.
+  Inspect `status` and the recorded history after interruption. Never dispatch a developer between them.
 - If the owner has already authorized a specific continuation, the supervisor
   carries it out without asking again. A genuinely new scope or budget
   decision stays with the owner.
@@ -1376,9 +1445,9 @@ does not become a second implementation writer in an enrolled worktree.
   launch (or none yet), no live developer process, no push/verify helper
   holding the helper lock, no configured runtime lock, and no pending or
   uncertain publication, queued public operation or pending archive commit.
-  Neither the round budget nor the developer invocation budget may be
-  exhausted. `--max-rounds` (a budget change) and `--resend-undelivered`
-  cannot be combined with it. Foreground enrollments are refused (give the
+  A hard invocation budget must have capacity. A hard round budget must have capacity after
+  any validated joint grant. `--resend-undelivered` is incompatible with guidance. A maximum change
+  requires the joint grant described above. Foreground enrollments are refused (give the
   interactive session the instruction directly). Every other state is
   refused with exit code 4, for every document, including the current one.
   The option is never silently ignored. `resume` without `--guidance` behaves
@@ -1608,15 +1677,12 @@ python $ar enroll --project kingmaker-gunslinger --worktree $wt --plan black-ten
 python $ar run --enrollment <id printed by enroll>
 ```
 
-`stop` writes a `STOP` file; the developer finishes or restores its current
-transaction, commits, pushes and returns `paused`. At the soft deadline (8 h)
-the controller requests that stop itself; after the grace period (1 h) it
-terminates the developer only if no configured runtime lock exists. An
-interrupted launch is reconciled by finding the session's process by its
-session ID, so a running child is never duplicated even if its PID was never
-recorded. Long missions resume the same Claude session across invocations
-(Claude Code compacts its context automatically); each invocation, gate
-receipt, round and publication is recorded.
+`stop` writes a durable `STOP` file. Finish authorized restoration and return control. A soft
+deadline (8 h) writes a separate per-invocation yield request. The grace period (1 h) and runtime lock
+protection remain. With progress-based admission, a returned, valid checkpoint can proceed after
+rechecking the worktree, pushed head and draft. A simultaneous STOP wins. A terminated, unaccounted,
+unsafe or ambiguous worker needs reconciliation. Keep its session ID, logs, gate runs and locks.
+Repeated invalid reports park the job. Never clear a STOP or infer restoration from a process exit.
 
 ## First-release scope and limitations
 
@@ -1670,7 +1736,7 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 | Head or merge base moved | HISTORICAL review or correction comment; new report needed | Reconcile, `resume` |
 | Material change after ready or handoff | Ready result invalidated; superseded handoffs detected and reopened | `resume` |
 | No progress (`no progress: …`) | BLOCKED with a visible status comment | Check `rounds_completed` against `round_limit` (no progress can fall on the last round). With budget left: read the outstanding findings, then either `resume --reason … --guidance <file>` to change the approach or `resume --reason …`. Either restarts the no-progress counting. With no rounds left: handle it as the round-cap row |
-| Round cap (`review-round cap reached`, or no progress on the last round) | BLOCKED with a visible status comment | Owner budget decision: `resume --reason … --max-rounds N`. This continues the run immediately; guidance cannot be added in the same command. To change the approach as well, `stop` the continued run, wait, then `resume --guidance` |
+| Binding round cap | BLOCKED with a visible status comment | Owner-authorized `resume --reason ... --max-rounds N`. For simultaneous guidance use the audited joint grant above. |
 | Developer invocation budget exhausted | BLOCKED (`developer invocation budget exhausted`) | Separate owner decision. No `resume` option raises it (`--max-rounds` does not), and guidance is refused. Use the existing re-enrollment procedure |
 | Owner guidance snapshot missing or altered, or selection invalid | BLOCKED before any launch; `--guidance` refuses | Restore the identical captured bytes to the snapshot path (`status` shows path and digest; integrity must read `intact`), then ordinary `resume`. A damaged selection record needs supervised state repair or re-enrollment |
 | Developer `blocked` / `needs_owner_decision` | Dispositions published; BLOCKED / PAUSED | Decide, `resume --reason` |
@@ -1684,9 +1750,9 @@ which run the candidate's own code. Do not reinstall or activate the controlling
 Both roles use existing subscriptions (Claude claude.ai login, Codex ChatGPT
 Pro). Usage is recorded per role: Claude `total_cost_usd`/`modelUsage` per
 invocation (a list-price estimate on subscription auth) and Codex token counts
-and plan type per review. No combined cost is claimed. Defaults: 5 review
-rounds per checkpoint, 3 attempts per round, 30 developer invocations, 3-round
-no-progress limit, 8 h soft developer deadline + 1 h grace, 60-minute reviewer
+and plan type per review. No combined cost is claimed. Ordinary personal
+planning counts are five reviews and 30 developer invocations. Controls include
+three attempts per round, a three-round no-progress limit, 8 h soft developer deadline + 1 h grace, 60-minute reviewer
 timeout. A review of the ~3,000-line controller took 5–6 minutes and about
 1M (mostly cached) input tokens.
 

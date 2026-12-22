@@ -1,5 +1,11 @@
 # Agent-review continuation: $mission_title
 
+Work authority at dispatch (controller record)
+$work_authority
+
+A planning landmark is advisory. Honor every hard ceiling, deadline, STOP and
+capacity limit. Time, review count and an unchanged result cannot settle a finding.
+
 $situation
 
 $correction
@@ -51,7 +57,9 @@ For every pending finding, decide on the evidence:
   amendment's label and explain which requirement changed. That is not a fix
   and not a false positive.
 - `deferred_optional`: only for genuinely optional work (a follow-up or
-  optional polish), with rationale. A correctness obligation cannot be deferred.
+  optional polish), with rationale. Record it even though no fresh evidence is
+  required and it earns no review. A correctness obligation cannot be deferred.
+  Deferring a blocking gap requires the authorizing owner amendment.
 - `unresolved_blocker`: you cannot resolve it; explain precisely.
 Do not silently drop a finding or mark your own rebuttal accepted.
 
@@ -70,3 +78,13 @@ When done, return the structured report (`agent-review.developer.v1`) with
 `status` `checkpoint_ready`, `candidate_commit` equal to the pushed clean HEAD,
 `checkpoint_id` `$checkpoint_id`, a disposition for every pending finding,
 validation results and `runtime_restoration`.
+
+## Safe continuation
+
+Check both the owner STOP file and this invocation's yield file ('$yield_file').
+STOP wins. Finish protected restoration, report the exact state and pause.
+When only yield is requested, finish settling the current coherent checkpoint.
+Return checkpoint_ready only with valid receipts on the pushed commit.
+A blocked operation, lost receipt or uncertain restoration must be reported.
+
+$progress_instructions

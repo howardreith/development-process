@@ -464,7 +464,7 @@ def material_member(entry):
                            or imposes_obligation(entry.get("finding") or {})))
 
 
-def repair_history(ledger, owned_ids=(), rounds=()):
+def repair_history(ledger, owned_ids=(), rounds=(), *, group_examples=False):
     """Fold accepted verdicts in order. Established material links survive a later restatement of a basis."""
     parent = {fid: fid for fid in ledger}
     accepted = [r for r in rounds if r.get("status") == "accepted"]
@@ -492,6 +492,12 @@ def repair_history(ledger, owned_ids=(), rounds=()):
         for fid in members:
             entry = snapshot[fid]
             finding = entry.get("finding") or {}
+            if group_examples:
+                location = finding.get("location") or {}
+                trigger, expected = (_norm(finding.get(k) or "") for k in ("trigger", "expected"))
+                if location.get("file") and trigger and expected:
+                    example = ("example", location["file"], trigger, expected)
+                    join(fid, by_ref.setdefault(example, fid))
             links = set(entry.get("related_to") or ()) | set(basis_of(finding).get("related_to") or ())
             for other in links:
                 if other in ever_material:
@@ -1330,7 +1336,61 @@ def ambiguous_observations(items):
 
 
 def uncovered_dispositions(dispositions, new_items):
-    """Finding IDs whose fixed, rebutted or deferred disposition no new evidence item addresses."""
+    """Missing proof for fixes, rebuttals and material deferrals after filtering optional follow-ups."""
     covered = {fid for item in new_items for fid in item.get("finding_ids") or []}
     return sorted({d["finding_id"] for d in dispositions
                    if d.get("disposition") in ("fixed", "rebutted", "deferred_optional")} - covered)
+
+
+def approach_key(text):
+    """Historical commit spelling, case and punctuation do not define a new repair method."""
+    return tuple(re.findall(r"\w+", re.sub(r"\b[0-9a-f]{7,64}\b", "", text.casefold())))
+
+
+def changed_examples(ledger, dispositions, changed_paths, head, history, read):
+    """Follow a cited row from the finding through accepted revisions. Only a unique,
+    one-for-one replacement in this correction earns implicit evidence."""
+    def signature(path, row):
+        scanner = _CSHARP_TOKENS if _source_language(path) == "brace" else _HASH_TOKENS
+        return tuple(m.group() for m in scanner.finditer(row)
+                     if not m.group().isspace() and not m.group().startswith(("#", "//", "/*")))
+
+    documents = {}
+
+    def rows(commit, path):
+        if (commit, path) not in documents:
+            documents[commit, path] = [signature(path, row) for row in read(commit, path) or []]
+        return documents[commit, path]
+
+    inferred = {}
+    for item in dispositions:
+        fid = item["finding_id"]
+        entry = ledger.get(fid, {})
+        location = (entry.get("finding") or {}).get("location") or {}
+        path, line = location.get("file"), location.get("line")
+        if item["disposition"] != "fixed" or path not in changed_paths or type(line) is not int or line < 1:
+            continue
+        # A restatement gives coordinates on its own reviewed commit. The complete
+        # history below remains authoritative for rejecting recycled source content.
+        origin = entry.get("finding_round")
+        anchors = [i for i, (n, _) in enumerate(history) if n == origin]
+        if type(origin) is not int or len(anchors) != 1:
+            continue  # ambiguous legacy location: require explicit evidence
+        revisions = [commit for _, commit in history[anchors[0]:]] + [head]
+        index = line - 1
+        for before, after in zip(revisions, revisions[1:]):
+            old, current = rows(before, path), rows(after, path)
+            if index >= len(old) or not old[index] or old.count(old[index]) != 1:
+                break
+            tag, a, b, u, v = next(op for op in _ordered_diff(old, current) if op[1] <= index < op[2])
+            if tag == "equal":
+                index = u + index - a
+                continue
+            if tag != "replace" or b - a != 1 or v - u != 1 or old[index] in current:
+                break
+            index = u
+            value = current[index]
+            if (after == head and value and value[0] != "*" and current.count(value) == 1
+                    and not any(value in rows(commit, path) for _, commit in history)):
+                inferred[fid] = f"{path}:{index + 1}"
+    return inferred

@@ -1,0 +1,166 @@
+{
+  "B": "41fc7b7cd80d90d9ab213a699a5de9dc06cdcf06",
+  "H": "c714af99d3c8109efd5fb16ed541ab4ffa848ce4",
+  "M": "41fc7b7cd80d90d9ab213a699a5de9dc06cdcf06",
+  "amendment_revision": null,
+  "amendment_sha256": "none",
+  "checkpoint_id": "final",
+  "checkpoint_type": "final",
+  "fatal": false,
+  "guidance_revision": null,
+  "guidance_sha256": "none",
+  "invocation": {
+    "completed": true,
+    "duration_s": 630.1,
+    "errors": [],
+    "exit_code": 0,
+    "failed": false,
+    "observed": {
+      "approval_policy": "never",
+      "cli_version": "0.179.0",
+      "network": "restricted",
+      "observed_effort": "max",
+      "observed_model": "gpt-6.3-astra",
+      "plan_type": "pro",
+      "rollout_found": true,
+      "sandbox": "read-only",
+      "source": "Codex session rollout (CLI-recorded thread settings; not model-authored)",
+      "subagent_suspected": false,
+      "turn_efforts": [
+        "max"
+      ],
+      "turn_models": [
+        "gpt-6.3-astra"
+      ],
+      "usage": {
+        "cache_write_input_tokens": 0,
+        "cached_input_tokens": 5024236,
+        "input_tokens": 5256325,
+        "output_tokens": 17692,
+        "reasoning_output_tokens": 11694,
+        "total_tokens": 5274017
+      }
+    },
+    "requested": {
+      "effort": "max",
+      "model": "gpt-6.3-astra",
+      "sandbox": "read-only"
+    },
+    "thread_id": "01a29acf-3639-7ae2-9229-b6749850c920",
+    "timed_out": false
+  },
+  "mission": {
+    "id": "development-process-pr46-review-r2",
+    "sha256": "9b12a1774c512749d4bb87f8841c6ea7bce92768ef18eb16a9da73f1a27e83c2"
+  },
+  "ok": true,
+  "path": "~\\.agent-review\\state\\devproc-claude-workflow-efficiency-20261221115341-0394\\rounds\\r08\\envelope-1.json",
+  "pr": 46,
+  "project_sha256": "cdf0ea214211fc9680972765be5a8010938615313e59b40f271261bb1d6c8fe2",
+  "protocol": "agent-review.v1",
+  "publication": "r08-review",
+  "published": [
+    {
+      "comment_id": 7929653124,
+      "of": 1,
+      "part": 1,
+      "url": "https://github.com/howardreith/development-process/pull/46#issuecomment-7929653124"
+    }
+  ],
+  "raw_result_if_rejected": null,
+  "reasons": [],
+  "repository": "howardreith/development-process",
+  "request_id": "devproc-claude-workflow-efficiency-20261221115341-0394-r08-ac28f5",
+  "response_sha256": "00a48f04da3faaaf33afd66bdb98e31b30a204fd2ce3299fbf5ef9c9d8090181",
+  "result": {
+    "candidate_commit": "c714af99d3c8109efd5fb16ed541ab4ffa848ce4",
+    "checkpoint_id": "final",
+    "checkpoint_type": "final",
+    "decision": "changes_required",
+    "decision_rationale": "Both round 7 reproductions are repaired. One related recovery path still permits a public correction before the controller establishes whether the handoff comment was delivered.\n\n## Continuation for Codex\n\nPreserve receipt-specific reconciliation when a direct retry of finalize discovers lost proof or changed guarded inputs before settlement. Revoke invalid readiness locally immediately, while retaining the distinction between an uncertain POST, confirmed delivery and confirmed absence. A late receipt must receive exactly one subsequent correction. Demonstrate this through the ordinary and staged CLI fixtures, including direct retry before settlement, delayed delivery and confirmed absence. Retain the passing STOP, timeout, failure-marker and review-reuse controls. Keep the existing enrollment, safeguards and owner restrictions on adoption and live work.",
+    "evidence_assessment": {
+      "executed_verification": [
+        "Confirmed the detached snapshot HEAD and inspected the specified round 7 to round 8 Git diff. The repair passes git diff --check.",
+        "Verified the mission SHA-256 against the enrolled identity.",
+        "Verified the controller-owned unit receipt for c714af99d3c8109efd5fb16ed541ab4ffa848ce4. Its matching log SHA-256 is 8263f79ee7c503e2369a8aeee6e2c421773bf1b3cb9757982e65d886b4f7dcaf. The receipt records exit 0 and an unchanged worktree.",
+        "Checked the recorded Windows unit log. All 150 distinct batches completed successfully using direct Git, covering 897 tests with 8 skips in 542.496 seconds."
+      ],
+      "inspected": [
+        "AGENTS.md, the operating guide and addendum, protocol sections 7, 10 and 11.1, the enrolled mission, developer report, transcript guide and prior findings ledger.",
+        "The five-file repair diff, including the interrupted-comment fixtures at agent_review/test_pr46_r3.py:174 and damaged-timeout fixtures at agent_review/test_staged_validation.py:1084.",
+        "The controller's publication, reconciliation, finalization, receipt classification, failure-marker and qualification paths, together with their adjacent regression fixtures.",
+        "The configured unit gate, parallel runner, Windows aggregate workflow and retained validation records in planning/PR46-VALIDATION.md."
+      ],
+      "limitations": [
+        "The snapshot permits read-only inspection. I did not rerun the tests or execute the additional recovery scenario identified below.",
+        "The foreground transcript supplies the unit receipt and log only. The current standalone reproduction-package runs and hosted job results are developer-reported. Earlier revision-bound replay, host comparison and aggregate records are retained in the repository.",
+        "The reported supplemental live smoke remains quota-blocked. No live-model fixture success or separate gameplay pilot validation is established by this review."
+      ],
+      "required_gaps": [],
+      "source_inspection_only": [
+        "The direct finalization retry can replace the keyed receipt fallback before authenticated delivery is established. This conclusion follows from the control flow and persisted state transitions.",
+        "Inspected the timeout observation checks, genuine nonzero marker fallback, explicit rerun admission and existing closed-output retry control.",
+        "Inspected retained productive round 16, invocation 31, hard-limit and six-review comparison fixtures. The gate log reports aggregate batch results without individual test output."
+      ]
+    },
+    "findings": [
+      {
+        "acceptance_ids": [],
+        "actual": "A direct retry checks for missing proof before settling the receipt. HandoffProofLost treats posting_since as possible visibility, and correct_handoff removes the receipt_key fallback and replaces it with unconditional retirement. retire_receipts then publishes the correction and marks the receipt superseded even when its authenticated lookup found nothing. A later settle-publications can record the newly appeared receipt without posting a subsequent correction. The guarded policy-change handler can take the same path.",
+        "basis": {
+          "consequence": "The PR can receive a correction for a handoff that never appeared. More seriously, a delayed affirmative comment can appear after its only correction and remain the latest public readiness claim after successful settlement, despite revoked proof.",
+          "evidence": "agent_review/agent_review.py:9141-9148 checks proof before settlement. Lines 9102-9118 discard the keyed fallback, and 8974-8979 explicitly allow uncertainty alone to trigger retirement. Lines 9026-9037 apply the new delivery check only to keyed operations. Lines 8270-8309 reconcile a later appearance without reopening the completed retirement. The new test_pr46_r3.py:174-233 always settles first and pairs its absent control with STOP.",
+          "kind": "protected_guarantee",
+          "origin": "earlier_omission",
+          "origin_rationale": "R7-F1's missing dispatch intent is repaired. The adjacent direct-retry invalidation path still uses the earlier unconditional retirement behavior when replacing that intent. It must be addressed now because protocol section 11.1 requires authenticated reconciliation of uncertain receipt delivery, and this supported recovery route can leave public readiness inconsistent with revoked proof.",
+          "reference": "guarantee:false_readiness,instruction:docs/GITHUB-AGENT-REVIEW-PROTOCOL.md",
+          "related_to": [
+            "R7-F1"
+          ]
+        },
+        "blocking_rationale": "Receipt recovery loses its delivery distinction on an authorized retry, allowing a delayed public handoff claim to escape correction after evidence loss.",
+        "blocks_readiness": true,
+        "category": "defect",
+        "expected": "Revoking local readiness must preserve the pending receipt's delivery identity. An unresolved POST waits for authenticated reconciliation, confirmed absence produces no receipt correction, and an affirmative receipt that appears later receives exactly one correction after delivery.",
+        "id": "R8-F1",
+        "location": {
+          "file": "agent_review/agent_review.py",
+          "line": 9113
+        },
+        "priority": "P2",
+        "requested_correction": "Preserve delivery-aware receipt retirement when replacing the fallback with a specific invalidation. Keep local proof revocation durable independently of GitHub availability, and preserve recovery of any description edit that could already have reached GitHub.",
+        "requested_evidence": "Extend the ordinary and staged interrupted-comment fixtures to interrupt before acknowledgement while the receipt remains unlisted, remove a required log, and retry finalize directly before settle-publications. Show immediate local invalidation and no premature receipt correction. Then exercise both delayed authenticated delivery and confirmed absence. Repeated settlement should produce exactly one correction after actual delivery or none for absence, preserve owner text and avoid another reviewer call. Cover the equivalent guarded producer mismatch.",
+        "title": "Direct finalization retry can retire an unconfirmed handoff before delivery",
+        "trigger": "After interruption during the first handoff POST, the enrollment remains ACTIVE in finalize with a dispatch marker and no acknowledgement. Required proof disappears while the comment is still unlisted, and the operator retries finalize or the recorded staged qualification before running settlement."
+      }
+    ],
+    "prior_finding_assessments": [
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R7-F1",
+        "rationale": "The first receipt dispatch now persists its recovery operation with posting_since. Settlement authenticates delivered comments, holds uncertain delivery and handles confirmed absence. The new ordinary and staged fixtures cover interruption before and after acknowledgement, STOP, proof loss, repeated settlement and reuse of the accepted review. R8-F1 concerns the separate direct-retry invalidation path that replaces this recovery operation."
+      },
+      {
+        "assessment": "fix_verified",
+        "finding_id": "R7-F2",
+        "rationale": "Timeout classification now requires a null exit_code, an explicit valid observed_exit, a boolean output_unresolved and consistent outcome fields. Missing output observations and contradictory nonzero polls remain unknown. The new live-descendant fixtures verify that plain qualification holds, explicit rerun records one decision after child exit, and independently recorded genuine failures remain binding."
+      }
+    ],
+    "request_id": "devproc-claude-workflow-efficiency-20261221115341-0394-r08-ac28f5",
+    "round": 8,
+    "schema_version": "agent-review.review.v1",
+    "summary": {
+      "delivered_behavior": "The candidate adds durable recovery at the first handoff comment dispatch and validates timeout observations before authorizing automatic retries. The required unit gate passed. Direct retry during uncertain receipt delivery still needs correction. A separate diagnostic limitation remains in qualification_failed, which displays exit None for a timeout whose genuine nonzero exit is recorded in observed_exit.",
+      "pending_later_phase_work": [],
+      "remaining_owner_review": [
+        "Review the corrected controller and its independent verdict before deciding on adoption.",
+        "Keep installation, activation, merge, release and existing campaigns on hold pending separate owner authorization. Assess any separate pilot diffs independently."
+      ],
+      "scope_reviewed": "Focused correction review of 93ef0bdc through c714af99, both pending findings and their new evidence. Adjacent paths inspected include send, authenticated comment lookup, settle_recovery, settle_public_ops, receipt retirement, direct finalize and qualify retries, resume, activation, PR body correction, archive recovery, timeout production, receipt classification, failure markers, staged status and rerun admission. The broader publication path was needed to establish whether the new fallback survives invalidation before settlement.",
+      "unresolved_questions": []
+    }
+  },
+  "round": 8,
+  "validated_at": "2026-12-21T23:03:50Z",
+  "workflow_fingerprint": "9cf87671937905fb011edfc8b85e48ca497f013a0b9539503d094825a6d3c03c"
+}

@@ -283,11 +283,17 @@ kept.
   contract evidence for a rebuttal.
 - **Dispatch.** Every `evidence_delta` item is checked: known findings, a
   tracked file and in-range lines for a source, a declared gate, and a
-  requirement reference. After a rejected review of the same substantive
-  candidate (same commit, or only transcript records changed) under the same
-  amendments, each fixed, rebutted or deferred disposition of a foreground
-  report needs its own item, bound to its finding, that is new by deterministic
-  comparison with everything submitted before:
+  requirement reference. Under progress-based continuation, apply this comparison
+  after a rejected review under the same amendments in foreground, headless and
+  direct admission, including a changed SHA. Map the cited line through each diff.
+  An unambiguous one-for-one replacement with new code can establish an ordinary
+  correction. Count the inferred citation in source identity and coverage history.
+  An intact move earns nothing. Ambiguous changes need explicit evidence.
+  Each other fixed, rebutted or material deferred disposition needs new evidence
+  bound to the finding. Require the disposition and validate deferral authority
+  even for optional follow-ups. A genuinely optional deferral needs no new proof
+  and cannot trigger review. Retain legacy foreground comparison on
+  unchanged candidates. Evidence can include
   - a completed gate outcome that differs from the latest review of the checkpoint.
     Cite the exact `<gate>#<argument list id>` printed by `verify`, or use
     `<gate>[ -- <space-separated arguments>]`. Reviewers see
@@ -337,14 +343,22 @@ kept.
   measurements or put all affected finding IDs on a single measurement. Free-form observations need a distinct observed result and a new corroborating range
   when used on an unchanged candidate or to satisfy a diagnosis.
   A report recording an unresolved blocker publishes the disposition and
-  stops even when a diagnosis is due. Headless enrollments keep their
-  previous admission rules.
+  stops even when a diagnosis is due. Under the progress policy, observations
+  require corroboration even on a changed commit. Repeating a gate result,
+  rotating through previously reviewed fixes or renaming the same failure
+  cannot supply novelty. After two unsuccessful attempts on a material
+  obligation require a diagnosis with a different approach and new evidence.
+  Check the failing path and nearest valid case. Reassess independently.
+  Park an exhausted path with the precise observation and attempted methods.
 
-  Rewording, a repeated assertion or rebuttal, regenerated identical evidence,
-  and a new line number, timestamp or receipt ID alone are refused, with zero
-  reviewer calls. A changed candidate, an amended task and a first review are
-  always admissible. Hard limits are unchanged: the round cap and the
-  no-progress stop remain backstops.
+  Direct review uses `check-review --build-context --dispatch-report` before
+  the independent call. Preserve each accepted context and verdict, carry
+  the full ledger and prior contexts forward and validate the new result
+  against the saved context. No direct step publishes or substitutes for
+  controller review. A new amendment changes the applicable task. Keep the
+  old decisions and all explicit ceilings. Fold accepted limits in order, then
+  apply any tighter current request. Require the current amendment revision
+  once set and reject omissions or decreases.
 
 ## 7. GitHub conversation and account identity
 
@@ -574,7 +588,10 @@ only when the owner explicitly asks for unattended work. In foreground:
   `--mode headless` explicitly.
 
 An owner can opt into a foreground sprint with complete child contracts and
-one host-wide elapsed allowance. Each enrollment binds the same frozen
+one shared clock. Omitting `--hours` leaves the sprint open. An explicit duration
+includes prior active seconds, waits, idle periods, restarts and restoration.
+Activity labels partition the duration for reporting only. Unobserved periods
+remain unclassified. Each enrollment binds the same frozen
 parent and allowance and its own immutable acceptance scope. Keep already
 approved source, gate receipts and administrative handoff states distinct.
 For a child with two rejected repairs to an open blocker, require a diagnosis
@@ -602,12 +619,70 @@ until an owner resume, and an unidentifiable legacy round survives every ordinar
 save is reported as a committed activation; `settle-publications` completes its corrections and
 reconciles uncertain comments without resuming the task.
 
-For ordinary enrollments, suggested initial limits are five completed review rounds per checkpoint, bounded
-per-process deadlines, and a separately recorded overall mission budget chosen
-to fit the work. Persist cumulative limits across resumes; a restarted goal's
-reset counters cannot reset the controller's budget. Use bounded exponential
-backoff or server-provided retry guidance for transient failures. A hard
-deadline must not interrupt a runtime restoration transaction.
+For new personal work, ordinary counts of five reviews per checkpoint and
+30 developer calls per enrollment are planning estimates. Classify each
+value at enrollment with source, scope and mission authorization. Explicit
+maxima, strict mode, deadlines, restricted windows, spending ceilings and
+STOP remain binding. A plan grants no additional spending authority.
+Reopening, amending, transferring or restarting work preserves the cumulative
+history and its limits. Refuse a simultaneous mission amendment and round
+limit, even at the planning value. A project refresh preserves both the
+value and origin of each count. Installation leaves existing assignments intact.
+A previewed migration on an eligible inactive enrollment preserves every
+unclassified legacy maximum as hard and records the owner's decision.
+
+Preserve bounded per-operation timeouts, retries and exponential backoff.
+An invocation-specific soft yield is separate from owner STOP. Recheck the
+returned report, exact pushed head, session identity, gate and runtime state
+before continuing. Never duplicate an uncertain child. Stop at a pending
+owner request. Settlement and authorized restoration can finish at a real
+cutoff. Invalid reports consume a bounded retry allowance. Startup failures
+remain separate from completed verdicts. Keep foreground work interactive.
+
+See the [operating guide addendum](../agent_review/PROGRESS-OPERATIONS.md)
+for the recovery command and correction procedure.
+
+Give every STOP a unique ID. Serialize its publication with acknowledgement.
+After saving an ordinary, guidance or amendment resume, acknowledge only
+the request observed at entry. Preserve new and ambiguous requests on disk.
+Order push and handoff dispatch with STOP after slow remote checks. Reconcile
+an already dispatched write. Preserve any explicit resume maximum and its
+origin even if the handoff stays current.
+
+Record pending restoration independently of report validity. Before any
+further work require the owner's verification for that exact hold. A newer
+report, a process exit and a missing lock provide no such verification.
+Refuse instruction changes while a saved return awaits settlement. A valid
+terminal pause, blocker or owner decision resets only consecutive invalid
+returns. Retain all charges, dispositions and failures.
+
+If a verified restoration leaves an interrupted archive, plain owner resume
+can acknowledge the observed STOP and retry only that intent. Check STOP
+again before push and keep development paused for separate authorization.
+Save the terminal status, reason, dispositions and notices together with
+launch settlement before publication. Preserve explicit pauses, blockers
+and owner decisions across interrupted delivery. Only review admission may
+send a pending request. Reconcile uncertain parts and withdraw obsolete
+requests. Before sending a guarded request or launching each review attempt,
+verify the pinned producers and required proof again, even with no delay.
+A temporary producer mismatch holds the request for revalidation. Loss of
+required evidence under an intact policy retires the request and pauses in
+development without charging a round. Correct any visible request, preserve
+all attempts and valid proof, and require owner resume, fresh verification
+and report admission. Recheck live runtime locks at guarded gate release and at handoff publication
+and completion. Withdraw public readiness during a hold and retain the
+review for revalidation after release. Correct the PR description even if
+a lost edit response outlives the corresponding receipt.
+
+For progress-based headless jobs, `recover-developer` requires an explicit
+owner decision naming the charged invocation. Verify a recorded process
+return, the original session, permissions, worktree, draft head, receipts,
+limits, STOP, publication state and restoration under the controller and
+helper locks. Never retry an unknown or live process. Re-admit an interrupted
+report under its original instructions. For a returned failure or exhausted
+report allowance, charge one retry together with the decision and prior
+failure record. Another invalid return stops again. Preserve session, gates,
+failure history and all charges across restart.
 
 Provide inspect/status, pause/stop, and resume entry points. Surface progress
 without continual polling or duplicate subprocess launches. A canceled or
@@ -629,8 +704,12 @@ developer report, and a result bound to other guidance does not satisfy
 readiness. Missing, altered or invalid captured guidance stops the run before
 any launch. A no-progress stop and an exhausted budget are distinct. After a
 no-progress stop the supervisor reads the outstanding findings and, if the
-approach must change, supplies concrete guidance. A budget increase is a
-separate owner decision. Model, permission, gate, budget or project-policy
+approach must change, supplies concrete guidance. An owner can explicitly
+bind a real round extension to guidance using `--guidance-grant`, the enrollment,
+the authorization revision from `status`, the exact old and new maxima and the
+guidance digest. Validate both authorities and commit them with the consumed
+grant in one transaction before launch. Each maximum change advances the
+revision. Only the initial revision permits omission of this field. Model, permission, gate, budget or project-policy
 changes use their existing explicit operations (re-enrollment, between-run
 activation, `--max-rounds`). See `agent_review/README.md`.
 
@@ -712,7 +791,7 @@ path, reproduces that exact boundary and checks affected neighbors. The same
 defect keeps the same ID. Optional polish stays optional.
 
 On exhausted retries, inaccessible model/runtime, repeated disagreement, no
-progress, or the review-round cap, preserve work and return a precise BLOCKED
+progress, or a binding review-round cap, preserve work and return a precise BLOCKED
 or PAUSED report. Avoid automatic model downgrades and open-ended review loops.
 
 ## 11. Readiness rules
@@ -756,10 +835,21 @@ the opt-in still demands every gate.
 - Refusals. The controller refuses a malformed opt-in, an unsupported mode,
   and unknown, duplicate, non-required or variable-command IDs. A delayed gate
   needs a non-empty fixed command, and gate IDs are limited to letters, digits,
-  `-` and `_`. It also refuses
-  a project with runtime lock paths, an empty review set, and any enrollment
-  other than an ordinary foreground enrollment with one final checkpoint. With
-  no effective delay the enrollment behaves normally. A policy that later
+  `-` and `_`. Standard `review_then_qualify` refuses runtime lock paths.
+  The separately selected `guarded_offline` pilot requires retained lock
+  paths, a `deterministic_offline` declaration for each deferred check and
+  explicit external file and environment inputs for every required gate,
+  including early and checkpoint checks. Pin each producer and bind its
+  receipt to the command, executable, inputs, policy and candidate.
+  Missing or changed inputs block reuse through restart and finalization.
+  Guards, live evidence, early checkpoint requirements and checks needing
+  reviewer judgment stay early. Both modes refuse an empty review set and
+  any enrollment other than ordinary foreground with one final checkpoint. With
+  no effective delay the normal review schedule applies. Keep the guarded
+  producer checks even then. Resolve relative executables at the worktree
+  and launch the exact absolute path bound to the receipt. If the policy
+  changes during handoff, withdraw readiness and persist the receipt and
+  PR body corrections together before sending them. A policy that later
   differs from the pinned one stops the enrollment.
 - Gate results. A receipt is classified by evidence the controller owns:
   - passed: a valid receipt with an intact log;
@@ -770,12 +860,23 @@ the opt-in still demands every gate.
     printing the launcher's words is still a failure;
   - inconclusive: a timeout, lost output, or a 0 exit that changed the
     worktree. An inconclusive run whose output was still held open when the
-    controller stopped reading (`output_unresolved`) is unsettled;
-  - unknown: a damaged or altered receipt or log.
+    controller stopped reading (`output_unresolved`) is unsettled.
+    An automatic timeout retry needs an explicit false value, a consistent
+    pre-termination exit observation and an ended gate process. Missing
+    or conflicting timeout observations are unknown;
+  - unknown: a damaged or altered receipt or log, including incomplete
+    or contradictory outcome fields. Require an affirmative nonzero exit
+    for a known failure. Check for a natural exit after any protected
+    restoration wait and before terminating the process. A late zero
+    exit does not turn a timeout into a pass.
 - Admission. Review gates need valid controller receipts on H. A known failure
   of a delayed gate on H refuses the report, whether it came from `verify`
-  before review or from qualification. The failure is read from every receipt
-  of H, so a later green run of the same H does not erase it.
+  before review or from qualification. Persist each observed nonzero exit
+  independently on the original run marker before preparing the log and
+  receipt. Check the candidate, gate, definition and argument identity.
+  A controller-confirmed non-start is exempt. Retain failures from intact
+  receipts, including older versions. Neither receipt loss nor a later green
+  run of H can erase the recorded exit. A marker alone never proves success.
 - Provisional decision. While delayed gates are due, a passing final decision
   is `review_passed_qualification_pending`. The same blocker, evidence-gap and
   correctness-obligation rules as `ready_for_owner_review` apply to it, and
@@ -818,6 +919,36 @@ the opt-in still demands every gate.
   and a fresh review. A fresh manual `archive` is refused throughout staged
   qualification and finalization, including after the head moved. An archive already in progress, and the hosted-check wait after
   it, keep their existing recovery.
+- Handoff. In ordinary and staged finalization, verify all required receipts
+  and logs on H after slow remote reads, including the last check following
+  the PR edit. If proof is lost during publication, revoke readiness and
+  persist corrections for both the receipt and the PR description together.
+  A late STOP also requires both corrections, but preserves a valid review
+  and completed gates. Settlement does not consume STOP. Owner resume must
+  revalidate the handoff. Persist receipt recovery with the dispatch
+  marker before the first handoff comment POST. Authenticate uncertain
+  delivery before correcting a visible receipt. A confirmed absent receipt
+  needs no correction. A direct retry that revokes readiness must preserve
+  the pending dispatch identity even during a GitHub outage. Retire a
+  delivered receipt only after reconciling all dispatched parts. Keep
+  the description intact when the affirmative edit never started.
+  Withdrawal of a never-sent receipt is terminal. Exclude it from later
+  finalization. An authorized workflow change can supersede a dispatched
+  receipt without ending its outstanding correction. Preserve its key
+  until delivery is reconciled, even if local readiness was already
+  withdrawn. Correct late delivery once after it appears.
+  Record proof invalidation and the return to development before
+  any further public operation. Preserve exactly the remaining work
+  when the receipt has been retired but the description edit failed.
+  Direct finalization and owner resume must use the same ordering.
+  Recovering the evidence cannot reactivate a withdrawn review.
+  Extend recovery to both public claims before sending
+  an affirmative description edit. Clear the corrections only with the saved handoff
+  or replace them atomically with more specific corrections. An ambiguous
+  edit must be recoverable through settlement alone. Missing proof at the
+  first hosted read after archiving also returns to development, preserving
+  the archive and all prior charges. A pending hosted check alone can wait
+  in finalization.
 - Status. `staged_validation` reads gate proof on the reviewed H, never on A.
   It distinguishes "not run" from failed, inconclusive and invalid or unknown
   evidence. `handoff_recorded` says a handoff exists. `ready_for_owner_review`

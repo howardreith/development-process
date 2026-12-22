@@ -373,6 +373,9 @@ class Env:
                    allowed_remote_urls=[git(self.work, "remote", "get-url", "origin")],
                    push_command=["git", "-C", "{repo_root}", "push", "--quiet", "origin", "HEAD:refs/heads/{branch}"],
                    state_root=str(root / "state"), runtime_lock_paths=[str(root / "runtime.lock")])
+        # These fixtures model pre-upgrade agreements. Their recorded maxima stay binding.
+        if "planning_landmarks" not in (cfg_overrides or {}):
+            cfg["limits"].update(cfg.pop("planning_landmarks"))
         cfg["limits"].update(retry_backoff_seconds=[0, 0], uncertain_send_window_seconds=0)
         cfg["required_gates"] = []  # fixtures opt into gates through their plan (or override this explicitly)
         for key, value in (cfg_overrides or {}).items():
@@ -5281,8 +5284,11 @@ class DevProcRoundFiveTests(CrashFixture, Base):
         real_comments = env.gh.comments
         env.gh.comments = lambda number: [c for c in real_comments(number) if "r01-request" not in c["body"]]
         env.gh.lose_next_response = 1  # stored, response lost, and the listing keeps omitting it
+        # A request retry needs an actual round, its admitted report and the enrolled launcher.
+        self.assertIsNone(ctl.admit_report(report(env, "phase-1"), "simulated foreground report"))
+        env.reviewer.script = [{"decision": "checkpoint_passed"}]
         with self.assertRaises(ar.Stop) as stop:
-            ctl.publish("r01-request", "### heading\nbody")
+            ctl.review_round()
         self.assertIn("ambiguous", stop.exception.reason)
         with self.assertRaises(ar.Stop):  # window expiry never authorizes another POST by itself
             env.controller().settle_publications()
@@ -5291,9 +5297,12 @@ class DevProcRoundFiveTests(CrashFixture, Base):
         env.gh.comments = real_comments
         owner = env.controller()
         owner.state.update(status="PAUSED")
-        owner.resume("checked the PR; the request comment is absent", resend_undelivered=True)
+        self.assertFalse(env.reviewer.calls)
+        self.assertEqual("checkpoint_passed", owner.resume(
+            "checked the PR; the request comment is absent", resend_undelivered=True))
         owner.settle_publications()
-        self.assertEqual(1, len(env.gh.comments_list))
+        self.assertEqual(1, sum(" key=r01-request " in c["body"] for c in env.gh.comments_list))
+        self.assertEqual(1, len(env.reviewer.calls))
         self.assertFalse(owner.missing_publications())
 
     def test_package_only_install_recomposes_helper_permissions(self):
@@ -8295,23 +8304,25 @@ class ResumeGuidanceTests(Base):
             self.resume(env.controller(), guidance=self.doc(env, "other.md", "different\n"))
         self.assertIn("develop phase", str(refusal.exception))
         self.assertEqual(before, self.state_bytes(env))
-        # the private snapshot is damaged after the body was frozen: the retry sends the frozen body unchanged (no
-        # guidance check inside publication), and integrity-at-use stops the reviewer launch
+        # A definitely unsent request still needs intact guidance for first delivery. Preserve the frozen
+        # rendering during the hold and verify the exact public bytes after supervised restoration.
         self.snapshot(env, self.GUIDANCE).write_bytes(b"simulated damage\n")
         reviews = len(env.reviewer.calls)
         code, out = self.resume(env.controller(), "publication outage over")
         self.assertEqual(ar.EXIT_BLOCKED, code)
         self.assertIn("missing or altered", out["reason"])
         posted = [c["body"] for c in env.gh.comments_list if f"review request — round {n} —" in c["body"]]
-        self.assertEqual(1, len(posted))
-        self.assertEqual(ar.normalize_body(frozen), ar.normalize_body(posted[0]))
+        self.assertEqual([], posted)
+        self.assertEqual(frozen, Path(pub["parts"][0]["body_file"]).read_text(encoding="utf-8"))
         self.assertEqual(reviews, len(env.reviewer.calls))
         self.snapshot(env, self.GUIDANCE).write_bytes(path.read_bytes())  # supervised restore of the same bytes
         env.reviewer.script += [{"decision": "blocked", "assessments": [("R1-F1", "fix_verified")]}]
         code, out = self.resume(env.controller(), "guidance snapshot restored")
         self.assertIn("reviewer blocked", out["reason"])
         self.assertEqual(reviews + 1, len(env.reviewer.calls))
-        self.assertEqual(1, sum(f"review request — round {n} —" in c["body"] for c in env.gh.comments_list))
+        posted = [c["body"] for c in env.gh.comments_list if f"review request — round {n} —" in c["body"]]
+        self.assertEqual(1, len(posted))
+        self.assertEqual(ar.normalize_body(frozen), ar.normalize_body(posted[0]))
 
 
     # -- round-2 corrections of enrollment 57a2 (R1-F2, R1-F4, R1-F6, R1-F7, R1-F8, R2-F1) -------------------------
@@ -11634,6 +11645,23 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         env.controller().settle_publications()  # recovery sends nothing twice
         self.assertEqual(1, sum("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
         self.assertFalse(any(" key=final-status-" in c["body"] for c in env.gh.comments_list))
+        # A fresh review after activation can finish without revisiting the rejected POST.
+        previous = git(env.work, "rev-parse", "HEAD")
+        env.reviewer.script = [{"decision": "ready_for_owner_review"}]
+        code, out = self.resume(env.controller(), "owner resumes under the activated rules")
+        self.assertEqual(ar.EXIT_OK, code, out)
+        if self.state(env)["phase"] == "develop":
+            code, out, _ = self.review_cmd(env)
+            self.assertEqual(ar.EXIT_OK, code, out)
+        self.assertEqual(2, len(env.reviewer.calls))
+        code, out = self.finalize_cmd(env)
+        self.assertEqual(ar.EXIT_OK, code, out)
+        current = self.state(env)
+        self.assertNotEqual(previous, current["handoff"]["A"])
+        self.assertTrue(env.controller().status(remote=True)["handoff_current"])
+        self.assertEqual({"withdrawn"}, {current["publications"][k]["state"] for k in receipts})
+        self.assertFalse(any(f" key={key}" in c["body"] for key in receipts for c in env.gh.comments_list))
+        self.assertEqual(1, sum(" key=final-status-" in c["body"] for c in env.gh.comments_list))
 
     def test_incoming_report_reuses_the_required_receipt_for_an_unchanged_candidate(self):
         developer = dict(ar.read_json(HERE / "projects" / "kingmaker-gunslinger.json")["developer"],
@@ -11714,18 +11742,27 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         return result
 
     def test_activation_corrects_a_ready_verdict_when_the_first_receipt_outcome_is_unknown(self):
+        self.activation_with_unlisted_receipt(late=False)
+
+    def test_activation_corrects_a_ready_verdict_before_late_receipt_delivery(self):
+        self.activation_with_unlisted_receipt(late=True)
+
+    def activation_with_unlisted_receipt(self, *, late):
         """R1-F6. Finalization saves the first receipt's send marker and the connection drops before GitHub stores
         it. Activation does not treat that marker as delivery: the posted ready decision gets one correction naming
         its round and candidate (and the possible receipt), the PR body is not told of a handoff, and the receipt is
-        kept for reconciliation. The owner then confirms it absent without resuming the task; recovery is idempotent."""
+        kept for reconciliation. Late arrival and owner-confirmed absence both settle idempotently."""
         env = self.env
         env.reviewer.script = [{"decision": "ready_for_owner_review"}]
         self.assertEqual("ready_for_owner_review", self.review_cmd(env)[1]["result"])
         head = self.state(env)["ready_review"]["H"]
         real_post = env.gh.post_comment
 
+        delayed = []
+
         def dropped_before_storage(number, body_file):
             if " key=final-status-" in Path(body_file).read_text(encoding="utf-8").splitlines()[0]:
+                delayed.append((number, body_file))
                 raise TimeoutError("SIMULATED: the connection dropped before GitHub stored the receipt")
             return real_post(number, body_file)
 
@@ -11738,7 +11775,11 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
                             for k in receipts))
         paused = self.state(env)
         body = env.gh.body
-        self.activate_new_rules(env)
+        prompt = env.wf / "prompts" / "reviewer.md"
+        prompt.write_bytes(prompt.read_bytes() + b"\nReviewed new rules (fixture).\n")
+        code, result = run_cli(env, ["activate", "--enrollment", paused["enrollment_id"]])
+        self.assertEqual((ar.EXIT_PAUSED, "committed_settlement_failed"), (code, result["result"]), result)
+        self.assertIn("remains uncertain", result["error"])
         state = self.state(env)
         corrections = [c["body"] for c in env.gh.comments_list if "round 1 ready decision is superseded" in c["body"]]
         self.assertEqual(1, len(corrections))
@@ -11752,13 +11793,24 @@ class ForegroundClaudeTransferTests(CodexRolloutFixture, ForegroundFixture, unit
         code, out = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"]])
         self.assertEqual((ar.EXIT_PAUSED, "incomplete"), (code, out["result"]), out)
         self.assertTrue(out["unresolved"])  # still absent and not yet confirmed by the owner
-        code, out = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"], "--confirm-absent"])
+        self.assertEqual(1, len(delayed))
+        if late:
+            real_post(*delayed[0])
+        code, out = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"]]
+                            + ([] if late else ["--confirm-absent"]))
         self.assertEqual((ar.EXIT_OK, [], []), (code, out["unresolved"], out["pending_publications"]), out)
-        self.assertTrue(out["cleared_absent"])
+        self.assertTrue(out["recorded"] if late else out["cleared_absent"])
         code, again = run_cli(env, ["settle-publications", "--enrollment", state["enrollment_id"]])
         self.assertEqual((ar.EXIT_OK, [], [], []), (code, again["recorded"], again["cleared_absent"], again["sent"]))
         self.assertEqual(1, sum("round 1 ready decision is superseded" in c["body"] for c in env.gh.comments_list))
-        self.assertFalse(any(" key=final-status-" in c["body"] for c in env.gh.comments_list))
+        received = [c for c in env.gh.comments_list if " key=final-status-" in c["body"]]
+        if late:
+            self.assertEqual(2, len(received))
+            self.assertIn("awaiting owner review", received[0]["body"])
+            self.assertIn("handoff above is not current", received[1]["body"])
+        else:
+            self.assertFalse(received)
+        self.assertEqual(body, env.gh.body)
         recovered = self.state(env)
         self.assertEqual((paused["status"], paused["status_reason"]), (recovered["status"], recovered["status_reason"]))
         self.assertEqual(1, len(env.reviewer.calls))
@@ -15013,6 +15065,25 @@ class ForegroundSprintTests(unittest.TestCase):
 
     def extend(self, hours, reason="owner authorization (test)", sprint_id="tabletop-sprint"):
         return ar.extend_foreground_sprint(argparse.Namespace(id=sprint_id, hours=hours, reason=reason))
+
+    def test_open_sprint_activity_shared_by_siblings_without_expiry(self):
+        created = self.create(hours=None, prior=999999)
+        self.assertIsNone(created["remaining_seconds"])
+        self.assertEqual(999999, created["active_seconds"])
+        self.enroll()
+        self.env.controller().require_sprint_time()
+        ar.sprint_activity("tabletop-sprint", "waiting")
+        self.assertEqual("waiting", self.env.controller().status()["sprint"]["activity"])
+        self.env.work, self.env.branch = self.second_work, self.second_branch
+        self.enroll("b", pr=8)
+        ar.sprint_activity("tabletop-sprint", "restoration")
+        second = self.env.controller().status()["sprint"]
+        self.assertIsNone(second["remaining_seconds"])
+        self.assertEqual(999999, second["active_seconds"])
+        self.assertEqual("restoration", second["activity"])
+        self.assertEqual(created["sprint_sha256"], second["sha256"])
+        with self.assertRaisesRegex(ar.UsageError, "no elapsed ceiling"):
+            self.extend(1)
 
     def test_an_owner_extension_reopens_an_exhausted_sprint_without_touching_its_plan(self):
         """On the production clock: a sprint with ten seconds left binds a child, then really expires and the child's

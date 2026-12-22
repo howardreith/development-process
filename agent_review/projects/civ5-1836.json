@@ -57,10 +57,12 @@
       "memories"
     ]
   },
-  "limits": {
+  "planning_landmarks": {
     "max_review_rounds_per_checkpoint": 5,
+    "max_developer_invocations": 30
+  },
+  "limits": {
     "max_review_attempts_per_round": 3,
-    "max_developer_invocations": 30,
     "no_progress_rounds": 3,
     "publication_attempts": 4,
     "retry_backoff_seconds": [
