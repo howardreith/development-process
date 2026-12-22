@@ -8574,6 +8574,10 @@ class Controller(CorrectionEvidence):
         self.check_stop_request()
         if self.state["mode"] == "headless":
             return self.run_loop()
+        # Finalize owns settlement of an interrupted handoff. It must first
+        # check the reviewed source, even on an owner retry after a timeout.
+        if self.state["phase"] == "finalize" and self.state["status"] == "ACTIVE":
+            return self.finalize()
         # foreground has no loop: queued public work (for example an amendment's handoff-superseded corrections) is
         # sent now, so the PR never keeps showing a superseded handoff as current until the session's next command
         self.settle_publications()  # a failure here is recorded by the command path (note_displaced_capped_blocker)
@@ -8592,8 +8596,6 @@ class Controller(CorrectionEvidence):
             if result == "needs_report":  # stay ACTIVE: the developer's next step is an ordinary report
                 return "ACTIVE: submit a developer report for the current candidate (`review --report`)"
             return result
-        if self.state["phase"] == "finalize":
-            return self.finalize()
         if self.state["phase"] == "qualify":  # the developer's own guarded step runs the delayed gates
             return f"ACTIVE (foreground: continue with `qualify --enrollment {self.state['enrollment_id']}`)"
         if self.state["phase"] == "develop":
@@ -9108,7 +9110,12 @@ class Controller(CorrectionEvidence):
         self.queue_public_op("retire_receipts", why=why, **fields)
         self.queue_public_op("pr_body", text=text, **fields)
 
+    def handoff_recovery(self):
+        return [op for op in self.state.get("public_ops", []) if op.get("handoff_fallback")]
+
     def handoff_may_be_visible(self):
+        if self.handoff_recovery():
+            return True  # a description can outlive its receipt
         return any(self.outstanding_receipt(k, p)
                    and any(part.get("comment_id") or part.get("posting_since") for part in p["parts"])
                    for k, p in self.state.get("publications", {}).items())
@@ -9116,30 +9123,31 @@ class Controller(CorrectionEvidence):
     def clear_handoff_fallback(self):
         self.state["public_ops"] = [op for op in self.state.get("public_ops", []) if not op.get("handoff_fallback")]
 
-    def correct_handoff(self, why, text, *, withdraw=False):
+    def correct_handoff(self, why, text, *, withdraw=False, published=True):
         """Revoke local authority independently of delivery. Temporary holds retain the accepted review."""
         with self.txn():
-            receipt = next((op for op in self.state.get("public_ops", [])
-                            if op.get("handoff_fallback") and op.get("receipt_key")), None)
-            if receipt:
-                # The description edit has not started. Keep the dispatch identity
-                # through proof loss, changed policy, STOP and publication outages.
-                receipt.pop("handoff_fallback")
-                receipt["why"] = why
+            pending = self.handoff_recovery()
+            if pending:
+                # Keep the exact outstanding work. A comment alone may have been
+                # dispatched, or just the description correction may remain.
+                for op in pending:
+                    if op["op"] == "retire_receipts":
+                        op["why"] = why
+                    elif op["op"] == "pr_body":
+                        op["text"] = text
+            elif published:
+                self.queue_handoff_correction(why, text, handoff_fallback=True)
             else:
-                self.clear_handoff_fallback()
-                self.queue_handoff_correction(why, text)
+                self.queue_public_op("retire_receipts", why=f"Ready result invalidated: {why}")
             if withdraw:
                 self.withdraw_ready(why)
             self.state.update(status="PAUSED", status_reason=why)
         self.settle_publications()
 
     def invalidate_ready(self, why, *, published=False):
-        if published:
-            self.correct_handoff(why, "handoff superseded during publication. Revalidation required.", withdraw=True)
-        else:
-            self.retire_receipts(f"Ready result invalidated: {why}")
-            self.withdraw_ready(why)
+        # No lookup, receipt retirement or description retry may precede withdrawal.
+        self.correct_handoff(why, "handoff superseded during publication. Revalidation required.",
+                             withdraw=True, published=published)
         raise Stop("PAUSED", f"material change after the ready review ({why}); the new candidate needs a developer "
                              "report and a fresh review")
 
@@ -9155,7 +9163,7 @@ class Controller(CorrectionEvidence):
                 self.gate_plan()
             # Revoke an unusable review locally even if GitHub is still unavailable
             # when retrying an interrupted affirmative edit.
-            if any(op.get("handoff_fallback") for op in self.state.get("public_ops", [])):
+            if self.handoff_recovery():
                 gaps = self.missing_gates(ready["H"], self.state["plan"]["checkpoints"][-1])
                 if gaps:
                     raise HandoffProofLost("PAUSED", "proof lost during publication: " + ", ".join(gaps))

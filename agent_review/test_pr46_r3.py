@@ -334,26 +334,60 @@ class FinalRead(HandoffFixture, unittest.TestCase):
         self.direct_retry(False, activate=True)
 
     def test_direct_retry_after_stored_edit(self):
+        self.stored_edit_retry(partial=False)
+
+    def test_proof_loss_after_partial_settlement(self):
+        self.stored_edit_retry(partial=True)
+
+    def test_resume_after_partial_settlement_and_proof_loss(self):
+        self.stored_edit_retry(partial=True, resume=True)
+
+    def stored_edit_retry(self, *, partial, resume=False):
         t, env, head = self.fixture()
         edit = env.gh.edit_body
 
         def stored(number, path):
             edit(number, path)
+            if resume:
+                raise TimeoutError("simulated timeout after storage")
             raise KeyboardInterrupt
 
         def unavailable(number, path):
             raise OSError("simulated description outage")
 
         env.gh.edit_body = stored
-        with self.assertRaises(KeyboardInterrupt):
-            t.cli(env, "qualify" if self.staged else "finalize")
+        if resume:
+            self.assertEqual(ar.EXIT_PAUSED, t.cli(env, "qualify" if self.staged else "finalize")[0])
+        else:
+            with self.assertRaises(KeyboardInterrupt):
+                t.cli(env, "qualify" if self.staged else "finalize")
         self.assertIn("awaiting owner review", env.gh.body)
         env.gh.body = "Keep owner changes\n" + env.gh.body
-        env.controller().gate_status(head)["quick"][1][0].with_suffix(".log").unlink()
         env.gh.edit_body = unavailable
-        self.assertNotEqual(ar.EXIT_OK, t.cli(env, "finalize")[0])
-        self.assertIsNone(env.controller().state["ready_review"])
-        self.assertTrue(env.controller().state["public_ops"])
+        if partial:
+            code, out = t.cli(env, "settle-publications")
+            self.assertEqual((ar.EXIT_PAUSED, "incomplete"), (code, out["result"]))
+            state = env.controller().state
+            self.assertEqual(["pr_body"], [op["op"] for op in state["public_ops"]])
+            self.assertEqual(1, sum("handoff above is not current" in h for h in env.gh.headings()))
+            self.assertIn("awaiting owner review", env.gh.body)
+            self.assertEqual(head, state["ready_review"]["H"])
+        log = env.controller().gate_status(head)["quick"][1][0].with_suffix(".log")
+        original = log.read_bytes()
+        log.unlink()
+        retry = ("resume", "--reason", "owner retries publication") if resume else ("finalize",)
+        self.assertNotEqual(ar.EXIT_OK, t.cli(env, *retry)[0])
+        state = env.controller().state
+        self.assertIsNone(state["ready_review"])
+        self.assertIsNone(state.get("qualification"))
+        self.assertIsNone(state.get("provisional_review"))
+        self.assertEqual("develop", state["phase"])
+        self.assertEqual(head, state["superseded_ready"][-1]["H"])
+        self.assertEqual(["pr_body"], [op["op"] for op in state["public_ops"]])
+        self.assertEqual(["superseded"], [p["state"] for k, p in state["publications"].items()
+                                           if k.startswith("final-status-") and ar.VERDICT_KEY_RE.fullmatch(k)])
+        if partial:
+            log.write_bytes(original)  # evidence returning cannot revive the withdrawn review
         env.gh.edit_body = edit
         for _ in range(2):
             self.assertEqual(ar.EXIT_OK, t.cli(env, "settle-publications")[0])
@@ -361,6 +395,11 @@ class FinalRead(HandoffFixture, unittest.TestCase):
             self.assertNotIn("awaiting owner review", env.gh.body)
             self.assertEqual(1, sum("handoff above is not current" in h for h in env.gh.headings()))
             self.assertFalse(env.controller().state.get("public_ops"))
+        if partial:
+            self.assertEqual(ar.EXIT_OK, t.cli(env, "resume", "--reason", "check revalidation route")[0])
+            self.assertEqual("develop", env.controller().state["phase"])
+            self.assertIsNone(env.controller().state["ready_review"])
+            self.assertFalse(env.controller().state.get("handoff"))
         self.assertEqual(1, len(env.reviewer.calls))
 
     def lost_edit(self, stop):

@@ -195,6 +195,13 @@ change. If activation reports `committed_settlement_failed`, the new
 version is already recorded. Use `settle-publications` to reconcile
 delivery. A late receipt still needs its own subsequent correction.
 
+Settlement may retire the handoff receipt while the PR description
+still needs correction. If proof disappears during this interval,
+finalization saves the withdrawal before retrying GitHub. This also
+applies to an owner resume after an edit timeout. Complete the
+pending edit with `settle-publications`. Even if the old log reappears,
+resume in development and submit fresh verification and review.
+
 If the timeout record lacks a reliable exit observation or a definite
 answer about open output streams, check that no descendant is still
 running. Only then use `qualify --rerun-unknown`. An intact timeout with

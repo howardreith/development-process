@@ -937,6 +937,11 @@ the opt-in still demands every gate.
   receipt without ending its outstanding correction. Preserve its key
   until delivery is reconciled, even if local readiness was already
   withdrawn. Correct late delivery once after it appears.
+  Record proof invalidation and the return to development before
+  any further public operation. Preserve exactly the remaining work
+  when the receipt has been retired but the description edit failed.
+  Direct finalization and owner resume must use the same ordering.
+  Recovering the evidence cannot reactivate a withdrawn review.
   Extend recovery to both public claims before sending
   an affirmative description edit. Clear the corrections only with the saved handoff
   or replace them atomically with more specific corrections. An ambiguous
